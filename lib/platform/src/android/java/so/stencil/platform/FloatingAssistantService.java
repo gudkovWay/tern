@@ -122,10 +122,11 @@ public final class FloatingAssistantService extends Service {
     private WindowManager wm;
     private BroadcastReceiver screenOffReceiver;
 
-    // Floating mascot window
+    // Floating edge handle window (ultra-slim side tab, tap or swipe inward to expand)
     private FrameLayout dotRoot;
     private WindowManager.LayoutParams dotParams;
-    private MascotView dotMascot;
+    private EdgeHandleView edgeHandle;
+    private boolean dotOnRight = true;
 
     // Bottom dismiss zone while dragging
     private View dismissRoot;
@@ -188,11 +189,11 @@ public final class FloatingAssistantService extends Service {
     private final Runnable blinkLoop = new Runnable() {
         @Override
         public void run() {
-            if (appLocked || dotRoot == null) {
+            if (appLocked || !cardVisible) {
                 return;
             }
-            if (!cardVisible && !hostForeground && dotMascot != null && !lastBusy) {
-                dotMascot.triggerBlink();
+            if (headerMascot != null && !lastBusy) {
+                headerMascot.triggerBlink();
             }
             MAIN.postDelayed(this, 4200L + RNG.nextInt(3800));
         }
@@ -458,7 +459,7 @@ public final class FloatingAssistantService extends Service {
             } catch (Exception ignored) {
             }
             dotRoot = null;
-            dotMascot = null;
+            edgeHandle = null;
         }
     }
 
@@ -489,33 +490,32 @@ public final class FloatingAssistantService extends Service {
         }
     }
 
-    // ── Floating Cloud Mascot ────────────────────────────────────────────────
+    // ── Slim Edge Handle (minimal footprint over other apps) ─────────────────
 
     private void ensureDotMounted() {
         if (dotRoot != null || wm == null || appLocked || !canDrawOverlays(this)) {
             return;
         }
-        int winSz = dp(56);
+        int winW = dp(24);
+        int winH = dp(72);
         FrameLayout container = new FrameLayout(this);
-        container.setClipChildren(false);
-        container.setClipToPadding(false);
-
-        MascotView mv = new MascotView(this, true);
-        mv.setStatus(lastBusy, lastUnread);
-        FrameLayout.LayoutParams mvLp = new FrameLayout.LayoutParams(winSz, winSz, Gravity.CENTER);
-        container.addView(mv, mvLp);
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        boolean onRight = sp.getBoolean(PREF_DOT_RIGHT, true);
-        float yRatio = sp.getFloat(PREF_DOT_Y, 0.62f);
-        int margin = dp(4);
-        int initX = onRight ? (dm.widthPixels - winSz - margin) : margin;
-        int initY = Math.max(dp(64), Math.min(dm.heightPixels - dp(148), Math.round(dm.heightPixels * yRatio)));
+        dotOnRight = sp.getBoolean(PREF_DOT_RIGHT, true);
+        float yRatio = sp.getFloat(PREF_DOT_Y, 0.36f);
+
+        EdgeHandleView hv = new EdgeHandleView(this);
+        hv.setSide(dotOnRight);
+        hv.setStatus(lastBusy, lastUnread);
+        container.addView(hv, new FrameLayout.LayoutParams(winW, winH, Gravity.CENTER));
+
+        int initX = dotOnRight ? (dm.widthPixels - winW) : 0;
+        int initY = Math.max(dp(72), Math.min(dm.heightPixels - dp(168), Math.round(dm.heightPixels * yRatio)));
 
         dotParams = new WindowManager.LayoutParams(
-                winSz,
-                winSz,
+                winW,
+                winH,
                 overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -529,11 +529,9 @@ public final class FloatingAssistantService extends Service {
         try {
             wm.addView(container, dotParams);
             dotRoot = container;
-            dotMascot = mv;
-            MAIN.removeCallbacks(blinkLoop);
-            MAIN.postDelayed(blinkLoop, 3500L);
+            edgeHandle = hv;
         } catch (Exception e) {
-            Log.w(TAG, "failed to attach floating mascot", e);
+            Log.w(TAG, "failed to attach edge handle", e);
         }
     }
 
@@ -549,7 +547,8 @@ public final class FloatingAssistantService extends Service {
         if (dotRoot == null || dotParams == null) {
             return false;
         }
-        int slop = dp(8);
+        int slop = dp(10);
+        int swipeInThreshold = dp(22);
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downRawX = ev.getRawX();
@@ -559,27 +558,32 @@ public final class FloatingAssistantService extends Service {
                 startX = dotParams.x;
                 startY = dotParams.y;
                 dragging = false;
-                if (dotMascot != null) {
-                    dotMascot.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90).start();
+                if (edgeHandle != null) {
+                    edgeHandle.setPressedVisual(true);
                 }
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 float dx = ev.getRawX() - downRawX;
                 float dy = ev.getRawY() - downRawY;
-                float vx = ev.getRawX() - lastRawX;
-                float vy = ev.getRawY() - lastRawY;
                 lastRawX = ev.getRawX();
                 lastRawY = ev.getRawY();
-                if (!dragging && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                // Quick inward horizontal flick opens the card immediately.
+                boolean inwardFlick = (dotOnRight && dx < -swipeInThreshold && Math.abs(dy) < dp(24))
+                        || (!dotOnRight && dx > swipeInThreshold && Math.abs(dy) < dp(24));
+                if (!dragging && inwardFlick) {
+                    if (edgeHandle != null) {
+                        edgeHandle.setPressedVisual(false);
+                    }
+                    showCard();
+                    return true;
+                }
+                if (!dragging && (Math.abs(dy) > slop || Math.abs(dx) > dp(28))) {
                     dragging = true;
                     showDismissTarget();
                 }
                 if (dragging) {
                     dotParams.x = Math.round(startX + dx);
                     dotParams.y = Math.round(startY + dy);
-                    if (dotMascot != null) {
-                        dotMascot.setEyeLook(vx, vy);
-                    }
                     try {
                         wm.updateViewLayout(dotRoot, dotParams);
                     } catch (Exception ignored) {
@@ -588,9 +592,8 @@ public final class FloatingAssistantService extends Service {
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
-                if (dotMascot != null) {
-                    dotMascot.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
-                    dotMascot.setEyeLook(0f, 0f);
+                if (edgeHandle != null) {
+                    edgeHandle.setPressedVisual(false);
                 }
                 if (dragging) {
                     hideDismissTarget();
@@ -599,9 +602,8 @@ public final class FloatingAssistantService extends Service {
                 dragging = false;
                 return true;
             case MotionEvent.ACTION_UP:
-                if (dotMascot != null) {
-                    dotMascot.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
-                    dotMascot.setEyeLook(0f, 0f);
+                if (edgeHandle != null) {
+                    edgeHandle.setPressedVisual(false);
                 }
                 if (dragging) {
                     hideDismissTarget();
@@ -610,7 +612,7 @@ public final class FloatingAssistantService extends Service {
                             && Math.abs(ev.getRawX() - dm.widthPixels * 0.5f) < dp(72);
                     if (inDismiss) {
                         setEnabled(this, false);
-                        Toast.makeText(this, "Ассистент скрыт (включи снова в Настройках)", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "Боковая полоска скрыта (включи в Настройках)", Toast.LENGTH_SHORT).show();
                         dragging = false;
                         return true;
                     }
@@ -630,11 +632,14 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int margin = dp(4);
         int dotW = dotParams.width;
         boolean snapRight = (dotParams.x + dotW / 2) >= (dm.widthPixels / 2);
-        int targetX = snapRight ? (dm.widthPixels - dotW - margin) : margin;
-        int clampedY = Math.max(dp(52), Math.min(dm.heightPixels - dp(128), dotParams.y));
+        dotOnRight = snapRight;
+        if (edgeHandle != null) {
+            edgeHandle.setSide(snapRight);
+        }
+        int targetX = snapRight ? (dm.widthPixels - dotW) : 0;
+        int clampedY = Math.max(dp(56), Math.min(dm.heightPixels - dp(148), dotParams.y));
         dotParams.y = clampedY;
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -645,7 +650,7 @@ public final class FloatingAssistantService extends Service {
 
         final int fromX = dotParams.x;
         ValueAnimator anim = ValueAnimator.ofInt(fromX, targetX);
-        anim.setDuration(190);
+        anim.setDuration(180);
         anim.setInterpolator(new DecelerateInterpolator());
         anim.addUpdateListener(a -> {
             if (dotRoot == null || dotParams == null || wm == null) {
@@ -708,8 +713,8 @@ public final class FloatingAssistantService extends Service {
         }
         MAIN.removeCallbacks(autoCollapseRunnable);
         lastUnread = false;
-        if (dotMascot != null) {
-            dotMascot.setStatus(lastBusy, false);
+        if (edgeHandle != null) {
+            edgeHandle.setStatus(lastBusy, false);
         }
         if (cardVisible && cardDialog != null && cardDialog.isShowing()) {
             refreshHeaderAndMenu();
@@ -777,6 +782,8 @@ public final class FloatingAssistantService extends Service {
             cardDialog = dlg;
             cardVisible = true;
             syncDotVisibility();
+            MAIN.removeCallbacks(blinkLoop);
+            MAIN.postDelayed(blinkLoop, 2200L);
             if (!savedDraftText.isEmpty() && promptInput != null) {
                 promptInput.setText(savedDraftText);
                 promptInput.setSelection(savedDraftText.length());
@@ -1242,8 +1249,8 @@ public final class FloatingAssistantService extends Service {
     }
 
     private void refreshStatusUi() {
-        if (dotMascot != null) {
-            dotMascot.setStatus(lastBusy, !cardVisible && lastUnread);
+        if (edgeHandle != null) {
+            edgeHandle.setStatus(lastBusy, !cardVisible && lastUnread);
         }
         if (headerMascot != null) {
             headerMascot.setStatus(lastBusy, false);
@@ -1491,6 +1498,86 @@ public final class FloatingAssistantService extends Service {
     }
 
     // ── Custom Views & Drawables ─────────────────────────────────────────────
+
+    /**
+     * Ultra-slim translucent edge handle docked flush to the left or right screen
+     * border (like Xiaomi Sidebar / Samsung Edge Panel) so it never clutters or
+     * covers content in other apps. Glows subtly in coral when a reply is ready.
+     */
+    private static final class EdgeHandleView extends View {
+        private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean onRight = true;
+        private boolean busy = false;
+        private boolean unread = false;
+        private boolean pressed = false;
+
+        EdgeHandleView(Context context) {
+            super(context);
+            barPaint.setStyle(Paint.Style.FILL);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            dotPaint.setStyle(Paint.Style.FILL);
+            dotPaint.setColor(COL_ACCENT);
+        }
+
+        void setSide(boolean onRight) {
+            this.onRight = onRight;
+            invalidate();
+        }
+
+        void setStatus(boolean busy, boolean unread) {
+            this.busy = busy;
+            this.unread = unread;
+            invalidate();
+        }
+
+        void setPressedVisual(boolean pressed) {
+            this.pressed = pressed;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float d = getResources().getDisplayMetrics().density;
+            float pillW = (pressed ? 6.5f : 4.5f) * d;
+            float pillH = (pressed ? 58f : 48f) * d;
+            float inset = 2f * d;
+            float left = onRight ? (w - pillW - inset) : inset;
+            float top = (h - pillH) * 0.5f;
+            float r = pillW * 0.5f;
+
+            int fillCol;
+            if (unread) {
+                fillCol = 0xE6FF967A;
+            } else if (busy) {
+                fillCol = 0xCCFFB39E;
+            } else if (pressed) {
+                fillCol = 0xD8F5F6FA;
+            } else {
+                fillCol = 0x8CE8ECF6;
+            }
+            barPaint.setColor(fillCol);
+            borderPaint.setColor(0x44000000);
+            borderPaint.setStrokeWidth(Math.max(1f, 0.75f * d));
+
+            RectF rect = new RectF(left, top, left + pillW, top + pillH);
+            canvas.drawRoundRect(rect, r, r, barPaint);
+            canvas.drawRoundRect(rect, r, r, borderPaint);
+
+            if (unread && !pressed) {
+                float dotR = 2.6f * d;
+                float cx = left + pillW * 0.5f;
+                float cy = top - 5.5f * d;
+                canvas.drawCircle(cx, cy, dotR, dotPaint);
+            }
+        }
+    }
 
     /**
      * Soft volumetric milky-white cloud mascot with expressive dark eyes,
