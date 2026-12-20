@@ -5,7 +5,7 @@ use std::{
 	ffi::c_void,
 	sync::{
 		OnceLock,
-		atomic::{AtomicI64, Ordering},
+		atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
 	},
 };
 
@@ -35,6 +35,9 @@ struct PendingBiometrics {
 
 static BIOMETRIC_BRIDGE: OnceLock<PendingBiometrics> = OnceLock::new();
 static NEXT_REQ_ID: AtomicI64 = AtomicI64::new(1);
+/// `0` = not yet queried from Java, `1` = unlocked, `2` = locked.
+static APP_LOCK_STATE: AtomicU8 = AtomicU8::new(0);
+static APP_LOCK_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 	if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
@@ -43,14 +46,21 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 	let app = super::activity().ok_or("no activity")?;
 	with_activity(|env, activity| {
 		let class = env.get_object_class(activity)?;
-		// SAFETY: `nativeBiometricSigned` is declared static on `StencilActivity`
-		// with matching JNI signature `(JLjava/lang/String;Ljava/lang/String;)V`.
+		// SAFETY: `nativeBiometricSigned` and `nativeAppLockChanged` are declared
+		// static on `StencilActivity` with matching JNI signatures.
 		unsafe {
-			env.register_native_methods(class, &[NativeMethod::from_raw_parts(
-				jni_str!("nativeBiometricSigned"),
-				jni_str!("(JLjava/lang/String;Ljava/lang/String;)V"),
-				native_biometric_signed as *mut c_void,
-			)])?;
+			env.register_native_methods(class, &[
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeBiometricSigned"),
+					jni_str!("(JLjava/lang/String;Ljava/lang/String;)V"),
+					native_biometric_signed as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeAppLockChanged"),
+					jni_str!("(Z)V"),
+					native_app_lock_changed as *mut c_void,
+				),
+			])?;
 		}
 		Ok(())
 	})?;
@@ -58,6 +68,85 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 		pending: Mutex::new(HashMap::default()),
 		waker:   app.create_waker(),
 	}))
+}
+
+extern "system" fn native_app_lock_changed(
+	_env: EnvUnowned<'_>,
+	_class: JClass<'_>,
+	locked: bool,
+) {
+	APP_LOCK_STATE.store(if locked { 2 } else { 1 }, Ordering::Release);
+	APP_LOCK_CHANGED.store(true, Ordering::Release);
+	if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+		bridge.waker.wake();
+	}
+}
+
+/// Returns whether the Android biometric app lock gate is currently active.
+#[must_use]
+pub fn is_app_locked() -> bool {
+	let _ = ensure_registered();
+	let state = APP_LOCK_STATE.load(Ordering::Acquire);
+	if state != 0 {
+		return state == 2;
+	}
+	let locked = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("isAppLocked"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false);
+	APP_LOCK_STATE.store(if locked { 2 } else { 1 }, Ordering::Release);
+	locked
+}
+
+/// Returns whether an unhandled lock/unlock transition is waiting for the app.
+#[must_use]
+pub(crate) fn peek_app_lock_changed() -> bool {
+	APP_LOCK_CHANGED.load(Ordering::Acquire)
+}
+
+/// Returns `Some(locked)` once after a lock/unlock transition reported by
+/// `StencilActivity`, or `None` if no transition occurred since the last poll.
+#[must_use]
+pub fn take_app_lock_changed() -> Option<bool> {
+	let _ = ensure_registered();
+	if APP_LOCK_CHANGED.swap(false, Ordering::AcqRel) {
+		Some(APP_LOCK_STATE.load(Ordering::Acquire) == 2)
+	} else {
+		None
+	}
+}
+
+/// Returns whether biometric app lock on startup and screen-off is enabled.
+#[must_use]
+pub fn is_app_lock_enabled() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("isAppLockEnabled"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Persists whether biometric app lock on startup and screen-off is enabled.
+pub fn set_app_lock_enabled(enabled: bool) {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("setAppLockEnabled"),
+			jni_sig!("(Z)V"),
+			&[JValue::Bool(enabled)],
+		)?;
+		Ok(())
+	});
+}
+
+/// Immediately engages the biometric app lock screen.
+pub fn lock_app_now() {
+	let _ = ensure_registered();
+	let _ = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("lockAppNow"), jni_sig!("()V"), &[])?;
+		Ok(())
+	});
 }
 
 extern "system" fn native_biometric_signed(

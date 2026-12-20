@@ -1178,8 +1178,12 @@ impl Session {
 	/// The saved structure names the remote host to show. Don't restore
 	/// hosts or start programs against the temporary launch structure.
 	#[cfg(native)]
-	pub(super) fn settle_daemon(&mut self) {
+	pub(crate) fn settle_daemon(&mut self) {
 		if !self.local_settled() {
+			return;
+		}
+		#[cfg(target_os = "android")]
+		if stencil_platform::android::device_bridge::is_app_locked() {
 			return;
 		}
 		if let Some(restore) = self.daemon.restore.take()

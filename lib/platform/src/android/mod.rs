@@ -554,6 +554,9 @@ impl Looper {
 		if self.state.ime.memory_short() {
 			self.low_memory();
 		}
+		if device_bridge::peek_app_lock_changed() {
+			self.host.request_frame();
+		}
 		self.picked();
 		#[cfg(feature = "share")]
 		self.shared();

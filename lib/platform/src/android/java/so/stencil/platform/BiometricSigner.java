@@ -167,6 +167,93 @@ final class BiometricSigner {
         });
     }
 
+    interface AppUnlockCallback {
+        void onUnlocked();
+        void onCancelled();
+        void onError(String message);
+    }
+
+    /**
+     * Returns whether the device has strong biometrics or a device lock screen
+     * (PIN/pattern/password) enrolled for gating app entry.
+     */
+    static boolean canAuthenticateApp(Activity activity) {
+        if (Build.VERSION.SDK_INT < 29) {
+            return false;
+        }
+        BiometricManager bm = activity.getSystemService(BiometricManager.class);
+        if (bm == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            int res = bm.canAuthenticate(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG
+                            | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+            return res == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+        return canAuthenticateLegacy(bm);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean canAuthenticateLegacy(BiometricManager bm) {
+        return bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS;
+    }
+
+    /**
+     * Prompts the user with system {@link BiometricPrompt} to unlock Tern
+     * (fingerprint primary with device PIN/pattern fallback on API 30+).
+     */
+    static void authenticateApp(
+            final Activity activity,
+            final CancellationSignal cancel,
+            final AppUnlockCallback callback) {
+        activity.runOnUiThread(() -> {
+            try {
+                BiometricPrompt.Builder builder = new BiometricPrompt.Builder(activity)
+                        .setTitle("Разблокировать Tern")
+                        .setSubtitle("Подтвердите отпечатком для доступа к ПК и агентам");
+                if (Build.VERSION.SDK_INT >= 30) {
+                    builder.setAllowedAuthenticators(
+                            BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+                } else {
+                    builder.setNegativeButton("Отмена", activity.getMainExecutor(), (dialog, which) ->
+                            callback.onCancelled());
+                }
+                BiometricPrompt prompt = builder.build();
+                prompt.authenticate(
+                        cancel,
+                        activity.getMainExecutor(),
+                        new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(
+                                    BiometricPrompt.AuthenticationResult result) {
+                                callback.onUnlocked();
+                            }
+
+                            @Override
+                            public void onAuthenticationError(int errorCode, CharSequence errString) {
+                                if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED
+                                        || errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                                    callback.onCancelled();
+                                } else {
+                                    callback.onError(
+                                            errString != null ? errString.toString() : ("error_" + errorCode));
+                                }
+                            }
+
+                            @Override
+                            public void onAuthenticationFailed() {
+                                // System prompt stays open for retry.
+                            }
+                        });
+            } catch (Exception e) {
+                Log.w(TAG, "app unlock prompt setup failed", e);
+                callback.onError(e.getMessage() != null ? e.getMessage() : "auth_failed");
+            }
+        });
+    }
+
     private static Signature initSignature() throws Exception {
         KeyStore ks = KeyStore.getInstance(STORE);
         ks.load(null);

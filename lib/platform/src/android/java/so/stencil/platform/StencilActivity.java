@@ -1,5 +1,7 @@
 package so.stencil.platform;
 
+import android.app.Dialog;
+import android.app.KeyguardManager;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
@@ -10,25 +12,42 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Insets;
 import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.ActionMode;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -36,7 +55,9 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.EditorInfo;
@@ -47,7 +68,11 @@ import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.SurroundingText;
 import android.view.inputmethod.TextAttribute;
 import android.view.inputmethod.TextSnapshot;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.Magnifier;
+import android.widget.TextView;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -189,13 +214,447 @@ public final class StencilActivity extends NativeActivity {
 
     private static native void nativeShared(String target);
     private static native String nativeShareType(String first, String next);
+    private static final String SECURITY_PREFS = "stencil_security";
+    private static final String KEY_APP_LOCK_ENABLED = "app_lock_enabled";
+    private static volatile boolean appLocked;
+    private boolean appLockEnabled = true;
+    private boolean autoPromptPending;
+    private boolean promptInFlight;
+    private CancellationSignal unlockCancel;
+    private BroadcastReceiver screenLockReceiver;
+    private Dialog lockDialog;
+    private TextView lockHintView;
+    private final Handler lockHandler = new Handler(Looper.getMainLooper());
+    private final Runnable autoUnlockRunnable = this::maybeAutoPromptUnlock;
+
     private static native void nativeBiometricSigned(long reqId, String sigB64, String error);
+    private static native void nativeAppLockChanged(boolean locked);
 
     static void deliverBiometricSigned(long reqId, String sigB64, String error) {
         try {
             nativeBiometricSigned(reqId, sigB64, error);
         } catch (UnsatisfiedLinkError e) {
             Log.w(TAG, "nativeBiometricSigned not bound", e);
+        }
+    }
+
+    static void deliverAppLockChanged(boolean locked) {
+        try {
+            nativeAppLockChanged(locked);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side may not have registered yet during cold start; it reads
+            // isAppLocked() on first query once initialized.
+        }
+    }
+
+    public boolean isAppLocked() {
+        return appLocked;
+    }
+
+    public boolean isAppLockEnabled() {
+        return appLockEnabled;
+    }
+
+    public void setAppLockEnabled(boolean enabled) {
+        runOnUiThread(() -> {
+            appLockEnabled = enabled;
+            SharedPreferences prefs = getSharedPreferences(SECURITY_PREFS, MODE_PRIVATE);
+            prefs.edit().putBoolean(KEY_APP_LOCK_ENABLED, enabled).apply();
+            if (!enabled && appLocked) {
+                unlockApp();
+            }
+        });
+    }
+
+    public void lockAppNow() {
+        runOnUiThread(() -> {
+            if (!BiometricSigner.canAuthenticateApp(this)) {
+                return;
+            }
+            lockApp(true);
+            scheduleAutoPromptUnlock();
+        });
+    }
+
+    private void initAppLockState() {
+        SharedPreferences prefs = getSharedPreferences(SECURITY_PREFS, MODE_PRIVATE);
+        appLockEnabled = prefs.getBoolean(KEY_APP_LOCK_ENABLED, true);
+        boolean shouldLock = appLockEnabled && BiometricSigner.canAuthenticateApp(this);
+        appLocked = shouldLock;
+        autoPromptPending = shouldLock;
+        promptInFlight = false;
+    }
+
+    private int dp(int value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    }
+
+    private void installLockOverlay() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.parseColor("#16181D"));
+        overlay.setClickable(true);
+        overlay.setFocusable(true);
+        overlay.setFocusableInTouchMode(true);
+
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        column.setPadding(dp(32), dp(32), dp(32), dp(32));
+
+        // Elevated circular padlock emblem matching Tern's dark theme & coral accent.
+        View iconBadge = new View(this);
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setShape(GradientDrawable.OVAL);
+        badgeBg.setColor(Color.parseColor("#23262F"));
+        badgeBg.setStroke(dp(1), Color.parseColor("#343946"));
+        iconBadge.setBackground(badgeBg);
+        iconBadge.setForeground(new LockGlyphDrawable(Color.parseColor("#E07A5F"), dp(2)));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dp(72), dp(72));
+        column.addView(iconBadge, badgeLp);
+
+        TextView title = new TextView(this);
+        title.setText("Tern заблокирован");
+        title.setTextColor(Color.parseColor("#F2F4F8"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = dp(20);
+        column.addView(title, titleLp);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Подтвердите отпечатком для доступа к ПК и агентам");
+        subtitle.setTextColor(Color.parseColor("#9AA1B2"));
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        subtitle.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(8);
+        column.addView(subtitle, subLp);
+
+        Button unlockBtn = new Button(this);
+        unlockBtn.setText("Разблокировать");
+        unlockBtn.setAllCaps(false);
+        unlockBtn.setTextColor(Color.parseColor("#16181D"));
+        unlockBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        unlockBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        unlockBtn.setPadding(dp(28), 0, dp(28), 0);
+        unlockBtn.setStateListAnimator(null);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setShape(GradientDrawable.RECTANGLE);
+        btnBg.setCornerRadius(dp(24));
+        btnBg.setColor(Color.parseColor("#E07A5F"));
+        unlockBtn.setBackground(btnBg);
+        unlockBtn.setOnClickListener(v -> triggerUnlockPrompt());
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        btnLp.topMargin = dp(28);
+        column.addView(unlockBtn, btnLp);
+
+        TextView hint = new TextView(this);
+        hint.setTextColor(Color.parseColor("#9AA1B2"));
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        hint.setGravity(Gravity.CENTER);
+        hint.setVisibility(View.INVISIBLE);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(14);
+        column.addView(hint, hintLp);
+        lockHintView = hint;
+
+        FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        overlay.addView(column, colLp);
+
+        // Full-screen Dialog gets its own Android Window above NativeActivity's
+        // Vulkan/GLES surface and its own InputChannel, so 0 pixels or touches
+        // can leak through to native code while locked.
+        Dialog dialog = new Dialog(this, android.R.style.Theme_Black_NoTitleBar) {
+            @Override
+            public void onWindowFocusChanged(boolean hasFocus) {
+                super.onWindowFocusChanged(hasFocus);
+                if (hasFocus && appLocked) {
+                    scheduleAutoPromptUnlock();
+                }
+            }
+
+            @Override
+            public boolean dispatchKeyEvent(KeyEvent event) {
+                if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) {
+                        moveTaskToBack(true);
+                    }
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+        };
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(false);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setContentView(overlay);
+        Window dw = dialog.getWindow();
+        if (dw != null) {
+            dw.setBackgroundDrawable(new ColorDrawable(Color.parseColor("#16181D")));
+            dw.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            dw.addFlags(WindowManager.LayoutParams.FLAG_SECURE
+                    | WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            dw.setStatusBarColor(Color.parseColor("#16181D"));
+            dw.setNavigationBarColor(Color.parseColor("#16181D"));
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = dw.getAttributes();
+                lp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                dw.setAttributes(lp);
+            }
+        }
+        lockDialog = dialog;
+        applySecureWindowFlag(appLocked);
+        if (appLocked && !isFinishing() && !isDestroyed()) {
+            dialog.show();
+        }
+    }
+
+    private void applySecureWindowFlag(boolean secure) {
+        if (getWindow() == null) {
+            return;
+        }
+        if (secure) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+    }
+
+    private void registerScreenLockReceiver() {
+        if (screenLockReceiver != null) {
+            return;
+        }
+        screenLockReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || intent.getAction() == null) {
+                    return;
+                }
+                String action = intent.getAction();
+                if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    if (appLockEnabled && BiometricSigner.canAuthenticateApp(StencilActivity.this)) {
+                        lockApp(true);
+                    }
+                } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                    if (resumed && appLocked && autoPromptPending && !promptInFlight) {
+                        scheduleAutoPromptUnlock();
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenLockReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenLockReceiver, filter);
+        }
+    }
+
+    private boolean isKeyguardLocked() {
+        KeyguardManager km = getSystemService(KeyguardManager.class);
+        return km != null && km.isKeyguardLocked();
+    }
+
+    private boolean isDeviceLockedOrAsleep() {
+        PowerManager pm = getSystemService(PowerManager.class);
+        if (pm != null && !pm.isInteractive()) {
+            return true;
+        }
+        KeyguardManager km = getSystemService(KeyguardManager.class);
+        return km != null && (km.isDeviceLocked() || km.isKeyguardLocked());
+    }
+
+    private void lockApp(boolean armAutoPrompt) {
+        lockHandler.removeCallbacks(autoUnlockRunnable);
+        if (unlockCancel != null) {
+            unlockCancel.cancel();
+            unlockCancel = null;
+        }
+        promptInFlight = false;
+        boolean wasLocked = appLocked;
+        appLocked = true;
+        if (armAutoPrompt) {
+            autoPromptPending = true;
+        }
+        applySecureWindowFlag(true);
+        if (lockHintView != null) {
+            lockHintView.setText("");
+            lockHintView.setVisibility(View.INVISIBLE);
+        }
+        if (lockDialog != null && !lockDialog.isShowing() && !isFinishing() && !isDestroyed()) {
+            try {
+                lockDialog.show();
+            } catch (Exception e) {
+                Log.w(TAG, "failed to show lock dialog", e);
+            }
+        }
+        if (editor != null) {
+            editor.cancelConnection();
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(editor.getWindowToken(), 0);
+            }
+        }
+        if (!wasLocked) {
+            deliverAppLockChanged(true);
+        }
+    }
+
+    private void unlockApp() {
+        lockHandler.removeCallbacks(autoUnlockRunnable);
+        unlockCancel = null;
+        promptInFlight = false;
+        autoPromptPending = false;
+        boolean wasLocked = appLocked;
+        appLocked = false;
+        applySecureWindowFlag(false);
+        if (lockDialog != null && lockDialog.isShowing()) {
+            try {
+                lockDialog.dismiss();
+            } catch (Exception e) {
+                Log.w(TAG, "failed to dismiss lock dialog", e);
+            }
+        }
+        if (wasLocked) {
+            deliverAppLockChanged(false);
+        }
+    }
+
+    private void scheduleAutoPromptUnlock() {
+        lockHandler.removeCallbacks(autoUnlockRunnable);
+        lockHandler.postDelayed(autoUnlockRunnable, 140);
+    }
+
+    private void maybeAutoPromptUnlock() {
+        boolean focused = hasWindowFocus()
+                || (lockDialog != null && lockDialog.isShowing()
+                        && lockDialog.getWindow() != null
+                        && lockDialog.getWindow().getDecorView().hasWindowFocus());
+        if (!appLocked || !autoPromptPending || promptInFlight || !resumed || !focused) {
+            return;
+        }
+        if (isKeyguardLocked()) {
+            return;
+        }
+        autoPromptPending = false;
+        triggerUnlockPrompt();
+    }
+
+    private void triggerUnlockPrompt() {
+        if (!appLocked || promptInFlight) {
+            return;
+        }
+        if (!BiometricSigner.canAuthenticateApp(this)) {
+            unlockApp();
+            return;
+        }
+        promptInFlight = true;
+        if (lockHintView != null) {
+            lockHintView.setText("");
+            lockHintView.setVisibility(View.INVISIBLE);
+        }
+        CancellationSignal cancel = new CancellationSignal();
+        unlockCancel = cancel;
+        BiometricSigner.authenticateApp(this, cancel, new BiometricSigner.AppUnlockCallback() {
+            @Override
+            public void onUnlocked() {
+                if (unlockCancel == cancel) {
+                    unlockCancel = null;
+                }
+                unlockApp();
+            }
+
+            @Override
+            public void onCancelled() {
+                if (unlockCancel == cancel) {
+                    unlockCancel = null;
+                }
+                promptInFlight = false;
+                if (appLocked && lockHintView != null) {
+                    lockHintView.setText("Нажмите «Разблокировать», чтобы повторить");
+                    lockHintView.setVisibility(View.VISIBLE);
+                }
+            }
+
+            @Override
+            public void onError(String message) {
+                if (unlockCancel == cancel) {
+                    unlockCancel = null;
+                }
+                promptInFlight = false;
+                if (appLocked && lockHintView != null) {
+                    lockHintView.setText(message != null ? message : "Ошибка проверки биометрии");
+                    lockHintView.setVisibility(View.VISIBLE);
+                }
+            }
+        });
+    }
+
+    /** Crisp vector padlock glyph drawn on the native Android lock overlay. */
+    private static final class LockGlyphDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        LockGlyphDrawable(int color, int strokePx) {
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(2f, strokePx));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float unit = Math.min(b.width(), b.height()) * 0.44f;
+            float bodyW = unit * 0.92f;
+            float bodyH = unit * 0.68f;
+            float bodyLeft = cx - bodyW * 0.5f;
+            float bodyTop = cy - bodyH * 0.15f;
+            RectF body = new RectF(bodyLeft, bodyTop, bodyLeft + bodyW, bodyTop + bodyH);
+            canvas.drawRoundRect(body, unit * 0.16f, unit * 0.16f, paint);
+
+            float shackleW = bodyW * 0.54f;
+            float shackleH = unit * 0.56f;
+            RectF arch = new RectF(
+                    cx - shackleW * 0.5f,
+                    bodyTop - shackleH * 0.78f,
+                    cx + shackleW * 0.5f,
+                    bodyTop + shackleH * 0.22f);
+            canvas.drawArc(arch, 180f, 180f, false, paint);
+            canvas.drawLine(arch.left, bodyTop - shackleH * 0.28f, arch.left, bodyTop, paint);
+            canvas.drawLine(arch.right, bodyTop - shackleH * 0.28f, arch.right, bodyTop, paint);
+
+            Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+            dot.setColor(paint.getColor());
+            dot.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(cx, bodyTop + bodyH * 0.48f, Math.max(2.5f, unit * 0.085f), dot);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
         }
     }
 
@@ -271,6 +730,7 @@ public final class StencilActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        initAppLockState();
         super.onCreate(savedInstanceState);
         View decor = getWindow().getDecorView();
         decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
@@ -290,6 +750,8 @@ public final class StencilActivity extends NativeActivity {
         editor = new EditorView();
         // Do not replace NativeActivity's content view or take its surface/input queue.
         addContentView(editor, new ViewGroup.LayoutParams(1, 1));
+        installLockOverlay();
+        registerScreenLockReceiver();
         editor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
             WindowInsets insets = editor.getRootWindowInsets();
             boolean keyboard = insets != null && (Build.VERSION.SDK_INT >= 30
@@ -1438,11 +1900,27 @@ public final class StencilActivity extends NativeActivity {
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (appLocked) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                    && event.getAction() == KeyEvent.ACTION_UP) {
+                moveTaskToBack(true);
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         if (!hasFocus && editor != null) {
             editor.cancelConnection();
         }
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && appLocked) {
+            scheduleAutoPromptUnlock();
+            return;
+        }
         if (hasFocus && editor != null && inputEnabled) {
             applyTextInput(true);
         }
@@ -1452,16 +1930,55 @@ public final class StencilActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (appLocked) {
+            if (lockDialog != null && !lockDialog.isShowing() && !isFinishing() && !isDestroyed()) {
+                try {
+                    lockDialog.show();
+                } catch (Exception e) {
+                    Log.w(TAG, "failed to re-show lock dialog on resume", e);
+                }
+            }
+            scheduleAutoPromptUnlock();
+        }
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        lockHandler.removeCallbacks(autoUnlockRunnable);
         super.onPause();
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        if (appLocked) {
+            autoPromptPending = true;
+        } else if (appLockEnabled
+                && isDeviceLockedOrAsleep()
+                && BiometricSigner.canAuthenticateApp(this)) {
+            lockApp(true);
+        }
+    }
+
+    @Override
     protected void onDestroy() {
+        lockHandler.removeCallbacks(autoUnlockRunnable);
+        if (unlockCancel != null) {
+            unlockCancel.cancel();
+            unlockCancel = null;
+        }
+        if (screenLockReceiver != null) {
+            unregisterReceiver(screenLockReceiver);
+            screenLockReceiver = null;
+        }
+        if (lockDialog != null && lockDialog.isShowing()) {
+            try {
+                lockDialog.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        lockDialog = null;
         if (editor != null) {
             editor.cancelConnection();
         }

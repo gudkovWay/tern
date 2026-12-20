@@ -716,6 +716,45 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 		});
 
 	let ui = &mut app.ui;
+
+	#[cfg(target_os = "android")]
+	{
+		let lock_on = stencil_platform::android::device_bridge::is_app_lock_enabled();
+		let sec = phone_sheet::group(ui, page, "Защита входа в Tern");
+		Row::new("Биометрия при входе и блокировке экрана")
+			.icon(Icon::Shield)
+			.value(if lock_on { "Вкл" } else { "Выкл" })
+			.on_click(move |doc| {
+				super::defer(doc, move |app| {
+					let next = !lock_on;
+					stencil_platform::android::device_bridge::set_app_lock_enabled(next);
+					touch::haptic(app, Haptic::Selection);
+					toast_level(
+						&mut app.ui,
+						ToastLevel::Success,
+						if next { "Защита входа включена" } else { "Защита входа выключена" },
+						if next {
+							"Отпечаток при запуске и выключении экрана"
+						} else {
+							"Tern открывается без проверки отпечатка"
+						},
+					);
+					redraw_active(app);
+				});
+			})
+			.mount(ui, sec);
+		Row::new("Заблокировать Tern сейчас")
+			.icon(Icon::Lock)
+			.on_click(|doc| {
+				super::defer(doc, |app| {
+					phone_sheet::close(app);
+					touch::haptic(app, Haptic::Light);
+					stencil_platform::android::device_bridge::lock_app_now();
+				});
+			})
+			.mount(ui, sec);
+	}
+
 	let mut pair_code_in = NodeId::default();
 	let mut bearer_in = NodeId::default();
 	let mut pairing_in = NodeId::default();

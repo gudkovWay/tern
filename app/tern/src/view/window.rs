@@ -1766,6 +1766,15 @@ impl Doc for Tern {
 		#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 		let waiting_for_interactive = false;
 		self.stage.reclaim_terms(&mut self.session);
+		#[cfg(target_os = "android")]
+		if let Some(locked) = stencil_platform::android::device_bridge::take_app_lock_changed() {
+			if locked {
+				super::phone_voice::on_background(self);
+			} else {
+				self.session.settle_daemon();
+				self.render();
+			}
+		}
 		self.drain_deferred();
 		// Frames without a host turn (headless sessions) publish here.
 		super::keys::refresh(self);
