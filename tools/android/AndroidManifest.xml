@@ -118,13 +118,15 @@
         <!-- Floating Carly overlay dot & quick glass card over other apps (no persistent notification). -->
         <service
             android:name="so.stencil.platform.FloatingAssistantService"
-            android:exported="false" />
+            android:exported="false"
+            android:stopWithTask="false" />
         <!-- On-demand Android 11+ screenshot helper for the Carly overlay (opt-in via Accessibility Settings;
              canRetrieveWindowContent=false so it never reads UI trees or keystrokes). -->
         <service
             android:name="so.stencil.platform.ScreenCaptureService"
             android:label="Экран для Carly"
             android:exported="true"
+            android:stopWithTask="false"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

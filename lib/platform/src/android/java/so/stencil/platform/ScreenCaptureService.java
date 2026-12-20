@@ -46,10 +46,17 @@ public final class ScreenCaptureService extends AccessibilityService {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        Log.i(TAG, "ScreenCaptureService created");
+    }
+
+    @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
         Log.i(TAG, "ScreenCaptureService connected");
+        FloatingAssistantService.onScreenCaptureAvailabilityChanged();
     }
 
     @Override
@@ -67,6 +74,8 @@ public final class ScreenCaptureService extends AccessibilityService {
         if (instance == this) {
             instance = null;
         }
+        Log.i(TAG, "ScreenCaptureService unbound");
+        FloatingAssistantService.onScreenCaptureAvailabilityChanged();
         return super.onUnbind(intent);
     }
 
@@ -75,6 +84,8 @@ public final class ScreenCaptureService extends AccessibilityService {
         if (instance == this) {
             instance = null;
         }
+        Log.i(TAG, "ScreenCaptureService destroyed");
+        FloatingAssistantService.onScreenCaptureAvailabilityChanged();
         super.onDestroy();
     }
 
@@ -85,6 +96,9 @@ public final class ScreenCaptureService extends AccessibilityService {
 
     /** Opens Android's Accessibility Settings so the user can opt in once. */
     public static void openSettings(Context context) {
+        if (context == null) {
+            return;
+        }
         Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
@@ -94,8 +108,11 @@ public final class ScreenCaptureService extends AccessibilityService {
         }
     }
 
-    /** Checks whether the service is enabled in system secure settings (even before bind). */
+    /** Checks whether the service is enabled in system secure settings (even if detached). */
     public static boolean isEnabledInSettings(Context context) {
+        if (context == null) {
+            return false;
+        }
         try {
             String enabled = Settings.Secure.getString(
                     context.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
@@ -105,8 +122,16 @@ public final class ScreenCaptureService extends AccessibilityService {
             ComponentName cn = new ComponentName(context, ScreenCaptureService.class);
             String full = cn.flattenToString();
             String shortName = cn.flattenToShortString();
-            for (String item : enabled.split(":")) {
+            for (String raw : enabled.split(":")) {
+                String item = raw.trim();
+                if (item.isEmpty()) {
+                    continue;
+                }
                 if (full.equalsIgnoreCase(item) || shortName.equalsIgnoreCase(item)) {
+                    return true;
+                }
+                ComponentName parsed = ComponentName.unflattenFromString(item);
+                if (cn.equals(parsed)) {
                     return true;
                 }
             }
@@ -124,6 +149,10 @@ public final class ScreenCaptureService extends AccessibilityService {
         if (callback == null) {
             return;
         }
+        if (context == null) {
+            MAIN.post(() -> callback.onCaptured(null, "Ошибка контекста"));
+            return;
+        }
         if (FloatingAssistantService.isLocked()) {
             MAIN.post(() -> callback.onCaptured(null, "Приложение заблокировано"));
             return;
@@ -132,11 +161,14 @@ public final class ScreenCaptureService extends AccessibilityService {
             MAIN.post(() -> callback.onCaptured(null, "Требуется Android 11+"));
             return;
         }
-        ScreenCaptureService svc = instance;
+        final ScreenCaptureService svc = instance;
         if (svc == null) {
             MAIN.post(() -> callback.onCaptured(null, "not_enabled"));
             return;
         }
+        final Context appContext = context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
 
         final AtomicBoolean done = new AtomicBoolean(false);
         final Runnable timeout = () -> {
@@ -162,6 +194,8 @@ public final class ScreenCaptureService extends AccessibilityService {
                             try {
                                 if (FloatingAssistantService.isLocked()) {
                                     err = "Приложение заблокировано";
+                                } else if (result == null) {
+                                    err = "Пустой буфер экрана";
                                 } else {
                                     buf = result.getHardwareBuffer();
                                     ColorSpace cs = result.getColorSpace();
@@ -187,7 +221,7 @@ public final class ScreenCaptureService extends AccessibilityService {
                                                     scaled = Bitmap.createScaledBitmap(sw, nw, nh, true);
                                                     outBmp = scaled;
                                                 }
-                                                File dir = new File(context.getCacheDir(), "overlay_share");
+                                                File dir = new File(appContext.getCacheDir(), "overlay_share");
                                                 if (!dir.exists()) {
                                                     //noinspection ResultOfMethodCallIgnored
                                                     dir.mkdirs();
@@ -240,10 +274,15 @@ public final class ScreenCaptureService extends AccessibilityService {
 
                         @Override
                         public void onFailure(int errorCode) {
+                            Log.w(TAG, "takeScreenshot failed: errorCode=" + errorCode);
                             final String msg;
                             if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                                 msg = "rate_limited";
                             } else if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS) {
+                                if (instance == svc) {
+                                    instance = null;
+                                    FloatingAssistantService.onScreenCaptureAvailabilityChanged();
+                                }
                                 msg = "not_enabled";
                             } else {
                                 msg = "Снимок экрана недоступен (" + errorCode + ")";

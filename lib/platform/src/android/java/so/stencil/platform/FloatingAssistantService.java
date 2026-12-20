@@ -316,6 +316,13 @@ public final class FloatingAssistantService extends Service {
         }
     }
 
+    static void onScreenCaptureAvailabilityChanged() {
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(svc::refreshComposerVisibility);
+        }
+    }
+
     static boolean isLocked() {
         return appLocked;
     }
@@ -809,11 +816,12 @@ public final class FloatingAssistantService extends Service {
             String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
                     ? modeLabels[0]
                     : "Assistant";
+            boolean enabledInSettings = ScreenCaptureService.isEnabledInSettings(this);
+            String toastMsg = enabledInSettings
+                    ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
+                    : "Включи «Экран для " + name + "» в Спец. возможностях";
             hideCard();
-            Toast.makeText(
-                    this,
-                    "Включи «Экран для " + name + "» в Спец. возможностях",
-                    Toast.LENGTH_LONG).show();
+            Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
             ScreenCaptureService.openSettings(this);
             return;
         }
@@ -848,9 +856,19 @@ public final class FloatingAssistantService extends Service {
                 }
                 showCard();
                 if (TextUtils.isEmpty(path) && !TextUtils.isEmpty(err) && statusLineView != null) {
-                    String msg = "rate_limited".equals(err)
-                            ? "Подожди секунду перед новым снимком"
-                            : err;
+                    String msg;
+                    if ("rate_limited".equals(err)) {
+                        msg = "Подожди секунду перед новым снимком";
+                    } else if ("not_enabled".equals(err)) {
+                        String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
+                                ? modeLabels[0]
+                                : "Assistant";
+                        msg = ScreenCaptureService.isEnabledInSettings(this)
+                                ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
+                                : "Включи «Экран для " + name + "» в Спец. возможностях";
+                    } else {
+                        msg = err;
+                    }
                     statusLineView.setText(msg);
                     statusLineView.setTextColor(COL_ERROR);
                     statusLineView.setVisibility(View.VISIBLE);
