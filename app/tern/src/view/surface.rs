@@ -557,6 +557,12 @@ pub enum Ask {
 		/// The composer's + button, which the menu opens from.
 		anchor: NodeId,
 	},
+	/// Toggle inline GigaAM voice dictation for pane `pane`'s prompt.
+	#[cfg(native)]
+	Voice {
+		/// The pane.
+		pane: u64,
+	},
 	/// Edit pane `pane`'s composer draft in the draft editor (its expand
 	/// button, [`super::draft`]).
 	EditDraft {
@@ -1003,6 +1009,7 @@ fn env<'a>(
 		images: Some(window.images.resolver(pane.id, pane.dir.clone(), None)),
 		images_version: window.images.revision(),
 		attach: cx.touch_client && pane.attach,
+		voice: cx.phone && cfg!(native),
 		// The draft editor stands over the tab as a glimpse does: the
 		// phone, which has no glimpses, keeps the composer's own.
 		draft_editor: !cx.phone,
@@ -1446,6 +1453,10 @@ impl Views {
 					Output::Paged => asks.push(Ask::Paged),
 					Output::Compose => asks.push(Ask::Compose { pane }),
 					Output::Attach { anchor } => asks.push(Ask::Attach { pane, anchor }),
+					#[cfg(native)]
+					Output::Voice { .. } => asks.push(Ask::Voice { pane }),
+					#[cfg(not(native))]
+					Output::Voice { .. } => {},
 					Output::EditDraft => asks.push(Ask::EditDraft { pane }),
 					Output::Pasted { text, card } => {
 						let card = card.and_then(|id| {
@@ -3329,6 +3340,8 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 			},
 			Ask::FieldMenu { pane, x, y } => menus::field_menu(app, pane, x, y),
 			Ask::Attach { pane, anchor } => super::attach::menu(app, pane, anchor),
+			#[cfg(native)]
+			Ask::Voice { pane } => super::phone_voice::toggle_for_pane(app, pane),
 			Ask::EditDraft { pane } => {
 				super::draft::open(app, pane);
 			},

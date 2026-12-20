@@ -367,6 +367,7 @@ fn env(
 		images: None,
 		images_version: 0,
 		attach: false,
+		voice: false,
 		draft_editor: false,
 		web: None,
 	}

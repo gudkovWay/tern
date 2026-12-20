@@ -826,6 +826,61 @@ pub(super) fn sync_attach(cx: &mut Cx<'_>) -> bool {
 	!placed
 }
 
+/// Keeps a mic button (`button.sf-deco.sf-voice`) beside Send/Stop in the
+/// dock's composer bar while [`Env::voice`] is enabled: a tap asks the host
+/// to toggle inline voice dictation ([`Output::Voice`]).
+pub(super) fn sync_voice(cx: &mut Cx<'_>) -> bool {
+	let host = bar_el(cx).filter(|_| cx.env.voice);
+	let old = cx
+		.st
+		.composer
+		.voice
+		.take()
+		.filter(|&el| cx.ui.contains(el));
+	let Some(host) = host else {
+		let Some(el) = old else {
+			return false;
+		};
+		cx.ui.remove(el);
+		return true;
+	};
+	let el = old.unwrap_or_else(|| {
+		let el = cx.ui.create(Tag::Button);
+		cx.ui.add_class(el, "sf-deco");
+		cx.ui.add_class(el, "sf-voice");
+		cx.ui.set_attr(el, "aria-label", "Voice dictation");
+		cx.ui.set_attr(el, "title", "Voice dictation");
+		chips::append_icon(cx.ui, el, Icon::Mic);
+		cx.on(el, EventKind::PointerDown, |_, _, ev| ev.keep_focus());
+		cx.on(el, EventKind::Click, move |st, _, ev| {
+			ev.stop();
+			st.out.push(Output::Voice { anchor: el });
+		});
+		el
+	});
+	// Place right before Send or Stop at the trailing edge of the bar.
+	let before = cx.ui.children(host).iter().copied().find(|&c| {
+		matches!(
+			cx.ui.attr(c, "data-role").and_then(|v| v.text()).as_deref(),
+			Some("omp.composer.send" | "omp.composer.stop")
+		)
+	});
+	let already = match before {
+		Some(b) => {
+			let kids = cx.ui.children(host);
+			let bi = kids.iter().position(|&k| k == b);
+			let ei = kids.iter().position(|&k| k == el);
+			bi.is_some() && ei == bi.and_then(|i| i.checked_sub(1))
+		},
+		None => cx.ui.children(host).last() == Some(&el),
+	};
+	if !already {
+		cx.ui.insert_before(host, el, before);
+	}
+	cx.st.composer.voice = Some(el);
+	!already
+}
+
 /// Fits the composer's rim, context line and Spine's paper to the mode chip.
 /// Read the drawn row so an exiting chip keeps its room until it disappears.
 /// A props pass can replace the column's inline style without moving the chip:

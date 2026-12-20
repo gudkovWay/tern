@@ -2005,6 +2005,10 @@ impl HasSystem for Tern {
 			},
 			// A phone's app came to the front or left it: what posts follows.
 			SystemEvent::AppPhase(phase) => {
+				#[cfg(native)]
+				if matches!(phase, stencil_system::AppPhase::Background) {
+					super::phone_voice::on_background(self);
+				}
 				super::notices::phase(self, *phase);
 				return;
 			},

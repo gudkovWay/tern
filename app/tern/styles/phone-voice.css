@@ -1,0 +1,149 @@
+/* Native inline GigaAM voice dictation pill (#tn-ph-voice, view/phone_voice.rs).
+   Matches Tern's phone floating bar material (--pop-fill, --pop-filter, --ph-bar-shadow)
+   and sits over the composer while recording or transcribing. */
+
+@layer defaults;
+
+@scope (html.tn-phone) {
+	#tn-ph-voice {
+		position: fixed;
+		z-index: 42;
+		left: var(--ph-island);
+		right: var(--ph-island);
+		bottom: calc(var(--ph-island) + 6px);
+		height: 52px;
+		padding: 0;
+		display: flex;
+		align-items: stretch;
+		border-radius: 26px;
+		background: var(--pop-fill);
+		backdrop-filter: var(--pop-filter);
+		box-shadow:
+			0 0 0 0.5px var(--pop-edge),
+			var(--ph-bar-shadow);
+		color: var(--t1);
+		touch-action: none;
+		&[hidden] {
+			display: none;
+		}
+	}
+
+	.pv-inner {
+		flex: 1 1 auto;
+		min-width: 0;
+		padding: 0 8px 0 6px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	#tn-ph-win:has(#panel.ph-typing) #tn-ph-voice {
+		left: 8px;
+		right: 8px;
+		bottom: 8px;
+	}
+
+	.pv-cancel,
+	.pv-pause {
+		flex: none;
+		width: 36px;
+		height: 36px;
+		border: 0;
+		border-radius: 50%;
+		background: transparent;
+		color: var(--t2);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		font: 500 20px/1 var(--sans);
+		&:active {
+			background: var(--fill-3);
+			color: var(--t1);
+		}
+		.ico {
+			width: 16px;
+			height: 16px;
+		}
+	}
+
+	.pv-meta {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 54px;
+	}
+
+	.pv-dot {
+		flex: none;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--bad-ink, #e55353);
+	}
+
+	.pv-dot.paused {
+		background: var(--t3);
+	}
+
+	.pv-time {
+		font: 500 13px/1 var(--sans);
+		font-variant-numeric: tabular-nums;
+		color: var(--t1);
+	}
+
+	.pv-wave {
+		flex: 1 1 auto;
+		min-width: 0;
+		height: 30px;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 3px;
+		overflow: hidden;
+	}
+
+	.pv-bar {
+		flex: none;
+		width: 3px;
+		min-height: 4px;
+		max-height: 28px;
+		border-radius: 999px;
+		background: var(--accent-fill);
+		opacity: 0.9;
+	}
+
+	.pv-status {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font: 500 14px/1.2 var(--sans);
+		color: var(--t2);
+	}
+
+	.pv-status.err {
+		color: var(--bad-ink, #e55353);
+	}
+
+	.pv-done {
+		flex: none;
+		height: 36px;
+		padding: 0 14px;
+		border: 0;
+		border-radius: 18px;
+		background: var(--accent-fill);
+		color: #fff;
+		font: 600 14px/1 var(--sans);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 5px;
+		-stencil-vibrancy: none;
+		&:active {
+			background: var(--accent-fill-press);
+			transform: scale(0.97);
+		}
+	}
+}

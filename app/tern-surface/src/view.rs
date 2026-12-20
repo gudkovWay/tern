@@ -532,6 +532,10 @@ pub struct Env<'a> {
 	/// that reads pastes, as omp does): the dock's composer bar leads with
 	/// a + button ([`sync_attach`], [`Output::Attach`]).
 	pub attach:            bool,
+	/// The host offers inline voice dictation (GigaAM on mobile): the dock's
+	/// composer bar shows a mic button beside Send ([`sync_voice`],
+	/// [`Output::Voice`]).
+	pub voice:             bool,
 	/// The host edits the composer's draft in an editor of its own
 	/// ([`View::draft`]; Tern's, ⌃G): once the draft runs past a line, the
 	/// composer's top right shows an expand button ([`sync_expand`],
@@ -974,6 +978,12 @@ pub enum Output {
 	/// picture as a pasted image, a file by its path.
 	Attach {
 		/// The + button, which the host's menu opens from.
+		anchor: NodeId,
+	},
+	/// Start or toggle inline voice dictation for the prompt: the composer
+	/// bar's mic button ([`Env::voice`]).
+	Voice {
+		/// The mic button.
 		anchor: NodeId,
 	},
 	/// Edit the composer's draft in the host's editor: the expand button at
@@ -1910,6 +1920,8 @@ pub(crate) struct Composer {
 	brand:          Option<(NodeId, String)>,
 	/// The composer bar's + button ([`sync_attach`]), while drawn.
 	attach:         Option<NodeId>,
+	/// The composer bar's mic button ([`sync_voice`]), while drawn.
+	voice:          Option<NodeId>,
 	/// The expand button at the composer's top right ([`sync_expand`]), while
 	/// drawn.
 	expand:         Option<NodeId>,

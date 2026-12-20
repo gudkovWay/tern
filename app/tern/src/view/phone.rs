@@ -135,6 +135,8 @@ impl Reaction for Phone {
 		super::attention::ATTENTION,
 		#[cfg(native)]
 		super::phone_cockpit::SHEET,
+		#[cfg(native)]
+		super::phone_voice::SHEET,
 	];
 
 	fn react(app: &mut Tern, owner: NodeId, _: &(), change: Change) {
@@ -610,12 +612,6 @@ pub fn mount(app: &mut Tern) {
 					on:click={|doc, _| crate::view::defer(doc, toggle_cards)}><i:grid/></button>
 			</header>
 			<nav id="tn-dw-nav" class="dw-nav" aria-label={tr!("phone.shell.menu")}>
-				<button class="dw-row tp-press" aria-haspopup="dialog" on:click={|doc, _| crate::view::defer(doc, |app| {
-					#[cfg(native)]
-					super::phone_cockpit::open(app, false);
-				})}>
-					<i:sparkle/><span class="lbl">"Кокпит · Голос · GitLab"</span>
-				</button>
 				<div id="tn-dw-spaces" class="dw-spaces"/>
 				<button class="dw-row dw-new tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::NewSession))}>
 					<i:stack/><span class="lbl">{tr!("phone.shell.new_session")}</span>
@@ -726,6 +722,8 @@ pub fn mount(app: &mut Tern) {
 	super::phone_nav::mount(app, win, top);
 	super::phone_hosts::mount(app);
 	super::phone_watch::mount(app);
+	#[cfg(native)]
+	super::phone_voice::mount(app, win);
 	let hosts = slot(&app.ui, "tn-ph-hosts");
 	app.ui
 		.attach_component_sheets(hosts, "tn-phone-hosts", &[PHONE, super::phone_sheet::SHEET]);

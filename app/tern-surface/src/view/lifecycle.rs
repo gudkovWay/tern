@@ -558,6 +558,7 @@ impl View {
 		crate::agents::sync(&mut cx);
 		decos |= sync_brand(&mut cx);
 		decos |= sync_attach(&mut cx);
+		decos |= sync_voice(&mut cx);
 		changed |= sync_expand(&mut cx);
 		changed |= sync_slot(&mut cx);
 		decos |= sync_place(&mut cx);

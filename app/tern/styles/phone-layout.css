@@ -205,6 +205,7 @@
 			[data-role='omp.composer.send'],
 			[data-role='omp.composer.stop'],
 			.sf-attach,
+			.sf-voice,
 			.sf-place
 		) {
 		transition-delay: 0.08s, 0.08s, 0s, 0s, 0s;

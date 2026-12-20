@@ -1478,21 +1478,31 @@
 		gap: 6px;
 		margin: 2px -2px 0 -8px;
 	}
-	/* + is a ringed circle beside the chips, at their height */
-	:scope .sf-attach {
+	/* + and mic are ringed circles beside the chips, at their height */
+	:scope .sf-attach,
+	:scope .sf-voice {
 		--sf-attach: 28px;
+		width: var(--sf-attach);
+		height: var(--sf-attach);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex: none;
 		border-radius: 999px;
 		background: none;
 		box-shadow: inset 0 0 0 1px var(--l2);
 	}
-	:scope .sf-attach:hover {
+	:scope .sf-attach:hover,
+	:scope .sf-voice:hover {
 		background: var(--fill-2);
 		box-shadow: inset 0 0 0 1px var(--l3);
 	}
-	:scope .sf-attach:active {
+	:scope .sf-attach:active,
+	:scope .sf-voice:active {
 		background: var(--fill-3);
 	}
-	:scope.sf-folded .sf-attach {
+	:scope.sf-folded .sf-attach,
+	:scope.sf-folded .sf-voice {
 		height: 24px;
 	}
 	:scope [data-role='omp.composer.rate'] {

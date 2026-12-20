@@ -142,6 +142,8 @@ pub mod permissions;
 pub mod phone;
 #[cfg(native)]
 pub mod phone_cockpit;
+#[cfg(native)]
+pub mod phone_voice;
 pub mod phone_actions;
 pub mod phone_agent;
 pub mod phone_hosts;
@@ -660,6 +662,9 @@ pub struct PhoneUi {
 	/// Personal Mobile Cockpit (launcher, GigaAM dictation, GitLab Release Gate).
 	#[cfg(native)]
 	pub cockpit:     phone_cockpit::Cockpit,
+	/// Unified inline voice dictation controller (GigaAM across omp/agy/Agent/Carly).
+	#[cfg(native)]
+	pub voice:       phone_voice::DictationController,
 	/// The phone's word on a lost connection.
 	pub link:        link::Link,
 	/// The phone shell: its top bar and drawer.

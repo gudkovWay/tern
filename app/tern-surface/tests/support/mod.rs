@@ -352,6 +352,7 @@ impl Pane {
 			images:            self.images.clone(),
 			images_version:    self.images_version,
 			attach:            self.attach,
+			voice:             false,
 			draft_editor:      self.draft_editor,
 			web:               None,
 		};
