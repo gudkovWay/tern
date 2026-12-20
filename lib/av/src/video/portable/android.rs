@@ -67,7 +67,13 @@ impl Decoder {
 			}))
 			.map_err(error)?;
 		let window = reader.window().map_err(error)?;
-		let codec = MediaCodec::from_decoder_type("video/avc")
+		// Prefer Google's Codec2 software AVC decoder when rendering into a
+		// CPU-readable `YUV_420_888` `AImageReader`: vendor hardware decoders
+		// such as Qualcomm `c2.qti.avc.decoder` override `YUV_420_888` to an
+		// opaque tiled format (`0x7fa30c06` / Venus) whose `AImage_getPlaneData`
+		// returns a null/empty plane and aborts inside `ndk::Image::plane_data`.
+		let codec = MediaCodec::from_codec_name("c2.android.avc.decoder")
+			.or_else(|| MediaCodec::from_decoder_type("video/avc"))
 			.ok_or_else(|| error("no AVC decoder installed"))?;
 		codec
 			.configure(&format, Some(&window), MediaCodecDirection::Decoder)
@@ -180,6 +186,17 @@ impl Decoder {
 }
 
 fn frame(image: &Image, pts_secs: f64, bt709: bool, full: bool) -> Result<RgbaFrame> {
+	// Refuse non-linear / vendor-overridden buffer formats (e.g. Qualcomm
+	// 0x7fa30c06) before touching `Image::plane_data`, which can panic in
+	// `ndk` if `AImage_getPlaneData` returns a null pointer or negative length.
+	let fmt = image.format().map_err(error)?;
+	if fmt != ImageFormat::YUV_420_888 {
+		return Err(error(format!("unsupported image format {fmt:?}")));
+	}
+	let planes = image.number_of_planes().map_err(error)?;
+	if planes < 3 {
+		return Err(error(format!("expected 3 YUV planes, got {planes}")));
+	}
 	let crop = image.crop_rect().map_err(error)?;
 	let width = (crop.right - crop.left) as u32;
 	let height = (crop.bottom - crop.top) as u32;
