@@ -215,11 +215,7 @@ pub fn open_widget(app: &mut Tern, plugin: &str, id: &str) {
 		Some(text) if !text.is_empty() => format!("{host_name} · {text}"),
 		_ => host_name,
 	};
-	let detent = if widget.view.as_ref().is_some_and(|v| v.card.len() > 6) {
-		Detent::Large
-	} else {
-		Detent::Medium
-	};
+	let detent = Detent::Medium;
 	let plugin_owned = plugin.to_owned();
 	let id_owned = id.to_owned();
 	let initial_view = widget.view.clone();
