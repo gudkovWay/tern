@@ -225,7 +225,14 @@ struct Driven {
 	/// The document time (ms) it stays busy until ([`touch`]).
 	busy:     f64,
 	/// The browser view's one pending check for the end of script activity.
-	idle:     Option<(NodeId, TimerId)>,
+	idle:           Option<(NodeId, TimerId)>,
+	/// User temporarily paused agent driving (`Take Control`) to handle 2FA,
+	/// login, or manual interaction; mutating script ops queue until `Hand Back`.
+	paused_by_user: bool,
+	/// URL when the user took control, reported as delta on `Hand Back`.
+	paused_url:     Option<String>,
+	/// Mutating script ops held while `paused_by_user` is true.
+	queued:         VecDeque<(To, Json)>,
 }
 
 /// What a script's answer to a held dialog or file chooser consumed: held
@@ -374,6 +381,77 @@ impl Automation {
 	pub fn adopted(&self, block: u64) -> bool {
 		self.blocks.iter().any(|d| d.block == block && d.adopted)
 	}
+
+	/// Whether the user has temporarily paused agent control on `block`.
+	pub fn paused(&self, block: u64) -> bool {
+		self.blocks.iter().any(|d| d.block == block && d.paused_by_user)
+	}
+}
+
+/// Pauses script automation on `block` so the user can interact (2FA, login,
+/// CAPTCHA) without losing the driven session. Mutating ops queue until
+/// [`hand_back`].
+pub fn take_control(app: &mut Tern, block: u64) {
+	let url = app
+		.session
+		.pane(block)
+		.and_then(Pane::page)
+		.map(|p| shown_url(p).to_owned())
+		.unwrap_or_default();
+	let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block) else {
+		return;
+	};
+	if driven.paused_by_user {
+		return;
+	}
+	driven.paused_by_user = true;
+	driven.paused_url = Some(url.clone());
+	driven.ring.push(json!({
+		"kind": "user_took_control",
+		"url": url,
+	}));
+	app.session.focus(block);
+	stencil_kit::toast(
+		&mut app.ui,
+		"Управление перехвачено",
+		"Действия агента на паузе — нажмите «Вернуть агенту», когда закончите",
+	);
+	app.render();
+}
+
+/// Hands control of `block` back to the driving agent, recording any navigation
+/// delta in the event ring and replaying queued ops in order.
+pub fn hand_back(app: &mut Tern, block: u64) {
+	let (url, title) = app
+		.session
+		.pane(block)
+		.and_then(Pane::page)
+		.map(|p| (shown_url(p).to_owned(), p.title.clone()))
+		.unwrap_or_default();
+	let queued = {
+		let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block) else {
+			return;
+		};
+		if !driven.paused_by_user {
+			return;
+		}
+		driven.paused_by_user = false;
+		let from_url = driven.paused_url.take().unwrap_or_default();
+		driven.ring.push(json!({
+			"kind": "user_handed_back",
+			"from_url": from_url,
+			"url": url,
+			"title": title,
+		}));
+		std::mem::take(&mut driven.queued)
+	};
+	stencil_kit::toast(&mut app.ui, "Управление возвращено агенту", "");
+	for (to, op) in queued {
+		if let Some(answer) = execute(app, &to, &op) {
+			reply(app, &to, answer);
+		}
+	}
+	app.render();
 }
 
 /// Runs the ops the daemons relayed since the last poll ([`Tern::poll`]).
@@ -674,6 +752,17 @@ fn on_block(app: &mut Tern, to: &To, block: u64, name: &str, op: &Json) -> Optio
 		return Some(Err(no_block(host_of_caller(to), block)));
 	};
 	let target = Target { to, block, node };
+	// While the user took manual control, hold mutating ops so the user can
+	// finish 2FA/login undisturbed while read-only inspection (`state`,
+	// `events`, `snapshot`, `close`, `release`) keeps working.
+	let read_only = matches!(name, "state" | "events" | "snapshot" | "close" | "release" | "pick");
+	if !read_only
+		&& let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block)
+		&& driven.paused_by_user
+	{
+		driven.queued.push_back((to.clone(), op.clone()));
+		return None;
+	}
 	match name {
 		"close" => Some(Ok(close(app, block))),
 		"release" => Some(Ok(release(app, block, node))),
@@ -1238,6 +1327,9 @@ impl Driven {
 			adopted: false,
 			busy: 0.0,
 			idle: None,
+			paused_by_user: false,
+			paused_url: None,
+			queued: VecDeque::new(),
 		}
 	}
 
@@ -1347,8 +1439,12 @@ pub fn forget_gone(app: &mut Tern) {
 	if !any_gone {
 		return;
 	}
-	for driven in automation.blocks.extract_if(.., |d| gone(d.block)) {
+	let mut dropped_queued = Vec::new();
+	for mut driven in automation.blocks.extract_if(.., |d| gone(d.block)) {
 		driven.cancel_idle(ui);
+		for (to, _) in driven.queued.drain(..) {
+			dropped_queued.push((to, driven.block));
+		}
 	}
 	let closed: Vec<Opening> = automation
 		.opening
@@ -1373,7 +1469,7 @@ pub fn forget_gone(app: &mut Tern) {
 			Err(Fail::new("failed", tr!("stage.automation.the_browser_block_closed_before_its"))),
 		);
 	}
-	for (to, block) in lost {
+	for (to, block) in lost.into_iter().chain(dropped_queued) {
 		let host = host_of_caller(&to);
 		reply(app, &to, Err(no_block(host, block)));
 	}
@@ -1398,6 +1494,7 @@ fn blocks(app: &Tern, host: HostId) -> Json {
 				"owner": app.session.pip(block).map(|p| p.owner),
 				"shown": shown(app, &visible, block),
 				"driven": app.automation.drives(block),
+				"paused": app.automation.paused(block),
 			}))
 		})
 		.collect();
@@ -1446,8 +1543,15 @@ fn release(app: &mut Tern, block: u64, node: NodeId) -> Json {
 	let Some(at) = app.automation.blocks.iter().position(|d| d.block == block) else {
 		return json!({});
 	};
-	let driven = app.automation.blocks.swap_remove(at);
+	let mut driven = app.automation.blocks.swap_remove(at);
 	driven.cancel_idle(&mut app.ui);
+	for (to, _) in driven.queued.drain(..) {
+		reply(
+			app,
+			&to,
+			Err(Fail::new("failed", "browser automation released while paused")),
+		);
+	}
 	if app.automation.opening.iter().any(|o| o.block == block) {
 		let failure = Fail::new("failed", "browser automation released before the page opened");
 		finish_open_with(app, block, Some(failure));

@@ -82,6 +82,7 @@ use crate::{
 };
 
 const PHONE: Sheet = sheet!("../../styles/browser-phone.css");
+const AGENT_CTL: Sheet = sheet!("../../styles/browser-agent.css");
 
 /// Where browser blocks' address fields send what is typed: Google, for
 /// searches and the searches it predicts.
@@ -546,18 +547,23 @@ fn sync_page(app: &mut Tern, id: u64) {
 	});
 }
 
-/// Actions emitted by the phone's address capsule buttons.
+/// Actions emitted by the phone's address capsule and agent control pill.
 #[derive(Clone, Copy)]
 enum CapsuleAction {
 	More(NodeId),
 	ReloadOrStop,
 	Overview,
+	ToggleAgentControl,
 }
 
 /// Mounts browser block `id`'s view showing `tabs` into its pane body.
 fn mount(ui: &mut Document, body: NodeId, id: u64, tabs: &Tabs) -> Browser {
 	let view = BrowserView::mount(ui, body, tabs.clone());
-	ui.attach_component_sheets(view.root(), BROWSER_HOST, &[super::stage::STAGE, PHONE]);
+	ui.attach_component_sheets(view.root(), BROWSER_HOST, &[
+		super::stage::STAGE,
+		PHONE,
+		AGENT_CTL,
+	]);
 	#[cfg(target_os = "macos")]
 	super::webext::dress(ui, view);
 	receive(ui, view, id);
@@ -567,6 +573,13 @@ fn mount(ui: &mut Document, body: NodeId, id: u64, tabs: &Tabs) -> Browser {
 			CapsuleAction::More(more) => actions(app, id, more),
 			CapsuleAction::ReloadOrStop => reload_or_stop(app, id),
 			CapsuleAction::Overview => overview(app, id),
+			CapsuleAction::ToggleAgentControl => {
+				if app.automation.paused(id) {
+					super::automation::hand_back(app, id);
+				} else {
+					super::automation::take_control(app, id);
+				}
+			},
 		});
 		true
 	});
@@ -610,6 +623,16 @@ fn mount(ui: &mut Document, body: NodeId, id: u64, tabs: &Tabs) -> Browser {
 				on:click={CapsuleAction::ReloadOrStop}><i:refresh/><i:x/></button>
 		);
 	}
+	// Agent-driven Take Control / Hand Back pill in the toolbar (hidden when
+	// scripts are not driving this browser block).
+	ui!(retain ui, view.toolbar() =>
+		<button class="bw-agent-ctl tp-press" type="button" hidden data-paused="false"
+			on:pointerdown={|_: &mut Document, ev: &mut Event| ev.stop()}
+			on:click={CapsuleAction::ToggleAgentControl}>
+			<span class="bw-agent-dot" aria-hidden="true"/>
+			<span class="bw-agent-lbl">"Агент · Перехватить"</span>
+		</button>
+	);
 	// The phone's Tabs button ends the toolbar: the tab overview.
 	ui!(retain ui, view.toolbar() =>
 		<button class="icon-btn kit-web-btn bw-tabs tp-press tp-btn" aria-label={tr!("stage.browser.tabs")} title={tr!("stage.browser.tabs")}
@@ -1200,10 +1223,30 @@ pub fn sync(app: &mut Tern) {
 			.is_some()
 	});
 	for (id, &web) in stage.registered_entries::<Browser>() {
+		let driven = automation.drives(id);
+		let paused = automation.paused(id);
 		let want = !overlay && !away && focus == Some(id) && ui.focused() != Some(web.field());
 		let tabs = session.pane(id).and_then(Pane::tabs);
+		let root = web.root();
+		if let Some(ctl) = ui.query_all(".bw-agent-ctl").ok().and_then(|all| {
+			all.into_iter()
+				.find(|&n| ui.ancestors(n).any(|a| a == root))
+		}) {
+			ui.set_attr(ctl, "hidden", !driven);
+			ui.set_attr(ctl, "data-paused", if paused { "true" } else { "false" });
+			if let Some(lbl) = ui.children(ctl).get(1).copied() {
+				ui.set_text(
+					lbl,
+					if paused {
+						"Вы · Вернуть агенту"
+					} else {
+						"Агент · Перехватить"
+					},
+				);
+			}
+		}
 		web.with(ui, |ui, view| {
-			view.allow_transfers(peers && !automation.drives(id));
+			view.allow_transfers(peers && !driven);
 			let shown = view.page();
 			for (tab, page) in view.pages() {
 				ui.web_focus(page, want && page == shown);

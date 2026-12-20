@@ -18,10 +18,142 @@ function(op) {
 		return element?.isConnected ? element : null;
 	};
 	const hidden = element => {
+		if (element.dataset?.ternOverlay === "1") return true;
 		const style = getComputedStyle(element);
 		return element.hidden || element.inert || element.getAttribute("aria-hidden") === "true"
 			|| style.display === "none" || style.visibility === "hidden"
 			|| style.visibility === "collapse";
+	};
+	const FIELDS = "input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=file]):not([type=range]),textarea";
+	const ICONS = new Map(Object.entries({
+		calendar: "calendar calender datepicker datetimepicker daterange date dates",
+		clock: "clock time timepicker",
+		search: "search magnifier magnify loupe",
+		close: "close times xmark dismiss",
+		clear: "clear eraser",
+		menu: "menu hamburger burger navicon",
+		"show password": "eye eyeslash visibility reveal",
+		attach: "attach attachment paperclip",
+		upload: "upload",
+		download: "download",
+		edit: "edit pencil",
+		delete: "delete trash bin garbage",
+		plus: "plus add",
+		minus: "minus subtract",
+		settings: "settings gear cog cogs",
+		cart: "cart basket",
+		user: "user account profile person avatar",
+		like: "heart like favorite favourite",
+		share: "share",
+		filter: "filter funnel",
+		sort: "sort",
+		info: "info",
+		help: "help question",
+		phone: "phone",
+		mail: "mail envelope email",
+		print: "print printer",
+		home: "home house",
+		notifications: "bell notification notifications",
+		star: "star",
+		play: "play",
+		pause: "pause",
+		copy: "copy clipboard duplicate",
+		refresh: "refresh reload sync",
+		location: "location pin marker geo",
+		lock: "lock",
+		more: "dots ellipsis kebab meatballs",
+		check: "check tick checkmark",
+		send: "send",
+		microphone: "mic microphone",
+		camera: "camera",
+		expand: "expand",
+		collapse: "collapse",
+		previous: "prev previous",
+		next: "next",
+		"sign out": "logout signout",
+	}).flatMap(([meaning, words]) => words.split(" ").map(word => [word, meaning])));
+	const ARROWS = new Set(["arrow", "chevron", "caret", "angle", "triangle"]);
+	const TOWARD = {
+		left: "left arrow", prev: "left arrow", previous: "left arrow", back: "left arrow",
+		right: "right arrow", next: "right arrow", forward: "right arrow",
+		down: "down arrow", up: "up arrow",
+	};
+	const iconOf = element => {
+		const words = [];
+		const add = text => words.push(...String(text ?? "").replace(/([a-z])([A-Z])/g, "$1 $2")
+			.toLowerCase().split(/[^a-z]+/).filter(Boolean));
+		const read = node => {
+			for (const attr of ["class", "data-icon", "data-testid", "id", "name"]) {
+				add(node.getAttribute?.(attr));
+			}
+			if (node.localName === "use") {
+				add((node.getAttribute("href") || node.getAttribute("xlink:href") || "").split("#").pop());
+			}
+			if (node.localName === "img" || node.localName === "image") {
+				add((node.getAttribute("src") || node.getAttribute("href") || "")
+					.split(/[?#]/)[0].split("/").pop().replace(/\.\w+$/, ""));
+			}
+		};
+		read(element);
+		const bg = getComputedStyle(element).backgroundImage || "";
+		const bgMatch = bg.match(/url\(["']?([^"')]+)["']?\)/);
+		if (bgMatch) add(bgMatch[1].split(/[?#]/)[0].split("/").pop().replace(/\.\w+$/, ""));
+		for (const node of Array.from(element.querySelectorAll?.("*") ?? []).slice(0, 12)) read(node);
+		for (const word of words) {
+			if (ARROWS.has(word)) return words.map(other => TOWARD[other]).find(Boolean) || "arrow";
+			if (ICONS.has(word)) return ICONS.get(word);
+		}
+		return "";
+	};
+	const fieldOf = element => {
+		for (let up = element.parentElement, k = 0; up && k < 3; up = up.parentElement, k++) {
+			const found = Array.from(up.querySelectorAll(FIELDS)).filter(f => !element.contains(f));
+			if (found.length > 1) return null;
+			if (found.length !== 1) continue;
+			const field = found[0];
+			if (!visible(field)) return null;
+			const a = element.getBoundingClientRect(), b = field.getBoundingClientRect();
+			const across = Math.max(0, a.left - b.right, b.left - a.right);
+			const down = Math.max(0, a.top - b.bottom, b.top - a.bottom);
+			return across <= 16 && down <= 4 ? field : null;
+		}
+		return null;
+	};
+	const showCursor = (x, y, pulse) => {
+		const host = document.body ?? document.documentElement;
+		if (!host) return;
+		let cur = store.cursor;
+		if (!cur || !cur.isConnected) {
+			cur = document.createElement("div");
+			cur.dataset.ternOverlay = "1";
+			cur.style.cssText = "position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;"
+				+ "width:18px;height:18px;margin:-3px 0 0 -3px;border-radius:999px;"
+				+ "border:2px solid #e07a5f;background:rgba(224,122,95,.28);"
+				+ "box-shadow:0 2px 10px rgba(0,0,0,.35);opacity:0;"
+				+ "transition:transform 220ms cubic-bezier(.22,1,.36,1),opacity 220ms ease;";
+			host.appendChild(cur);
+			store.cursor = cur;
+		}
+		cur.style.opacity = "1";
+		cur.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+		if (pulse) {
+			const ring = document.createElement("div");
+			ring.dataset.ternOverlay = "1";
+			ring.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;`
+				+ "z-index:2147483647;pointer-events:none;width:14px;height:14px;"
+				+ "margin:-7px 0 0 -7px;border-radius:999px;border:2px solid #e07a5f;"
+				+ "opacity:.9;transform:scale(.6);transition:transform 380ms ease-out,opacity 380ms ease-out;";
+			host.appendChild(ring);
+			requestAnimationFrame(() => {
+				ring.style.transform = "scale(2.6)";
+				ring.style.opacity = "0";
+			});
+			setTimeout(() => ring.remove(), 420);
+		}
+		clearTimeout(store.cursorTimer);
+		store.cursorTimer = setTimeout(() => {
+			if (store.cursor?.isConnected) store.cursor.style.opacity = "0";
+		}, 2400);
 	};
 	const visible = element => {
 		for (let current = element; current; current = current.parentElement
@@ -79,7 +211,22 @@ function(op) {
 		if (right <= left || bottom <= top) {
 			return failure("not_found", "element has no visible bounds");
 		}
-		return {x: (left + right) / 2, y: (top + bottom) / 2};
+		const cx = (left + right) / 2, cy = (top + bottom) / 2;
+		// Verify the target is not occluded by an unrelated modal/overlay.
+		const hit = document.elementFromPoint(cx, cy);
+		if (hit && hit !== element && !element.contains(hit) && !hit.contains(element)
+			&& hit.dataset?.ternOverlay !== "1"
+			&& ["click", "check", "uncheck", "fill"].includes(op.action)) {
+			const hitRect = hit.getBoundingClientRect();
+			if (hitRect.width >= rect.width * 0.9 && hitRect.height >= rect.height * 0.9) {
+				const hitStyle = getComputedStyle(hit);
+				if (hitStyle.pointerEvents !== "none" && Number(hitStyle.opacity) > 0.1) {
+					return failure("invalid", "element is covered by another overlay: " + clip(hit.localName));
+				}
+			}
+		}
+		showCursor(cx, cy, ["click", "check", "uncheck", "fill"].includes(op.action));
+		return {x: cx, y: cy};
 	}
 	const implicit = element => {
 		const tag = element.localName;
@@ -134,8 +281,24 @@ function(op) {
 			return clip(element.value || (element.type === "submit" ? "Submit" : "Reset"));
 		}
 		if (["button", "link", "heading", "option", "cell", "columnheader", "rowheader",
-			"listitem"].includes(role)) return clip(content(element));
-		return clip(element.getAttribute("title") || element.getAttribute("placeholder"));
+			"listitem"].includes(role)) {
+			const text = clip(content(element));
+			if (text) return text;
+		}
+		const fallback = clip(element.getAttribute("title")
+			|| element.getAttribute("placeholder")
+			|| element.querySelector?.("img[alt]")?.alt
+			|| element.querySelector?.("svg title")?.textContent);
+		if (fallback) return fallback;
+		if (["button", "link", "menuitem", "tab", "checkbox", "radio", "switch"].includes(role)) {
+			const box = element.getBoundingClientRect();
+			const icon = box.width <= 96 && box.height <= 96 ? iconOf(element) : "";
+			const field = fieldOf(element);
+			if (icon && field) return `icon=${icon} for [${ref(field)}]`;
+			if (icon) return `icon=${icon}`;
+			if (field) return `for [${ref(field)}]`;
+		}
+		return "";
 	};
 	const interactive = (element, role) => ["button", "link", "textbox", "searchbox", "checkbox",
 		"radio", "combobox", "listbox", "slider", "spinbutton", "switch", "menuitem",
