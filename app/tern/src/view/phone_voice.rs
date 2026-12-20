@@ -78,6 +78,8 @@ struct SttReply {
 /// Unified dictation state mounted on [`super::PhoneUi`].
 pub struct DictationController {
 	root:        NodeId,
+	timer_node:  Option<NodeId>,
+	bar_nodes:   Vec<NodeId>,
 	phase:       Phase,
 	target:      Option<VoiceTarget>,
 	request_id:  u64,
@@ -94,6 +96,8 @@ impl Default for DictationController {
 	fn default() -> Self {
 		Self {
 			root:       NodeId::default(),
+			timer_node: None,
+			bar_nodes:  Vec::new(),
 			phase:      Phase::Idle,
 			target:     None,
 			request_id: 0,
@@ -112,7 +116,7 @@ impl Default for DictationController {
 pub fn mount(app: &mut Tern, parent: NodeId) {
 	let ui = &mut app.ui;
 	let mut root = NodeId::default();
-	ui!(retain ui, parent => <div ref={&mut root} id="tn-ph-voice" hidden/>);
+	ui!(retain ui, parent => <div ref={&mut root} id="tn-ph-voice" data-composer-part="voice" hidden/>);
 	app.phone_ui.voice.root = root;
 }
 
@@ -336,7 +340,27 @@ fn tick(app: &mut Tern) {
 		let w = &mut app.phone_ui.voice.wave;
 		w.copy_within(1.., 0);
 		w[WAVE_BARS - 1] = level;
-		render(app);
+		update_live_recording(app);
+	}
+}
+
+/// Updates only the timer text and waveform bar heights in place so the
+/// buttons (`×`, `||`, `Готово`) are never torn down mid-tap.
+fn update_live_recording(app: &mut Tern) {
+	if let Some(t_node) = app.phone_ui.voice.timer_node
+		&& app.ui.contains(t_node)
+	{
+		let secs = total_elapsed_secs(&app.phone_ui.voice);
+		let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
+		app.ui.set_text(t_node, &timer);
+	}
+	let bars = app.phone_ui.voice.bar_nodes.clone();
+	let samples = app.phone_ui.voice.wave;
+	for (bar, level) in bars.into_iter().zip(samples) {
+		if app.ui.contains(bar) {
+			let h = (4.0 + level * 24.0).round();
+			app.ui.style(bar).set(Property::Height, Length::Px(h));
+		}
 	}
 }
 
@@ -420,6 +444,8 @@ fn render(app: &mut Tern) {
 	let phase = app.phone_ui.voice.phase.clone();
 	let is_idle = matches!(phase, Phase::Idle);
 	app.ui.set_attr(root, "hidden", is_idle);
+	app.phone_ui.voice.timer_node = None;
+	app.phone_ui.voice.bar_nodes.clear();
 	let kids: Vec<NodeId> = app.ui.children(root).to_vec();
 	for kid in kids {
 		app.ui.remove(kid);
@@ -435,36 +461,45 @@ fn render(app: &mut Tern) {
 			let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
 			let samples = app.phone_ui.voice.wave;
 			let mut wave_box = NodeId::default();
+			let mut timer_el = NodeId::default();
 			let pause_icon = if paused { Icon::Play } else { Icon::Pause };
 			ui!(retain &mut app.ui, root =>
 				<div class="pv-inner">
 					<button class="pv-cancel tp-press" type="button" aria-label="Отменить запись"
+						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
 					<span class="pv-meta">
 						<span class="pv-dot" class:paused={paused}/>
-						<span class="pv-time">{timer}</span>
+						<span ref={&mut timer_el} class="pv-time">{timer}</span>
 					</span>
 					<div ref={&mut wave_box} class="pv-wave"/>
 					<button class="pv-pause tp-press" type="button" aria-label={if paused { "Продолжить" } else { "Пауза" }}
+						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, toggle_pause)}>
 						<i:{pause_icon}/>
 					</button>
 					<button class="pv-done tp-press" type="button"
+						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, finish_and_transcribe)}>"Готово"</button>
 				</div>
 			);
+			app.phone_ui.voice.timer_node = Some(timer_el);
+			let mut bars = Vec::with_capacity(WAVE_BARS);
 			for level in samples {
 				let h = (4.0 + level * 24.0).round();
 				let bar = app.ui.create(Tag::Span);
 				app.ui.add_class(bar, "pv-bar");
 				app.ui.append(wave_box, bar);
 				app.ui.style(bar).set(Property::Height, Length::Px(h));
+				bars.push(bar);
 			}
+			app.phone_ui.voice.bar_nodes = bars;
 		},
 		Phase::Transcribing => {
 			ui!(retain &mut app.ui, root =>
 				<div class="pv-inner">
 					<button class="pv-cancel tp-press" type="button" aria-label="Отменить"
+						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
 					<span class="pv-status">"Распознаю (GigaAM)…"</span>
 				</div>
@@ -474,9 +509,11 @@ fn render(app: &mut Tern) {
 			ui!(retain &mut app.ui, root =>
 				<div class="pv-inner">
 					<button class="pv-cancel tp-press" type="button" aria-label="Закрыть"
+						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
 					<span class="pv-status err">{err}</span>
 					<button class="pv-done tp-press" type="button"
+						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, retry_transcribe)}>"Повторить"</button>
 				</div>
 			);
