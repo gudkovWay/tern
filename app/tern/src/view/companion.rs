@@ -47,45 +47,77 @@ pub struct Credentials {
 }
 
 impl Credentials {
-	/// Reads stored credentials from `stencil_secrets`.
-	pub fn load() -> Self {
+	/// Builds a sanitized per-host secret store key so credentials for one
+	/// trusted host are never sent to a different host.
+	fn scoped_key(base: &str, host_key: &str) -> String {
+		let clean: String = host_key
+			.chars()
+			.map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+			.take(64)
+			.collect();
+		if clean.is_empty() {
+			base.to_owned()
+		} else {
+			format!("{base}.{clean}")
+		}
+	}
+
+	/// Reads stored credentials scoped to `host_key` (falling back once to the
+	/// legacy global key if present for the already-paired primary host).
+	pub fn load_for(host_key: &str) -> Self {
 		let secrets = stencil_secrets::secrets();
-		let bearer = secrets
-			.get(SECRET_BEARER)
-			.ok()
-			.flatten()
-			.and_then(|b| String::from_utf8(b).ok())
-			.unwrap_or_default()
-			.trim()
-			.to_owned();
-		let device_id = secrets
-			.get(SECRET_DEVICE_ID)
-			.ok()
-			.flatten()
-			.and_then(|b| String::from_utf8(b).ok())
-			.map(|s| s.trim().to_owned())
-			.filter(|s| !s.is_empty())
+		let read_str = |k: &str| {
+			secrets
+				.get(k)
+				.ok()
+				.flatten()
+				.and_then(|b| String::from_utf8(b).ok())
+				.map(|s| s.trim().to_owned())
+				.filter(|s| !s.is_empty())
+		};
+		let scoped_bearer = Self::scoped_key(SECRET_BEARER, host_key);
+		let scoped_device = Self::scoped_key(SECRET_DEVICE_ID, host_key);
+		let bearer = read_str(&scoped_bearer)
+			.or_else(|| read_str(SECRET_BEARER))
+			.unwrap_or_default();
+		let device_id = read_str(&scoped_device)
+			.or_else(|| read_str(SECRET_DEVICE_ID))
 			.unwrap_or_else(|| String::from("poco"));
 		Self { bearer, device_id }
 	}
 
-	/// Persists credentials into `stencil_secrets`.
+	/// Persists credentials scoped to `host_key`.
 	///
 	/// # Errors
 	/// Returns an error if secure storage refuses the write.
-	pub fn save(&self) -> Result<(), String> {
+	pub fn save_for(&self, host_key: &str) -> Result<(), String> {
 		let secrets = stencil_secrets::secrets();
+		let scoped_bearer = Self::scoped_key(SECRET_BEARER, host_key);
+		let scoped_device = Self::scoped_key(SECRET_DEVICE_ID, host_key);
 		if !self.bearer.trim().is_empty() {
 			secrets
-				.set(SECRET_BEARER, self.bearer.trim().as_bytes())
+				.set(&scoped_bearer, self.bearer.trim().as_bytes())
 				.map_err(|e| format!("save bearer token: {e}"))?;
 		}
 		if !self.device_id.trim().is_empty() {
 			secrets
-				.set(SECRET_DEVICE_ID, self.device_id.trim().as_bytes())
+				.set(&scoped_device, self.device_id.trim().as_bytes())
 				.map_err(|e| format!("save device id: {e}"))?;
 		}
 		Ok(())
+	}
+
+	/// Reads stored credentials from `stencil_secrets` (legacy default key).
+	pub fn load() -> Self {
+		Self::load_for("")
+	}
+
+	/// Persists credentials into `stencil_secrets` (legacy default key).
+	///
+	/// # Errors
+	/// Returns an error if secure storage refuses the write.
+	pub fn save(&self) -> Result<(), String> {
+		self.save_for("")
 	}
 }
 
@@ -159,6 +191,9 @@ struct ProjectsResp {
 pub struct SttResp {
 	/// Recognized draft text.
 	pub text:         String,
+	/// True when the audio contained no detectable speech (silence / pure noise).
+	#[serde(default)]
+	pub no_speech:    bool,
 	/// Audio duration in milliseconds.
 	#[serde(default)]
 	pub duration_ms:  u64,
@@ -417,6 +452,22 @@ pub fn projects(endpoint: &Endpoint, bearer: &str) -> Result<Vec<ProjectInfo>, S
 	let parsed: ProjectsResp =
 		serde_json::from_slice(&body).map_err(|e| format!("invalid projects JSON: {e}"))?;
 	Ok(parsed.projects)
+}
+
+/// Fetches a single project's current worktree state via `GET /v1/projects/{id}`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn project_one(endpoint: &Endpoint, bearer: &str, repo_id: &str) -> Result<ProjectInfo, String> {
+	#[derive(Deserialize)]
+	struct OneResp {
+		project: ProjectInfo,
+	}
+	let path = format!("/v1/projects/{repo_id}");
+	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
+	let parsed: OneResp =
+		serde_json::from_slice(&body).map_err(|e| format!("invalid project JSON: {e}"))?;
+	Ok(parsed.project)
 }
 
 /// Sends raw 16 kHz mono PCM16LE bytes to `POST /v1/stt`.

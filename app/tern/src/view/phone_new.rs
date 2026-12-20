@@ -136,17 +136,6 @@ fn fill(app: &mut Tern) {
 		true
 	});
 	let tiles = phone_sheet::tiles(ui, page);
-	#[cfg(native)]
-	Tile::new("Кокпит", Icon::Sparkle)
-		.meta("Голос · GitLab · omp")
-		.key("cockpit")
-		.on_click(|doc| {
-			super::defer(doc, |app| {
-				phone_sheet::close(app);
-				super::phone_cockpit::open(app, false);
-			});
-		})
-		.mount(ui, tiles);
 	let common = [
 		(
 			tr!("phone.new.terminal"),
@@ -200,6 +189,18 @@ fn fill(app: &mut Tern) {
 	}
 	phone_sheet::section(ui, page, &tr!("phone.new.workspace_blocks"));
 	let group = phone_sheet::group(ui, page, &tr!("phone.new.workspace_blocks"));
+	#[cfg(native)]
+	Row::new("GitLab · MR и релиз")
+		.icon(Icon::TileGit)
+		.value("Push · Merge · Тег · CI")
+		.chevron()
+		.on_click(|doc| {
+			super::defer(doc, |app| {
+				phone_sheet::close(app);
+				super::phone_cockpit::open_gitlab(app, None);
+			});
+		})
+		.mount(ui, group);
 	let more = [
 		(
 			tr!("phone.new.browser_preview"),
@@ -311,11 +312,19 @@ fn create(app: &mut Tern, kind: Kind) {
 	match kind {
 		Kind::Terminal => launch(app, dir, None, in_tab),
 		Kind::Agent => {
-			let command = app.session.settings.agent_command.trim().to_owned();
-			if command.is_empty() {
-				block(app, Command::NewAgentBlock, in_tab);
-			} else {
-				launch(app, dir, Some(command), in_tab);
+			#[cfg(native)]
+			{
+				let _ = (dir, in_tab);
+				super::phone_cockpit::open_new_agent(app, false);
+			}
+			#[cfg(not(native))]
+			{
+				let command = app.session.settings.agent_command.trim().to_owned();
+				if command.is_empty() {
+					block(app, Command::NewAgentBlock, in_tab);
+				} else {
+					launch(app, dir, Some(command), in_tab);
+				}
 			}
 		},
 		// Files is a page over the pane, wherever it was asked from.

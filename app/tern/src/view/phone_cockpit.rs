@@ -1,19 +1,18 @@
-//! Personal Mobile Cockpit inside the single Tern Android APK:
+//! Native mobile Agent launcher, GitLab Release Gate, and Companion setup
+//! sheets (dissolved directly into Tern's `+ → Agent`, `Git`, and `Settings`).
 //!
-//! - Quick mode launcher (`tern://cockpit`, `tern://voice`, or drawer button):
-//!   1. **Новая сессия** — pick project/worktree from `tern-companion`, choose
-//!      `omp` or `agy`, dictate via GigaAM (`POST /v1/stt`) or type a prompt,
-//!      and start the agent on the connected PC.
-//!   2. **Внимание** — jump straight to waiting agent questions/approvals.
-//!   3. **GitLab Релиз** — browse open MRs & worktree branches, inspect diffs,
-//!      jump into Tern's native Git Review or LSP-backed file editor, and run
-//!      hardware-biometric signed `push-mr` → `merge` (to `dev`) → `create_tag`
-//!      → `pipeline` → `play_job`.
-//!
-//! All host requests travel over Tern's authenticated QUIC [`PageProxy`] to
-//! `127.0.0.1:7390` (`tern-companion`), with Bearer credentials kept in
-//! `stencil_secrets` and per-action ECDSA P-256 signatures generated in Android
-//! Keystore via `BiometricPrompt`.
+//! - **`open_new_agent`** (`+ → Agent`, `tern://voice`, `tern://cockpit`):
+//!   pick project & worktree by stable `(host, repo_id, canonical_path)`,
+//!   choose `omp`, `agy`, or `Carly`, dictate via the unified
+//!   [`super::phone_voice`] GigaAM bar or type a prompt, and launch on PC.
+//! - **`open_gitlab`** (`+ → GitLab · MR и релиз` and native Git actions):
+//!   auto-refreshes worktrees & open MRs, guards `dirty` worktrees BEFORE
+//!   biometrics (routing straight to native Git to commit), opens changed files
+//!   natively with LSP highlighting, and signs `push-mr` → `merge` (to `dev`)
+//!   → `create_tag` → `play_job` with hardware Android Keystore ECDSA P-256.
+//! - **`open_setup`** (`Settings → Connections → Companion и биометрия` and
+//!   `tern://cockpit-pair?code=…`): host-scoped Bearer + one-shot 6-digit
+//!   pairing claim + biometric self-test.
 
 use std::path::PathBuf;
 
@@ -26,31 +25,30 @@ use super::{
 	Tern,
 	companion::{
 		self, Credentials, Endpoint, HealthResp, MergeResp, MrDiffResp, MrSummary,
-		PipelineDetailResp, ProjectInfo, TagResp,
+		PipelineDetailResp, ProjectInfo, TagResp, WorktreeInfo,
 	},
 	file::{FileRef, Open, Where},
 	phone,
-	phone_sheet::{self, Detent, Row, Spec, Tile},
+	phone_sheet::{self, Detent, Row, Spec},
+	phone_voice,
 	touch::{self, Haptic},
 };
 use crate::{
 	session::hosts::HostId,
-	settings::{AgentPlacement, RemoteLocalhost},
+	settings::AgentPlacement,
 };
 
-/// Stylesheet loaded alongside `phone.css`.
+/// Stylesheet loaded into our native phone sheets via `Spec::skins(&[SHEET])`.
 pub(super) const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-cockpit.css");
 
-/// Async reply from a background companion / STT / biometric task.
 enum Reply {
-	Health(Result<HealthResp, String>),
-	Projects(Result<Vec<ProjectInfo>, String>),
-	Stt(Result<companion::SttResp, String>),
-	Registered(Result<String, String>),
-	PairClaimed(Result<companion::PairClaimResp, String>),
+	Health { host: HostId, res: Result<HealthResp, String> },
+	Projects { host: HostId, seq: u64, res: Result<Vec<ProjectInfo>, String> },
+	Registered { host: HostId, res: Result<String, String> },
+	PairClaimed { host: HostId, res: Result<companion::PairClaimResp, String> },
 	BiometricTest(Result<usize, String>),
-	Mrs { repo: String, res: Result<Vec<MrSummary>, String> },
-	Diff(Result<MrDiffResp, String>),
+	Mrs { host: HostId, repo: String, res: Result<Vec<MrSummary>, String> },
+	Diff { repo: String, iid: u64, res: Result<MrDiffResp, String> },
 	Pushed(Result<companion::PushMrResp, String>),
 	Merged { repo: String, iid: u64, res: Result<MergeResp, String> },
 	Tagged(Result<TagResp, String>),
@@ -58,12 +56,12 @@ enum Reply {
 	Played { repo: String, pipeline_id: u64, res: Result<companion::PlayJobResp, String> },
 }
 
-/// Which agent CLI to spawn for a new session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AgentKind {
 	#[default]
 	Omp,
 	Agy,
+	Carly,
 }
 
 impl AgentKind {
@@ -71,6 +69,7 @@ impl AgentKind {
 		match self {
 			Self::Omp => "omp",
 			Self::Agy => "agy",
+			Self::Carly => "carly",
 		}
 	}
 
@@ -78,66 +77,66 @@ impl AgentKind {
 		match self {
 			Self::Omp => "omp",
 			Self::Agy => "agy",
+			Self::Carly => "Carly",
 		}
 	}
 }
 
-/// Cockpit state held on [`super::PhoneUi`].
+/// Companion-backed mobile sheet state held on [`super::PhoneUi`].
 #[derive(Default)]
 pub struct Cockpit {
-	open:               bool,
-	host:               Option<HostId>,
-	health:             Option<Result<HealthResp, String>>,
-	projects:           Vec<ProjectInfo>,
-	projects_err:       Option<String>,
-	selected_project:   usize,
-	selected_worktree:  usize,
-	agent:              AgentKind,
-	prompt_draft:       String,
-	prompt_node:        Option<NodeId>,
-	recording:          bool,
-	transcribing:       bool,
-	status_line:        Option<String>,
+	open:                   bool,
+	host:                   Option<HostId>,
+	projects_gen:           u64,
+	health:                 Option<Result<HealthResp, String>>,
+	projects:               Vec<ProjectInfo>,
+	projects_err:           Option<String>,
+	// Stable selection by identity (never fragile usize indices)
+	selected_repo_id:       Option<String>,
+	selected_worktree_path: Option<String>,
+	agent:                  AgentKind,
+	prompt_draft:           String,
+	prompt_node:            Option<NodeId>,
+	status_line:            Option<String>,
 	// Setup form nodes
-	pair_code_node:     Option<NodeId>,
-	bearer_node:        Option<NodeId>,
-	pairing_node:       Option<NodeId>,
-	device_node:        Option<NodeId>,
+	pair_code_node:         Option<NodeId>,
+	bearer_node:            Option<NodeId>,
+	pairing_node:           Option<NodeId>,
+	device_node:            Option<NodeId>,
 	// GitLab state
-	gitlab_repo:        Option<String>,
-	mrs:                Vec<MrSummary>,
-	mrs_err:            Option<String>,
-	active_mr:          Option<MrSummary>,
-	active_diff:        Option<MrDiffResp>,
-	last_merge:         Option<MergeResp>,
-	tag_input_node:     Option<NodeId>,
-	tag_draft:          String,
-	active_pipeline:    Option<PipelineDetailResp>,
-	// Live page slots for in-place refresh
-	home_page:          Option<NodeId>,
-	session_page:       Option<NodeId>,
-	gitlab_page:        Option<NodeId>,
-	mr_page:            Option<NodeId>,
-	pipeline_page:      Option<NodeId>,
-	// Background task channel + UI poll timer
-	rx:                 Option<flume::Receiver<Reply>>,
-	tx:                 Option<flume::Sender<Reply>>,
-	poll_timer:         Option<TimerId>,
+	gitlab_repo:            Option<String>,
+	mrs:                    Vec<MrSummary>,
+	mrs_err:                Option<String>,
+	active_mr:              Option<MrSummary>,
+	active_diff:            Option<MrDiffResp>,
+	last_merge:             Option<MergeResp>,
+	tag_input_node:         Option<NodeId>,
+	tag_draft:              String,
+	active_pipeline:        Option<PipelineDetailResp>,
+	// Live page slots for safe in-place refresh (setup page is never wiped mid-edit)
+	session_page:           Option<NodeId>,
+	gitlab_page:            Option<NodeId>,
+	mr_page:                Option<NodeId>,
+	pipeline_page:          Option<NodeId>,
+	// Background channel + UI poll timer
+	rx:                     Option<flume::Receiver<Reply>>,
+	tx:                     Option<flume::Sender<Reply>>,
+	poll_timer:             Option<TimerId>,
 }
 
 /// Handles `tern://cockpit`, `tern://voice`, and `tern://cockpit-pair?code=…`
-/// deep links (including Quick Settings Tile launches and one-shot pairing).
+/// deep links (including Android Quick Settings Tile launches).
 pub fn open_url(app: &mut Tern, url: &str) -> bool {
 	let trimmed = url.trim();
 	let (raw_base, raw_query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
 	let base = raw_base.to_ascii_lowercase();
 	let base = base.trim_end_matches('/');
 	if base == "tern://cockpit" {
-		open(app, false);
+		open_new_agent(app, false);
 		return true;
 	}
 	if base == "tern://voice" {
-		open(app, true);
+		open_new_agent(app, true);
 		return true;
 	}
 	if base == "tern://cockpit-pair" {
@@ -152,58 +151,145 @@ pub fn open_url(app: &mut Tern, url: &str) -> bool {
 				}
 			}
 		}
-		open(app, false);
+		open_setup(app);
 		if !code.is_empty() {
 			claim_pairing_code_direct(app, code, device);
-		} else {
-			push_setup(app);
 		}
 		return true;
 	}
 	false
 }
 
-/// Opens the personal Mobile Cockpit bottom sheet. When `start_voice` is true,
-/// jumps straight to the New Session composer and starts GigaAM dictation.
+/// Compatibility entry point forwarding directly to [`open_new_agent`].
 pub fn open(app: &mut Tern, start_voice: bool) {
+	open_new_agent(app, start_voice);
+}
+
+/// Opens the native **Новый агент** sheet (`+ → Agent` or Quick Settings Tile).
+pub fn open_new_agent(app: &mut Tern, auto_voice: bool) {
 	if !phone::on(app) {
 		return;
 	}
-	phone::close(app);
-	ensure_channel(app);
-	app.phone_ui.cockpit.open = true;
-	app.phone_ui.cockpit.host = Some(app.session.current_host());
-	app.phone_ui.cockpit.status_line = None;
-	touch::haptic(app, Haptic::Light);
-
-	refresh_health_and_projects(app);
-
+	begin_sheet_session(app);
+	refresh_projects(app);
 	let host_label = current_host_label(app);
 	phone_sheet::open(
 		app,
-		Spec::new("Кокпит")
+		Spec::new("Новый агент")
 			.sub(host_label)
 			.class("ck-sheet")
 			.skins(&[SHEET])
 			.at(Detent::Large),
 		|app, parts| {
-			app.phone_ui.cockpit.home_page = Some(parts.page);
-			render_home(app, parts.page);
+			app.phone_ui.cockpit.session_page = Some(parts.page);
+			render_new_session(app, parts.page);
 			phone_sheet::on_leave(app, |app| {
 				on_sheet_closed(app);
 			});
 		},
 	);
-
-	if start_voice {
-		push_new_session(app, true);
+	if auto_voice && let Some(node) = app.phone_ui.cockpit.prompt_node {
+		phone_voice::toggle_for_input(app, node);
 	}
+}
+
+/// Opens the native **GitLab · MR и релиз** sheet directly (from `+` or Git).
+pub fn open_gitlab(app: &mut Tern, repo_hint: Option<String>) {
+	if !phone::on(app) {
+		return;
+	}
+	begin_sheet_session(app);
+	if let Some(hint) = repo_hint
+		&& !hint.is_empty()
+	{
+		// Match either exact repo id or folder basename.
+		let matched = app
+			.phone_ui
+			.cockpit
+			.projects
+			.iter()
+			.find(|p| {
+				p.forge == "gitlab"
+					&& (p.id == hint
+						|| PathBuf::from(&p.path)
+							.file_name()
+							.is_some_and(|n| n.to_string_lossy() == hint))
+			})
+			.map(|p| p.id.clone());
+		if let Some(id) = matched {
+			app.phone_ui.cockpit.gitlab_repo = Some(id);
+		}
+	}
+	refresh_projects(app);
+	if let Some(repo) = app.phone_ui.cockpit.gitlab_repo.clone() {
+		fetch_mrs(app, repo);
+	}
+	let host_label = current_host_label(app);
+	phone_sheet::open(
+		app,
+		Spec::new("GitLab · MR и релиз")
+			.sub(host_label)
+			.class("ck-sheet")
+			.skins(&[SHEET])
+			.at(Detent::Large),
+		|app, parts| {
+			app.phone_ui.cockpit.gitlab_page = Some(parts.page);
+			render_gitlab(app, parts.page);
+			phone_sheet::on_leave(app, |app| {
+				on_sheet_closed(app);
+			});
+		},
+	);
+}
+
+/// Opens the native **Companion и биометрия** sheet (`Settings → Connections`).
+pub fn open_setup(app: &mut Tern) {
+	if !phone::on(app) {
+		return;
+	}
+	begin_sheet_session(app);
+	refresh_health(app);
+	let host_label = current_host_label(app);
+	phone_sheet::open(
+		app,
+		Spec::new("Companion и биометрия")
+			.sub(host_label)
+			.class("ck-sheet")
+			.skins(&[SHEET])
+			.at(Detent::Large),
+		|app, parts| {
+			render_setup(app, parts.page);
+			phone_sheet::on_leave(app, |app| {
+				on_sheet_closed(app);
+			});
+		},
+	);
+}
+
+fn begin_sheet_session(app: &mut Tern) {
+	phone::close(app);
+	ensure_channel(app);
+	let host = app.session.current_host();
+	if app.phone_ui.cockpit.host != Some(host) {
+		// Switching hosts clears cached host-specific projects/MRs immediately.
+		app.phone_ui.cockpit.projects.clear();
+		app.phone_ui.cockpit.mrs.clear();
+		app.phone_ui.cockpit.active_mr = None;
+		app.phone_ui.cockpit.active_diff = None;
+		app.phone_ui.cockpit.last_merge = None;
+		app.phone_ui.cockpit.active_pipeline = None;
+		app.phone_ui.cockpit.selected_repo_id = None;
+		app.phone_ui.cockpit.selected_worktree_path = None;
+		app.phone_ui.cockpit.gitlab_repo = None;
+	}
+	app.phone_ui.cockpit.open = true;
+	app.phone_ui.cockpit.host = Some(host);
+	touch::haptic(app, Haptic::Light);
 }
 
 fn on_sheet_closed(app: &mut Tern) {
 	let ck = &mut app.phone_ui.cockpit;
 	ck.open = false;
-	ck.home_page = None;
 	ck.session_page = None;
 	ck.gitlab_page = None;
 	ck.mr_page = None;
@@ -214,33 +300,36 @@ fn on_sheet_closed(app: &mut Tern) {
 	ck.pairing_node = None;
 	ck.device_node = None;
 	ck.tag_input_node = None;
-	if ck.recording {
-		ck.recording = false;
-		let _ = platform_voice_stop();
-	}
+}
+
+fn active_host(app: &Tern) -> HostId {
+	app.phone_ui
+		.cockpit
+		.host
+		.unwrap_or_else(|| app.session.current_host())
 }
 
 fn current_host_label(app: &Tern) -> String {
-	let id = app.session.current_host();
+	let id = active_host(app);
 	app.session
 		.host(id)
 		.map_or_else(|| String::from("localhost"), |h| h.name.clone())
 }
 
+fn creds_for_active_host(app: &Tern) -> Credentials {
+	let host = active_host(app);
+	let key = phone_voice::host_identity_key(app, host);
+	Credentials::load_for(&key)
+}
+
+fn save_creds_for_active_host(app: &Tern, creds: &Credentials) -> Result<(), String> {
+	let host = active_host(app);
+	let key = phone_voice::host_identity_key(app, host);
+	creds.save_for(&key)
+}
+
 fn resolve_endpoint(app: &Tern) -> Result<Endpoint, String> {
-	let host = app.phone_ui.cockpit.host.unwrap_or_else(|| app.session.current_host());
-	if let Some(client) = app.session.files_client(host) {
-		if let Some(proxy) = client.page_proxy(RemoteLocalhost::Host) {
-			return Ok(Endpoint::Proxy(proxy));
-		}
-		return Err(String::from(
-			"Хост не разрешает port forwarding (проверь forward в access.toml)",
-		));
-	}
-	if cfg!(desktop) {
-		return Ok(Endpoint::Direct);
-	}
-	Err(String::from("Нет активного подключения к ПК (подключи хост в Tern)"))
+	phone_voice::resolve_endpoint(app, active_host(app))
 }
 
 fn ensure_channel(app: &mut Tern) {
@@ -283,28 +372,43 @@ where
 	});
 }
 
-fn refresh_health_and_projects(app: &mut Tern) {
+fn refresh_health(app: &mut Tern) {
+	let host = active_host(app);
 	let endpoint = match resolve_endpoint(app) {
 		Ok(ep) => ep,
 		Err(err) => {
-			app.phone_ui.cockpit.health = Some(Err(err.clone()));
-			app.phone_ui.cockpit.projects_err = Some(err);
-			redraw_active(app);
+			app.phone_ui.cockpit.health = Some(Err(err));
 			return;
 		},
 	};
-	let ep_h = endpoint.clone();
-	spawn_job(app, "tern-ck-health", move || Reply::Health(companion::health(&ep_h)));
+	spawn_job(app, "tern-ck-health", move || Reply::Health {
+		host,
+		res: companion::health(&endpoint),
+	});
+}
 
-	let creds = Credentials::load();
+fn refresh_projects(app: &mut Tern) {
+	let host = active_host(app);
+	let endpoint = match resolve_endpoint(app) {
+		Ok(ep) => ep,
+		Err(err) => {
+			app.phone_ui.cockpit.projects_err = Some(err);
+			return;
+		},
+	};
+	let creds = creds_for_active_host(app);
 	if creds.bearer.is_empty() {
 		app.phone_ui.cockpit.projects_err =
-			Some(String::from("Нужен Bearer токен (открой Настройка / Биометрия)"));
+			Some(String::from("Подключи Companion в Настройках → Подключения"));
 		return;
 	}
+	app.phone_ui.cockpit.projects_gen = app.phone_ui.cockpit.projects_gen.wrapping_add(1);
+	let seq = app.phone_ui.cockpit.projects_gen;
 	let bearer = creds.bearer;
-	spawn_job(app, "tern-ck-projects", move || {
-		Reply::Projects(companion::projects(&endpoint, &bearer))
+	spawn_job(app, "tern-ck-projects", move || Reply::Projects {
+		host,
+		seq,
+		res: companion::projects(&endpoint, &bearer),
 	});
 }
 
@@ -325,102 +429,85 @@ fn drain_replies(app: &mut Tern) {
 }
 
 fn handle_reply(app: &mut Tern, msg: Reply) {
+	let cur_host = active_host(app);
 	match msg {
-		Reply::Health(res) => {
+		Reply::Health { host, res } if host == cur_host => {
 			app.phone_ui.cockpit.health = Some(res);
 		},
-		Reply::Projects(Ok(list)) => {
-			app.phone_ui.cockpit.projects = list;
-			app.phone_ui.cockpit.projects_err = None;
-			if app.phone_ui.cockpit.selected_project >= app.phone_ui.cockpit.projects.len() {
-				app.phone_ui.cockpit.selected_project = 0;
-				app.phone_ui.cockpit.selected_worktree = 0;
+		Reply::Projects { host, seq, res }
+			if host == cur_host && seq == app.phone_ui.cockpit.projects_gen =>
+		{
+			match res {
+				Ok(list) => {
+					app.phone_ui.cockpit.projects = list;
+					app.phone_ui.cockpit.projects_err = None;
+					reconcile_selection(app);
+					if app.phone_ui.cockpit.gitlab_page.is_some() {
+						ensure_default_gitlab_repo(app);
+					}
+				},
+				Err(err) => {
+					app.phone_ui.cockpit.projects_err = Some(err);
+				},
 			}
 		},
-		Reply::Projects(Err(err)) => {
-			app.phone_ui.cockpit.projects_err = Some(err);
-		},
-		Reply::Stt(Ok(stt)) => {
-			app.phone_ui.cockpit.transcribing = false;
-			let text = stt.text.trim();
-			if !text.is_empty() {
-				if !app.phone_ui.cockpit.prompt_draft.trim().is_empty() {
-					app.phone_ui.cockpit.prompt_draft.push(' ');
-				}
-				app.phone_ui.cockpit.prompt_draft.push_str(text);
-				if let Some(node) = app.phone_ui.cockpit.prompt_node {
-					app.ui
-						.set_input_value(node, &app.phone_ui.cockpit.prompt_draft);
-				}
+		Reply::Registered { host, res } if host == cur_host => match res {
+			Ok(device_id) => {
 				touch::haptic(app, Haptic::Success);
+				app.phone_ui.cockpit.status_line =
+					Some(format!("Ключ устройства '{device_id}' зарегистрирован"));
 				toast_level(
 					&mut app.ui,
 					ToastLevel::Info,
-					"GigaAM",
-					&format!("{} мс · {} симв.", stt.inference_ms, text.chars().count()),
+					"Биометрия подключена",
+					&format!("Устройство {device_id} готово"),
 				);
-			} else {
-				toast_level(&mut app.ui, ToastLevel::Info, "GigaAM", "Речь не распознана");
-			}
+				refresh_projects(app);
+			},
+			Err(err) => {
+				touch::haptic(app, Haptic::Error);
+				app.phone_ui.cockpit.status_line = Some(err.clone());
+				toast_level(&mut app.ui, ToastLevel::Error, "Ошибка регистрации", &err);
+			},
 		},
-		Reply::Stt(Err(err)) => {
-			app.phone_ui.cockpit.transcribing = false;
-			touch::haptic(app, Haptic::Error);
-			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка GigaAM", &err);
-		},
-		Reply::Registered(Ok(device_id)) => {
-			touch::haptic(app, Haptic::Success);
-			app.phone_ui.cockpit.status_line =
-				Some(format!("Ключ устройства '{device_id}' зарегистрирован"));
-			toast_level(
-				&mut app.ui,
-				ToastLevel::Info,
-				"Биометрия подключена",
-				&format!("Устройство {device_id} готово к подписи GitLab"),
-			);
-			refresh_health_and_projects(app);
-		},
-		Reply::Registered(Err(err)) => {
-			touch::haptic(app, Haptic::Error);
-			app.phone_ui.cockpit.status_line = Some(err.clone());
-			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка регистрации", &err);
-		},
-		Reply::PairClaimed(Ok(resp)) => {
-			let creds = Credentials {
-				bearer:    resp.bearer_token,
-				device_id: resp.device_id.clone(),
-			};
-			match creds.save() {
-				Ok(()) => {
-					touch::haptic(app, Haptic::Success);
-					app.phone_ui.cockpit.status_line = Some(format!(
-						"Устройство '{}' привязано (Bearer + ключ P-256)",
-						resp.device_id
-					));
-					app.phone_ui.cockpit.projects_err = None;
-					toast_level(
-						&mut app.ui,
-						ToastLevel::Info,
-						"Привязано!",
-						&format!("{} · Bearer и ключ P-256 сохранены", resp.device_id),
-					);
-					refresh_health_and_projects(app);
-				},
-				Err(err) => {
-					touch::haptic(app, Haptic::Error);
-					toast_level(&mut app.ui, ToastLevel::Error, "Ошибка Keystore", &err);
-				},
-			}
-		},
-		Reply::PairClaimed(Err(err)) => {
-			touch::haptic(app, Haptic::Error);
-			app.phone_ui.cockpit.status_line = Some(err.clone());
-			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка привязки по коду", &err);
+		Reply::PairClaimed { host, res } if host == cur_host => match res {
+			Ok(resp) => {
+				let creds = Credentials {
+					bearer:    resp.bearer_token,
+					device_id: resp.device_id.clone(),
+				};
+				match save_creds_for_active_host(app, &creds) {
+					Ok(()) => {
+						touch::haptic(app, Haptic::Success);
+						app.phone_ui.cockpit.status_line = Some(format!(
+							"Устройство '{}' привязано (Bearer + P-256)",
+							resp.device_id
+						));
+						app.phone_ui.cockpit.projects_err = None;
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Info,
+							"Привязано!",
+							&format!("{} · Bearer и ключ P-256 сохранены", resp.device_id),
+						);
+						refresh_projects(app);
+					},
+					Err(err) => {
+						touch::haptic(app, Haptic::Error);
+						toast_level(&mut app.ui, ToastLevel::Error, "Ошибка Keystore", &err);
+					},
+				}
+			},
+			Err(err) => {
+				touch::haptic(app, Haptic::Error);
+				app.phone_ui.cockpit.status_line = Some(err.clone());
+				toast_level(&mut app.ui, ToastLevel::Error, "Ошибка привязки", &err);
+			},
 		},
 		Reply::BiometricTest(Ok(sig_len)) => {
 			touch::haptic(app, Haptic::Success);
 			app.phone_ui.cockpit.status_line =
-				Some(format!("Отпечаток работает (подпись ECDSA P-256 · {sig_len} байт)"));
+				Some(format!("Отпечаток работает (P-256 · {sig_len} B)"));
 			toast_level(
 				&mut app.ui,
 				ToastLevel::Info,
@@ -433,7 +520,7 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 			app.phone_ui.cockpit.status_line = Some(err.clone());
 			toast_level(&mut app.ui, ToastLevel::Error, "Тест биометрии", &err);
 		},
-		Reply::Mrs { repo, res } => match res {
+		Reply::Mrs { host, repo, res } if host == cur_host => match res {
 			Ok(list) => {
 				app.phone_ui.cockpit.gitlab_repo = Some(repo);
 				app.phone_ui.cockpit.mrs = list;
@@ -443,11 +530,19 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				app.phone_ui.cockpit.mrs_err = Some(err);
 			},
 		},
-		Reply::Diff(Ok(diff)) => {
-			app.phone_ui.cockpit.active_diff = Some(diff);
-		},
-		Reply::Diff(Err(err)) => {
-			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка diff", &err);
+		Reply::Diff { repo, iid, res } => {
+			let matches_active = app
+				.phone_ui
+				.cockpit
+				.active_mr
+				.as_ref()
+				.is_some_and(|m| m.repo == repo && m.iid == iid);
+			if matches_active {
+				match res {
+					Ok(diff) => app.phone_ui.cockpit.active_diff = Some(diff),
+					Err(err) => toast_level(&mut app.ui, ToastLevel::Error, "Ошибка diff", &err),
+				}
+			}
 		},
 		Reply::Pushed(Ok(pushed)) => {
 			touch::haptic(app, Haptic::Success);
@@ -457,6 +552,7 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				if pushed.created { "MR создан" } else { "Ветка запушена" },
 				&format!("!{} · {}", pushed.mr.iid, pushed.branch),
 			);
+			refresh_projects(app);
 			let mr = pushed.mr;
 			push_mr_detail(app, mr);
 		},
@@ -473,6 +569,7 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 					.unwrap_or_else(|| String::from("release-0.0.1"));
 				app.phone_ui.cockpit.tag_draft = tag;
 				app.phone_ui.cockpit.last_merge = Some(merged);
+				refresh_projects(app);
 				toast_level(
 					&mut app.ui,
 					ToastLevel::Info,
@@ -523,13 +620,57 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				toast_level(&mut app.ui, ToastLevel::Error, "Play job отклонён", &err);
 			},
 		},
+		_ => {},
+	}
+}
+
+fn reconcile_selection(app: &mut Tern) {
+	let ck = &mut app.phone_ui.cockpit;
+	if let Some(repo_id) = ck.selected_repo_id.clone() {
+		if let Some(proj) = ck.projects.iter().find(|p| p.id == repo_id) {
+			if let Some(wt_path) = &ck.selected_worktree_path
+				&& !proj.worktrees.iter().any(|w| &w.path == wt_path)
+			{
+				// Selected worktree disappeared — force explicit re-selection.
+				ck.selected_worktree_path = None;
+			}
+		} else {
+			ck.selected_repo_id = None;
+			ck.selected_worktree_path = None;
+		}
+	}
+	if ck.selected_repo_id.is_none()
+		&& let Some(first) = ck.projects.first()
+	{
+		ck.selected_repo_id = Some(first.id.clone());
+		ck.selected_worktree_path = first.worktrees.first().map(|w| w.path.clone());
+	}
+}
+
+fn ensure_default_gitlab_repo(app: &mut Tern) {
+	let chosen = app.phone_ui.cockpit.gitlab_repo.clone();
+	let valid = chosen.as_ref().is_some_and(|id| {
+		app.phone_ui
+			.cockpit
+			.projects
+			.iter()
+			.any(|p| p.forge == "gitlab" && &p.id == id)
+	});
+	if !valid
+		&& let Some(first) = app
+			.phone_ui
+			.cockpit
+			.projects
+			.iter()
+			.find(|p| p.forge == "gitlab")
+			.map(|p| p.id.clone())
+	{
+		app.phone_ui.cockpit.gitlab_repo = Some(first.clone());
+		fetch_mrs(app, first);
 	}
 }
 
 fn redraw_active(app: &mut Tern) {
-	if let Some(p) = app.phone_ui.cockpit.home_page {
-		render_home(app, p);
-	}
 	if let Some(p) = app.phone_ui.cockpit.session_page {
 		render_new_session(app, p);
 	}
@@ -551,232 +692,98 @@ fn clear_children(app: &mut Tern, parent: NodeId) {
 	}
 }
 
-fn render_home(app: &mut Tern, page: NodeId) {
-	clear_children(app, page);
-	let (tone, health_text) = match &app.phone_ui.cockpit.health {
-		None => ("wait", String::from("Проверка tern-companion на ПК…")),
-		Some(Ok(h)) if h.ok && h.stt.ok => (
-			"ok",
-			format!(
-				"Companion OK · {} ({})",
-				if h.stt.model.is_empty() { "GigaAM" } else { &h.stt.model },
-				if h.stt.loaded { "прогрет" } else { "lazy" }
-			),
-		),
-		Some(Ok(h)) if h.ok => ("wait", String::from("Companion OK · GigaAM воркер выключен")),
-		Some(Ok(_)) => ("bad", String::from("Companion вернул ok=false")),
-		Some(Err(e)) => ("bad", format!("Нет связи с companion: {e}")),
-	};
-	let proj_count = app.phone_ui.cockpit.projects.len();
-	let creds_ok = !Credentials::load().bearer.is_empty();
-	let tui_file = active_tui_file_candidate(app);
+// ── Companion & Biometrics Setup (Settings → Connections) ────────────────────
+
+fn render_setup(app: &mut Tern, page: NodeId) {
+	let creds = creds_for_active_host(app);
+	let status = app
+		.phone_ui
+		.cockpit
+		.status_line
+		.clone()
+		.unwrap_or_else(|| {
+			if creds.bearer.is_empty() {
+				String::from(
+					"Запусти на ПК pairing и введи 6-значный код. Bearer токен и аппаратный ключ P-256 приедут по QUIC.",
+				)
+			} else {
+				format!(
+					"Подключено к '{}' · устройство '{}'.",
+					current_host_label(app),
+					creds.device_id
+				)
+			}
+		});
 
 	let ui = &mut app.ui;
+	let mut pair_code_in = NodeId::default();
+	let mut bearer_in = NodeId::default();
+	let mut pairing_in = NodeId::default();
+	let mut device_in = NodeId::default();
+
 	ui!(retain ui, page =>
 		<div class="ck-pad">
-			<div class="ck-status" data-tone={tone}>
-				<span>{health_text}</span>
+			<div class="ck-note">{status}</div>
+			<div class="ck-field-wrap">
+				<span class="ck-label">"6-значный одноразовый код с ПК"</span>
+				<input ref={&mut pair_code_in} class="ck-input" type="text" placeholder="123-456" autocomplete="off" spellcheck="false"/>
+			</div>
+			<div class="ck-field-wrap">
+				<span class="ck-label">"Device ID"</span>
+				<input ref={&mut device_in} class="ck-input" type="text" placeholder="poco" autocomplete="off" spellcheck="false"/>
 			</div>
 		</div>
 	);
+	ui.set_input_value(device_in, &creds.device_id);
+	app.phone_ui.cockpit.pair_code_node = Some(pair_code_in);
+	app.phone_ui.cockpit.device_node = Some(device_in);
 
-	let tiles = phone_sheet::tiles(ui, page);
-	Tile::new("Новая сессия", Icon::TileAgent)
-		.meta(if proj_count > 0 {
-			format!("{proj_count} реп · omp / agy")
-		} else {
-			String::from("omp / agy на ПК")
-		})
-		.key("ck-new-agent")
+	let group = phone_sheet::group(ui, page, "Быстрая привязка");
+	Row::new("Привязать по коду (токен + P-256)")
+		.icon(Icon::Lock)
 		.on_click(|doc| {
-			super::defer(doc, |app| push_new_session(app, false));
+			super::defer(doc, claim_pairing_code_from_form);
 		})
-		.mount(ui, tiles);
+		.mount(ui, group);
 
-	Tile::new("Голос (GigaAM)", Icon::Sparkle)
-		.meta("Продиктовать промпт")
-		.key("ck-voice")
-		.on_click(|doc| {
-			super::defer(doc, |app| push_new_session(app, true));
-		})
-		.mount(ui, tiles);
-
-	Tile::new("GitLab Релиз", Icon::TileGit)
-		.meta("MR · Diff · dev · тег")
-		.key("ck-gitlab")
-		.on_click(|doc| {
-			super::defer(doc, push_gitlab);
-		})
-		.mount(ui, tiles);
-
-	Tile::new("Внимание", Icon::Bell)
-		.meta("Ожидающие агенты")
-		.key("ck-attention")
-		.on_click(|doc| {
-			super::defer(doc, |app| {
-				phone_sheet::close(app);
-				super::attention::open(app, false);
-			});
-		})
-		.mount(ui, tiles);
-
-	phone_sheet::section(ui, page, "Файлы и отчёты (нативно, без лагов TUI)");
-	let files_group = phone_sheet::group(ui, page, "Файлы и отчёты");
-
-	if let Some((name, host, full_path)) = tui_file {
-		let label = format!("Открыть {name}");
-		let p = full_path;
-		Row::new(label)
-			.icon(Icon::File)
-			.value("Markdown / LSP")
-			.chevron()
-			.on_click(move |doc| {
-				let path = p.clone();
-				super::defer(doc, move |app| {
-					phone_sheet::close(app);
-					let _ = super::file::open(
-						app,
-						Open {
-							file: FileRef { host, path },
-							line: None,
-							col:  None,
-							how:  Where::Tab,
-						},
-					);
-					app.render();
-				});
-			})
-			.mount(ui, files_group);
-	}
-
-	Row::new("Файлы текущей папки")
-		.icon(Icon::Folder)
-		.value("Нативный просмотр")
-		.chevron()
-		.on_click(|doc| {
-			super::defer(doc, |app| {
-				phone_sheet::close(app);
-				super::files::phone::open_here(app);
-			});
-		})
-		.mount(ui, files_group);
-
-	phone_sheet::section(ui, page, "Управление и доступ");
-	let group = phone_sheet::group(ui, page, "Управление и доступ");
-
-	Row::new("Подключение и биометрия")
+	Row::new("Проверить отпечаток (тест P-256)")
 		.icon(Icon::Shield)
-		.value(if creds_ok { "Токен задан" } else { "Настроить" })
-		.chevron()
 		.on_click(|doc| {
-			super::defer(doc, push_setup);
+			super::defer(doc, test_biometric_prompt);
 		})
 		.mount(ui, group);
 
-	Row::new("Обновить проекты и статус")
-		.icon(Icon::Refresh)
-		.value(if proj_count > 0 { format!("{proj_count}") } else { String::new() })
+	phone_sheet::section(ui, page, "Ручной ввод (резерв)");
+	ui!(retain ui, page =>
+		<div class="ck-pad">
+			<div class="ck-field-wrap">
+				<span class="ck-label">"Bearer токен (~/.config/tern-companion/token)"</span>
+				<input ref={&mut bearer_in} class="ck-input" type="password" placeholder="48 hex символов" autocomplete="off" spellcheck="false"/>
+			</div>
+			<div class="ck-field-wrap">
+				<span class="ck-label">"Одноразовый Pairing токен"</span>
+				<input ref={&mut pairing_in} class="ck-input" type="password" placeholder="~/.config/tern-companion/pairing-token" autocomplete="off" spellcheck="false"/>
+			</div>
+		</div>
+	);
+	ui.set_input_value(bearer_in, &creds.bearer);
+	app.phone_ui.cockpit.bearer_node = Some(bearer_in);
+	app.phone_ui.cockpit.pairing_node = Some(pairing_in);
+
+	let manual = phone_sheet::group(ui, page, "Вручную");
+	Row::new("Сохранить Bearer токен")
+		.icon(Icon::Check)
 		.on_click(|doc| {
-			super::defer(doc, |app| {
-				touch::haptic(app, Haptic::Selection);
-				refresh_health_and_projects(app);
-			});
+			super::defer(doc, save_setup_credentials);
 		})
-		.mount(ui, group);
+		.mount(ui, manual);
 
-	if let Some(err) = &app.phone_ui.cockpit.projects_err {
-		let err_text = err.clone();
-		ui!(retain &mut app.ui, page => <div class="ck-note err">{err_text}</div>);
-	}
-}
-
-fn push_setup(app: &mut Tern) {
-	let creds = Credentials::load();
-	phone_sheet::push(app, "Подключение и биометрия", move |app, page| {
-		let ui = &mut app.ui;
-		let mut pair_code_in = NodeId::default();
-		let mut bearer_in = NodeId::default();
-		let mut pairing_in = NodeId::default();
-		let mut device_in = NodeId::default();
-		let status = app
-			.phone_ui
-			.cockpit
-			.status_line
-			.clone()
-			.unwrap_or_else(|| {
-				if creds.bearer.is_empty() {
-					String::from(
-						"Быстрая привязка: запусти start-local.sh --pair на ПК и введи 6-значный код. Bearer токен и ключ P-256 приедут сами по QUIC.",
-					)
-				} else {
-					format!("Токен сохранён для устройства '{}'.", creds.device_id)
-				}
-			});
-
-		ui!(retain ui, page =>
-			<div class="ck-pad">
-				<div class="ck-note">{status}</div>
-				<div class="ck-field-wrap">
-					<span class="ck-label">"6-значный код с ПК (start-local.sh --pair)"</span>
-					<input ref={&mut pair_code_in} class="ck-input" type="text" placeholder="123-456" autocomplete="off" spellcheck="false"/>
-				</div>
-				<div class="ck-field-wrap">
-					<span class="ck-label">"Device ID"</span>
-					<input ref={&mut device_in} class="ck-input" type="text" placeholder="poco" autocomplete="off" spellcheck="false"/>
-				</div>
-			</div>
-		);
-		ui.set_input_value(device_in, &creds.device_id);
-		app.phone_ui.cockpit.pair_code_node = Some(pair_code_in);
-		app.phone_ui.cockpit.device_node = Some(device_in);
-
-		let group = phone_sheet::group(ui, page, "Быстрая привязка");
-		Row::new("Привязать по коду (токен + P-256)")
-			.icon(Icon::Lock)
-			.on_click(|doc| {
-				super::defer(doc, claim_pairing_code_from_form);
-			})
-			.mount(ui, group);
-
-		Row::new("Проверить отпечаток (тест P-256)")
-			.icon(Icon::Shield)
-			.on_click(|doc| {
-				super::defer(doc, test_biometric_prompt);
-			})
-			.mount(ui, group);
-
-		phone_sheet::section(ui, page, "Ручной ввод (запасной вариант)");
-		ui!(retain ui, page =>
-			<div class="ck-pad">
-				<div class="ck-field-wrap">
-					<span class="ck-label">"Bearer токен (~/.config/tern-companion/token)"</span>
-					<input ref={&mut bearer_in} class="ck-input" type="password" placeholder="48 hex символов" autocomplete="off" spellcheck="false"/>
-				</div>
-				<div class="ck-field-wrap">
-					<span class="ck-label">"Одноразовый Pairing токен"</span>
-					<input ref={&mut pairing_in} class="ck-input" type="password" placeholder="~/.config/tern-companion/pairing-token" autocomplete="off" spellcheck="false"/>
-				</div>
-			</div>
-		);
-		ui.set_input_value(bearer_in, &creds.bearer);
-		app.phone_ui.cockpit.bearer_node = Some(bearer_in);
-		app.phone_ui.cockpit.pairing_node = Some(pairing_in);
-
-		let manual = phone_sheet::group(ui, page, "Вручную");
-		Row::new("Сохранить Bearer токен")
-			.icon(Icon::Check)
-			.on_click(|doc| {
-				super::defer(doc, save_setup_credentials);
-			})
-			.mount(ui, manual);
-
-		Row::new("Зарегистрировать ключ P-256 вручную")
-			.icon(Icon::Lock)
-			.on_click(|doc| {
-				super::defer(doc, register_biometric_device);
-			})
-			.mount(ui, manual);
-	});
+	Row::new("Зарегистрировать ключ P-256 вручную")
+		.icon(Icon::Lock)
+		.on_click(|doc| {
+			super::defer(doc, register_biometric_device);
+		})
+		.mount(ui, manual);
 }
 
 fn claim_pairing_code_from_form(app: &mut Tern) {
@@ -800,6 +807,7 @@ fn claim_pairing_code_from_form(app: &mut Tern) {
 }
 
 fn claim_pairing_code_direct(app: &mut Tern, code: String, device_override: Option<String>) {
+	let host = active_host(app);
 	let endpoint = match resolve_endpoint(app) {
 		Ok(ep) => ep,
 		Err(err) => {
@@ -816,10 +824,11 @@ fn claim_pairing_code_direct(app: &mut Tern, code: String, device_override: Opti
 	};
 	let device_id = device_override
 		.filter(|s| !s.is_empty())
-		.unwrap_or_else(|| Credentials::load().device_id);
+		.unwrap_or_else(|| creds_for_active_host(app).device_id);
 	toast_level(&mut app.ui, ToastLevel::Info, "Привязка…", "Обмениваю 6-значный код по QUIC");
-	spawn_job(app, "tern-ck-pair-claim", move || {
-		Reply::PairClaimed(companion::pair_claim(&endpoint, &code, &device_id, &pub_b64))
+	spawn_job(app, "tern-ck-pair-claim", move || Reply::PairClaimed {
+		host,
+		res: companion::pair_claim(&endpoint, &code, &device_id, &pub_b64),
 	});
 }
 
@@ -851,13 +860,14 @@ fn save_setup_credentials(app: &mut Tern) {
 		.cockpit
 		.device_node
 		.map(|n| app.ui.input_value(n).to_owned())
+		.filter(|s| !s.trim().is_empty())
 		.unwrap_or_else(|| String::from("poco"));
 	let creds = Credentials { bearer, device_id };
-	match creds.save() {
+	match save_creds_for_active_host(app, &creds) {
 		Ok(()) => {
 			touch::haptic(app, Haptic::Success);
 			toast_level(&mut app.ui, ToastLevel::Info, "Сохранено", "Токен записан в Keystore");
-			refresh_health_and_projects(app);
+			refresh_projects(app);
 		},
 		Err(err) => {
 			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка сохранения", &err);
@@ -867,7 +877,8 @@ fn save_setup_credentials(app: &mut Tern) {
 
 fn register_biometric_device(app: &mut Tern) {
 	save_setup_credentials(app);
-	let creds = Credentials::load();
+	let host = active_host(app);
+	let creds = creds_for_active_host(app);
 	if creds.bearer.is_empty() {
 		toast_level(&mut app.ui, ToastLevel::Error, "Нет токена", "Сначала введи Bearer токен");
 		return;
@@ -879,12 +890,7 @@ fn register_biometric_device(app: &mut Tern) {
 		.map(|n| app.ui.input_value(n).to_owned())
 		.unwrap_or_default();
 	if pairing.trim().is_empty() {
-		toast_level(
-			&mut app.ui,
-			ToastLevel::Error,
-			"Нужен Pairing токен",
-			"Запусти start-local.sh --pair и введи pairing-token",
-		);
+		toast_level(&mut app.ui, ToastLevel::Error, "Нужен Pairing токен", "Введи pairing-token");
 		return;
 	}
 	let endpoint = match resolve_endpoint(app) {
@@ -903,118 +909,32 @@ fn register_biometric_device(app: &mut Tern) {
 	};
 	let device_id = creds.device_id;
 	let bearer = creds.bearer;
-	spawn_job(app, "tern-ck-register", move || {
-		let res = companion::register_device(&endpoint, &bearer, &pairing, &device_id, &pub_b64)
-			.map(|()| device_id);
-		Reply::Registered(res)
+	spawn_job(app, "tern-ck-register", move || Reply::Registered {
+		host,
+		res: companion::register_device(&endpoint, &bearer, &pairing, &device_id, &pub_b64)
+			.map(|()| device_id),
 	});
 }
 
-fn push_new_session(app: &mut Tern, auto_voice: bool) {
-	phone_sheet::push(app, "Новая сессия", move |app, page| {
-		app.phone_ui.cockpit.session_page = Some(page);
-		render_new_session(app, page);
-		phone_sheet::on_leave(app, |app| {
-			app.phone_ui.cockpit.session_page = None;
-			app.phone_ui.cockpit.prompt_node = None;
-			if app.phone_ui.cockpit.recording {
-				app.phone_ui.cockpit.recording = false;
-				let _ = platform_voice_stop();
-			}
-		});
-	});
-	if auto_voice {
-		toggle_voice(app);
-	}
+// ── Native New Agent sheet (+ → Agent) ───────────────────────────────────────
+
+fn selected_project(ck: &Cockpit) -> Option<&ProjectInfo> {
+	let id = ck.selected_repo_id.as_deref()?;
+	ck.projects.iter().find(|p| p.id == id)
 }
 
-fn render_new_session(app: &mut Tern, page: NodeId) {
-	// Capture live edits from textarea before clearing.
-	if let Some(node) = app.phone_ui.cockpit.prompt_node {
-		app.phone_ui.cockpit.prompt_draft = app.ui.input_value(node).to_owned();
-	}
-	clear_children(app, page);
-
-	let (proj_label, wt_label) = selected_project_labels(&app.phone_ui.cockpit);
-	let agent = app.phone_ui.cockpit.agent;
-	let recording = app.phone_ui.cockpit.recording;
-	let transcribing = app.phone_ui.cockpit.transcribing;
-	let draft = app.phone_ui.cockpit.prompt_draft.clone();
-
-	let ui = &mut app.ui;
-	let group = phone_sheet::group(ui, page, "Куда запустить");
-	Row::new("Проект")
-		.icon(Icon::Folder)
-		.value(proj_label)
-		.chevron()
-		.on_click(|doc| {
-			super::defer(doc, push_project_picker);
-		})
-		.mount(ui, group);
-
-	Row::new("Worktree / ветка")
-		.icon(Icon::Branch)
-		.value(wt_label)
-		.chevron()
-		.on_click(|doc| {
-			super::defer(doc, push_worktree_picker);
-		})
-		.mount(ui, group);
-
-	let mut prompt_in = NodeId::default();
-	let omp_on = agent == AgentKind::Omp;
-	let agy_on = agent == AgentKind::Agy;
-	let mic_label = if recording {
-		"Стоп и распознать (GigaAM)"
-	} else if transcribing {
-		"Распознаю (GigaAM)…"
-	} else {
-		"Голос (GigaAM)"
-	};
-
-	ui!(retain ui, page =>
-		<div class="ck-pad">
-			<div class="ck-bar">
-				<button class="ck-btn tp-press" class:on={omp_on} type="button"
-					on:click={|doc, _| super::defer(doc, |app| {
-						app.phone_ui.cockpit.agent = AgentKind::Omp;
-						touch::haptic(app, Haptic::Selection);
-						redraw_active(app);
-					})}>"omp"</button>
-				<button class="ck-btn tp-press" class:on={agy_on} type="button"
-					on:click={|doc, _| super::defer(doc, |app| {
-						app.phone_ui.cockpit.agent = AgentKind::Agy;
-						touch::haptic(app, Haptic::Selection);
-						redraw_active(app);
-					})}>"agy"</button>
-			</div>
-			<div class="ck-field-wrap">
-				<span class="ck-label">"Промпт (можно редактировать после диктовки)"</span>
-				<textarea ref={&mut prompt_in} class="ck-textarea" placeholder="Опиши задачу для агента на ПК…"/>
-			</div>
-			<div class="ck-bar">
-				<button class="ck-btn tp-press" class:rec={recording} type="button"
-					on:click={|doc, _| super::defer(doc, toggle_voice)}>
-					<span>{mic_label}</span>
-				</button>
-			</div>
-		</div>
-	);
-	ui.set_input_value(prompt_in, &draft);
-	app.phone_ui.cockpit.prompt_node = Some(prompt_in);
-
-	let launch_label = format!("Запустить {} на ПК", agent.label());
-	phone_sheet::primary(&mut app.ui, page, &launch_label, |doc| {
-		super::defer(doc, launch_agent_session);
-	});
+fn selected_worktree(ck: &Cockpit) -> Option<&WorktreeInfo> {
+	let proj = selected_project(ck)?;
+	let path = ck.selected_worktree_path.as_deref()?;
+	proj.worktrees.iter().find(|w| w.path == path)
 }
 
 fn selected_project_labels(ck: &Cockpit) -> (String, String) {
-	let Some(proj) = ck.projects.get(ck.selected_project) else {
-		return (String::from("Текущая папка"), String::from("По умолчанию"));
+	let Some(proj) = selected_project(ck) else {
+		return (String::from("Выбери проект"), String::from("—"));
 	};
-	let wt = proj.worktrees.get(ck.selected_worktree).map_or_else(
-		|| String::from("Корень репы"),
+	let wt = selected_worktree(ck).map_or_else(
+		|| String::from("Выбери worktree"),
 		|w| {
 			let br = w.branch.as_deref().unwrap_or("detached");
 			if w.dirty {
@@ -1027,79 +947,128 @@ fn selected_project_labels(ck: &Cockpit) -> (String, String) {
 	(format!("{} ({})", proj.id, proj.forge), wt)
 }
 
-fn selected_cwd(app: &Tern) -> PathBuf {
-	let ck = &app.phone_ui.cockpit;
-	if let Some(proj) = ck.projects.get(ck.selected_project) {
-		if let Some(wt) = proj.worktrees.get(ck.selected_worktree) {
-			return PathBuf::from(&wt.path);
-		}
-		return PathBuf::from(&proj.path);
+fn render_new_session(app: &mut Tern, page: NodeId) {
+	if let Some(node) = app.phone_ui.cockpit.prompt_node
+		&& app.ui.contains(node)
+	{
+		app.phone_ui.cockpit.prompt_draft = app.ui.input_value(node).to_owned();
 	}
-	app.session.start_dir()
+	clear_children(app, page);
+
+	let (proj_label, wt_label) = selected_project_labels(&app.phone_ui.cockpit);
+	let agent = app.phone_ui.cockpit.agent;
+	let draft = app.phone_ui.cockpit.prompt_draft.clone();
+	let projects_err = app.phone_ui.cockpit.projects_err.clone();
+
+	let ui = &mut app.ui;
+	if agent != AgentKind::Carly {
+		let group = phone_sheet::group(ui, page, "Куда запустить");
+		Row::new("Проект")
+			.icon(Icon::Folder)
+			.value(proj_label)
+			.chevron()
+			.on_click(|doc| {
+				super::defer(doc, push_project_picker);
+			})
+			.mount(ui, group);
+
+		Row::new("Worktree / ветка")
+			.icon(Icon::Branch)
+			.value(wt_label)
+			.chevron()
+			.on_click(|doc| {
+				super::defer(doc, push_worktree_picker);
+			})
+			.mount(ui, group);
+	}
+
+	let mut prompt_in = NodeId::default();
+	let omp_on = agent == AgentKind::Omp;
+	let agy_on = agent == AgentKind::Agy;
+	let carly_on = agent == AgentKind::Carly;
+
+	ui!(retain ui, page =>
+		<div class="ck-pad">
+			<div class="ck-seg" role="radiogroup" aria-label="Агент">
+				<button class="ck-seg-btn tp-press" class:on={omp_on} type="button"
+					on:click={|doc, _| super::defer(doc, |app| {
+						app.phone_ui.cockpit.agent = AgentKind::Omp;
+						touch::haptic(app, Haptic::Selection);
+						redraw_active(app);
+					})}>"omp"</button>
+				<button class="ck-seg-btn tp-press" class:on={agy_on} type="button"
+					on:click={|doc, _| super::defer(doc, |app| {
+						app.phone_ui.cockpit.agent = AgentKind::Agy;
+						touch::haptic(app, Haptic::Selection);
+						redraw_active(app);
+					})}>"agy"</button>
+				<button class="ck-seg-btn tp-press" class:on={carly_on} type="button"
+					on:click={|doc, _| super::defer(doc, |app| {
+						app.phone_ui.cockpit.agent = AgentKind::Carly;
+						touch::haptic(app, Haptic::Selection);
+						redraw_active(app);
+					})}>"Carly"</button>
+			</div>
+			<div class="ck-field-wrap">
+				<span class="ck-label">"Задача (можно надиктовать через GigaAM и поправить)"</span>
+				<textarea ref={&mut prompt_in} class="ck-textarea" placeholder="Опиши задачу для агента на ПК…"/>
+			</div>
+			<div class="ck-bar">
+				<button class="ck-btn tp-press" type="button"
+					on:click={|doc, _| super::defer(doc, |app| {
+						if let Some(node) = app.phone_ui.cockpit.prompt_node {
+							phone_voice::toggle_for_input(app, node);
+						}
+					})}>
+					<i:mic/><span>"Диктовать (GigaAM)"</span>
+				</button>
+			</div>
+		</div>
+	);
+	ui.set_input_value(prompt_in, &draft);
+	app.phone_ui.cockpit.prompt_node = Some(prompt_in);
+
+	if let Some(err) = projects_err {
+		ui!(retain &mut app.ui, page => <div class="ck-note err">{err}</div>);
+	}
+
+	let launch_label = if agent == AgentKind::Carly {
+		String::from("Открыть в Carly (черновик)")
+	} else {
+		format!("Запустить {} на ПК", agent.label())
+	};
+	phone_sheet::primary(&mut app.ui, page, &launch_label, |doc| {
+		super::defer(doc, launch_agent_session);
+	});
 }
 
 fn push_project_picker(app: &mut Tern) {
 	let projects = app.phone_ui.cockpit.projects.clone();
-	let chosen = app.phone_ui.cockpit.selected_project;
+	let chosen = app.phone_ui.cockpit.selected_repo_id.clone();
 	phone_sheet::push(app, "Выбери проект", move |app, page| {
 		let ui = &mut app.ui;
 		if projects.is_empty() {
-			ui!(retain ui, page => <div class="ck-note">"Проекты ещё не загружены. Настрой Bearer токен или обнови."</div>);
+			ui!(retain ui, page => <div class="ck-note">"Проекты загружаются… (если токен не задан, открой Настройки → Companion)"</div>);
 			return;
 		}
 		let group = phone_sheet::group(ui, page, "Репозитории");
-		for (idx, proj) in projects.iter().enumerate() {
-			let mut row = Row::new(proj.id.clone())
+		for proj in projects {
+			let id = proj.id.clone();
+			let first_wt = proj.worktrees.first().map(|w| w.path.clone());
+			let is_chosen = chosen.as_deref() == Some(id.as_str());
+			Row::new(id.clone())
 				.icon(Icon::Folder)
-				.value(if idx == chosen {
+				.value(if is_chosen {
 					format!("{} · ✓", proj.forge)
 				} else {
 					format!("{} · {} wt", proj.forge, proj.worktrees.len())
-				});
-			row = row.on_click(move |doc| {
-				super::defer(doc, move |app| {
-					app.phone_ui.cockpit.selected_project = idx;
-					app.phone_ui.cockpit.selected_worktree = 0;
-					touch::haptic(app, Haptic::Selection);
-					phone_sheet::pop(app);
-					redraw_active(app);
-				});
-			});
-			row.mount(ui, group);
-		}
-	});
-}
-
-fn push_worktree_picker(app: &mut Tern) {
-	let wts = app
-		.phone_ui
-		.cockpit
-		.projects
-		.get(app.phone_ui.cockpit.selected_project)
-		.map(|p| p.worktrees.clone())
-		.unwrap_or_default();
-	let chosen = app.phone_ui.cockpit.selected_worktree;
-	phone_sheet::push(app, "Выбери worktree", move |app, page| {
-		let ui = &mut app.ui;
-		if wts.is_empty() {
-			ui!(retain ui, page => <div class="ck-note">"У проекта нет списка worktrees (будет использован корень)."</div>);
-			return;
-		}
-		let group = phone_sheet::group(ui, page, "Worktrees");
-		for (idx, wt) in wts.iter().enumerate() {
-			let br = wt.branch.as_deref().unwrap_or("detached");
-			let val = format!(
-				"{}{}{}",
-				short_sha(&wt.head_sha),
-				if wt.dirty { " · dirty" } else { "" },
-				if idx == chosen { " · ✓" } else { "" },
-			);
-			Row::new(br)
-				.icon(Icon::Branch)
-				.value(val)
+				})
 				.on_click(move |doc| {
+					let id = id.clone();
+					let first_wt = first_wt.clone();
 					super::defer(doc, move |app| {
-						app.phone_ui.cockpit.selected_worktree = idx;
+						app.phone_ui.cockpit.selected_repo_id = Some(id);
+						app.phone_ui.cockpit.selected_worktree_path = first_wt;
 						touch::haptic(app, Haptic::Selection);
 						phone_sheet::pop(app);
 						redraw_active(app);
@@ -1110,76 +1079,80 @@ fn push_worktree_picker(app: &mut Tern) {
 	});
 }
 
-fn toggle_voice(app: &mut Tern) {
-	if app.phone_ui.cockpit.transcribing {
-		return;
-	}
-	if !app.phone_ui.cockpit.recording {
-		match platform_voice_start() {
-			Ok(true) => {
-				app.phone_ui.cockpit.recording = true;
-				touch::haptic(app, Haptic::Light);
-				redraw_active(app);
-			},
-			Ok(false) => {
-				toast_level(
-					&mut app.ui,
-					ToastLevel::Info,
-					"Доступ к микрофону",
-					"Разреши микрофон и нажми ещё раз",
-				);
-			},
-			Err(err) => {
-				toast_level(&mut app.ui, ToastLevel::Error, "Микрофон недоступен", &err);
-			},
+fn push_worktree_picker(app: &mut Tern) {
+	let wts = selected_project(&app.phone_ui.cockpit)
+		.map(|p| p.worktrees.clone())
+		.unwrap_or_default();
+	let chosen = app.phone_ui.cockpit.selected_worktree_path.clone();
+	phone_sheet::push(app, "Выбери worktree", move |app, page| {
+		let ui = &mut app.ui;
+		if wts.is_empty() {
+			ui!(retain ui, page => <div class="ck-note">"Нет worktrees для этого проекта."</div>);
+			return;
 		}
-		return;
-	}
-
-	app.phone_ui.cockpit.recording = false;
-	let pcm = match platform_voice_stop() {
-		Ok(bytes) => bytes,
-		Err(err) => {
-			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка записи", &err);
-			redraw_active(app);
-			return;
-		},
-	};
-	if pcm.len() < 640 {
-		toast_level(&mut app.ui, ToastLevel::Info, "Запись слишком короткая", "Попробуй ещё раз");
-		redraw_active(app);
-		return;
-	}
-	let endpoint = match resolve_endpoint(app) {
-		Ok(ep) => ep,
-		Err(err) => {
-			toast_level(&mut app.ui, ToastLevel::Error, "Нет туннеля", &err);
-			redraw_active(app);
-			return;
-		},
-	};
-	let creds = Credentials::load();
-	if creds.bearer.is_empty() {
-		toast_level(&mut app.ui, ToastLevel::Error, "Нет токена", "Укажи Bearer токен в настройке");
-		redraw_active(app);
-		return;
-	}
-	app.phone_ui.cockpit.transcribing = true;
-	touch::haptic(app, Haptic::Selection);
-	redraw_active(app);
-	let bearer = creds.bearer;
-	spawn_job(app, "tern-ck-stt", move || {
-		Reply::Stt(companion::transcribe_pcm16(&endpoint, &bearer, &pcm))
+		let group = phone_sheet::group(ui, page, "Worktrees");
+		for wt in wts {
+			let br = wt.branch.as_deref().unwrap_or("detached").to_owned();
+			let wt_path = wt.path.clone();
+			let is_chosen = chosen.as_deref() == Some(wt_path.as_str());
+			let val = format!(
+				"{}{}{}",
+				short_sha(&wt.head_sha),
+				if wt.dirty { " · dirty" } else { "" },
+				if is_chosen { " · ✓" } else { "" },
+			);
+			Row::new(br)
+				.icon(Icon::Branch)
+				.value(val)
+				.on_click(move |doc| {
+					let path = wt_path.clone();
+					super::defer(doc, move |app| {
+						app.phone_ui.cockpit.selected_worktree_path = Some(path);
+						touch::haptic(app, Haptic::Selection);
+						phone_sheet::pop(app);
+						redraw_active(app);
+					});
+				})
+				.mount(ui, group);
+		}
 	});
 }
 
 fn launch_agent_session(app: &mut Tern) {
-	if let Some(node) = app.phone_ui.cockpit.prompt_node {
+	if let Some(node) = app.phone_ui.cockpit.prompt_node
+		&& app.ui.contains(node)
+	{
 		app.phone_ui.cockpit.prompt_draft = app.ui.input_value(node).to_owned();
 	}
 	let prompt = app.phone_ui.cockpit.prompt_draft.trim().to_owned();
-	let cwd = selected_cwd(app);
-	let cmd = app.phone_ui.cockpit.agent.command().to_owned();
+	let agent = app.phone_ui.cockpit.agent;
+	if agent == AgentKind::Carly {
+		phone_sheet::close(app);
+		touch::haptic(app, Haptic::Success);
+		app.phone_ui.cockpit.prompt_draft.clear();
+		super::carly::draft(app, &prompt);
+		return;
+	}
+
+	// Refuse silent fallback if user had selected a repo whose worktree disappeared.
+	let cwd = if let Some(wt) = selected_worktree(&app.phone_ui.cockpit) {
+		PathBuf::from(&wt.path)
+	} else if let Some(proj) = selected_project(&app.phone_ui.cockpit) {
+		if !proj.worktrees.is_empty() {
+			toast_level(
+				&mut app.ui,
+				ToastLevel::Error,
+				"Выбери worktree",
+				"Укажи ветку перед запуском агента",
+			);
+			return;
+		}
+		PathBuf::from(&proj.path)
+	} else {
+		app.session.start_dir()
+	};
+
+	let cmd = agent.command().to_owned();
 	phone_sheet::close(app);
 	touch::haptic(app, Haptic::Success);
 
@@ -1208,44 +1181,23 @@ fn launch_agent_session(app: &mut Tern) {
 	}
 }
 
-// ── GitLab & Release Gate ────────────────────────────────────────────────────
-
-fn push_gitlab(app: &mut Tern) {
-	let first_gitlab = app
-		.phone_ui
-		.cockpit
-		.projects
-		.iter()
-		.find(|p| p.forge == "gitlab")
-		.map(|p| p.id.clone());
-	if app.phone_ui.cockpit.gitlab_repo.is_none() {
-		app.phone_ui.cockpit.gitlab_repo = first_gitlab;
-	}
-	if let Some(repo) = app.phone_ui.cockpit.gitlab_repo.clone() {
-		fetch_mrs(app, repo);
-	}
-	phone_sheet::push(app, "GitLab Релиз", |app, page| {
-		app.phone_ui.cockpit.gitlab_page = Some(page);
-		render_gitlab(app, page);
-		phone_sheet::on_leave(app, |app| {
-			app.phone_ui.cockpit.gitlab_page = None;
-		});
-	});
-}
+// ── Native GitLab MR & Release Gate ──────────────────────────────────────────
 
 fn fetch_mrs(app: &mut Tern, repo: String) {
+	let host = active_host(app);
 	let Ok(endpoint) = resolve_endpoint(app) else {
 		return;
 	};
-	let creds = Credentials::load();
+	let creds = creds_for_active_host(app);
 	if creds.bearer.is_empty() {
-		app.phone_ui.cockpit.mrs_err = Some(String::from("Задай Bearer токен"));
+		app.phone_ui.cockpit.mrs_err =
+			Some(String::from("Подключи Companion в Настройках → Подключения"));
 		return;
 	}
 	let bearer = creds.bearer;
 	spawn_job(app, "tern-ck-mrs", move || {
 		let res = companion::list_mrs(&endpoint, &bearer, &repo, "opened");
-		Reply::Mrs { repo, res }
+		Reply::Mrs { host, repo, res }
 	});
 }
 
@@ -1262,10 +1214,13 @@ fn render_gitlab(app: &mut Tern, page: NodeId) {
 	let active_repo = app.phone_ui.cockpit.gitlab_repo.clone().unwrap_or_default();
 	let mrs = app.phone_ui.cockpit.mrs.clone();
 	let mrs_err = app.phone_ui.cockpit.mrs_err.clone();
+	let proj_err = app.phone_ui.cockpit.projects_err.clone();
+	let host = active_host(app);
 
 	let ui = &mut app.ui;
 	if gitlab_repos.is_empty() {
-		ui!(retain ui, page => <div class="ck-note">"Нет GitLab-репозиториев в work-repos.yaml (или не загружен /v1/projects)."</div>);
+		let note = proj_err.unwrap_or_else(|| String::from("Загружаю репозитории GitLab…"));
+		ui!(retain ui, page => <div class="ck-note">{note}</div>);
 		return;
 	}
 
@@ -1305,6 +1260,7 @@ fn render_gitlab(app: &mut Tern, page: NodeId) {
 			.on_click(move |doc| {
 				let repo = refresh_repo.clone();
 				super::defer(doc, move |app| {
+					refresh_projects(app);
 					if !repo.is_empty() {
 						fetch_mrs(app, repo);
 					}
@@ -1331,7 +1287,6 @@ fn render_gitlab(app: &mut Tern, page: NodeId) {
 		}
 	}
 
-	// Clean non-default worktree branches eligible for biometric-signed Push & Create MR
 	if let Some(proj) = gitlab_repos.iter().find(|p| p.id == active_repo) {
 		let candidates: Vec<_> = proj
 			.worktrees
@@ -1350,17 +1305,42 @@ fn render_gitlab(app: &mut Tern, page: NodeId) {
 				let branch = wt.branch.clone().unwrap_or_default();
 				let repo_id = proj.id.clone();
 				let sha = wt.head_sha.clone();
-				let val = if wt.dirty {
-					format!("{} · dirty", short_sha(&sha))
+				let wt_path = wt.path.clone();
+				let is_dirty = wt.dirty;
+				let val = if is_dirty {
+					format!("{} · есть правки → Git", short_sha(&sha))
 				} else {
 					format!("{} · Push + MR", short_sha(&sha))
 				};
 				Row::new(branch.clone())
-					.icon(Icon::Send)
+					.icon(if is_dirty { Icon::TileGit } else { Icon::Push })
 					.value(val)
+					.chevron()
 					.on_click(move |doc| {
-						let (repo_id, branch, sha) = (repo_id.clone(), branch.clone(), sha.clone());
-						super::defer(doc, move |app| start_biometric_push_mr(app, repo_id, branch, sha));
+						let repo = repo_id.clone();
+						let br = branch.clone();
+						let sha = sha.clone();
+						let path = wt_path.clone();
+						super::defer(doc, move |app| {
+							if is_dirty {
+								// Never ask for fingerprint on a dirty worktree:
+								// open Tern's native Git review to inspect & commit.
+								phone_sheet::close(app);
+								app.session.new_git(
+									Place { host, root: PathBuf::from(path) },
+									Where::Tab,
+								);
+								toast_level(
+									&mut app.ui,
+									ToastLevel::Info,
+									"Есть незакоммиченные правки",
+									"Проверь diff и сделай коммит в Git",
+								);
+								app.render();
+								return;
+							}
+							start_biometric_push_mr(app, repo, br, sha);
+						});
 					})
 					.mount(ui, wt_group);
 			}
@@ -1374,18 +1354,22 @@ fn push_mr_detail(app: &mut Tern, mr: MrSummary) {
 	app.phone_ui.cockpit.active_mr = Some(mr);
 	app.phone_ui.cockpit.active_diff = None;
 	app.phone_ui.cockpit.last_merge = None;
-	app.phone_ui.cockpit.tag_draft.clear();
 
 	if let Ok(ep) = resolve_endpoint(app) {
-		let bearer = Credentials::load().bearer;
-		if !bearer.is_empty() {
-			spawn_job(app, "tern-ck-diff", move || {
-				Reply::Diff(companion::mr_diff(&ep, &bearer, &repo, iid))
+		let creds = creds_for_active_host(app);
+		if !creds.bearer.is_empty() {
+			let bearer = creds.bearer;
+			let r = repo.clone();
+			spawn_job(app, "tern-ck-diff", move || Reply::Diff {
+				repo: r.clone(),
+				iid,
+				res:  companion::mr_diff(&ep, &bearer, &r, iid),
 			});
 		}
 	}
 
-	phone_sheet::push(app, format!("MR !{iid}"), |app, page| {
+	let title = format!("MR !{iid}");
+	phone_sheet::push(app, title, |app, page| {
 		app.phone_ui.cockpit.mr_page = Some(page);
 		render_mr_detail(app, page);
 		phone_sheet::on_leave(app, |app| {
@@ -1396,171 +1380,168 @@ fn push_mr_detail(app: &mut Tern, mr: MrSummary) {
 }
 
 fn render_mr_detail(app: &mut Tern, page: NodeId) {
-	if let Some(node) = app.phone_ui.cockpit.tag_input_node {
+	if let Some(node) = app.phone_ui.cockpit.tag_input_node
+		&& app.ui.contains(node)
+	{
 		app.phone_ui.cockpit.tag_draft = app.ui.input_value(node).to_owned();
 	}
 	clear_children(app, page);
+
 	let Some(mr) = app.phone_ui.cockpit.active_mr.clone() else {
 		return;
 	};
 	let diff = app.phone_ui.cockpit.active_diff.clone();
 	let merged = app.phone_ui.cockpit.last_merge.clone();
-	let worktree_root = find_worktree_for_branch(&app.phone_ui.cockpit, &mr.repo, &mr.source_branch);
-	let pipe_str = mr
-		.pipeline
-		.as_ref()
-		.map_or_else(|| String::from("нет pipeline"), |p| format!("CI: {} (#{})", p.status, p.id));
+	let tag_draft = app.phone_ui.cockpit.tag_draft.clone();
+	let local_wt = find_worktree_for_branch(&app.phone_ui.cockpit, &mr.repo, &mr.source_branch);
+	let host = active_host(app);
 
 	let ui = &mut app.ui;
-	let summary = format!(
-		"{}\n{} → {} · {} · SHA {}",
-		mr.title,
-		mr.source_branch,
-		mr.target_branch,
-		pipe_str,
-		short_sha(&mr.head_sha)
-	);
-	ui!(retain ui, page => <div class="ck-note">{summary}</div>);
+	let info_group = phone_sheet::group(ui, page, "Merge Request");
+	Row::new(mr.title.clone())
+		.icon(Icon::Branch)
+		.value(format!("{} → {}", mr.source_branch, mr.target_branch))
+		.mount(ui, info_group);
 
-	let actions = phone_sheet::group(ui, page, "Ревью и Release Gate");
+	Row::new("Head SHA")
+		.icon(Icon::Commit)
+		.value(short_sha(&mr.head_sha))
+		.mount(ui, info_group);
 
-	// Native Tern Git Review (with PC git + highlighting)
-	if let Some(wt_path) = worktree_root.clone() {
-		Row::new("Открыть нативный Git Review")
+	if let Some(wt_path) = local_wt.clone() {
+		Row::new("Нативный Git Review (ветка на ПК)")
 			.icon(Icon::TileGit)
-			.value("Вкладка Tern")
+			.value("Diff · История")
 			.chevron()
 			.on_click(move |doc| {
 				let path = wt_path.clone();
 				super::defer(doc, move |app| {
-					let host = app.phone_ui.cockpit.host.unwrap_or_else(|| app.session.current_host());
 					phone_sheet::close(app);
-					let _ = app
-						.session
-						.new_git(Place { host, root: PathBuf::from(path) }, Where::Tab);
+					app.session.new_git(
+						Place { host, root: PathBuf::from(path) },
+						Where::Tab,
+					);
 					app.render();
 				});
 			})
-			.mount(ui, actions);
+			.mount(ui, info_group);
 	}
 
-	if let Some(p) = mr.pipeline.clone() {
+	if let Some(pipe) = mr.pipeline.clone() {
 		let repo = mr.repo.clone();
-		Row::new(format!("Pipeline #{}", p.id))
+		Row::new(format!("Pipeline #{}", pipe.id))
 			.icon(Icon::Activity)
-			.value(p.status)
+			.value(pipe.status.clone())
 			.chevron()
 			.on_click(move |doc| {
 				let repo = repo.clone();
-				super::defer(doc, move |app| push_pipeline(app, repo, p.id));
+				super::defer(doc, move |app| push_pipeline(app, repo, pipe.id));
 			})
-			.mount(ui, actions);
+			.mount(ui, info_group);
 	}
 
-	if merged.is_none() {
-		let mr_for_merge = mr.clone();
-		Row::new(format!("Merge !{} в {}", mr.iid, mr.target_branch))
-			.icon(Icon::Lock)
-			.value("Биометрия")
-			.on_click(move |doc| {
-				let mr = mr_for_merge.clone();
-				super::defer(doc, move |app| start_biometric_merge(app, mr));
-			})
-			.mount(ui, actions);
+	phone_sheet::section(ui, page, "Файлы в MR (LSP-просмотр)");
+	let files_group = phone_sheet::group(ui, page, "Изменённые файлы");
+	match diff {
+		None => {
+			ui!(retain ui, page => <div class="ck-note">"Загружаю список файлов MR…"</div>);
+		},
+		Some(d) => {
+			for f in d.files.iter().take(40) {
+				let path = f.new_path.clone();
+				let badge = if f.new_file {
+					"новый"
+				} else if f.deleted_file {
+					"удалён"
+				} else if f.renamed_file {
+					"переименован"
+				} else {
+					"LSP"
+				};
+				let wt_base = local_wt.clone();
+				Row::new(path.clone())
+					.icon(Icon::File)
+					.value(badge)
+					.chevron()
+					.on_click(move |doc| {
+						let rel = path.clone();
+						let base = wt_base.clone();
+						super::defer(doc, move |app| {
+							if let Some(base) = base {
+								let full = PathBuf::from(base).join(&rel);
+								phone_sheet::close(app);
+								let _ = super::file::open(
+									app,
+									Open {
+										file: FileRef { host, path: full },
+										line: None,
+										col:  None,
+										how:  Where::Tab,
+									},
+								);
+								app.render();
+							} else {
+								toast_level(
+									&mut app.ui,
+									ToastLevel::Info,
+									"Нет локального worktree",
+									"Открой ветку на ПК для LSP-просмотра",
+								);
+							}
+						});
+					})
+					.mount(ui, files_group);
+			}
+			if d.truncated {
+				ui!(retain ui, page => <div class="ck-note">"Список файлов обрезан (большой MR)."</div>);
+			}
+		},
 	}
 
-	// After merge (or direct release tag creation on dev HEAD)
 	if let Some(m) = merged {
-		let dev_sha = m.dev_head_sha.clone();
-		let tag_draft = app.phone_ui.cockpit.tag_draft.clone();
+		phone_sheet::section(ui, page, "Релиз-тег от dev");
 		let mut tag_in = NodeId::default();
-		let info = format!("Смержено! Новый dev HEAD: {}", short_sha(&dev_sha));
+		let dev_sha = m.dev_head_sha.clone();
+		let target_branch = mr.target_branch.clone();
+		let repo = mr.repo.clone();
 		ui!(retain ui, page =>
 			<div class="ck-pad">
-				<div class="ck-status" data-tone="ok"><span>{info}</span></div>
+				<div class="ck-note">{format!("dev HEAD: {}", short_sha(&dev_sha))}</div>
 				<div class="ck-field-wrap">
-					<span class="ck-label">"Релиз-тег от dev (SHA привязан к отпечатку)"</span>
-					<input ref={&mut tag_in} class="ck-input" type="text" placeholder="release-1.0.1" autocomplete="off" spellcheck="false"/>
+					<span class="ck-label">"Имя релиз-тега"</span>
+					<input ref={&mut tag_in} class="ck-input" type="text" placeholder="release-1.0.0" autocomplete="off" spellcheck="false"/>
 				</div>
 			</div>
 		);
 		ui.set_input_value(tag_in, &tag_draft);
 		app.phone_ui.cockpit.tag_input_node = Some(tag_in);
 
-		let repo = mr.repo.clone();
-		let target_ref = mr.target_branch.clone();
-		phone_sheet::primary(&mut app.ui, page, "Создать тег от dev (Биометрия)", move |doc| {
-			let (repo, target_ref, dev_sha) = (repo.clone(), target_ref.clone(), dev_sha.clone());
-			super::defer(doc, move |app| {
-				if let Some(node) = app.phone_ui.cockpit.tag_input_node {
-					app.phone_ui.cockpit.tag_draft = app.ui.input_value(node).to_owned();
-				}
-				let tag_name = app.phone_ui.cockpit.tag_draft.trim().to_owned();
-				start_biometric_tag(app, repo, tag_name, target_ref, dev_sha);
-			});
+		phone_sheet::primary(
+			&mut app.ui,
+			page,
+			"Создать релиз-тег (Биометрия)",
+			move |doc| {
+				let repo = repo.clone();
+				let target_branch = target_branch.clone();
+				let dev_sha = dev_sha.clone();
+				super::defer(doc, move |app| {
+					let tag_name = app
+						.phone_ui
+						.cockpit
+						.tag_input_node
+						.map(|n| app.ui.input_value(n).trim().to_owned())
+						.unwrap_or_default();
+					start_biometric_tag(app, repo, tag_name, target_branch, dev_sha);
+				});
+			},
+		);
+	} else {
+		let mr_for_merge = mr.clone();
+		let merge_label = format!("Смержить !{} в {} (Биометрия)", mr.iid, mr.target_branch);
+		phone_sheet::primary(&mut app.ui, page, &merge_label, move |doc| {
+			let mr = mr_for_merge.clone();
+			super::defer(doc, move |app| start_biometric_merge(app, mr));
 		});
-	}
-
-	// Changed files list — tapping opens file natively in Tern with PC-hosted LSP!
-	if let Some(d) = diff {
-		let heading = if d.truncated {
-			format!("Файлы MR ({} · обрезан!)", d.files.len())
-		} else {
-			format!("Файлы MR ({} · тап → код + LSP)", d.files.len())
-		};
-		phone_sheet::section(&mut app.ui, page, &heading);
-		let files_group = phone_sheet::group(&mut app.ui, page, &heading);
-		for f in d.files.iter().take(40) {
-			let rel = f.new_path.clone();
-			let root = worktree_root.clone();
-			let tag = if f.new_file {
-				"new"
-			} else if f.deleted_file {
-				"del"
-			} else {
-				"LSP"
-			};
-			Row::new(rel.clone())
-				.icon(Icon::Files)
-				.value(tag)
-				.chevron()
-				.on_click(move |doc| {
-					let (rel, root) = (rel.clone(), root.clone());
-					super::defer(doc, move |app| {
-						if let Some(base) = root {
-							let host = app
-								.phone_ui
-								.cockpit
-								.host
-								.unwrap_or_else(|| app.session.current_host());
-							let full = PathBuf::from(base).join(&rel);
-							phone_sheet::close(app);
-							let _ = super::file::open(
-								app,
-								Open {
-									file: FileRef { host, path: full },
-									line: None,
-									col:  None,
-									how:  Where::Tab,
-								},
-							);
-							app.render();
-						} else {
-							toast_level(
-								&mut app.ui,
-								ToastLevel::Info,
-								"Нет локального worktree",
-								"Открой ветку на ПК для LSP-просмотра",
-							);
-						}
-					});
-				})
-				.mount(&mut app.ui, files_group);
-		}
-		if let Some(first) = d.files.first() {
-			let preview: String = first.diff.chars().take(1800).collect();
-			ui!(retain &mut app.ui, page => <pre class="ck-diff">{preview}</pre>);
-		}
 	}
 }
 
@@ -1580,10 +1561,11 @@ fn fetch_pipeline(app: &mut Tern, repo: String, pipeline_id: u64) {
 	let Ok(ep) = resolve_endpoint(app) else {
 		return;
 	};
-	let bearer = Credentials::load().bearer;
-	if bearer.is_empty() {
+	let creds = creds_for_active_host(app);
+	if creds.bearer.is_empty() {
 		return;
 	}
+	let bearer = creds.bearer;
 	spawn_job(app, "tern-ck-pipe", move || {
 		Reply::Pipeline(companion::pipeline_detail(&ep, &bearer, &repo, pipeline_id))
 	});
@@ -1591,60 +1573,45 @@ fn fetch_pipeline(app: &mut Tern, repo: String, pipeline_id: u64) {
 
 fn render_pipeline(app: &mut Tern, page: NodeId) {
 	clear_children(app, page);
-	let Some(pipe) = app.phone_ui.cockpit.active_pipeline.clone() else {
-		ui!(retain &mut app.ui, page => <div class="ck-note">"Загрузка пайплайна…"</div>);
+	let Some(detail) = app.phone_ui.cockpit.active_pipeline.clone() else {
+		ui!(retain &mut app.ui, page => <div class="ck-note">"Загружаю pipeline и jobs…"</div>);
 		return;
 	};
-	let tone = match pipe.status.as_str() {
-		"success" => "ok",
-		"failed" | "canceled" => "bad",
-		_ => "wait",
-	};
-	let summary = format!(
-		"{} · {} · {} @ {}",
-		pipe.repo,
-		pipe.ref_name,
-		pipe.status,
-		short_sha(&pipe.sha)
-	);
 	let ui = &mut app.ui;
-	ui!(retain ui, page =>
-		<div class="ck-pad">
-			<div class="ck-status" data-tone={tone}><span>{summary}</span></div>
-		</div>
-	);
-	let top = phone_sheet::group(ui, page, "Управление");
-	let (r_repo, r_id) = (pipe.repo.clone(), pipe.id);
-	Row::new("Обновить статус")
-		.icon(Icon::Refresh)
+	let head = phone_sheet::group(ui, page, "Статус пайплайна");
+	let repo = detail.repo.clone();
+	let pid = detail.id;
+	Row::new(format!("{} · {}", detail.ref_name, detail.status))
+		.icon(Icon::Activity)
+		.value("Обновить")
 		.on_click(move |doc| {
-			let repo = r_repo.clone();
-			super::defer(doc, move |app| {
-				touch::haptic(app, Haptic::Selection);
-				fetch_pipeline(app, repo, r_id);
-			});
+			let repo = repo.clone();
+			super::defer(doc, move |app| fetch_pipeline(app, repo, pid));
 		})
-		.mount(ui, top);
+		.mount(ui, head);
 
 	phone_sheet::section(ui, page, "Jobs");
 	let jobs_group = phone_sheet::group(ui, page, "Jobs");
-	for job in &pipe.jobs {
-		let repo = pipe.repo.clone();
-		let sha = pipe.sha.clone();
-		let pid = pipe.id;
-		let jid = job.id;
-		let jname = job.name.clone();
-		let playable = job.manual && job.playable;
-		let mut row = Row::new(format!("{} · {}", job.stage, job.name))
-			.icon(if playable { Icon::Lock } else { Icon::Activity })
-			.value(if playable {
-				format!("{} · Play", job.status)
-			} else {
-				job.status.clone()
-			});
-		if playable {
-			row = row.on_click(move |doc| {
-				let (repo, sha, jname) = (repo.clone(), sha.clone(), jname.clone());
+	for job in detail.jobs {
+		let is_manual = job.manual && job.playable;
+		let label = format!("{} ({})", job.name, job.stage);
+		let val = if is_manual {
+			format!("{} · Play ▶", job.status)
+		} else {
+			job.status.clone()
+		};
+		let mut row = Row::new(label)
+			.icon(if is_manual { Icon::Play } else { Icon::Check })
+			.value(val);
+		if is_manual {
+			let repo = detail.repo.clone();
+			let sha = detail.sha.clone();
+			let jid = job.id;
+			let jname = job.name.clone();
+			row = row.chevron().on_click(move |doc| {
+				let repo = repo.clone();
+				let sha = sha.clone();
+				let jname = jname.clone();
 				super::defer(doc, move |app| {
 					start_biometric_play_job(app, repo, pid, jid, jname, sha);
 				});
@@ -1661,7 +1628,7 @@ fn start_biometric_push_mr(app: &mut Tern, repo: String, branch: String, sha: St
 		toast_level(&mut app.ui, ToastLevel::Error, "Нет туннеля", "Подключи хост");
 		return;
 	};
-	let creds = Credentials::load();
+	let creds = creds_for_active_host(app);
 	let target_id = format!("{repo}:branch:{branch}");
 	let title = format!("Push & MR: {branch}");
 	let subtitle = format!("{repo} @ {}", short_sha(&sha));
@@ -1696,7 +1663,7 @@ fn start_biometric_merge(app: &mut Tern, mr: MrSummary) {
 		toast_level(&mut app.ui, ToastLevel::Error, "Нет туннеля", "Подключи хост");
 		return;
 	};
-	let creds = Credentials::load();
+	let creds = creds_for_active_host(app);
 	let repo = mr.repo;
 	let iid = mr.iid;
 	let sha = mr.head_sha;
@@ -1735,7 +1702,7 @@ fn start_biometric_tag(
 		toast_level(&mut app.ui, ToastLevel::Error, "Нет туннеля", "Подключи хост");
 		return;
 	};
-	let creds = Credentials::load();
+	let creds = creds_for_active_host(app);
 	let target_id = format!("{repo}:{tag_name}");
 	let title = format!("Релиз-тег {tag_name}");
 	let subtitle = format!("{repo} ({ref_name} @ {})", short_sha(&dev_sha));
@@ -1778,7 +1745,7 @@ fn start_biometric_play_job(
 		toast_level(&mut app.ui, ToastLevel::Error, "Нет туннеля", "Подключи хост");
 		return;
 	};
-	let creds = Credentials::load();
+	let creds = creds_for_active_host(app);
 	let target_id = format!("{repo}#{job_id}");
 	let title = format!("Запустить job: {job_name}");
 	let subtitle = format!("{repo} · SHA {}", short_sha(&sha));
@@ -1806,32 +1773,6 @@ fn start_biometric_play_job(
 		})();
 		Reply::Played { repo, pipeline_id, res }
 	});
-}
-
-/// If the currently focused terminal pane is a TUI editor (e.g. Doom Emacs,
-/// nvim, vim) whose OSC title starts with a file name like
-/// `"cve_helper_master_report.md - Doom Emacs"`, returns `(name, host, path)`
-/// so the user can open it in Tern's native GPU Markdown/LSP viewer in one tap.
-fn active_tui_file_candidate(app: &Tern) -> Option<(String, HostId, PathBuf)> {
-	let pane = app.session.focused()?;
-	if pane.file().is_some() {
-		return None;
-	}
-	let raw = pane.title.trim();
-	if raw.is_empty() {
-		return None;
-	}
-	let head = raw.split(" - ").next().unwrap_or(raw).trim();
-	if head.is_empty() || head.contains('/') || head.contains('\\') || head.contains("..") {
-		return None;
-	}
-	let dot = head.rfind('.')?;
-	let ext = &head[dot + 1..];
-	if ext.is_empty() || ext.len() > 8 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
-		return None;
-	}
-	let host = crate::session::hosts::host_of(pane.id);
-	Some((head.to_owned(), host, pane.dir.path.join(head)))
 }
 
 fn find_worktree_for_branch(ck: &Cockpit, repo: &str, branch: &str) -> Option<String> {
@@ -1872,28 +1813,4 @@ fn platform_sign_blocking(title: &str, subtitle: &str, payload: &str) -> Result<
 #[cfg(not(target_os = "android"))]
 fn platform_sign_blocking(_title: &str, _subtitle: &str, _payload: &str) -> Result<String, String> {
 	Err(String::from("Подпись отпечатком доступна только на Android"))
-}
-
-#[cfg(target_os = "android")]
-fn platform_voice_start() -> Result<bool, String> {
-	use stencil_platform::android::device_bridge::{VoiceStart, voice_start};
-	match voice_start()? {
-		VoiceStart::Started => Ok(true),
-		VoiceStart::PermissionRequested => Ok(false),
-	}
-}
-
-#[cfg(not(target_os = "android"))]
-fn platform_voice_start() -> Result<bool, String> {
-	Err(String::from("Запись микрофона в кокпите доступна только на Android"))
-}
-
-#[cfg(target_os = "android")]
-fn platform_voice_stop() -> Result<Vec<u8>, String> {
-	stencil_platform::android::device_bridge::voice_stop()
-}
-
-#[cfg(not(target_os = "android"))]
-fn platform_voice_stop() -> Result<Vec<u8>, String> {
-	Ok(Vec::new())
 }

@@ -2991,6 +2991,24 @@ fn actions_sheet(app: &mut Tern, origin: &Origin) {
 					});
 				})
 				.mount(&mut app.ui, tiles);
+			#[cfg(native)]
+			{
+				let repo_hint = origin
+					.root
+					.root
+					.file_name()
+					.map(|n| n.to_string_lossy().into_owned());
+				phone_sheet::Tile::new("GitLab MR", Icon::TileGit)
+					.meta("Push · Merge · Тег")
+					.on_click(move |doc| {
+						let hint = repo_hint.clone();
+						crate::view::defer(doc, move |app| {
+							phone_sheet::close(app);
+							crate::view::phone_cockpit::open_gitlab(app, hint);
+						});
+					})
+					.mount(&mut app.ui, tiles);
+			}
 			let o = origin.clone();
 			phone_sheet::Tile::new(tr!("git.pages.new_branch_2"), Icon::Branch)
 				.meta(tr!("git.pages.from_head", head = stencil_i18n::Arg::display(&head)))

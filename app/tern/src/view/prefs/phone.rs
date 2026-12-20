@@ -220,6 +220,25 @@ pub(super) fn nav_group(doc: &mut Document, label: &str, items: NodeId) {
 			<span class="pf-chev" aria-hidden="true"><i:chev-r/></span>
 		</button>
 	);
+	#[cfg(native)]
+	{
+		let comp = doc.create(Tag::Button);
+		doc.append(items, comp);
+		ui!(patch doc, comp =>
+			<button class="nav-row" aria-label="Companion и биометрия"
+				on:click={|doc: &mut Document, _| crate::view::defer(doc, open_companion_setup)}>
+				<i:shield/>
+				<span class="pf-txt"><span class="lbl">"Companion и биометрия"</span><span class="pf-sub">"GigaAM диктовка · GitLab · ключ P-256"</span></span>
+				<span class="pf-chev" aria-hidden="true"><i:chev-r/></span>
+			</button>
+		);
+	}
+}
+
+#[cfg(native)]
+fn open_companion_setup(app: &mut Tern) {
+	super::close(app);
+	crate::view::phone_cockpit::open_setup(app);
 }
 
 /// Pair a computer: the scanner, which reads the code Connect from mobile

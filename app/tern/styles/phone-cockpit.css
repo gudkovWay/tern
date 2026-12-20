@@ -1,5 +1,6 @@
-/* Mobile Cockpit & GitLab Release Gate (view/phone_cockpit.rs),
-   rendered inside the native phone sheet (phone-sheet.css). */
+/* Native styling for the dissolved mobile Agent / GitLab / Companion sheets
+   (view/phone_cockpit.rs), built strictly on Tern's phone-sheet and file-phone
+   design tokens (--bg-1, --fill-2, --ctl-r-touch, --tp-ctl, --accent-fill). */
 
 @layer defaults;
 
@@ -8,121 +9,114 @@
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
-		padding: 4px 16px 14px;
+		padding: 4px 16px 12px;
 	}
 
-	.ck-status {
+	.ck-seg {
 		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 10px 14px;
-		border-radius: 12px;
-		background: var(--plat-hl);
+		padding: 2px;
+		border-radius: var(--ctl-r-touch);
+		background-color: var(--fill-2);
+	}
+
+	.ck-seg-btn {
+		flex: 1;
+		height: 36px;
+		border: 0;
+		border-radius: 8px;
+		background: transparent;
 		color: var(--t2);
-		font-size: 13px;
-	}
-
-	.ck-status[data-tone="ok"] {
-		color: var(--t1);
-	}
-
-	.ck-status[data-tone="bad"] {
-		color: var(--err);
+		font: 500 14px/1 var(--sans);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		&.on {
+			background-color: var(--fill-3);
+			color: var(--t1);
+			box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+		}
 	}
 
 	.ck-field-wrap {
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-		padding: 8px 16px;
 	}
 
 	.ck-label {
-		font-size: 12px;
+		font: 500 12px/16px var(--sans);
 		color: var(--t3);
+		padding-left: 2px;
 	}
 
 	.ck-input {
 		width: 100%;
-		min-height: 40px;
-		padding: 8px 12px;
-		border-radius: 10px;
-		border: 1px solid var(--l1);
-		background: var(--plat-hl);
+		height: var(--tp-ctl);
+		padding: 0 14px;
+		border: 0;
+		border-radius: var(--ctl-r-touch);
+		background-color: var(--bg-1);
+		box-shadow: inset 0 0 0 1px var(--l1);
 		color: var(--t1);
-		font-size: 14px;
+		font: 400 16px/1 var(--sans);
 		outline: none;
+		&:focus {
+			box-shadow: inset 0 0 0 1px var(--accent-ring);
+		}
 	}
 
 	.ck-textarea {
 		width: 100%;
 		min-height: 112px;
-		padding: 10px 12px;
-		border-radius: 12px;
-		border: 1px solid var(--l1);
-		background: var(--plat-hl);
+		padding: 12px 14px;
+		border: 0;
+		border-radius: var(--ctl-r-touch);
+		background-color: var(--bg-1);
+		box-shadow: inset 0 0 0 1px var(--l1);
 		color: var(--t1);
-		font-size: 14px;
-		line-height: 1.45;
+		font: 400 16px/1.45 var(--sans);
 		outline: none;
+		&:focus {
+			box-shadow: inset 0 0 0 1px var(--accent-ring);
+		}
 	}
 
 	.ck-bar {
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		padding: 4px 16px 10px;
 	}
 
 	.ck-btn {
 		flex: 1;
-		display: flex;
+		height: var(--tp-ctl);
+		padding: 0 14px;
+		border: 0;
+		border-radius: var(--ctl-r-touch);
+		background-color: var(--fill-2);
+		color: var(--t1);
+		font: 500 15px/1 var(--sans);
+		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 6px;
-		min-height: 42px;
-		padding: 0 14px;
-		border-radius: 12px;
-		border: 1px solid var(--l1);
-		background: var(--plat-hl);
-		color: var(--t1);
-		font-size: 14px;
-		font-weight: 500;
-	}
-
-	.ck-btn.on {
-		background: var(--sel-bg);
-		box-shadow: var(--sel-shadow);
-	}
-
-	.ck-btn.rec {
-		background: color-mix(in oklch, var(--err) 18%, var(--plat-hl));
-		color: var(--err);
-		border-color: color-mix(in oklch, var(--err) 40%, transparent);
-	}
-
-	.ck-diff {
-		padding: 10px 14px;
-		margin: 4px 16px 12px;
-		border-radius: 10px;
-		background: var(--plat-hl);
-		color: var(--t2);
-		font-family: var(--mono);
-		font-size: 12px;
-		line-height: 1.4;
-		white-space: pre-wrap;
-		overflow-x: auto;
+		gap: 8px;
+		&:active {
+			background-color: var(--fill-4);
+		}
+		.ico {
+			width: 16px;
+			height: 16px;
+		}
 	}
 
 	.ck-note {
-		padding: 6px 16px;
-		font-size: 13px;
-		color: var(--t2);
-		line-height: 1.4;
+		padding: 4px 16px 8px;
+		font: 400 13px/1.45 var(--sans);
+		color: var(--t3);
 	}
 
 	.ck-note.err {
-		color: var(--err);
+		color: var(--bad-ink, var(--err));
 	}
 }

@@ -1157,6 +1157,17 @@ pub fn ask(app: &mut Tern, text: &str) {
 	submit(app);
 }
 
+/// Opens Carly with `text` placed in her editable draft input (never auto-submitting).
+pub fn draft(app: &mut Tern, text: &str) {
+	if super::phone::on(app) && !super::attention::holds_carly(app) {
+		super::attention::open(app, false);
+	}
+	open(app);
+	if !text.trim().is_empty() {
+		app.ui.set_input_value(app.carly.input(&app.ui), text);
+	}
+}
+
 /// Asks what her field holds, with the attachments of its tokens, about what
 /// the user is looking at and empties it, so the next opening starts blank
 /// (↑ recalls the question); `/new` starts a new conversation instead, and
