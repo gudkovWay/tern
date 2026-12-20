@@ -300,7 +300,8 @@ pub(super) fn render(app: &mut Tern) {
 	if n == 0 && ui.children(layer).is_empty() {
 		return;
 	}
-	ui.toggle_class(root, "has", n != 0);
+	let show = n != 0 && !ui.has_class(ui.root(), "tn-phone");
+	ui.toggle_class(root, "has", show);
 	let more = slot(ui, root, "pk-more");
 	ui!(patch ui, more =>
 		<button class:off={left_out == 0}

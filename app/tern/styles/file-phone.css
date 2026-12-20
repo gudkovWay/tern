@@ -144,6 +144,14 @@
 		&:has(> .ed-body > .ed-card.on > .ed-meta) > .ed-bar {
 			display: none;
 		}
+		/* a video has its own bottom HUD; hide the empty file pill and clear
+		   the phone's home indicator so transport controls stay bright and tappable */
+		&[data-mode='video'] > .ed-bar {
+			display: none;
+		}
+		&[data-mode='video'] .ed-video-hud {
+			padding-bottom: calc(max(12px, var(--tn-home)) + 4px);
+		}
 		/* Markdown: the properties fold into one row a tap opens; task boxes
 		   take a finger */
 		.md .code.mde-meta {
