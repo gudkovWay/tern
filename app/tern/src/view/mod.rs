@@ -143,6 +143,8 @@ pub mod phone;
 #[cfg(native)]
 pub mod phone_cockpit;
 #[cfg(native)]
+pub mod phone_overlay;
+#[cfg(native)]
 pub mod phone_plugins;
 #[cfg(native)]
 pub mod phone_voice;
@@ -670,6 +672,9 @@ pub struct PhoneUi {
 	/// Host plugins & live widget cards on the phone.
 	#[cfg(native)]
 	pub plugins:     phone_plugins::PhonePlugins,
+	/// Android floating Carly overlay controller.
+	#[cfg(native)]
+	pub overlay:     phone_overlay::OverlayState,
 	/// The phone's word on a lost connection.
 	pub link:        link::Link,
 	/// The phone shell: its top bar and drawer.

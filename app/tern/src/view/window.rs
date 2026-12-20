@@ -1586,6 +1586,8 @@ impl Doc for Tern {
 	/// Apply receiver effects even while occluded. Screens draw once at tick.
 	fn refresh(&mut self) {
 		self.deliver_services();
+		#[cfg(target_os = "android")]
+		super::phone_overlay::poll(self);
 	}
 
 	fn host_event(&mut self, host: &mut Host, event: &Event) -> bool {
@@ -1767,13 +1769,16 @@ impl Doc for Tern {
 		let waiting_for_interactive = false;
 		self.stage.reclaim_terms(&mut self.session);
 		#[cfg(target_os = "android")]
-		if let Some(locked) = stencil_platform::android::device_bridge::take_app_lock_changed() {
-			if locked {
-				super::phone_voice::on_background(self);
-			} else {
-				self.session.settle_daemon();
-				self.render();
+		{
+			if let Some(locked) = stencil_platform::android::device_bridge::take_app_lock_changed() {
+				if locked {
+					super::phone_voice::on_background(self);
+				} else {
+					self.session.settle_daemon();
+					self.render();
+				}
 			}
+			super::phone_overlay::poll(self);
 		}
 		self.drain_deferred();
 		// Frames without a host turn (headless sessions) publish here.

@@ -2,6 +2,7 @@
 //! recording on Android (`BiometricSigner` and `VoiceRecorder`).
 
 use std::{
+	collections::VecDeque,
 	ffi::c_void,
 	sync::{
 		OnceLock,
@@ -12,12 +13,27 @@ use std::{
 use android_activity::AndroidAppWaker;
 use jni::{
 	EnvUnowned, NativeMethod, jni_sig, jni_str,
-	objects::{JByteArray, JClass, JString, JValue},
+	objects::{JByteArray, JClass, JObjectArray, JString, JValue},
 };
 use parking_lot::Mutex;
 use stencil_hash::HashMap;
 
 use super::storage::with_activity;
+
+/// Action submitted by the floating Android overlay card over another app.
+#[derive(Clone, Debug)]
+pub struct OverlayAction {
+	/// Monotonic request identifier assigned by the overlay service.
+	pub req_id:      i64,
+	/// Selected mode identifier (`assistant`, etc.).
+	pub mode:        String,
+	/// Prompt typed or dictated by the user.
+	pub prompt:      String,
+	/// Optional text or URL received via Android Share Intent.
+	pub shared_text: String,
+	/// Private cache file paths of images received via Android Share Intent.
+	pub image_paths: Vec<String>,
+}
 
 /// Outcome of starting voice capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +54,9 @@ static NEXT_REQ_ID: AtomicI64 = AtomicI64::new(1);
 /// `0` = not yet queried from Java, `1` = unlocked, `2` = locked.
 static APP_LOCK_STATE: AtomicU8 = AtomicU8::new(0);
 static APP_LOCK_CHANGED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_PENDING: AtomicBool = AtomicBool::new(false);
+static OVERLAY_ACTIONS: Mutex<VecDeque<OverlayAction>> = Mutex::new(VecDeque::new());
+static OVERLAY_VOICE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 
 fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 	if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
@@ -46,8 +65,8 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 	let app = super::activity().ok_or("no activity")?;
 	with_activity(|env, activity| {
 		let class = env.get_object_class(activity)?;
-		// SAFETY: `nativeBiometricSigned` and `nativeAppLockChanged` are declared
-		// static on `StencilActivity` with matching JNI signatures.
+		// SAFETY: native callbacks are declared static on `StencilActivity`
+		// with matching JNI signatures.
 		unsafe {
 			env.register_native_methods(class, &[
 				NativeMethod::from_raw_parts(
@@ -60,6 +79,16 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 					jni_str!("(Z)V"),
 					native_app_lock_changed as *mut c_void,
 				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeOverlayAction"),
+					jni_str!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V"),
+					native_overlay_action as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeOverlayVoicePcm"),
+					jni_str!("([B)V"),
+					native_overlay_voice_pcm as *mut c_void,
+				),
 			])?;
 		}
 		Ok(())
@@ -68,6 +97,213 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 		pending: Mutex::new(HashMap::default()),
 		waker:   app.create_waker(),
 	}))
+}
+
+extern "system" fn native_overlay_action<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	req_id: i64,
+	mode: JString<'local>,
+	prompt: JString<'local>,
+	shared_text: JString<'local>,
+	image_paths: JObjectArray<'local, JString<'local>>,
+) {
+	let parsed = env.with_env(|env| -> jni::errors::Result<OverlayAction> {
+		let mode_s = if mode.is_null() { String::new() } else { mode.mutf8_chars(env)?.to_str().into_owned() };
+		let prompt_s = if prompt.is_null() { String::new() } else { prompt.mutf8_chars(env)?.to_str().into_owned() };
+		let shared_s = if shared_text.is_null() { String::new() } else { shared_text.mutf8_chars(env)?.to_str().into_owned() };
+		let mut paths = Vec::new();
+		if !image_paths.is_null() {
+			let len = image_paths.len(env)?;
+			for idx in 0..len {
+				let elem = image_paths.get_element(env, idx)?;
+				if !elem.is_null() {
+					let s = elem.mutf8_chars(env)?.to_str().into_owned();
+					if !s.is_empty() {
+						paths.push(s);
+					}
+				}
+			}
+		}
+		Ok(OverlayAction {
+			req_id,
+			mode: mode_s,
+			prompt: prompt_s,
+			shared_text: shared_s,
+			image_paths: paths,
+		})
+	});
+	if let jni::Outcome::Ok(action) = parsed.into_outcome() {
+		OVERLAY_ACTIONS.lock().push_back(action);
+		OVERLAY_PENDING.store(true, Ordering::Release);
+		if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+			bridge.waker.wake();
+		}
+	}
+}
+
+extern "system" fn native_overlay_voice_pcm(
+	mut env: EnvUnowned<'_>,
+	_class: JClass<'_>,
+	pcm: JByteArray<'_>,
+) {
+	let parsed = env.with_env(|env| -> jni::errors::Result<Vec<u8>> {
+		if pcm.is_null() {
+			return Ok(Vec::new());
+		}
+		env.convert_byte_array(pcm)
+	});
+	if let jni::Outcome::Ok(bytes) = parsed.into_outcome()
+		&& !bytes.is_empty()
+	{
+		OVERLAY_VOICE.lock().push_back(bytes);
+		OVERLAY_PENDING.store(true, Ordering::Release);
+		if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+			bridge.waker.wake();
+		}
+	}
+}
+
+/// Returns whether any floating overlay action or voice buffer is waiting.
+#[must_use]
+pub(crate) fn peek_overlay_events() -> bool {
+	OVERLAY_PENDING.load(Ordering::Acquire)
+}
+
+/// Drains pending actions submitted from the floating overlay card.
+pub fn take_overlay_actions() -> Vec<OverlayAction> {
+	let _ = ensure_registered();
+	let mut q = OVERLAY_ACTIONS.lock();
+	let out: Vec<_> = q.drain(..).collect();
+	if OVERLAY_VOICE.lock().is_empty() {
+		OVERLAY_PENDING.store(false, Ordering::Release);
+	}
+	out
+}
+
+/// Drains one pending PCM16LE voice recording from the floating overlay card.
+pub fn take_overlay_voice_pcm() -> Option<Vec<u8>> {
+	let _ = ensure_registered();
+	let item = OVERLAY_VOICE.lock().pop_front();
+	if OVERLAY_ACTIONS.lock().is_empty() && OVERLAY_VOICE.lock().is_empty() {
+		OVERLAY_PENDING.store(false, Ordering::Release);
+	}
+	item
+}
+
+/// Returns whether Android `SYSTEM_ALERT_WINDOW` permission is granted.
+#[must_use]
+pub fn can_draw_overlays() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("canDrawOverlays"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Opens Android's "Display over other apps" permission settings screen.
+pub fn request_overlay_permission() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("requestOverlayPermission"), jni_sig!("()V"), &[])?;
+		Ok(())
+	});
+}
+
+/// Returns whether the floating assistant overlay dot is enabled.
+#[must_use]
+pub fn is_overlay_enabled() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("isOverlayEnabled"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Enables or disables the floating assistant overlay dot.
+pub fn set_overlay_enabled(enabled: bool) {
+	let _ = ensure_registered();
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("setOverlayEnabled"),
+			jni_sig!("(Z)V"),
+			&[JValue::Bool(enabled)],
+		)?;
+		Ok(())
+	});
+}
+
+/// Configures the title and three mode pills displayed by the floating overlay card.
+pub fn overlay_configure_labels(
+	title: &str,
+	modes: [(&str, &str, &str); 3],
+) {
+	let _ = ensure_registered();
+	let _ = with_activity(|env, activity| {
+		let j_title = env.new_string(title)?;
+		let j_id0 = env.new_string(modes[0].0)?;
+		let j_l0 = env.new_string(modes[0].1)?;
+		let j_a0 = env.new_string(modes[0].2)?;
+		let j_id1 = env.new_string(modes[1].0)?;
+		let j_l1 = env.new_string(modes[1].1)?;
+		let j_a1 = env.new_string(modes[1].2)?;
+		let j_id2 = env.new_string(modes[2].0)?;
+		let j_l2 = env.new_string(modes[2].1)?;
+		let j_a2 = env.new_string(modes[2].2)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayConfigureLabels"),
+			jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+			&[
+				JValue::Object(&j_title),
+				JValue::Object(&j_id0),
+				JValue::Object(&j_l0),
+				JValue::Object(&j_a0),
+				JValue::Object(&j_id1),
+				JValue::Object(&j_l1),
+				JValue::Object(&j_a1),
+				JValue::Object(&j_id2),
+				JValue::Object(&j_l2),
+				JValue::Object(&j_a2),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Pushes live status/reply text and indicator badges to the floating overlay.
+pub fn overlay_update_status(status: &str, reply: &str, busy: bool, unread: bool) {
+	let _ = with_activity(|env, activity| {
+		let j_st = env.new_string(status)?;
+		let j_rep = env.new_string(reply)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayUpdateStatus"),
+			jni_sig!("(Ljava/lang/String;Ljava/lang/String;ZZ)V"),
+			&[
+				JValue::Object(&j_st),
+				JValue::Object(&j_rep),
+				JValue::Bool(busy),
+				JValue::Bool(unread),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Delivers transcribed speech draft (or error) into the floating overlay's input box.
+pub fn overlay_deliver_voice_draft(text: &str, error: &str) {
+	let _ = with_activity(|env, activity| {
+		let j_text = env.new_string(text)?;
+		let j_err = env.new_string(error)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayDeliverVoiceDraft"),
+			jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+			&[JValue::Object(&j_text), JValue::Object(&j_err)],
+		)?;
+		Ok(())
+	});
 }
 
 extern "system" fn native_app_lock_changed(

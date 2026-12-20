@@ -1,6 +1,7 @@
 package so.stencil.platform;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
@@ -40,6 +41,17 @@ final class VoiceRecorder {
         if (activity.checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             activity.requestPermissions(new String[] {RECORD_AUDIO}, PERMISSION_REQUEST);
             return "permission_requested";
+        }
+        return startWithContext(activity);
+    }
+
+    /**
+     * Starts microphone recording from a Service or Activity that already holds
+     * {@code RECORD_AUDIO}. Returns {@code "ok"} or an error string.
+     */
+    static String startWithContext(Context context) {
+        if (context.checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return "error: Разрешите микрофон в приложении";
         }
         synchronized (LOCK) {
             if (recording) {

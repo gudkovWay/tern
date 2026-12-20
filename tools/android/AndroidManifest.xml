@@ -30,6 +30,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- Reading an omp folder in shared storage (Settings › Advanced ›
          omp folder), asked for only when the user taps Allow there: all
@@ -114,6 +117,39 @@
                 android:name="so.stencil.platform.tile_uri"
                 android:value="tern://cockpit" />
         </service>
+        <!-- Floating Carly overlay dot & quick glass card over other apps. -->
+        <service
+            android:name="so.stencil.platform.FloatingAssistantService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="floating_assistant_overlay" />
+        </service>
+        <!-- Headless Share Target ("Спросить Carly") for AyuGram, Pinterest, browsers, etc. -->
+        <activity
+            android:name="so.stencil.platform.QuickShareActivity"
+            android:exported="true"
+            android:label="Спросить Carly"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
         <!-- A notification's buttons answer it without opening Tern; only
              Tern's own notifications may send to it. -->
         <receiver

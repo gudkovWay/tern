@@ -41,6 +41,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
@@ -229,6 +230,9 @@ public final class StencilActivity extends NativeActivity {
 
     private static native void nativeBiometricSigned(long reqId, String sigB64, String error);
     private static native void nativeAppLockChanged(boolean locked);
+    private static native void nativeOverlayAction(
+            long reqId, String mode, String prompt, String sharedText, String[] imagePaths);
+    private static native void nativeOverlayVoicePcm(byte[] pcm);
 
     static void deliverBiometricSigned(long reqId, String sigB64, String error) {
         try {
@@ -245,6 +249,79 @@ public final class StencilActivity extends NativeActivity {
             // Native side may not have registered yet during cold start; it reads
             // isAppLocked() on first query once initialized.
         }
+    }
+
+    static void deliverOverlayAction(
+            long reqId, String mode, String prompt, String sharedText, String[] imagePaths) {
+        try {
+            nativeOverlayAction(reqId, mode, prompt, sharedText, imagePaths);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOverlayAction not bound", e);
+        }
+    }
+
+    static void deliverOverlayVoicePcm(byte[] pcm) {
+        try {
+            nativeOverlayVoicePcm(pcm);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOverlayVoicePcm not bound", e);
+        }
+    }
+
+    static boolean isAppLockEnabledStatic(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(SECURITY_PREFS, MODE_PRIVATE);
+        return prefs.getBoolean(KEY_APP_LOCK_ENABLED, true);
+    }
+
+    public boolean canDrawOverlays() {
+        return FloatingAssistantService.canDrawOverlays(this);
+    }
+
+    public void requestOverlayPermission() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                try {
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Log.w(TAG, "failed to open overlay permission settings", e);
+                }
+            }
+        });
+    }
+
+    public boolean isOverlayEnabled() {
+        return FloatingAssistantService.isEnabled(this);
+    }
+
+    public void setOverlayEnabled(boolean enabled) {
+        runOnUiThread(() -> {
+            if (enabled && !FloatingAssistantService.canDrawOverlays(this)) {
+                FloatingAssistantService.setEnabled(this, true);
+                requestOverlayPermission();
+                return;
+            }
+            FloatingAssistantService.setEnabled(this, enabled);
+        });
+    }
+
+    public void overlayConfigureLabels(
+            String title,
+            String id0, String label0, String act0,
+            String id1, String label1, String act1,
+            String id2, String label2, String act2) {
+        FloatingAssistantService.configureLabels(
+                title, id0, label0, act0, id1, label1, act1, id2, label2, act2);
+    }
+
+    public void overlayUpdateStatus(String status, String reply, boolean busy, boolean unread) {
+        FloatingAssistantService.updateStatus(status, reply, busy, unread);
+    }
+
+    public void overlayDeliverVoiceDraft(String text, String error) {
+        FloatingAssistantService.deliverVoiceDraft(text, error);
     }
 
     public boolean isAppLocked() {
@@ -283,6 +360,7 @@ public final class StencilActivity extends NativeActivity {
         appLocked = shouldLock;
         autoPromptPending = shouldLock;
         promptInFlight = false;
+        FloatingAssistantService.onAppLockChanged(this, shouldLock);
     }
 
     private int dp(int value) {
@@ -487,6 +565,7 @@ public final class StencilActivity extends NativeActivity {
             autoPromptPending = true;
         }
         applySecureWindowFlag(true);
+        FloatingAssistantService.onAppLockChanged(this, true);
         if (lockHintView != null) {
             lockHintView.setText("");
             lockHintView.setVisibility(View.INVISIBLE);
@@ -518,6 +597,7 @@ public final class StencilActivity extends NativeActivity {
         boolean wasLocked = appLocked;
         appLocked = false;
         applySecureWindowFlag(false);
+        FloatingAssistantService.onAppLockChanged(this, false);
         if (lockDialog != null && lockDialog.isShowing()) {
             try {
                 lockDialog.dismiss();

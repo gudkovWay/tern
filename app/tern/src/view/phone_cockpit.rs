@@ -753,6 +753,47 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 				});
 			})
 			.mount(ui, sec);
+
+		let overlay_on = stencil_platform::android::device_bridge::is_overlay_enabled();
+		let can_draw = stencil_platform::android::device_bridge::can_draw_overlays();
+		let ov = phone_sheet::group(ui, page, "Плавающий Carly (поверх приложений)");
+		Row::new("Плавающий кружок Carly")
+			.icon(Icon::Sparkle)
+			.value(if overlay_on && can_draw {
+				"Вкл"
+			} else if overlay_on {
+				"Нужно право"
+			} else {
+				"Выкл"
+			})
+			.on_click(move |doc| {
+				super::defer(doc, move |app| {
+					let next = !(overlay_on && can_draw);
+					stencil_platform::android::device_bridge::set_overlay_enabled(next);
+					touch::haptic(app, Haptic::Selection);
+					if next && !stencil_platform::android::device_bridge::can_draw_overlays() {
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Info,
+							"Разреши «Поверх приложений»",
+							"Выбери Tern в системных настройках и вернись назад",
+						);
+					} else {
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Success,
+							if next { "Плавающий Carly включён" } else { "Плавающий Carly скрыт" },
+							if next {
+								"Кружок доступен поверх AyuGram, Pinterest и других приложений; скрывается при блокировке экрана"
+							} else {
+								"Оверлей отключён"
+							},
+						);
+					}
+					redraw_active(app);
+				});
+			})
+			.mount(ui, ov);
 	}
 
 	let mut pair_code_in = NodeId::default();

@@ -1168,6 +1168,37 @@ pub fn draft(app: &mut Tern, text: &str) {
 	}
 }
 
+/// Submits a question to Carly from the floating Android overlay without
+/// opening Attention, changing focus, or grabbing active pane context.
+/// Respects `HostBrain::held()` and `Notice::Elsewhere` so the overlay never
+/// steals Carly from another window.
+pub fn ask_from_overlay(
+	app: &mut Tern,
+	text: String,
+	attached: Vec<(u32, Attachment)>,
+) -> Result<u64, String> {
+	if let Some(Brain::Host(host)) = &app.carly.brain {
+		if host.notice() == Some(&brain::Notice::Elsewhere) {
+			return Err(String::from("Carly занята в другом окне"));
+		}
+		if !host.held() {
+			return Err(String::from("Нет подключения к Carly на хосте"));
+		}
+	}
+	send(app, text, attached, None);
+	Ok(app.carly.turns.last().map_or(0, |t| t.id))
+}
+
+/// Returns `(reply, error, done)` for an overlay-initiated Carly turn.
+pub fn overlay_turn_status(app: &Tern, turn_id: u64) -> Option<(String, Option<String>, bool)> {
+	app.carly
+		.turns
+		.iter()
+		.rev()
+		.find(|t| t.id == turn_id)
+		.map(|t| (t.answer().to_owned(), t.error.clone(), t.done))
+}
+
 /// Asks what her field holds, with the attachments of its tokens, about what
 /// the user is looking at and empties it, so the next opening starts blank
 /// (↑ recalls the question); `/new` starts a new conversation instead, and
