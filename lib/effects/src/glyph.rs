@@ -283,6 +283,11 @@ impl Default for GlyphTransition {
 enum PendingCapture {
 	Values(Vec<gfx::GlyphEffect>),
 	Reveal(GlyphReveal),
+	TailReveal {
+		floor:     usize,
+		options:   GlyphReveal,
+		prev_born: Vec<f64>,
+	},
 }
 
 /// A document's glyph effects: the extension instance holds every owner's
@@ -532,6 +537,9 @@ impl Glyphs {
 			match capture {
 				PendingCapture::Values(values) => self.apply_values(doc, node, &values),
 				PendingCapture::Reveal(options) => self.reveal(doc, node, options),
+				PendingCapture::TailReveal { floor, options, prev_born } => {
+					self.reveal_tail(doc, node, floor, options, prev_born);
+				},
 			}
 		}
 		self.captures = captures;
@@ -570,6 +578,67 @@ impl Glyphs {
 		if motion.count(&snapshot) == 0 || motion.end(&snapshot) == 0.0 {
 			return;
 		}
+		self.hold(doc, node, Entry {
+			snapshot,
+			values: Vec::new(),
+			motion: Some(motion),
+			margin_cache: std::cell::Cell::new(None),
+		});
+		invalidate(doc, node);
+	}
+
+	/// Reveals clusters past `floor` while preserving any in-flight birth times
+	/// from `prev_born` so streaming appends smoothly blur-resolve only the tail.
+	fn reveal_tail(
+		&mut self,
+		doc: &mut Document,
+		node: NodeId,
+		floor: usize,
+		options: GlyphReveal,
+		prev_born: Vec<f64>,
+	) {
+		if doc.reduced_motion {
+			return;
+		}
+		let duration = millis(options.duration_ms);
+		let stagger = millis(options.stagger_ms);
+		if duration <= 0.0 {
+			return;
+		}
+		let snapshot = doc.capture_glyphs(node);
+		let total = snapshot.clusters.len();
+		if total == 0 {
+			return;
+		}
+		let cutoff = floor.min(total);
+		let mut born = Vec::with_capacity(total);
+		let mut max_end = doc.now;
+		for i in 0..total {
+			let b = if i < cutoff {
+				prev_born.get(i).copied().unwrap_or(f64::NEG_INFINITY)
+			} else if let Some(&existing) = prev_born.get(i) {
+				existing
+			} else {
+				doc.now + stagger * (i - cutoff) as f64
+			};
+			if b.is_finite() {
+				max_end = max_end.max(b + duration);
+			}
+			born.push(b);
+		}
+		let end_ms = max_end - doc.now;
+		if end_ms <= 0.0 {
+			return;
+		}
+		let motion = Motion {
+			start:    doc.now,
+			duration,
+			stagger,
+			last:     doc.now,
+			kind:     MotionKind::TailReveal { from: options.from, born, end_ms },
+			ghosts:   RefCell::default(),
+			css:      None,
+		};
 		self.hold(doc, node, Entry {
 			snapshot,
 			values: Vec::new(),
@@ -1497,6 +1566,12 @@ struct Motion {
 enum MotionKind {
 	/// Clusters resolve from this effect.
 	Reveal(gfx::GlyphEffect),
+	/// Newly appended clusters resolve from `from` using per-cluster birth timestamps.
+	TailReveal {
+		from:   gfx::GlyphEffect,
+		born:   Vec<f64>,
+		end_ms: f64,
+	},
 	/// Old clusters move to new ones or exit.
 	Morph {
 		/// The text before the change.
@@ -1620,13 +1695,16 @@ impl Motion {
 	/// How many clusters move.
 	fn count(&self, snapshot: &GlyphSnapshot) -> usize {
 		match &self.kind {
-			MotionKind::Reveal(_) => snapshot.clusters.len(),
+			MotionKind::Reveal(_) | MotionKind::TailReveal { .. } => snapshot.clusters.len(),
 			MotionKind::Morph { old, .. } => snapshot.clusters.len().max(old.clusters.len()),
 		}
 	}
 
 	/// When it ends, in ms after its start.
 	fn end(&self, snapshot: &GlyphSnapshot) -> f64 {
+		if let MotionKind::TailReveal { end_ms, .. } = &self.kind {
+			return *end_ms;
+		}
 		if self.css.is_some() {
 			self.duration
 		} else {
@@ -1636,6 +1714,13 @@ impl Motion {
 
 	/// Cluster `cluster`'s progress at `now`.
 	fn progress(&self, snapshot: &GlyphSnapshot, cluster: usize, now: f64) -> f32 {
+		if let MotionKind::TailReveal { born, .. } = &self.kind {
+			let b = born.get(cluster).copied().unwrap_or(f64::NEG_INFINITY);
+			if !b.is_finite() {
+				return 1.0;
+			}
+			return unit(now, b, self.duration, 0.0);
+		}
 		let Some(css) = self.css else {
 			return unit(now, self.start, self.duration, self.stagger * cluster as f64);
 		};
@@ -1698,6 +1783,13 @@ impl Entry {
 		let t = motion.progress(&self.snapshot, cluster, now);
 		match &motion.kind {
 			MotionKind::Reveal(from) => lerp(*from, gfx::GlyphEffect::default(), t),
+			MotionKind::TailReveal { from, .. } => {
+				if t >= 1.0 {
+					gfx::GlyphEffect::default()
+				} else {
+					lerp(*from, gfx::GlyphEffect::default(), t)
+				}
+			},
 			MotionKind::Morph { old, matched, offset, scale, blur, .. } => {
 				if let Some(previous) = matched
 					.get(cluster)
@@ -1750,6 +1842,11 @@ pub trait DocumentGlyphEffects {
 	/// text.
 	fn reveal_glyphs(&mut self, node: NodeId, options: GlyphReveal);
 
+	/// Resolves only clusters at or after `floor` from `options.from`, while
+	/// preserving in-flight reveal timestamps for earlier clusters so streaming
+	/// appends animate only newly arrived glyphs without flickering settled text.
+	fn reveal_tail_glyphs(&mut self, node: NodeId, floor: usize, options: GlyphReveal);
+
 	/// Commits text immediately. When layout flushes, shared shaping clusters
 	/// move from their old positions and inserted/removed clusters enter/exit
 	/// with alpha and blur. Old fonts, paints and glyphs are retained until
@@ -1769,7 +1866,10 @@ pub trait DocumentGlyphEffects {
 impl DocumentGlyphEffects for Document {
 	fn glyph_effects_active(&self, node: NodeId) -> bool {
 		state(self).is_some_and(|glyphs| {
-			if matches!(glyphs.captures.get(&node), Some(PendingCapture::Reveal(_))) {
+			if matches!(
+				glyphs.captures.get(&node),
+				Some(PendingCapture::Reveal(_) | PendingCapture::TailReveal { .. })
+			) {
 				return !self.reduced_motion;
 			}
 			glyphs.morphs.get(&node).is_some_and(|morph| {
@@ -1839,6 +1939,31 @@ impl DocumentGlyphEffects for Document {
 				glyphs.queue(doc, node, PendingCapture::Reveal(options));
 			} else {
 				glyphs.reveal(doc, node, options);
+			}
+		});
+	}
+
+	fn reveal_tail_glyphs(&mut self, node: NodeId, floor: usize, options: GlyphReveal) {
+		if !self.contains(node) || self.reduced_motion {
+			return;
+		}
+		update(self, |glyphs, doc| {
+			let prev_born = if let Some(PendingCapture::TailReveal { prev_born, .. }) =
+				glyphs.captures.remove(&node)
+			{
+				prev_born
+			} else if let Some(entry) = glyphs.entries.get(&node)
+				&& let Some(motion) = &entry.motion
+				&& let MotionKind::TailReveal { born, .. } = &motion.kind
+			{
+				born.clone()
+			} else {
+				Vec::new()
+			};
+			if doc.needs_flush() {
+				glyphs.queue(doc, node, PendingCapture::TailReveal { floor, options, prev_born });
+			} else {
+				glyphs.reveal_tail(doc, node, floor, options, prev_born);
 			}
 		});
 	}
@@ -2169,7 +2294,7 @@ fn apply_css(entry: &mut Entry, css: CssMotion) {
 	motion.duration = css.duration;
 	motion.css = Some(css);
 	match &mut motion.kind {
-		MotionKind::Reveal(from) => *from = css.from,
+		MotionKind::Reveal(from) | MotionKind::TailReveal { from, .. } => *from = css.from,
 		MotionKind::Morph { offset, scale, blur, .. } => {
 			*offset = css.from.offset;
 			if css.mode == TextEffect::Numeric {

@@ -57,13 +57,15 @@ enum Action {
 	Close,
 	Step(bool),
 	Open,
+	Canvas,
 }
 
 #[derive(PartialEq)]
 struct Caption {
-	name:  String,
-	count: String,
-	link:  bool,
+	name:   String,
+	count:  String,
+	link:   bool,
+	canvas: bool,
 }
 
 /// One image the lightbox steps through.
@@ -142,6 +144,7 @@ fn actions(ui: &mut Document, root: NodeId) {
 				},
 				Action::Step(forward) => step(app, forward),
 				Action::Open => open_outside(app),
+				Action::Canvas => open_in_canvas(app),
 			}
 		});
 		true
@@ -234,6 +237,7 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 	let mut name = NodeId::default();
 	let mut count = NodeId::default();
 	let mut tools = NodeId::default();
+	let mut canvas_btn = NodeId::default();
 	let mut open = NodeId::default();
 	let mut frame = NodeId::default();
 	let root = ui!(retain ui, host =>
@@ -244,6 +248,8 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 				<span ref={&mut name} class="tn-lb-name"/>
 				<span ref={&mut count} class="tn-lb-count"/>
 				<span ref={&mut tools} class="tn-lb-tools"/>
+				<button ref={&mut canvas_btn} class="btn sm tn-lb-open" title="Открыть диаграмму в Canvas"
+					on:click={Action::Canvas}><i:sketch/>"В Canvas"</button>
 				<button ref={&mut open} class="btn sm tn-lb-open" title={tr!("stage.lightbox.open_in_its_app")}
 					on:click={Action::Open}><i:open/>{tr!("stage.lightbox.open")}</button>
 				<button class="icon-btn tn-lb-close" title={tr!("stage.lightbox.close_esc")} aria-label={tr!("stage.lightbox.close")}
@@ -269,6 +275,10 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 			let count = caption.count.clone();
 			doc.set_text(node, &count);
 		}
+	});
+	ui.watch_context::<Caption>(canvas_btn, |doc, node| {
+		let can = doc.context::<Caption>(node).is_some_and(|c| c.canvas);
+		doc.toggle_class(node, "off", !can);
 	});
 	ui.watch_context::<Caption>(open, |doc, node| {
 		let link = doc.context::<Caption>(node).is_some_and(|c| c.link);
@@ -377,7 +387,7 @@ pub fn open_model(app: &mut Tern, lang: &str, source: String) {
 	});
 	let title = phone::model_title(lang, &source);
 	ui.set_attr(root, "aria-label", tr!("stage.lightbox.model_label", title = &title));
-	ui.provide(root, Caption { name: title, count: String::new(), link: false });
+	ui.provide(root, Caption { name: title, count: String::new(), link: false, canvas: false });
 	app.lightbox.open = Some(Gallery {
 		layer,
 		root,
@@ -423,7 +433,7 @@ pub fn open_video(app: &mut Tern, from: Handoff, name: String, back: VideoHandle
 		v.focus(ui);
 	});
 	ui.set_attr(root, "aria-label", name.clone());
-	ui.provide(root, Caption { name, count: String::new(), link: false });
+	ui.provide(root, Caption { name, count: String::new(), link: false, canvas: false });
 	app.lightbox.open = Some(Gallery {
 		layer,
 		root,
@@ -506,7 +516,11 @@ fn show(app: &mut Tern, at: usize) {
 	} else {
 		String::new()
 	};
-	ui.provide(lb.root, Caption { name: name.into_owned(), count, link: shot.href.is_some() });
+	let canvas = shot.source.is_some() && !shot.bytes.is_empty();
+	ui.provide(
+		lb.root,
+		Caption { name: name.into_owned(), count, link: shot.href.is_some(), canvas },
+	);
 	if lb.phone.is_some() {
 		phone::shown(app);
 	}
@@ -528,6 +542,23 @@ fn step(app: &mut Tern, forward: bool) {
 	};
 	show(app, at);
 	app.render();
+}
+
+/// Opens the shown diagram/figure in a fresh editable Canvas block beside the
+/// current pane.
+pub(super) fn open_in_canvas(app: &mut Tern) {
+	let Some(bytes) = app
+		.lightbox
+		.open
+		.as_ref()
+		.and_then(|lb| lb.shots.get(lb.at))
+		.filter(|s| !s.bytes.is_empty())
+		.map(|s| s.bytes.to_vec())
+	else {
+		return;
+	};
+	close(app);
+	super::canvas::open_with_image(app, bytes);
 }
 
 /// Hands the shown image's file or page to the system.

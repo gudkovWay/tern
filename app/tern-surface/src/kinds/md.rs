@@ -105,10 +105,12 @@ use std::{
 };
 
 use stencil_diagram_view::figure;
+use stencil_effects::glyph::{DocumentGlyphEffects as _, GlyphReveal};
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
 use stencil_markdown::{Block, Definitions, Math, Options};
 use stencil_markdown_view::{MarkdownHandle, MarkdownView, OnImage};
+use stencil_math::Vec2;
 use stencil_term::{
 	Document as TermDoc, Kind, Node,
 	surface::{Derived, EpochId},
@@ -182,6 +184,22 @@ struct Chunk {
 	/// Bytes at its start its view leaves out ([`rail::cut`]): offsets in
 	/// the view are offsets in `src` past them.
 	cut:   usize,
+	/// Number of shaped clusters already settled before the latest stream append.
+	revealed: usize,
+}
+
+/// GPU blur-reveal parameters for newly streamed text tail clusters.
+fn stream_reveal() -> GlyphReveal {
+	GlyphReveal {
+		duration_ms: 190.0,
+		stagger_ms:  9.0,
+		from:        gfx::GlyphEffect {
+			offset:  Vec2::new(0.0, 1.5),
+			scale:   Vec2::splat(0.985),
+			opacity: 0.0,
+			blur:    2.6,
+		},
+	}
 }
 
 /// A drawn `md` node.
@@ -703,8 +721,9 @@ fn draw_node(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 						hosts: MarkHosts::default(),
 						dirty: true,
 						live:  false,
-						line:  rail::Line::default(),
-						cut:   0,
+						line:     rail::Line::default(),
+						cut:      0,
+						revealed: 0,
 					});
 				},
 			}
@@ -1020,8 +1039,9 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 			};
 		}
 		let redraw = chunk.view.is_none() || chunk.dirty;
+		let tail_blur = live && !cx.env.reduce_motion && !cx.st.out_of_sight() && s.body != Body::Rail;
 		if chunk.view.is_none() {
-			chunk.view = Some(mount_view(cx.ui, el, Content {
+			let mounted = mount_view(cx.ui, el, Content {
 				source:      &rail::shown(&chunk.src, chunk.cut),
 				streaming:   live,
 				math:        s.body.math(),
@@ -1034,12 +1054,24 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 				cwd:         s.code.cwd(),
 				base:        Rc::clone(&s.base),
 				diff_tools:  true,
-			}));
+			});
+			// Animate fresh streaming chunks as they start typing in; skip blur if
+			// an already-long paragraph mounts mid-stream (e.g. scrolling back in).
+			if tail_blur && chunk.src.len() <= 64 {
+				cx.ui.reveal_tail_glyphs(mounted.root, 0, stream_reveal());
+			}
+			chunk.view = Some(mounted);
 			chunk.dirty = false;
 			chunk.live = live;
 		}
 		let view = chunk.view.as_mut().expect("a selected chunk is mounted");
 		if chunk.dirty {
+			let prev_clusters = if tail_blur && cx.ui.has_retained_glyph_layout(view.root) {
+				cx.ui.capture_glyphs(view.root).clusters.len()
+			} else {
+				chunk.revealed
+			};
+			chunk.revealed = prev_clusters;
 			forget_hosts(cx.st, &chunk.hosts);
 			view.set_streaming(live);
 			view.set_math(s.body.math());
@@ -1047,6 +1079,9 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 			view.set_cwd(s.code.cwd());
 			view.set_definitions(Rc::clone(&s.defs));
 			view.set_source(cx.ui, &footnote_marks(&rail::shown(&chunk.src, chunk.cut)));
+			if tail_blur {
+				cx.ui.reveal_tail_glyphs(view.root, prev_clusters, stream_reveal());
+			}
 			chunk.dirty = false;
 			chunk.live = live;
 		}

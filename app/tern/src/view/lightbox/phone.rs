@@ -84,6 +84,7 @@ enum Control {
 	Reset,
 	Source(bool),
 	Copy,
+	Canvas,
 	Share(Rect),
 }
 
@@ -132,6 +133,7 @@ impl RetainedComponent for Controls {
 		} else {
 			let zoom = doc.use_context::<Option<Readout>>(root).copied().flatten();
 			let pct = zoom.map(|z| format!("{}%", z.percent));
+			let has_canvas = doc.use_context::<Source>(root).is_some_and(|s| *s != Source::Unavailable);
 			ui!(patch doc, root =>
 				<div class="tn-lb-foot">
 					<button class="tn-lb-fb tp-press tp-btn" aria-pressed={pressed(zoom.is_some_and(|z| z.fitted))}
@@ -140,6 +142,11 @@ impl RetainedComponent for Controls {
 					<button class="tn-lb-fb tp-press tp-btn" aria-pressed={pressed(zoom.is_some_and(|z| z.hundred))}
 						aria-label="100%" title="100%" on:click={Control::Zoom(Zoom::Hundred)}><i:zoom-in/></button>
 					<span class="tn-lb-pct" aria-live="polite">{pct.as_deref()}</span>
+					if has_canvas {
+						<button class="tn-lb-fb tp-press tp-btn"
+							aria-label="В Canvas" title="В Canvas"
+							on:click={Control::Canvas}><i:sketch/></button>
+					}
 					<button class="tn-lb-fb tp-press tp-btn" class:copied={copied}
 						aria-label={label} title={stencil_i18n::tr!("files_carly.lightbox_phone.copy")}
 						on:click={Control::Copy}><i:copy/><i:check/></button>
@@ -232,6 +239,10 @@ pub(super) fn mount(
 				Control::Reset => reset(app),
 				Control::Source(on) => set_source(app, on, true),
 				Control::Copy => copy(app),
+				Control::Canvas => {
+					touch::haptic(app, Haptic::Selection);
+					super::open_in_canvas(app);
+				},
 				Control::Share(anchor) => share(app, anchor),
 			}
 		});

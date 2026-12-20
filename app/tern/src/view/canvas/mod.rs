@@ -110,6 +110,8 @@ pub struct Canvases {
 	/// Snapshots waiting for their new block's canvas to open (Open canvas
 	/// file…).
 	imports:             Vec<(u64, Snapshot)>,
+	/// Images/SVG diagrams waiting for their new block's canvas to open.
+	pending_images:      Vec<(u64, Vec<u8>)>,
 	/// Canvases closed within their Undo, oldest first.
 	closing:             Vec<Closed>,
 	/// A paste waiting for the clipboard (the object menu's, a chord's):
@@ -128,7 +130,8 @@ impl Default for Canvases {
 			linked:   Vec::new(),
 			local:    false,
 			open:     Vec::new(),
-			imports:  Vec::new(),
+			imports:        Vec::new(),
+			pending_images: Vec::new(),
 			closing:  Vec::new(),
 			paste_at: None,
 			styling:  None,
@@ -862,6 +865,12 @@ fn apply(app: &mut Tern, event: client::CanvasEvent) -> bool {
 				let (_, snapshot) = app.canvases.imports.remove(at);
 				land(app, id, doc, snapshot);
 			}
+			if first && let Some(at) = app.canvases.pending_images.iter().position(|(b, _)| *b == id) {
+				let (_, bytes) = app.canvases.pending_images.remove(at);
+				if let Some(v) = view_cloned(app, id) {
+					v.paste_images(&mut app.ui, vec![bytes], None);
+				}
+			}
 			set_phase(app, id, Phase::Ready)
 		},
 		E::Changed { doc, change, replay, .. } => {
@@ -1378,6 +1387,18 @@ fn pick_image(app: &mut Tern, id: u64, at: DVec2) {
 pub fn open(app: &mut Tern) {
 	tracing::debug!("canvas block opening");
 	if app.session.new_canvas(Where::Beside).is_some() {
+		app.render();
+	}
+}
+
+/// Opens a new canvas block beside the focused block and pastes `bytes`
+/// (SVG diagram or raster image) as soon as its document snapshot lands.
+pub fn open_with_image(app: &mut Tern, bytes: Vec<u8>) {
+	if bytes.is_empty() {
+		return;
+	}
+	if let Some(id) = app.session.new_canvas(Where::Beside) {
+		app.canvases.pending_images.push((id, bytes));
 		app.render();
 	}
 }
