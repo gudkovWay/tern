@@ -273,7 +273,10 @@ pub(super) struct Keys {
 	inserts:  bool,
 	/// Its pane sleeps ([`Pane::hibernated`]) and its draft edits here: a
 	/// Return is the composer's ([`sleeping_return`]).
-	sleeps:   bool,
+	sleeps:        bool,
+	/// On the phone shell, Enter in a prompt composer inserts a newline so only
+	/// the explicit Send button submits.
+	phone_newline: bool,
 }
 
 impl Keys {
@@ -282,7 +285,14 @@ impl Keys {
 		use EditCommand as E;
 		let keyboard = app.session.settings.keyboard();
 		let Some(id) = focused_grid(app) else {
-			return Self { keyboard, takes: Vec::new(), pastes: false, inserts: false, sleeps: false };
+			return Self {
+				keyboard,
+				takes: Vec::new(),
+				pastes: false,
+				inserts: false,
+				sleeps: false,
+				phone_newline: false,
+			};
 		};
 		// Paste follows typing ([`applies`]), below.
 		let edits = [
@@ -312,17 +322,27 @@ impl Keys {
 		if inserts || pastes {
 			takes.push(E::Paste);
 		}
-		Self { keyboard, takes, pastes, inserts, sleeps: inserts && sleeping(app, id) }
+		let phone_newline = inserts && super::phone::on(app);
+		Self {
+			keyboard,
+			takes,
+			pastes,
+			inserts,
+			sleeps: inserts && sleeping(app, id),
+			phone_newline,
+		}
 	}
 
 	/// Whether the focused composer takes `press` from the program, as it
 	/// stood: its editing commands that apply, ⌃V for a program that
-	/// reads pastes itself, and a sleeping pane's Return.
+	/// reads pastes itself, a sleeping pane's Return, and any Return in a
+	/// phone prompt composer (which inserts a newline instead of submitting).
 	pub(super) fn takes(&self, press: &KeyPress) -> bool {
 		((press_command(self.keyboard, press).is_some_and(|c| self.takes.contains(&c))
 			|| (apple_paste(self.keyboard, press) && self.pastes))
 			&& !super::keys::unbound(press))
 			|| (self.sleeps && is_return(press))
+			|| (self.phone_newline && matches!(press.key, Key::Enter))
 	}
 
 	/// Whether typed text goes over its selection ([`insert`]).
@@ -379,6 +399,9 @@ fn focused_view(app: &Tern) -> Option<&tern_surface::View> {
 pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 	if super::keys::unbound(press) {
 		return false;
+	}
+	if super::phone::on(app) && matches!(press.key, Key::Enter) && accepts(app, EditOp::Insert("\n")) {
+		return apply(app, EditOp::Insert("\n"));
 	}
 	if let Some(taken) = sleeping_return(app, press) {
 		return taken;
@@ -444,7 +467,7 @@ fn sleeping_return(app: &mut Tern, press: &KeyPress) -> Option<bool> {
 	if !accepts(app, EditOp::Insert("")) {
 		return None;
 	}
-	if press.mods.shift || press.mods.alt {
+	if press.mods.shift || press.mods.alt || super::phone::on(app) {
 		return Some(apply(app, EditOp::Insert("\n")));
 	}
 	let pane = app.session.pane_mut(id)?;

@@ -294,10 +294,16 @@ fn hand(app: &mut Tern, target: Target, paths: &[PathBuf]) {
 			let Some(text) = super::files::drag::paths_text(app, pane, paths) else {
 				return;
 			};
-			if paste {
-				super::ask::paste(app, pane, &text, Vec::new());
+			let spaced = if text.ends_with(' ') { text } else { format!("{text} ") };
+			// On a chat pane with a native composer, insert directly into the
+			// editable draft (never submitting) so the user can add a prompt.
+			if app.session.focus_id() == Some(pane) && super::composer::insert(app, &spaced) {
+				super::menus::retype(app);
+			} else if paste {
+				super::ask::paste(app, pane, &spaced, Vec::new());
+				super::menus::retype(app);
 			} else {
-				app.paste_into(pane, &text, Vec::new());
+				app.paste_into(pane, &spaced, Vec::new());
 			}
 		},
 		Target::Carly(input) => super::carly::attach::uploaded(app, input, paths),
