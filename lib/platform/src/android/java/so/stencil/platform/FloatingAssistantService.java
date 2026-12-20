@@ -122,6 +122,7 @@ public final class FloatingAssistantService extends Service {
 
     private WindowManager wm;
     private BroadcastReceiver screenOffReceiver;
+    private BroadcastReceiver captureStateReceiver;
 
     // Floating edge handle window (ultra-slim side tab, tap or swipe inward to expand)
     private FrameLayout dotRoot;
@@ -377,6 +378,8 @@ public final class FloatingAssistantService extends Service {
         instance = this;
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         registerScreenOff();
+        registerCaptureStateReceiver();
+        ScreenCaptureService.ping(this);
     }
 
     @Override
@@ -422,6 +425,13 @@ public final class FloatingAssistantService extends Service {
             }
             screenOffReceiver = null;
         }
+        if (captureStateReceiver != null) {
+            try {
+                unregisterReceiver(captureStateReceiver);
+            } catch (Exception ignored) {
+            }
+            captureStateReceiver = null;
+        }
         teardownAllViews();
     }
 
@@ -445,6 +455,27 @@ public final class FloatingAssistantService extends Service {
             registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(screenOffReceiver, filter);
+        }
+    }
+
+    private void registerCaptureStateReceiver() {
+        if (captureStateReceiver != null) {
+            return;
+        }
+        captureStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent != null
+                        && ScreenCaptureService.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                    MAIN.post(FloatingAssistantService.this::refreshComposerVisibility);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(ScreenCaptureService.ACTION_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(captureStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(captureStateReceiver, filter);
         }
     }
 
@@ -775,7 +806,7 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         if (!pendingSharedText.isEmpty() || !pendingImagePaths.isEmpty()
-                || !ScreenCaptureService.isAvailable()) {
+                || !ScreenCaptureService.isAvailable(this)) {
             showCard();
             return;
         }
@@ -812,7 +843,7 @@ public final class FloatingAssistantService extends Service {
         if (appLocked || capturingScreen) {
             return;
         }
-        if (!ScreenCaptureService.isAvailable()) {
+        if (!ScreenCaptureService.isAvailable(this)) {
             String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
                     ? modeLabels[0]
                     : "Assistant";
@@ -1203,7 +1234,7 @@ public final class FloatingAssistantService extends Service {
         screenGlyph = new GlyphView(
                 this,
                 GlyphView.KIND_SCREEN,
-                ScreenCaptureService.isAvailable() ? COL_TEXT_PRIMARY : COL_PLACEHOLDER,
+                ScreenCaptureService.isAvailable(this) ? COL_TEXT_PRIMARY : COL_PLACEHOLDER,
                 dp(18));
         screenBtn.addView(screenGlyph, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
         screenBtn.setOnClickListener(v -> captureScreenFromCard());
@@ -1436,7 +1467,7 @@ public final class FloatingAssistantService extends Service {
         if (screenGlyph != null) {
             int col = pendingIsScreenshot
                     ? COL_ACCENT
-                    : (ScreenCaptureService.isAvailable() ? COL_TEXT_PRIMARY : COL_PLACEHOLDER);
+                    : (ScreenCaptureService.isAvailable(this) ? COL_TEXT_PRIMARY : COL_PLACEHOLDER);
             screenGlyph.setColor(col);
         }
     }
