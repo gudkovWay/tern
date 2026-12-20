@@ -237,14 +237,18 @@ fn spawn_agent_tab(
 		full_prompt.push_str(shared_text.trim());
 	}
 	if !image_paths.is_empty() {
-		// Preserve shared image attachments instead of dropping them silently.
+		// Preserve shared image attachments instead of dropping them silently,
+		// and clean up temporary overlay files after queuing the tab.
 		if !full_prompt.is_empty() {
 			full_prompt.push_str("\n\n");
 		}
 		full_prompt.push_str(&format!(
-			"[Приложено {} изображений из Android Share; для визуального анализа также доступно через Carly]",
+			"[Приложено {} изображений из Android Share/экрана; для визуального анализа также доступно через Carly]",
 			image_paths.len()
 		));
+		for path in image_paths {
+			let _ = std::fs::remove_file(path);
+		}
 	}
 	if full_prompt.trim().is_empty() {
 		device_bridge::overlay_update_status("Пустой промпт — введи задачу", "", false, false);

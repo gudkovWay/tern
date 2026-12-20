@@ -1169,7 +1169,7 @@ pub fn draft(app: &mut Tern, text: &str) {
 }
 
 /// Submits a question to Carly from the floating Android overlay without
-/// opening Attention, changing focus, or grabbing active pane context.
+/// opening Attention, changing focus, or injecting desktop code-pane context.
 /// Respects `HostBrain::held()` and `Notice::Elsewhere` so the overlay never
 /// steals Carly from another window.
 pub fn ask_from_overlay(
@@ -1185,7 +1185,21 @@ pub fn ask_from_overlay(
 			return Err(String::from("Нет подключения к Carly на хосте"));
 		}
 	}
-	send(app, text, attached, None);
+	let has_image = attached.iter().any(|(_, a)| matches!(a, Attachment::Image(_)));
+	let context = if has_image {
+		String::from(
+			"Source: Android floating overlay over another app on the user's phone.\n\
+			 A live screenshot or shared image from the phone screen is attached.\n\
+			 Answer directly about the attached image/content; ignore desktop workspace panes unless the user explicitly asks about them.",
+		)
+	} else {
+		String::from(
+			"Source: Android floating overlay over another app on the user's phone.\n\
+			 No screenshot was attached (screen capture permission may not be enabled yet, or the user dismissed it).\n\
+			 Do NOT assume the user is asking about desktop code panes unless they mention them; if they refer to something on their phone screen, tell them to tap the viewfinder icon on the left of the input bar to attach a screenshot.",
+		)
+	};
+	send_with_context(app, text, attached, context);
 	Ok(app.carly.turns.last().map_or(0, |t| t.id))
 }
 
@@ -1224,6 +1238,19 @@ fn submit(app: &mut Tern) {
 /// (`None`: the window alone, as from a Carly block): the question shows at
 /// once in her card and Carly blocks, before omp says anything.
 fn send(app: &mut Tern, text: String, attached: Vec<(u32, Attachment)>, target: Option<u64>) {
+	let mut context = tools::context(app, target);
+	if let Some(aside) = &app.carly.aside {
+		context.push_str(aside);
+	}
+	send_with_context(app, text, attached, context);
+}
+
+fn send_with_context(
+	app: &mut Tern,
+	text: String,
+	attached: Vec<(u32, Attachment)>,
+	context: String,
+) {
 	app.ui
 		.state_mut::<Questions>(app.ui.body())
 		.expect("Carly history")
@@ -1231,10 +1258,6 @@ fn send(app: &mut Tern, text: String, attached: Vec<(u32, Attachment)>, target: 
 		.push(text.clone());
 	reset_recall(&mut app.ui);
 	app.carly.notice = None;
-	let mut context = tools::context(app, target);
-	if let Some(aside) = &app.carly.aside {
-		context.push_str(aside);
-	}
 	let mut turn = Turn::new(Kind::Asked, text.clone());
 	turn.mentions = attached.iter().map(|(n, body)| mention(*n, body)).collect();
 	turn.context.clone_from(&context);

@@ -294,6 +294,22 @@ cp -R app/tern/assets/icon/android/. "$work/res/"
 # Notification text is needed even when Firebase starts the process before Rust.
 # The resource generator needs Python 3.11+ (tomllib).
 python3 tools/android/notification-resources.py "$work/res"
+mkdir -p "$work/res/xml" "$work/res/values"
+cat >"$work/res/xml/screen_capture_service.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/screen_capture_service_desc"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:canTakeScreenshot="true"
+    android:notificationTimeout="100" />
+EOF
+cat >"$work/res/values/screen_capture.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="screen_capture_service_desc">Позволяет делать снимок экрана по запросу из оверлея Carly для анализа открытого приложения. Сервис не читает ввод и не собирает данные в фоне.</string>
+</resources>
+EOF
 if [[ -n $push_strings ]]; then
 	mkdir -p "$work/res/values"
 	printf '%s\n' "$push_strings" >"$work/res/values/push.xml"

@@ -53,6 +53,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
@@ -151,6 +152,8 @@ public final class FloatingAssistantService extends Service {
     // Single unified bottom composer capsule (text mode <-> voice recording <-> transcribing)
     private FrameLayout composerFrame;
     private LinearLayout textComposerRow;
+    private FrameLayout screenBtn;
+    private GlyphView screenGlyph;
     private EditText promptInput;
     private FrameLayout micBtn;
     private FrameLayout sendBtn;
@@ -177,6 +180,8 @@ public final class FloatingAssistantService extends Service {
     private String savedDraftText = "";
     private String pendingSharedText = "";
     private final ArrayList<String> pendingImagePaths = new ArrayList<>();
+    private boolean pendingIsScreenshot = false;
+    private boolean capturingScreen = false;
 
     private float downRawX;
     private float downRawY;
@@ -378,10 +383,12 @@ public final class FloatingAssistantService extends Service {
         ensureDotMounted();
         syncDotVisibility();
         if (ACTION_OPEN_SHARE.equals(action) && intent != null) {
+            removeAutoScreenshotFile();
             String text = intent.getStringExtra(EXTRA_SHARED_TEXT);
             ArrayList<String> imgs = intent.getStringArrayListExtra(EXTRA_IMAGE_PATHS);
             pendingSharedText = text != null ? text : "";
             pendingImagePaths.clear();
+            pendingIsScreenshot = false;
             if (imgs != null) {
                 pendingImagePaths.addAll(imgs);
             }
@@ -444,9 +451,12 @@ public final class FloatingAssistantService extends Service {
             VoiceRecorder.cancel();
         }
         voiceTranscribing = false;
+        capturingScreen = false;
         savedDraftText = "";
         pendingSharedText = "";
+        deletePendingTempFiles();
         pendingImagePaths.clear();
+        pendingIsScreenshot = false;
         teardownAllViews();
     }
 
@@ -574,7 +584,7 @@ public final class FloatingAssistantService extends Service {
                     if (edgeHandle != null) {
                         edgeHandle.setPressedVisual(false);
                     }
-                    showCard();
+                    openCardFromHandle();
                     return true;
                 }
                 if (!dragging && (Math.abs(dy) > slop || Math.abs(dx) > dp(28))) {
@@ -618,7 +628,7 @@ public final class FloatingAssistantService extends Service {
                     }
                     snapDotToEdge();
                 } else {
-                    showCard();
+                    openCardFromHandle();
                 }
                 dragging = false;
                 return true;
@@ -703,6 +713,150 @@ public final class FloatingAssistantService extends Service {
             }
             dismissRoot = null;
         }
+    }
+
+    // ── On-Demand Screen Capture (Android 11+ AccessibilityService) ─────────
+
+    private void deletePendingTempFiles() {
+        for (String p : pendingImagePaths) {
+            deleteTempFile(p);
+        }
+    }
+
+    private void deleteTempFile(String path) {
+        if (TextUtils.isEmpty(path)) {
+            return;
+        }
+        try {
+            File f = new File(path);
+            File parent = f.getParentFile();
+            if (parent != null && "overlay_share".equals(parent.getName()) && f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void removeAutoScreenshotFile() {
+        if (!pendingIsScreenshot) {
+            return;
+        }
+        for (int i = pendingImagePaths.size() - 1; i >= 0; i--) {
+            String p = pendingImagePaths.get(i);
+            if (p != null && p.contains("screen_")) {
+                deleteTempFile(p);
+                pendingImagePaths.remove(i);
+            }
+        }
+        pendingIsScreenshot = false;
+    }
+
+    /**
+     * Opens the card from the slim edge handle. When the opt-in screen capture
+     * service is enabled and no share payload is pending, grabs a clean
+     * unobstructed screenshot of the app underneath before drawing the card so
+     * the user can ask about the current screen in zero extra taps (and still
+     * dismiss the thumbnail with one tap on ×).
+     */
+    private void openCardFromHandle() {
+        if (appLocked || wm == null || !canDrawOverlays(this) || capturingScreen) {
+            return;
+        }
+        if (cardVisible && cardDialog != null && cardDialog.isShowing()) {
+            showCard();
+            return;
+        }
+        if (!pendingSharedText.isEmpty() || !pendingImagePaths.isEmpty()
+                || !ScreenCaptureService.isAvailable()) {
+            showCard();
+            return;
+        }
+        capturingScreen = true;
+        if (dotRoot != null) {
+            dotRoot.setVisibility(View.INVISIBLE);
+        }
+        MAIN.postDelayed(() -> {
+            if (appLocked) {
+                capturingScreen = false;
+                return;
+            }
+            ScreenCaptureService.captureScreen(this, (path, err) -> {
+                capturingScreen = false;
+                if (appLocked) {
+                    deleteTempFile(path);
+                    return;
+                }
+                if (!TextUtils.isEmpty(path)) {
+                    pendingImagePaths.add(path);
+                    pendingIsScreenshot = true;
+                }
+                showCard();
+            });
+        }, 45L);
+    }
+
+    /**
+     * Triggered by the viewfinder button inside the composer capsule:
+     * opens Accessibility Settings if the helper isn't enabled yet, or briefly
+     * hides the card to capture a fresh unobstructed screenshot of the app behind it.
+     */
+    private void captureScreenFromCard() {
+        if (appLocked || capturingScreen) {
+            return;
+        }
+        if (!ScreenCaptureService.isAvailable()) {
+            String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
+                    ? modeLabels[0]
+                    : "Assistant";
+            hideCard();
+            Toast.makeText(
+                    this,
+                    "Включи «Экран для " + name + "» в Спец. возможностях",
+                    Toast.LENGTH_LONG).show();
+            ScreenCaptureService.openSettings(this);
+            return;
+        }
+        capturingScreen = true;
+        if (promptInput != null) {
+            savedDraftText = promptInput.getText().toString();
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(promptInput.getWindowToken(), 0);
+            }
+        }
+        removeAutoScreenshotFile();
+        dismissCardImmediate();
+        if (dotRoot != null) {
+            dotRoot.setVisibility(View.INVISIBLE);
+        }
+        MAIN.postDelayed(() -> {
+            if (appLocked) {
+                capturingScreen = false;
+                return;
+            }
+            ScreenCaptureService.captureScreen(this, (path, err) -> {
+                capturingScreen = false;
+                if (appLocked) {
+                    deleteTempFile(path);
+                    return;
+                }
+                if (!TextUtils.isEmpty(path)) {
+                    pendingImagePaths.clear();
+                    pendingImagePaths.add(path);
+                    pendingIsScreenshot = true;
+                }
+                showCard();
+                if (TextUtils.isEmpty(path) && !TextUtils.isEmpty(err) && statusLineView != null) {
+                    String msg = "rate_limited".equals(err)
+                            ? "Подожди секунду перед новым снимком"
+                            : err;
+                    statusLineView.setText(msg);
+                    statusLineView.setTextColor(COL_ERROR);
+                    statusLineView.setVisibility(View.VISIBLE);
+                }
+            });
+        }, 150L);
     }
 
     // ── Expanded Bottom Glass Card (Dialog with real API 31+ Window Blur) ───
@@ -813,6 +967,7 @@ public final class FloatingAssistantService extends Service {
         if (voiceRecording) {
             cancelVoiceCapture();
         }
+        removeAutoScreenshotFile();
         dismissCardImmediate();
         syncDotVisibility();
     }
@@ -997,7 +1152,9 @@ public final class FloatingAssistantService extends Service {
         clearShareHit.addView(clearX, new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER));
         clearShareHit.setOnClickListener(v -> {
             pendingSharedText = "";
+            deletePendingTempFiles();
             pendingImagePaths.clear();
+            pendingIsScreenshot = false;
             refreshSharePreview();
             refreshComposerVisibility();
         });
@@ -1022,7 +1179,19 @@ public final class FloatingAssistantService extends Service {
         textComposerRow = new LinearLayout(this);
         textComposerRow.setOrientation(LinearLayout.HORIZONTAL);
         textComposerRow.setGravity(Gravity.CENTER_VERTICAL);
-        textComposerRow.setPadding(dp(16), dp(6), dp(8), dp(6));
+        textComposerRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        screenBtn = new FrameLayout(this);
+        screenGlyph = new GlyphView(
+                this,
+                GlyphView.KIND_SCREEN,
+                ScreenCaptureService.isAvailable() ? COL_TEXT_PRIMARY : COL_PLACEHOLDER,
+                dp(18));
+        screenBtn.addView(screenGlyph, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        screenBtn.setOnClickListener(v -> captureScreenFromCard());
+        LinearLayout.LayoutParams scrLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        scrLp.rightMargin = dp(4);
+        textComposerRow.addView(screenBtn, scrLp);
 
         promptInput = new EditText(this);
         promptInput.setBackground(null);
@@ -1246,6 +1415,12 @@ public final class FloatingAssistantService extends Service {
                     || !pendingImagePaths.isEmpty();
             sendBtn.setVisibility(hasDraft ? View.VISIBLE : View.GONE);
         }
+        if (screenGlyph != null) {
+            int col = pendingIsScreenshot
+                    ? COL_ACCENT
+                    : (ScreenCaptureService.isAvailable() ? COL_TEXT_PRIMARY : COL_PLACEHOLDER);
+            screenGlyph.setColor(col);
+        }
     }
 
     private void refreshStatusUi() {
@@ -1297,12 +1472,19 @@ public final class FloatingAssistantService extends Service {
             } else {
                 shareThumbView.setVisibility(View.GONE);
             }
-            shareTitleView.setText(pendingImagePaths.size() == 1
-                    ? "Изображение"
-                    : ("Изображения (" + pendingImagePaths.size() + ")"));
-            shareSubView.setText(hasText
-                    ? pendingSharedText.replace('\n', ' ').trim()
-                    : "Готово к отправке");
+            if (pendingIsScreenshot && pendingImagePaths.size() == 1) {
+                shareTitleView.setText("Снимок экрана");
+                shareSubView.setText(hasText
+                        ? pendingSharedText.replace('\n', ' ').trim()
+                        : "Отправится с запросом");
+            } else {
+                shareTitleView.setText(pendingImagePaths.size() == 1
+                        ? "Изображение"
+                        : ("Изображения (" + pendingImagePaths.size() + ")"));
+                shareSubView.setText(hasText
+                        ? pendingSharedText.replace('\n', ' ').trim()
+                        : "Готово к отправке");
+            }
         } else {
             shareThumbView.setVisibility(View.GONE);
             String clean = pendingSharedText.replace('\n', ' ').trim();
@@ -1488,6 +1670,7 @@ public final class FloatingAssistantService extends Service {
         savedDraftText = "";
         pendingSharedText = "";
         pendingImagePaths.clear();
+        pendingIsScreenshot = false;
         refreshSharePreview();
         refreshComposerVisibility();
 
@@ -1805,7 +1988,7 @@ public final class FloatingAssistantService extends Service {
         }
     }
 
-    /** Crisp custom vector icons (close, mic, send-up, pause, play, check). */
+    /** Crisp custom vector icons (close, mic, send-up, pause, play, check, screen). */
     private static final class GlyphView extends View {
         static final int KIND_CLOSE = 1;
         static final int KIND_MIC = 2;
@@ -1813,6 +1996,7 @@ public final class FloatingAssistantService extends Service {
         static final int KIND_PAUSE = 4;
         static final int KIND_PLAY = 5;
         static final int KIND_CHECK = 6;
+        static final int KIND_SCREEN = 7;
 
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1833,6 +2017,12 @@ public final class FloatingAssistantService extends Service {
 
         void setKind(int kind) {
             this.kind = kind;
+            invalidate();
+        }
+
+        void setColor(int color) {
+            stroke.setColor(color);
+            fill.setColor(color);
             invalidate();
         }
 
@@ -1889,6 +2079,31 @@ public final class FloatingAssistantService extends Service {
                     chk.lineTo(cx - r * 0.16f, cy + r * 0.60f);
                     chk.lineTo(cx + r * 0.78f, cy - r * 0.56f);
                     canvas.drawPath(chk, stroke);
+                    break;
+                }
+                case KIND_SCREEN: {
+                    // 4-corner viewfinder frame + center dot (screen capture)
+                    float b = r * 0.86f;
+                    float leg = r * 0.42f;
+                    Path p = new Path();
+                    // top-left
+                    p.moveTo(cx - b, cy - b + leg);
+                    p.lineTo(cx - b, cy - b);
+                    p.lineTo(cx - b + leg, cy - b);
+                    // top-right
+                    p.moveTo(cx + b - leg, cy - b);
+                    p.lineTo(cx + b, cy - b);
+                    p.lineTo(cx + b, cy - b + leg);
+                    // bottom-right
+                    p.moveTo(cx + b, cy + b - leg);
+                    p.lineTo(cx + b, cy + b);
+                    p.lineTo(cx + b - leg, cy + b);
+                    // bottom-left
+                    p.moveTo(cx - b + leg, cy + b);
+                    p.lineTo(cx - b, cy + b);
+                    p.lineTo(cx - b, cy + b - leg);
+                    canvas.drawPath(p, stroke);
+                    canvas.drawCircle(cx, cy, r * 0.18f, fill);
                     break;
                 }
                 default:
