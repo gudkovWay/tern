@@ -23,13 +23,13 @@ use symphonia::core::{
 };
 
 use super::{
-	make_codec_registry, map_symphonia_error, open_media_source_stream,
+	make_codec_registry, map_symphonia_error, open_media_source_stream_cancellable,
 	probe::{AudioInfo, inspect_audio_track},
 	source_byte_len,
 };
 use crate::{
 	error::{AvError, Result},
-	source::MediaSource,
+	source::{CancelGuard, CancelToken, MediaSource},
 };
 
 /// Minimum allowed playback speed multiplier.
@@ -86,6 +86,7 @@ enum Command {
 pub struct AudioPlayer {
 	cmd_tx: flume::Sender<Command>,
 	state:  Arc<Mutex<AudioState>>,
+	cancel: Mutex<Option<CancelGuard>>,
 	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -104,8 +105,9 @@ impl AudioPlayer {
 	/// supported audio track, or the worker thread cannot be spawned.
 	pub fn open(source: MediaSource, headless: bool, wake: Option<Wake>) -> Result<Self> {
 		let codecs = make_codec_registry();
+		let (cancel_guard, cancel_token) = CancelToken::pair();
 		let OpenedAudioStream { format, track_id, time_base, decoder, info } =
-			open_stream(&source, &codecs)?;
+			open_stream(&source, &codecs, cancel_token.clone())?;
 
 		let initial_state = AudioState {
 			playing:       false,
@@ -131,6 +133,7 @@ impl AudioPlayer {
 				let mut worker = AudioWorker {
 					source,
 					codecs,
+					cancel: cancel_token,
 					format,
 					track_id,
 					time_base,
@@ -162,7 +165,12 @@ impl AudioPlayer {
 			})
 			.map_err(|err| AvError::Backend(format!("failed to spawn audio thread: {err}")))?;
 
-		Ok(Self { cmd_tx, state, worker: Mutex::new(Some(handle)) })
+		Ok(Self {
+			cmd_tx,
+			state,
+			cancel: Mutex::new(Some(cancel_guard)),
+			worker: Mutex::new(Some(handle)),
+		})
 	}
 
 	/// Starts or resumes playback. If playback had ended, replays from `0.0`.
@@ -230,6 +238,7 @@ impl AudioPlayer {
 impl Drop for AudioPlayer {
 	fn drop(&mut self) {
 		let _ = self.cmd_tx.send(Command::Stop);
+		let _ = self.cancel.lock().take();
 		let worker = self.worker.lock().take();
 		if let Some(handle) = worker {
 			let _ = handle.join();
@@ -248,8 +257,12 @@ struct OpenedAudioStream {
 
 /// Opens and probes `source`, creating a [`FormatReader`] and [`AudioDecoder`]
 /// for its default audio track.
-fn open_stream(source: &MediaSource, codecs: &CodecRegistry) -> Result<OpenedAudioStream> {
-	let (mss, hint) = open_media_source_stream(source)?;
+fn open_stream(
+	source: &MediaSource,
+	codecs: &CodecRegistry,
+	cancel: CancelToken,
+) -> Result<OpenedAudioStream> {
+	let (mss, hint) = open_media_source_stream_cancellable(source, cancel)?;
 	let mut format = symphonia::default::get_probe()
 		.probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
 		.map_err(map_symphonia_error)?;
@@ -270,6 +283,7 @@ fn open_stream(source: &MediaSource, codecs: &CodecRegistry) -> Result<OpenedAud
 struct AudioWorker {
 	source:              MediaSource,
 	codecs:              CodecRegistry,
+	cancel:              CancelToken,
 	format:              Box<dyn FormatReader>,
 	track_id:            u32,
 	time_base:           Option<TimeBase>,
@@ -540,7 +554,7 @@ impl AudioWorker {
 				// Fall back to reopening the stream when rewinding to start on
 				// containers that do not support seeking.
 				if target <= 0.01
-					&& let Ok(opened) = open_stream(&self.source, &self.codecs)
+					&& let Ok(opened) = open_stream(&self.source, &self.codecs, self.cancel.clone())
 				{
 					self.format = opened.format;
 					self.track_id = opened.track_id;

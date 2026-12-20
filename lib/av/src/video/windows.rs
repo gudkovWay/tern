@@ -473,6 +473,9 @@ impl Drop for MfSession {
 
 /// Returns whether Media Foundation should be attempted for `source`.
 pub fn should_try(source: &MediaSource) -> bool {
+	if source.as_stream().is_some() {
+		return false;
+	}
 	if let Some(ext) = source.extension()
 		&& ext == "avi"
 	{

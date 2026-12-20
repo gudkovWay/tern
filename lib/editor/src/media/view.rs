@@ -54,6 +54,12 @@ pub enum Media<'a> {
 	/// A video file at this path on this machine (`VideoView`, streamed from
 	/// disk).
 	Video(&'a Path),
+	/// An audio file streamed on demand from a seekable remote source
+	/// (`AudioView`).
+	AudioStream(&'a stencil_av::StreamSource),
+	/// A video file streamed on demand from a seekable remote source
+	/// (`VideoView`).
+	VideoStream(&'a stencil_av::StreamSource),
 	/// No built-in preview is available for this kind of file.
 	NoPreview(Kind),
 	/// Nothing to draw: a card with `icon`, `title` and `detail` (binary, too
@@ -92,6 +98,15 @@ impl<'a> Media<'a> {
 			Kind::Audio => Self::Audio(path),
 			Kind::Video => Self::Video(path),
 			_ => Self::External(path),
+		}
+	}
+
+	/// A remote audio or video file streamed on demand through `stream`.
+	pub const fn from_stream(kind: Kind, stream: &'a stencil_av::StreamSource) -> Self {
+		match kind {
+			Kind::Audio => Self::AudioStream(stream),
+			Kind::Video => Self::VideoStream(stream),
+			_ => Self::NoPreview(kind),
 		}
 	}
 }
@@ -414,6 +429,20 @@ impl MediaView {
 				self
 					.ensure_video(doc, waker)
 					.with(doc, |doc, video| video.show_path(doc, path));
+			},
+			Media::AudioStream(stream) => {
+				self.reveal(doc, Shown::Audio);
+				name.clone_into(&mut self.name);
+				self
+					.ensure_audio(doc, waker)
+					.with(doc, |doc, audio| audio.show_stream(doc, stream, name));
+			},
+			Media::VideoStream(stream) => {
+				self.reveal(doc, Shown::Video);
+				name.clone_into(&mut self.name);
+				self
+					.ensure_video(doc, waker)
+					.with(doc, |doc, video| video.show_stream(doc, stream));
 			},
 			Media::NoPreview(kind) => {
 				let (icon, detail) = match kind {

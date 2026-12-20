@@ -25,7 +25,7 @@ pub use self::{
 };
 use crate::{
 	error::{AvError, Result},
-	source::MediaSource,
+	source::{CancelToken, MediaSource},
 };
 
 /// Builds a `symphonia` [`CodecRegistry`] with every enabled built-in audio
@@ -46,9 +46,19 @@ pub fn make_codec_registry() -> CodecRegistry {
 pub fn open_media_source_stream(
 	source: &MediaSource,
 ) -> Result<(MediaSourceStream<'static>, Hint)> {
+	open_media_source_stream_cancellable(source, CancelToken::never())
+}
+
+/// Opens `source` as a buffered `symphonia` [`MediaSourceStream`] whose
+/// stream-backed reads observe `cancel`.
+pub(crate) fn open_media_source_stream_cancellable(
+	source: &MediaSource,
+	cancel: CancelToken,
+) -> Result<(MediaSourceStream<'static>, Hint)> {
 	let boxed: Box<dyn SymphoniaSource> = match source {
 		MediaSource::Path(path) => Box::new(File::open(path)?),
 		MediaSource::Bytes { data, .. } => Box::new(Cursor::new(Arc::clone(data))),
+		MediaSource::Stream(stream) => Box::new(stream.open_cursor(cancel)),
 	};
 	let mut hint = Hint::new();
 	if let Some(ext) = source.extension() {
@@ -63,6 +73,7 @@ fn source_byte_len(source: &MediaSource) -> Option<u64> {
 	match source {
 		MediaSource::Path(path) => std::fs::metadata(path).ok().map(|meta| meta.len()),
 		MediaSource::Bytes { data, .. } => Some(data.len() as u64),
+		MediaSource::Stream(stream) => Some(stream.len()),
 	}
 }
 

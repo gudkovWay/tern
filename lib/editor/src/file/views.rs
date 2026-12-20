@@ -444,6 +444,32 @@ impl FileView {
 		}
 	}
 
+	/// Streams a remote audio or video file on demand through a seekable
+	/// [`stencil_av::StreamSource`] without downloading the full file locally.
+	/// Cheap no-op when `stream` points to the same source.
+	pub fn show_media_stream(&mut self, ui: &mut UiDocument, stream: &stencil_av::StreamSource) {
+		if !self.fed.binary {
+			self.fed.binary = true;
+			self.head.chrome = None;
+		}
+		self.apply_chrome(ui);
+		self.sync_views(ui);
+		match self.mode {
+			Mode::Audio => {
+				let name = self.shown_path();
+				self
+					.ensure_audio(ui)
+					.with(ui, |ui, audio| audio.show_stream(ui, stream, &name));
+			},
+			Mode::Video => {
+				self
+					.ensure_video(ui)
+					.with(ui, |ui, video| video.show_stream(ui, stream));
+			},
+			_ => {},
+		}
+	}
+
 	/// Shows a file paged from `source` in the hex view (a binary or a text
 	/// past the text limit on this machine); cheap when it is the source
 	/// already shown.

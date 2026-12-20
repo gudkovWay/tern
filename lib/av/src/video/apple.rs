@@ -90,6 +90,9 @@ const ACTION_AT_END_PAUSE: isize = 1;
 /// `.ogv`, `.flv`) are skipped immediately so they fall straight through to the
 /// portable or `FFmpeg` engines.
 pub fn should_try(source: &MediaSource) -> bool {
+	if source.as_stream().is_some() {
+		return false;
+	}
 	if let Some(ext) = source.extension()
 		&& matches!(ext.as_str(), "avi" | "webm" | "mkv" | "ogv" | "ogg" | "flv")
 	{

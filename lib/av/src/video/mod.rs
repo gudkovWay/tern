@@ -390,6 +390,9 @@ pub(crate) fn materialize_path(source: &MediaSource) -> Result<(PathBuf, Option<
 			std::fs::write(&path, data.as_ref())?;
 			Ok((path.clone(), Some(TempMediaFile { path })))
 		},
+		MediaSource::Stream(_) => Err(AvError::UnsupportedFormat(
+			"video backend requires a local file path".to_string(),
+		)),
 	}
 }
 

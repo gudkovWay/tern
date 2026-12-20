@@ -61,8 +61,8 @@ use super::{
 	VideoBackend, VideoFrame, VideoInfo, VideoState, notify_wake, premul_rgba_bytes_to_bitmap,
 };
 use crate::{
-	AvError, MediaSource, Result,
-	audio::{make_codec_registry, open_media_source_stream},
+	AvError, CancelGuard, CancelToken, MediaSource, Result,
+	audio::{make_codec_registry, open_media_source_stream_cancellable},
 };
 
 /// Maximum decoded video frame dimension admitted by the portable engine.
@@ -115,6 +115,7 @@ enum Cmd {
 pub struct PortableVideoBackend {
 	shared: Arc<Mutex<SharedState>>,
 	cmd_tx: flume::Sender<Cmd>,
+	cancel: Mutex<Option<CancelGuard>>,
 	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -122,19 +123,20 @@ impl PortableVideoBackend {
 	/// Opens `source` with the RIFF AVI demuxer or Symphonia, decoding
 	/// frame 0 synchronously before returning.
 	pub fn open(source: &MediaSource, headless: bool, wake: Option<Wake>) -> Result<Self> {
+		let (cancel_guard, cancel_token) = CancelToken::pair();
 		// Android's codec and image reader belong to the decoder thread.
 		// Elsewhere decline unsupported codecs before starting a worker.
 		#[cfg(target_os = "android")]
 		let source = source.clone();
 		#[cfg(not(target_os = "android"))]
-		let stream = open_portable_stream(source, headless)?;
+		let stream = open_portable_stream(source, headless, cancel_token.clone())?;
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
 		let worker = Builder::new("av-portable-video", Qos::User)
 			.spawn(move || {
 				#[cfg(target_os = "android")]
-				let stream = match open_portable_stream(&source, headless) {
+				let stream = match open_portable_stream(&source, headless, cancel_token) {
 					Ok(stream) => stream,
 					Err(err) => {
 						let _ = init_tx.send(Err(err));
@@ -148,12 +150,19 @@ impl PortableVideoBackend {
 			})?;
 
 		match init_rx.recv() {
-			Ok(Ok(shared)) => Ok(Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }),
+			Ok(Ok(shared)) => Ok(Self {
+				shared,
+				cmd_tx,
+				cancel: Mutex::new(Some(cancel_guard)),
+				worker: Mutex::new(Some(worker)),
+			}),
 			Ok(Err(err)) => {
+				drop(cancel_guard);
 				let _ = worker.join();
 				Err(err)
 			},
 			Err(_) => {
+				drop(cancel_guard);
 				let _ = worker.join();
 				Err(AvError::Backend("portable video worker terminated during open".to_string()))
 			},
@@ -164,6 +173,7 @@ impl PortableVideoBackend {
 impl Drop for PortableVideoBackend {
 	fn drop(&mut self) {
 		let _ = self.cmd_tx.send(Cmd::Stop);
+		let _ = self.cancel.lock().take();
 		let worker = self.worker.lock().take();
 		if let Some(handle) = worker {
 			let _ = handle.join();
@@ -339,15 +349,20 @@ impl PortableStream {
 }
 
 /// Opens `source` as either a RIFF AVI or a Symphonia video stream.
-fn open_portable_stream(source: &MediaSource, headless: bool) -> Result<PortableStream> {
-	if is_riff_avi(source) {
-		return AviStream::open(source, headless).map(|s| PortableStream::Avi(Box::new(s)));
+fn open_portable_stream(
+	source: &MediaSource,
+	headless: bool,
+	cancel: CancelToken,
+) -> Result<PortableStream> {
+	if is_riff_avi(source, &cancel) {
+		return AviStream::open(source, headless, cancel).map(|s| PortableStream::Avi(Box::new(s)));
 	}
-	SymphoniaVideoStream::open(source, headless).map(|s| PortableStream::Symphonia(Box::new(s)))
+	SymphoniaVideoStream::open(source, headless, cancel)
+		.map(|s| PortableStream::Symphonia(Box::new(s)))
 }
 
 /// Checks whether `source` starts with a `RIFF....AVI ` header.
-fn is_riff_avi(source: &MediaSource) -> bool {
+fn is_riff_avi(source: &MediaSource, cancel: &CancelToken) -> bool {
 	let mut header = [0u8; 12];
 	match source {
 		MediaSource::Bytes { data, .. } => {
@@ -361,6 +376,12 @@ fn is_riff_avi(source: &MediaSource) -> bool {
 				return false;
 			};
 			if file.read_exact(&mut header).is_err() {
+				return false;
+			}
+		},
+		MediaSource::Stream(stream) => {
+			let mut cursor = stream.open_cursor(cancel.clone());
+			if cursor.read_exact(&mut header).is_err() {
 				return false;
 			}
 		},
@@ -820,8 +841,8 @@ struct SymphoniaVideoStream {
 }
 
 impl SymphoniaVideoStream {
-	fn open(source: &MediaSource, headless: bool) -> Result<Self> {
-		let (mss, hint) = open_media_source_stream(source)?;
+	fn open(source: &MediaSource, headless: bool, cancel: CancelToken) -> Result<Self> {
+		let (mss, hint) = open_media_source_stream_cancellable(source, cancel)?;
 		let format = symphonia::default::get_probe()
 			.probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
 			.map_err(|e| AvError::UnsupportedFormat(format!("symphonia probe failed: {e}")))?;
@@ -1082,10 +1103,11 @@ struct AviStream {
 }
 
 impl AviStream {
-	fn open(source: &MediaSource, headless: bool) -> Result<Self> {
+	fn open(source: &MediaSource, headless: bool, cancel: CancelToken) -> Result<Self> {
 		let mut reader: Box<dyn ReadSeek> = match source {
 			MediaSource::Path(path) => Box::new(File::open(path)?),
 			MediaSource::Bytes { data, .. } => Box::new(Cursor::new(Arc::clone(data))),
+			MediaSource::Stream(stream) => Box::new(stream.open_cursor(cancel)),
 		};
 
 		let file_len = reader.seek(SeekFrom::End(0))?;

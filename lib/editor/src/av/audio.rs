@@ -12,7 +12,7 @@ use std::{
 	sync::Arc,
 };
 
-use stencil_av::{AudioInfo, AudioPlayer, MediaSource, extract_waveform};
+use stencil_av::{AudioInfo, AudioPlayer, MediaSource, StreamSource, extract_waveform};
 use stencil_code::{
 	MenuContext,
 	work::{self, Budget, Handle, Task},
@@ -45,6 +45,7 @@ enum AudioSourceKey {
 	None,
 	Path(PathBuf),
 	Bytes(Arc<[u8]>),
+	Stream(StreamSource),
 }
 
 /// Output of [`OpenAudioTask`].
@@ -571,6 +572,19 @@ impl AudioView {
 		self.source_key = AudioSourceKey::Bytes(Arc::clone(bytes));
 		let ext = media_extension(name);
 		self.open_source(doc, MediaSource::bytes(Arc::clone(bytes), ext), name.to_owned());
+	}
+
+	/// Streams an audio file on demand from a seekable [`StreamSource`] without
+	/// downloading the full file locally. Cheap no-op when `stream` points to
+	/// the same source.
+	pub fn show_stream(&mut self, doc: &mut Document, stream: &StreamSource, name: &str) {
+		if let AudioSourceKey::Stream(prev) = &self.source_key
+			&& StreamSource::ptr_eq(prev, stream)
+		{
+			return;
+		}
+		self.source_key = AudioSourceKey::Stream(stream.clone());
+		self.open_source(doc, MediaSource::stream(stream.clone()), name.to_owned());
 	}
 
 	/// Starts background opening of `source` after clearing any previous

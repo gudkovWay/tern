@@ -21,7 +21,7 @@ use std::{
 	sync::Arc,
 };
 
-use stencil_av::{MediaSource, VideoFrame, VideoInfo, VideoPlayer};
+use stencil_av::{MediaSource, StreamSource, VideoFrame, VideoInfo, VideoPlayer};
 use stencil_code::{
 	MenuContext,
 	work::{self, Budget, Handle, Task},
@@ -55,14 +55,16 @@ enum VideoSourceKey {
 	None,
 	Path(PathBuf),
 	Bytes(Arc<[u8]>),
+	Stream(StreamSource),
 }
 
 impl VideoSourceKey {
-	/// Whether both name the same file or the same bytes.
+	/// Whether both name the same file, bytes, or stream.
 	fn same(&self, other: &Self) -> bool {
 		match (self, other) {
 			(Self::Path(a), Self::Path(b)) => a == b,
 			(Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
+			(Self::Stream(a), Self::Stream(b)) => StreamSource::ptr_eq(a, b),
 			_ => false,
 		}
 	}
@@ -598,6 +600,19 @@ impl VideoView {
 		self.source_key = VideoSourceKey::Bytes(Arc::clone(bytes));
 		let ext = media_extension(name);
 		self.open_source(doc, MediaSource::bytes(Arc::clone(bytes), ext));
+	}
+
+	/// Streams a video on demand from a seekable [`StreamSource`] without
+	/// downloading the full file locally. Cheap no-op when `stream` points to
+	/// the same source.
+	pub fn show_stream(&mut self, doc: &mut Document, stream: &StreamSource) {
+		if let VideoSourceKey::Stream(prev) = &self.source_key
+			&& StreamSource::ptr_eq(prev, stream)
+		{
+			return;
+		}
+		self.source_key = VideoSourceKey::Stream(stream.clone());
+		self.open_source(doc, MediaSource::stream(stream.clone()));
 	}
 
 	/// Starts background opening of `source` after releasing any previous
