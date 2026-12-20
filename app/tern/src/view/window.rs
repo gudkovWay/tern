@@ -1613,6 +1613,13 @@ impl Doc for Tern {
 		if let Event::PointerDown { pos, .. } = event {
 			self.input.pressed_at = Some(*pos);
 		}
+		#[cfg(desktop)]
+		if matches!(
+			event,
+			Event::PointerUp { .. } | Event::PointerCancel { .. } | Event::WindowFocus(false)
+		) {
+			self.stage.clear_mouse_down();
+		}
 		// An editing command (a dictation app's ⌘V) is for what had the keys
 		// before a right-click's menu took them: the menu goes, and the
 		// command goes on there.

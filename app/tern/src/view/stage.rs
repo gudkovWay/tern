@@ -898,6 +898,14 @@ pub struct Stage {
 	/// The pane a press just focused: its program's composer stays folded
 	/// until the press ends ([`typed_in`]).
 	pressed:            Option<u64>,
+	/// Last viewport cursor position seen by desktop hover-to-focus so layout
+	/// shifts under a stationary cursor never steal focus back.
+	#[cfg(desktop)]
+	hover_pos:          Option<(i32, i32)>,
+	/// Whether a mouse button is currently held down inside a pane (suppresses
+	/// focus-follows-mouse while dragging selections or dividers).
+	#[cfg(desktop)]
+	mouse_down:         bool,
 	/// `.tn-stage` size last passed to [`resized`].
 	last_size:          gfx::Size,
 	/// How many panes each tab shown held at its last sync ([`balance`]).
@@ -924,6 +932,13 @@ impl Stage {
 	/// Whether a divider is being dragged (panes follow it live).
 	pub const fn dividing(&self) -> bool {
 		self.drag.is_some()
+	}
+
+	/// Clears the desktop hover-focus drag suppression flag when a pointer
+	/// release or window blur lands outside the pane that received PointerDown.
+	#[cfg(desktop)]
+	pub(super) const fn clear_mouse_down(&mut self) {
+		self.mouse_down = false;
 	}
 
 	/// The recording control of mounted pane view `id`.
@@ -1616,6 +1631,10 @@ fn mount_pane(app: &mut Tern, id: u64) {
 	// the document).
 	doc.on_capture_event(inner, EventKind::PointerDown, move |doc, _| {
 		super::defer_tracked(doc, move |app| {
+			#[cfg(desktop)]
+			{
+				app.stage.mouse_down = true;
+			}
 			app.stage.pressed = (app.session.focus_id() != Some(id)).then_some(id);
 			claim(app, id);
 			// Focused first: a wait is answered in sight.
@@ -1627,12 +1646,44 @@ fn mount_pane(app: &mut Tern, id: u64) {
 	for kind in [EventKind::PointerUp, EventKind::PointerCancel] {
 		doc.on_capture_event(inner, kind, move |doc, _| {
 			super::defer_tracked(doc, move |app| {
+				#[cfg(desktop)]
+				{
+					app.stage.mouse_down = false;
+				}
 				if app.stage.pressed.take() == Some(id) {
 					app.render();
 				}
 			});
 		});
 	}
+	// Hyprland-style focus-follows-mouse on desktop: only reacts to real mouse
+	// cursor movement when no button is held and no top-layer overlay/menu is open.
+	#[cfg(desktop)]
+	doc.on_capture_event(pane_root, EventKind::PointerMove, move |doc, ev| {
+		if ev.pointer.kind != stencil_ui::PointerType::Mouse || doc.top_layer().is_some() {
+			return;
+		}
+		let pos = (ev.x.round() as i32, ev.y.round() as i32);
+		super::defer_tracked(doc, move |app| {
+			let moved = app.stage.hover_pos != Some(pos);
+			app.stage.hover_pos = Some(pos);
+			if !moved || !app.session.settings.focus_follows_mouse {
+				return;
+			}
+			if app.session.focus_id() == Some(id)
+				|| app.stage.mouse_down
+				|| app.stage.dividing()
+				|| app.stage.pressed.is_some()
+				|| app.ui.top_layer().is_some()
+				|| super::palette::is_open(app)
+				|| super::lightbox::is_open(app)
+				|| super::carly::is_open(app)
+			{
+				return;
+			}
+			claim(app, id);
+		});
+	});
 	// Only focus still there claims: a FocusIn queued before a later focus
 	// change (stage::sync following the session) would claim back a pane
 	// focus already left, and the two would trade focus forever.

@@ -703,6 +703,10 @@ pub struct Settings {
 	/// focus keys stay on the blocks; → still leaves a focused Files pane
 	/// (`view::commands::focus_dir`).
 	pub focus_enters_files:      bool = true,
+	/// Desktop: automatically focus a split pane when the mouse cursor moves
+	/// over it (Hyprland-style focus-follows-mouse), without stealing focus
+	/// during drags or while overlays/menus are open.
+	pub focus_follows_mouse:     bool = true,
 	/// Icons worn in place of programs' own on tabs, the palette's pane rows
 	/// and parked cards (Settings › Appearance › Program icons), by the
 	/// program's key (`codex`, `vim`: its icons' `data-program`) or its

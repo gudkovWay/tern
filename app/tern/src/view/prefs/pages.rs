@@ -276,6 +276,17 @@ pub fn general(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		|s| s.focus_edge,
 		|s, v| s.focus_edge = v,
 	);
+	#[cfg(desktop)]
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		"Focus follows mouse",
+		"Автоматически переводить фокус на пейн при наведении курсора мыши (как в Hyprland)",
+		|s| s.focus_follows_mouse,
+		|s, v| s.focus_follows_mouse = v,
+	);
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.pages.selection"));
 	switch(
