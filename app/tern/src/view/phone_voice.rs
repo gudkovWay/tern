@@ -69,6 +69,7 @@ enum Phase {
 	SmartDraft {
 		raw:           String,
 		baseline_full: Option<String>,
+		shown_at:      Instant,
 		busy:          bool,
 		suggestion:    Option<String>,
 		error:         Option<String>,
@@ -225,6 +226,11 @@ pub fn cancel(app: &mut Tern) {
 	if matches!(app.phone_ui.voice.phase, Phase::Recording { .. }) {
 		platform_voice_cancel();
 	}
+	dismiss_silent(app);
+	touch::haptic(app, Haptic::Light);
+}
+
+fn dismiss_silent(app: &mut Tern) {
 	let vc = &mut app.phone_ui.voice;
 	vc.request_id = vc.request_id.wrapping_add(1);
 	vc.phase = Phase::Idle;
@@ -232,7 +238,6 @@ pub fn cancel(app: &mut Tern) {
 	vc.started_at = None;
 	vc.elapsed_ms = 0;
 	vc.last_pcm = None;
-	touch::haptic(app, Haptic::Light);
 	render(app);
 }
 
@@ -492,12 +497,18 @@ fn tick(app: &mut Tern) {
 	for reply in replies {
 		handle_reply(app, reply);
 	}
-	if let Phase::SmartDraft { .. } = app.phone_ui.voice.phase
-		&& let Some(VoiceTarget::Pane { pane, .. }) = app.phone_ui.voice.target
-		&& app.session.focus_id() != Some(pane)
-	{
-		cancel(app);
-		return;
+	if let Phase::SmartDraft { shown_at, busy, suggestion, .. } = &app.phone_ui.voice.phase {
+		let Some(target) = app.phone_ui.voice.target else {
+			cancel(app);
+			return;
+		};
+		let pane_switched = matches!(target, VoiceTarget::Pane { pane, .. } if app.session.focus_id() != Some(pane));
+		let draft_cleared = current_target_text(app, target).is_some_and(|t| t.trim().is_empty());
+		let expired = !busy && suggestion.is_none() && shown_at.elapsed().as_secs() >= 7;
+		if pane_switched || draft_cleared || expired {
+			dismiss_silent(app);
+			return;
+		}
 	}
 	if matches!(app.phone_ui.voice.phase, Phase::Recording { paused: false }) {
 		let level = platform_voice_rms().clamp(0.05, 1.0);
@@ -557,6 +568,7 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 						app.phone_ui.voice.phase = Phase::SmartDraft {
 							raw:           text,
 							baseline_full: baseline,
+							shown_at:      Instant::now(),
 							busy:          false,
 							suggestion:    None,
 							error:         None,

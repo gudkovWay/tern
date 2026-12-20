@@ -263,6 +263,22 @@ pub fn sync(app: &mut Tern) {
 		}
 		app.system.notify(notification);
 	}
+	// Auto-dismiss delivered mobile notifications as soon as the host clears
+	// their inbox entry (e.g. handled or read on desktop), even while the phone
+	// stays in the background.
+	if !app.notices.shown.is_empty() {
+		let mut resolved = Vec::new();
+		app.notices.shown.retain(|&pane| {
+			let still_pending = app.session.inbox.entries().iter().any(|e| e.pane == pane);
+			if !still_pending {
+				resolved.push(pane);
+			}
+			still_pending
+		});
+		for pane in resolved {
+			app.system.remove_notification(&id(pane));
+		}
+	}
 }
 
 /// Whether Tern is the active app: its last `phase` being

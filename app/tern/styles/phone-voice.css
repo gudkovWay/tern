@@ -33,15 +33,22 @@
 	}
 
 	#tn-ph-voice.pv-smart {
+		left: auto;
+		right: 12px;
+		max-width: calc(100vw - 24px);
 		height: auto;
-		min-height: 44px;
-		bottom: calc(var(--tn-home, 0px) + 74px);
-		border-radius: 20px;
-		padding: 4px 2px;
+		min-height: 36px;
+		bottom: calc(var(--tn-home, 0px) + 92px);
+		border-radius: 18px;
+		padding: 3px 4px;
+		background: color-mix(in srgb, var(--ph-rise, var(--bg-5)) 92%, transparent);
+		box-shadow:
+			0 0 0 1px var(--l2),
+			0 8px 20px rgba(0, 0, 0, 0.35);
 	}
 
 	#tn-ph-win:has(#panel.ph-typing) #tn-ph-voice.pv-smart {
-		bottom: 66px;
+		bottom: 84px;
 	}
 
 	.pv-inner {
