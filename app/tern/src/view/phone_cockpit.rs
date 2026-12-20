@@ -569,6 +569,7 @@ fn render_home(app: &mut Tern, page: NodeId) {
 	};
 	let proj_count = app.phone_ui.cockpit.projects.len();
 	let creds_ok = !Credentials::load().bearer.is_empty();
+	let tui_file = active_tui_file_candidate(app);
 
 	let ui = &mut app.ui;
 	ui!(retain ui, page =>
@@ -618,6 +619,47 @@ fn render_home(app: &mut Tern, page: NodeId) {
 			});
 		})
 		.mount(ui, tiles);
+
+	phone_sheet::section(ui, page, "Файлы и отчёты (нативно, без лагов TUI)");
+	let files_group = phone_sheet::group(ui, page, "Файлы и отчёты");
+
+	if let Some((name, host, full_path)) = tui_file {
+		let label = format!("Открыть {name}");
+		let p = full_path;
+		Row::new(label)
+			.icon(Icon::File)
+			.value("Markdown / LSP")
+			.chevron()
+			.on_click(move |doc| {
+				let path = p.clone();
+				super::defer(doc, move |app| {
+					phone_sheet::close(app);
+					let _ = super::file::open(
+						app,
+						Open {
+							file: FileRef { host, path },
+							line: None,
+							col:  None,
+							how:  Where::Tab,
+						},
+					);
+					app.render();
+				});
+			})
+			.mount(ui, files_group);
+	}
+
+	Row::new("Файлы текущей папки")
+		.icon(Icon::Folder)
+		.value("Нативный просмотр")
+		.chevron()
+		.on_click(|doc| {
+			super::defer(doc, |app| {
+				phone_sheet::close(app);
+				super::files::phone::open_here(app);
+			});
+		})
+		.mount(ui, files_group);
 
 	phone_sheet::section(ui, page, "Управление и доступ");
 	let group = phone_sheet::group(ui, page, "Управление и доступ");
@@ -1764,6 +1806,32 @@ fn start_biometric_play_job(
 		})();
 		Reply::Played { repo, pipeline_id, res }
 	});
+}
+
+/// If the currently focused terminal pane is a TUI editor (e.g. Doom Emacs,
+/// nvim, vim) whose OSC title starts with a file name like
+/// `"cve_helper_master_report.md - Doom Emacs"`, returns `(name, host, path)`
+/// so the user can open it in Tern's native GPU Markdown/LSP viewer in one tap.
+fn active_tui_file_candidate(app: &Tern) -> Option<(String, HostId, PathBuf)> {
+	let pane = app.session.focused()?;
+	if pane.file().is_some() {
+		return None;
+	}
+	let raw = pane.title.trim();
+	if raw.is_empty() {
+		return None;
+	}
+	let head = raw.split(" - ").next().unwrap_or(raw).trim();
+	if head.is_empty() || head.contains('/') || head.contains('\\') || head.contains("..") {
+		return None;
+	}
+	let dot = head.rfind('.')?;
+	let ext = &head[dot + 1..];
+	if ext.is_empty() || ext.len() > 8 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+		return None;
+	}
+	let host = crate::session::hosts::host_of(pane.id);
+	Some((head.to_owned(), host, pane.dir.path.join(head)))
 }
 
 fn find_worktree_for_branch(ck: &Cockpit, repo: &str, branch: &str) -> Option<String> {
