@@ -202,6 +202,39 @@ pub struct SttResp {
 	pub inference_ms: u64,
 }
 
+/// Mode for `POST /v1/rewrite` (`Smart Composer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewriteMode {
+	/// Deterministic cleanup of speech fillers and RU/EN tech terms.
+	Fix,
+	/// Compact technical rephrasing of a prompt draft.
+	Rephrase,
+}
+
+impl RewriteMode {
+	/// Wire string accepted by `tern-companion` `POST /v1/rewrite`.
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Fix => "fix",
+			Self::Rephrase => "rephrase",
+		}
+	}
+}
+
+/// `POST /v1/rewrite` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteResp {
+	/// Rewritten prompt text.
+	pub text:       String,
+	/// Whether the text actually changed compared to input.
+	#[serde(default)]
+	pub changed:    bool,
+	/// Rewrite latency on the host in milliseconds.
+	#[serde(default)]
+	pub latency_ms: u64,
+}
+
 /// `POST /v1/auth/pair-claim` response.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -489,6 +522,35 @@ pub fn transcribe_pcm16(
 		pcm16le,
 	)?;
 	serde_json::from_slice(&body).map_err(|e| format!("invalid stt JSON: {e}"))
+}
+
+/// Sends a prompt draft to `POST /v1/rewrite` (`mode: "fix" | "rephrase"`).
+///
+/// # Errors
+/// Returns an error if the request fails, is rejected, or returns invalid JSON.
+pub fn rewrite_prompt(
+	endpoint: &Endpoint,
+	bearer: &str,
+	text: &str,
+	mode: RewriteMode,
+) -> Result<RewriteResp, String> {
+	#[derive(Serialize)]
+	struct Body<'a> {
+		text: &'a str,
+		mode: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { text, mode: mode.as_str() })
+		.map_err(|e| format!("encode rewrite body: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/rewrite",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid rewrite JSON: {e}"))
 }
 
 /// Claims a one-shot 6-digit pairing code while `tern-companion` is running

@@ -193,3 +193,24 @@
 		--mk-c: var(--tc, var(--t3));
 	}
 }
+
+/* AI Limits plugin popover: align visual hierarchy and bar density with
+   Tern's native `usage:*` card (`styles/cards/usage.css`) without altering
+   other plugin widgets. */
+.wgc[data-widget='plugin:ai-limits/limits'] {
+	width: 352px;
+	.wgc-plugin-row {
+		row-gap: 4px;
+		.wgc-k {
+			max-width: 72%;
+			font-variant-numeric: tabular-nums;
+		}
+		.wgc-plugin-v {
+			font: 500 12px var(--sans);
+			font-variant-numeric: tabular-nums;
+		}
+		.wgc-plugin-meter {
+			height: 4px;
+		}
+	}
+}

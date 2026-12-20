@@ -297,13 +297,10 @@ fn mount_card_row(
 	if row.heading {
 		let sec = ui.create(Tag::Div);
 		ui.append(parent, sec);
-		let (title, plan) = match row.text.split_once(" · ") {
-			Some((a, b)) => (a, Some(b)),
-			None => (row.text.as_str(), None),
-		};
+		let plan = row.label.as_deref().filter(|s| !s.is_empty());
 		ui!(patch ui, sec =>
 			<div class="pp-sec">
-				<span class="pp-sec-title">{title}</span>
+				<span class="pp-sec-title">{&row.text}</span>
 				<span class="pp-sec-plan" hidden={plan.is_none()}>{plan.unwrap_or_default()}</span>
 			</div>
 		);
@@ -323,19 +320,31 @@ fn mount_card_row(
 
 	let item = ui.create(Tag::Div);
 	ui.append(parent, item);
-	ui.add_class(item, "pp-item");
+	ui.add_class(item, if has_actions && row.text.is_empty() { "pp-foot" } else { "pp-item" });
 
-	let line = ui.create(Tag::Div);
-	ui.append(item, line);
-	ui!(patch ui, line =>
-		<div class="pp-line">
-			<span class="pp-lbl">{row.label.as_deref().unwrap_or_default()}</span>
-			<span class="pp-val" data-tone={tone}>{&row.text}</span>
-		</div>
-	);
+	if has_actions && row.text.is_empty() {
+		let meta = ui.create(Tag::Span);
+		ui.append(item, meta);
+		ui!(patch ui, meta => <span class="pp-foot-meta" data-tone={tone}>{row.label.as_deref().unwrap_or_default()}</span>);
+	} else {
+		let lbl_full = row.label.as_deref().unwrap_or_default();
+		let (lbl_main, lbl_reset) = match lbl_full.split_once(" · ") {
+			Some((a, b)) => (a, Some(b)),
+			None => (lbl_full, None),
+		};
+		let line = ui.create(Tag::Div);
+		ui.append(item, line);
+		ui!(patch ui, line =>
+			<div class="pp-line">
+				<span class="pp-lbl">{lbl_main}</span>
+				<span class="pp-reset" hidden={lbl_reset.is_none()}>{lbl_reset.unwrap_or_default()}</span>
+				<span class="pp-val" data-tone={tone}>{&row.text}</span>
+			</div>
+		);
+	}
 
 	if let Some(frac) = row.meter {
-		let pct = (frac.clamp(0.0, 1.0) * 100.0).round();
+		let v = frac.clamp(0.0, 1.0);
 		let meter = ui.create(Tag::Div);
 		ui.append(item, meter);
 		ui.add_class(meter, "pp-meter");
@@ -345,7 +354,7 @@ fn mount_card_row(
 		if !tone.is_empty() {
 			ui.set_attr(fill, "data-tone", tone.to_owned());
 		}
-		ui.set_style(fill, format!("width: {pct}%"));
+		ui.set_style(fill, format!("--v: {v:.4}"));
 	}
 
 	if has_actions {

@@ -18,7 +18,7 @@ use tern_icons::Icon;
 
 use super::{
 	Tern,
-	companion::{self, Credentials, Endpoint, SttResp},
+	companion::{self, Credentials, Endpoint, RewriteMode, RewriteResp, SttResp},
 	phone,
 	touch::{self, Haptic},
 };
@@ -66,13 +66,27 @@ enum Phase {
 	Idle,
 	Recording { paused: bool },
 	Transcribing,
+	SmartDraft {
+		raw:           String,
+		baseline_full: Option<String>,
+		busy:          bool,
+		suggestion:    Option<String>,
+		error:         Option<String>,
+	},
 	Error(String),
 }
 
-struct SttReply {
-	request_id: u64,
-	target:     VoiceTarget,
-	res:        Result<SttResp, String>,
+enum VoiceReply {
+	Stt {
+		request_id: u64,
+		target:     VoiceTarget,
+		res:        Result<SttResp, String>,
+	},
+	Rewrite {
+		request_id: u64,
+		target:     VoiceTarget,
+		res:        Result<RewriteResp, String>,
+	},
 }
 
 /// Unified dictation state mounted on [`super::PhoneUi`].
@@ -87,8 +101,8 @@ pub struct DictationController {
 	elapsed_ms:  u64,
 	wave:        [f32; WAVE_BARS],
 	last_pcm:    Option<Vec<u8>>,
-	rx:          Option<flume::Receiver<SttReply>>,
-	tx:          Option<flume::Sender<SttReply>>,
+	rx:          Option<flume::Receiver<VoiceReply>>,
+	tx:          Option<flume::Sender<VoiceReply>>,
 	tick_timer:  Option<TimerId>,
 }
 
@@ -150,7 +164,7 @@ fn toggle(app: &mut Tern, target: VoiceTarget) {
 		return;
 	}
 	match app.phone_ui.voice.phase {
-		Phase::Idle | Phase::Error(_) => start(app, target),
+		Phase::Idle | Phase::Error(_) | Phase::SmartDraft { .. } => start(app, target),
 		Phase::Recording { .. } => finish_and_transcribe(app),
 		Phase::Transcribing => cancel(app),
 	}
@@ -295,9 +309,152 @@ fn dispatch_stt(app: &mut Tern) {
 	let _ = stencil_thread::Builder::new("tern-voice-stt", stencil_thread::Qos::User).spawn(
 		move || {
 			let res = companion::transcribe_pcm16(&endpoint, &bearer, &pcm);
-			let _ = tx.send(SttReply { request_id, target, res });
+			let _ = tx.send(VoiceReply::Stt { request_id, target, res });
 		},
 	);
+}
+
+fn request_rewrite(app: &mut Tern, mode: RewriteMode) {
+	let Some(target) = app.phone_ui.voice.target else {
+		cancel(app);
+		return;
+	};
+	let draft = current_target_text(app, target).or_else(|| {
+		if let Phase::SmartDraft { raw, .. } = &app.phone_ui.voice.phase {
+			Some(raw.clone())
+		} else {
+			None
+		}
+	});
+	let Some(source_text) = draft.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+		cancel(app);
+		return;
+	};
+	let host = target.host();
+	let endpoint = match resolve_endpoint(app, host) {
+		Ok(ep) => ep,
+		Err(err) => {
+			if let Phase::SmartDraft { error, busy, .. } = &mut app.phone_ui.voice.phase {
+				*busy = false;
+				*error = Some(err);
+			}
+			touch::haptic(app, Haptic::Error);
+			render(app);
+			return;
+		},
+	};
+	let host_key = host_identity_key(app, host);
+	let creds = Credentials::load_for(&host_key);
+	if creds.bearer.is_empty() {
+		if let Phase::SmartDraft { error, busy, .. } = &mut app.phone_ui.voice.phase {
+			*busy = false;
+			*error = Some(String::from("Нет токена Companion"));
+		}
+		touch::haptic(app, Haptic::Error);
+		render(app);
+		return;
+	}
+	ensure_channel(app);
+	let vc = &mut app.phone_ui.voice;
+	vc.request_id = vc.request_id.wrapping_add(1);
+	let request_id = vc.request_id;
+	if let Phase::SmartDraft { baseline_full, busy, suggestion, error, .. } = &mut vc.phase {
+		*baseline_full = Some(source_text.clone());
+		*busy = true;
+		*suggestion = None;
+		*error = None;
+	}
+	touch::haptic(app, Haptic::Light);
+	render(app);
+	schedule_tick(app);
+
+	let Some(tx) = app.phone_ui.voice.tx.clone() else {
+		return;
+	};
+	let bearer = creds.bearer;
+	let _ = stencil_thread::Builder::new("tern-voice-rewrite", stencil_thread::Qos::User).spawn(
+		move || {
+			let res = companion::rewrite_prompt(&endpoint, &bearer, &source_text, mode);
+			let _ = tx.send(VoiceReply::Rewrite { request_id, target, res });
+		},
+	);
+}
+
+fn apply_suggestion(app: &mut Tern) {
+	let Some(target) = app.phone_ui.voice.target else {
+		cancel(app);
+		return;
+	};
+	let (baseline, suggestion) = match &app.phone_ui.voice.phase {
+		Phase::SmartDraft { baseline_full, suggestion: Some(s), .. } => {
+			(baseline_full.clone(), s.clone())
+		},
+		_ => {
+			cancel(app);
+			return;
+		},
+	};
+	// Stale-draft safety: verify target is still focused and user did not
+	// manually edit the draft into something unrelated while rewrite was in flight.
+	if let Some(cur) = current_target_text(app, target) {
+		let cur_trim = cur.trim();
+		if let Some(ref base) = baseline
+			&& !cur_trim.is_empty()
+			&& cur_trim != base.trim()
+		{
+			toast_level(
+				&mut app.ui,
+				ToastLevel::Info,
+				"Черновик уже изменился",
+				"Не перезаписываю, чтобы не потерять правки",
+			);
+			cancel(app);
+			return;
+		}
+	}
+	let applied = match target {
+		VoiceTarget::Pane { pane, .. } => {
+			super::composer::replace_draft(app, pane, &format!("{suggestion} "))
+		},
+		VoiceTarget::Input { node, .. } => {
+			if app.ui.contains(node) {
+				app.ui.set_input_value(node, &suggestion);
+				true
+			} else {
+				false
+			}
+		},
+	};
+	if applied {
+		touch::haptic(app, Haptic::Success);
+		super::menus::retype(app);
+	} else {
+		toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			"Не удалось применить",
+			"Вкладка или поле ввода изменились",
+		);
+	}
+	let vc = &mut app.phone_ui.voice;
+	vc.request_id = vc.request_id.wrapping_add(1);
+	vc.phase = Phase::Idle;
+	vc.target = None;
+	render(app);
+}
+
+fn current_target_text(app: &Tern, target: VoiceTarget) -> Option<String> {
+	match target {
+		VoiceTarget::Pane { pane, .. } => {
+			if app.session.focus_id() != Some(pane) {
+				return None;
+			}
+			super::composer::draft_text(app, pane)
+		},
+		VoiceTarget::Input { node, .. } => {
+			app.ui.contains(node).then(|| app.ui.input_value(node).to_owned())
+		},
+	}
 }
 
 fn ensure_channel(app: &mut Tern) {
@@ -335,6 +492,13 @@ fn tick(app: &mut Tern) {
 	for reply in replies {
 		handle_reply(app, reply);
 	}
+	if let Phase::SmartDraft { .. } = app.phone_ui.voice.phase
+		&& let Some(VoiceTarget::Pane { pane, .. }) = app.phone_ui.voice.target
+		&& app.session.focus_id() != Some(pane)
+	{
+		cancel(app);
+		return;
+	}
 	if matches!(app.phone_ui.voice.phase, Phase::Recording { paused: false }) {
 		let level = platform_voice_rms().clamp(0.05, 1.0);
 		let w = &mut app.phone_ui.voice.wave;
@@ -364,33 +528,90 @@ fn update_live_recording(app: &mut Tern) {
 	}
 }
 
-fn handle_reply(app: &mut Tern, reply: SttReply) {
-	if reply.request_id != app.phone_ui.voice.request_id {
-		return;
-	}
-	match reply.res {
-		Ok(stt) => {
-			let text = stt.text.trim();
-			app.phone_ui.voice.last_pcm = None;
-			app.phone_ui.voice.phase = Phase::Idle;
-			app.phone_ui.voice.target = None;
-			render(app);
-
-			if stt.no_speech || text.is_empty() {
-				toast_level(&mut app.ui, ToastLevel::Info, "Речь не распознана", "Попробуй сказать ближе к микрофону");
+fn handle_reply(app: &mut Tern, reply: VoiceReply) {
+	match reply {
+		VoiceReply::Stt { request_id, target, res } => {
+			if request_id != app.phone_ui.voice.request_id {
 				return;
 			}
-			deliver_text(app, reply.target, text);
+			match res {
+				Ok(stt) => {
+					let text = stt.text.trim().to_owned();
+					app.phone_ui.voice.last_pcm = None;
+					if stt.no_speech || text.is_empty() {
+						app.phone_ui.voice.phase = Phase::Idle;
+						app.phone_ui.voice.target = None;
+						render(app);
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Info,
+							"Речь не распознана",
+							"Попробуй сказать ближе к микрофону",
+						);
+						return;
+					}
+					let delivered = deliver_text(app, target, &text);
+					if delivered {
+						let baseline = current_target_text(app, target);
+						app.phone_ui.voice.target = Some(target);
+						app.phone_ui.voice.phase = Phase::SmartDraft {
+							raw:           text,
+							baseline_full: baseline,
+							busy:          false,
+							suggestion:    None,
+							error:         None,
+						};
+						render(app);
+						schedule_tick(app);
+					} else {
+						app.phone_ui.voice.phase = Phase::Idle;
+						app.phone_ui.voice.target = None;
+						render(app);
+					}
+				},
+				Err(err) => {
+					app.phone_ui.voice.phase = Phase::Error(err);
+					touch::haptic(app, Haptic::Error);
+					render(app);
+				},
+			}
 		},
-		Err(err) => {
-			app.phone_ui.voice.phase = Phase::Error(err);
-			touch::haptic(app, Haptic::Error);
-			render(app);
+		VoiceReply::Rewrite { request_id, target, res } => {
+			if request_id != app.phone_ui.voice.request_id || app.phone_ui.voice.target != Some(target) {
+				return;
+			}
+			match res {
+				Ok(rw) => {
+					let clean = rw.text.trim().to_owned();
+					if !rw.changed || clean.is_empty() {
+						toast_level(&mut app.ui, ToastLevel::Info, "Текст уже чистый", "Правок не требуется");
+						app.phone_ui.voice.phase = Phase::Idle;
+						app.phone_ui.voice.target = None;
+						render(app);
+						return;
+					}
+					if let Phase::SmartDraft { busy, suggestion, error, .. } = &mut app.phone_ui.voice.phase {
+						*busy = false;
+						*suggestion = Some(clean);
+						*error = None;
+					}
+					touch::haptic(app, Haptic::Selection);
+					render(app);
+				},
+				Err(err) => {
+					if let Phase::SmartDraft { busy, error, .. } = &mut app.phone_ui.voice.phase {
+						*busy = false;
+						*error = Some(err);
+					}
+					touch::haptic(app, Haptic::Error);
+					render(app);
+				},
+			}
 		},
 	}
 }
 
-fn deliver_text(app: &mut Tern, target: VoiceTarget, text: &str) {
+fn deliver_text(app: &mut Tern, target: VoiceTarget, text: &str) -> bool {
 	match target {
 		VoiceTarget::Pane { pane, .. } => {
 			// Strict cross-pane guard: never drop dictation into another chat.
@@ -401,7 +622,7 @@ fn deliver_text(app: &mut Tern, target: VoiceTarget, text: &str) {
 					"Диктовка не вставлена",
 					"Вкладка изменилась во время распознавания",
 				);
-				return;
+				return false;
 			}
 			let inserted = super::composer::insert(app, &format!("{text} "));
 			if inserted {
@@ -413,10 +634,11 @@ fn deliver_text(app: &mut Tern, target: VoiceTarget, text: &str) {
 				touch::haptic(app, Haptic::Success);
 				super::menus::retype(app);
 			}
+			true
 		},
 		VoiceTarget::Input { node, .. } => {
 			if !app.ui.contains(node) {
-				return;
+				return false;
 			}
 			let mut cur = app.ui.input_value(node).to_owned();
 			if !cur.trim().is_empty() && !cur.ends_with([' ', '\n']) {
@@ -425,6 +647,7 @@ fn deliver_text(app: &mut Tern, target: VoiceTarget, text: &str) {
 			cur.push_str(text);
 			app.ui.set_input_value(node, &cur);
 			touch::haptic(app, Haptic::Success);
+			true
 		},
 	}
 }
@@ -443,7 +666,9 @@ fn render(app: &mut Tern) {
 	}
 	let phase = app.phone_ui.voice.phase.clone();
 	let is_idle = matches!(phase, Phase::Idle);
+	let is_smart = matches!(phase, Phase::SmartDraft { .. });
 	app.ui.set_attr(root, "hidden", is_idle);
+	app.ui.toggle_class(root, "pv-smart", is_smart);
 	app.phone_ui.voice.timer_node = None;
 	app.phone_ui.voice.bar_nodes.clear();
 	let kids: Vec<NodeId> = app.ui.children(root).to_vec();
@@ -504,6 +729,51 @@ fn render(app: &mut Tern) {
 					<span class="pv-status">"Распознаю (GigaAM)…"</span>
 				</div>
 			);
+		},
+		Phase::SmartDraft { busy, suggestion, error, .. } => {
+			if busy {
+				ui!(retain &mut app.ui, root =>
+					<div class="pv-inner">
+						<button class="pv-cancel tp-press" type="button" aria-label="Закрыть"
+							on:pointerdown={|_, ev| ev.keep_focus()}
+							on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
+						<span class="pv-status">"✨ Улучшаю черновик…"</span>
+					</div>
+				);
+			} else if let Some(preview) = suggestion {
+				ui!(retain &mut app.ui, root =>
+					<div class="pv-smart-box">
+						<div class="pv-smart-preview">{preview}</div>
+						<div class="pv-smart-acts">
+							<button class="pv-chip tp-press" type="button"
+								on:pointerdown={|_, ev| ev.keep_focus()}
+								on:click={|doc, _| super::defer(doc, cancel)}>"Отменить"</button>
+							<button class="pv-done tp-press" type="button"
+								on:pointerdown={|_, ev| ev.keep_focus()}
+								on:click={|doc, _| super::defer(doc, apply_suggestion)}>"Применить"</button>
+						</div>
+					</div>
+				);
+			} else {
+				let err_msg = error.unwrap_or_default();
+				let has_err = !err_msg.is_empty();
+				ui!(retain &mut app.ui, root =>
+					<div class="pv-inner">
+						<button class="pv-cancel tp-press" type="button" aria-label="Скрыть"
+							on:pointerdown={|_, ev| ev.keep_focus()}
+							on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
+						if has_err {
+							<span class="pv-status err">{err_msg}</span>
+						}
+						<button class="pv-chip tp-press" type="button"
+							on:pointerdown={|_, ev| ev.keep_focus()}
+							on:click={|doc, _| super::defer(doc, |app| request_rewrite(app, RewriteMode::Fix))}>"✨ Поправить"</button>
+						<button class="pv-chip tp-press" type="button"
+							on:pointerdown={|_, ev| ev.keep_focus()}
+							on:click={|doc, _| super::defer(doc, |app| request_rewrite(app, RewriteMode::Rephrase))}>"Короче"</button>
+					</div>
+				);
+			}
 		},
 		Phase::Error(err) => {
 			ui!(retain &mut app.ui, root =>

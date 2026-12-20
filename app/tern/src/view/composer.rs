@@ -434,6 +434,28 @@ pub fn insert(app: &mut Tern, text: &str) -> bool {
 	apply(app, EditOp::Insert(text))
 }
 
+/// Returns the currently published UTF-8 draft text of pane `id`'s native
+/// composer, when available.
+pub fn draft_text(app: &Tern, id: u64) -> Option<String> {
+	app.stage
+		.grid(&app.ui, id)
+		.and_then(|g| app.ui.host_text(g.input()))
+		.map(|ht| ht.text.clone())
+}
+
+/// Replaces the entire draft of focused pane `id`'s native composer with
+/// `replacement` in a single atomic edit sequence; returns `false` if another
+/// pane is focused or the composer is unavailable.
+pub fn replace_draft(app: &mut Tern, id: u64, replacement: &str) -> bool {
+	if app.session.focus_id() != Some(id) {
+		return false;
+	}
+	if !apply(app, EditOp::Command(EditCommand::SelectAll)) {
+		return false;
+	}
+	apply(app, EditOp::Insert(replacement))
+}
+
 /// After a forwarded key only the program knows what is in the editor.
 fn local_editing(pane: &Pane) -> bool {
 	if pane.handing_over() {
