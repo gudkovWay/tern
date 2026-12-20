@@ -73,6 +73,8 @@ pub mod cloud;
 pub mod cloud_env;
 mod colors;
 pub mod commands;
+#[cfg(native)]
+pub(crate) mod companion;
 pub mod complete;
 mod composer;
 pub mod crumbs;
@@ -138,6 +140,8 @@ pub mod peek;
 #[cfg(target_os = "macos")]
 pub mod permissions;
 pub mod phone;
+#[cfg(native)]
+pub mod phone_cockpit;
 pub mod phone_actions;
 pub mod phone_agent;
 pub mod phone_hosts;
@@ -653,6 +657,9 @@ pub struct Tern {
 pub struct PhoneUi {
 	/// The phone's Attention sheet and its quiet finish in sight.
 	pub attention:   attention::Attention,
+	/// Personal Mobile Cockpit (launcher, GigaAM dictation, GitLab Release Gate).
+	#[cfg(native)]
+	pub cockpit:     phone_cockpit::Cockpit,
 	/// The phone's word on a lost connection.
 	pub link:        link::Link,
 	/// The phone shell: its top bar and drawer.

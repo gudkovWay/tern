@@ -2019,7 +2019,10 @@ impl HasSystem for Tern {
 			// the focused pane would.
 			SystemEvent::OpenUrl(url) => {
 				#[cfg(native)]
-				if super::received::open_url(url) || super::pair::open_url(self, url) {
+				if super::received::open_url(url)
+					|| super::pair::open_url(self, url)
+					|| super::phone_cockpit::open_url(self, url)
+				{
 					return;
 				}
 				#[cfg(desktop)]

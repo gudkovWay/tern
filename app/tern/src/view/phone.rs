@@ -133,6 +133,8 @@ impl Reaction for Phone {
 		super::prefs::PHONE_SETTINGS_APPEARANCE,
 		super::file::FILE_PHONE,
 		super::attention::ATTENTION,
+		#[cfg(native)]
+		super::phone_cockpit::SHEET,
 	];
 
 	fn react(app: &mut Tern, owner: NodeId, _: &(), change: Change) {
@@ -608,6 +610,12 @@ pub fn mount(app: &mut Tern) {
 					on:click={|doc, _| crate::view::defer(doc, toggle_cards)}><i:grid/></button>
 			</header>
 			<nav id="tn-dw-nav" class="dw-nav" aria-label={tr!("phone.shell.menu")}>
+				<button class="dw-row tp-press" aria-haspopup="dialog" on:click={|doc, _| crate::view::defer(doc, |app| {
+					#[cfg(native)]
+					super::phone_cockpit::open(app, false);
+				})}>
+					<i:sparkle/><span class="lbl">"Кокпит · Голос · GitLab"</span>
+				</button>
 				<div id="tn-dw-spaces" class="dw-spaces"/>
 				<button class="dw-row dw-new tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::NewSession))}>
 					<i:stack/><span class="lbl">{tr!("phone.shell.new_session")}</span>

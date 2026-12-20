@@ -136,6 +136,17 @@ fn fill(app: &mut Tern) {
 		true
 	});
 	let tiles = phone_sheet::tiles(ui, page);
+	#[cfg(native)]
+	Tile::new("Кокпит", Icon::Sparkle)
+		.meta("Голос · GitLab · omp")
+		.key("cockpit")
+		.on_click(|doc| {
+			super::defer(doc, |app| {
+				phone_sheet::close(app);
+				super::phone_cockpit::open(app, false);
+			});
+		})
+		.mount(ui, tiles);
 	let common = [
 		(
 			tr!("phone.new.terminal"),

@@ -1,0 +1,128 @@
+/* Mobile Cockpit & GitLab Release Gate (view/phone_cockpit.rs),
+   rendered inside the native phone sheet (phone-sheet.css). */
+
+@layer defaults;
+
+@scope (html.tn-phone) {
+	.ck-pad {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 4px 16px 14px;
+	}
+
+	.ck-status {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 10px 14px;
+		border-radius: 12px;
+		background: var(--plat-hl);
+		color: var(--t2);
+		font-size: 13px;
+	}
+
+	.ck-status[data-tone="ok"] {
+		color: var(--t1);
+	}
+
+	.ck-status[data-tone="bad"] {
+		color: var(--err);
+	}
+
+	.ck-field-wrap {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 8px 16px;
+	}
+
+	.ck-label {
+		font-size: 12px;
+		color: var(--t3);
+	}
+
+	.ck-input {
+		width: 100%;
+		min-height: 40px;
+		padding: 8px 12px;
+		border-radius: 10px;
+		border: 1px solid var(--l1);
+		background: var(--plat-hl);
+		color: var(--t1);
+		font-size: 14px;
+		outline: none;
+	}
+
+	.ck-textarea {
+		width: 100%;
+		min-height: 112px;
+		padding: 10px 12px;
+		border-radius: 12px;
+		border: 1px solid var(--l1);
+		background: var(--plat-hl);
+		color: var(--t1);
+		font-size: 14px;
+		line-height: 1.45;
+		outline: none;
+	}
+
+	.ck-bar {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 4px 16px 10px;
+	}
+
+	.ck-btn {
+		flex: 1;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		min-height: 42px;
+		padding: 0 14px;
+		border-radius: 12px;
+		border: 1px solid var(--l1);
+		background: var(--plat-hl);
+		color: var(--t1);
+		font-size: 14px;
+		font-weight: 500;
+	}
+
+	.ck-btn.on {
+		background: var(--sel-bg);
+		box-shadow: var(--sel-shadow);
+	}
+
+	.ck-btn.rec {
+		background: color-mix(in oklch, var(--err) 18%, var(--plat-hl));
+		color: var(--err);
+		border-color: color-mix(in oklch, var(--err) 40%, transparent);
+	}
+
+	.ck-diff {
+		padding: 10px 14px;
+		margin: 4px 16px 12px;
+		border-radius: 10px;
+		background: var(--plat-hl);
+		color: var(--t2);
+		font-family: var(--mono);
+		font-size: 12px;
+		line-height: 1.4;
+		white-space: pre-wrap;
+		overflow-x: auto;
+	}
+
+	.ck-note {
+		padding: 6px 16px;
+		font-size: 13px;
+		color: var(--t2);
+		line-height: 1.4;
+	}
+
+	.ck-note.err {
+		color: var(--err);
+	}
+}

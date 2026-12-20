@@ -1,0 +1,900 @@
+#![allow(dead_code, reason = "complete tern-companion v1 wire contract")]
+
+//! HTTP/1.1 client for the host-side `tern-companion` broker (`127.0.0.1:7390`),
+//! carried transparently over Tern's authenticated QUIC [`PageProxy`] tunnel
+//! (or direct loopback when running on the host itself).
+//!
+//! Matches `tern-companion`'s `API.md` v1.
+
+use std::{
+	fmt::Write as _,
+	io::{self, Read as _, Write as _},
+	net::{Ipv4Addr, SocketAddr, TcpStream},
+	time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use stencil_encoding::base64::{Engine as _, STANDARD};
+
+use crate::daemon::remote::PageProxy;
+
+/// Host-side loopback port of `tern-companion`.
+pub const COMPANION_PORT: u16 = 7390;
+/// Secret store key for the companion Bearer token.
+pub const SECRET_BEARER: &str = "tern-companion-token";
+/// Secret store key for the enrolled device identifier.
+pub const SECRET_DEVICE_ID: &str = "tern-companion-device-id";
+
+const IO_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_RESP_BYTES: usize = 8 * 1024 * 1024;
+
+/// How the client reaches `127.0.0.1:7390` on the target host.
+#[derive(Clone, Debug)]
+pub enum Endpoint {
+	/// Through the connected remote host's authenticated QUIC [`PageProxy`].
+	Proxy(PageProxy),
+	/// Direct local loopback (desktop host testing).
+	Direct,
+}
+
+/// Companion credentials loaded from secure storage.
+#[derive(Clone, Debug, Default)]
+pub struct Credentials {
+	/// Persistent Bearer token (`TERN_COMPANION_TOKEN`).
+	pub bearer:    String,
+	/// Stable device identifier (`poco`, etc.).
+	pub device_id: String,
+}
+
+impl Credentials {
+	/// Reads stored credentials from `stencil_secrets`.
+	pub fn load() -> Self {
+		let secrets = stencil_secrets::secrets();
+		let bearer = secrets
+			.get(SECRET_BEARER)
+			.ok()
+			.flatten()
+			.and_then(|b| String::from_utf8(b).ok())
+			.unwrap_or_default()
+			.trim()
+			.to_owned();
+		let device_id = secrets
+			.get(SECRET_DEVICE_ID)
+			.ok()
+			.flatten()
+			.and_then(|b| String::from_utf8(b).ok())
+			.map(|s| s.trim().to_owned())
+			.filter(|s| !s.is_empty())
+			.unwrap_or_else(|| String::from("poco"));
+		Self { bearer, device_id }
+	}
+
+	/// Persists credentials into `stencil_secrets`.
+	///
+	/// # Errors
+	/// Returns an error if secure storage refuses the write.
+	pub fn save(&self) -> Result<(), String> {
+		let secrets = stencil_secrets::secrets();
+		if !self.bearer.trim().is_empty() {
+			secrets
+				.set(SECRET_BEARER, self.bearer.trim().as_bytes())
+				.map_err(|e| format!("save bearer token: {e}"))?;
+		}
+		if !self.device_id.trim().is_empty() {
+			secrets
+				.set(SECRET_DEVICE_ID, self.device_id.trim().as_bytes())
+				.map_err(|e| format!("save device id: {e}"))?;
+		}
+		Ok(())
+	}
+}
+
+/// `GET /v1/health` inner STT status.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttHealth {
+	/// Whether the GigaAM worker answered.
+	pub ok:     bool,
+	/// Model identifier when reported.
+	#[serde(default)]
+	pub model:  String,
+	/// Whether weights are currently resident in memory.
+	#[serde(default)]
+	pub loaded: bool,
+}
+
+/// `GET /v1/health` response.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResp {
+	/// Companion broker readiness.
+	pub ok:  bool,
+	/// STT worker readiness.
+	#[serde(default)]
+	pub stt: SttHealth,
+}
+
+/// One Git worktree entry from `GET /v1/projects`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeInfo {
+	/// Branch name (`None` if detached HEAD).
+	pub branch:   Option<String>,
+	/// Absolute path on the host.
+	pub path:     String,
+	/// Current commit SHA.
+	pub head_sha: String,
+	/// Whether the working tree has uncommitted changes.
+	pub dirty:    bool,
+}
+
+/// One repository entry from `GET /v1/projects`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInfo {
+	/// Registry repository ID.
+	pub id:              String,
+	/// Primary checkout path on host.
+	pub path:            String,
+	/// Forge type (`gitlab`, `github`, `local`).
+	pub forge:           String,
+	/// Default branch name (`dev`, `main`).
+	pub default_branch:  String,
+	/// Discovered worktrees.
+	#[serde(default)]
+	pub worktrees:       Vec<WorktreeInfo>,
+	/// Non-fatal inventory error on this repository.
+	#[serde(default)]
+	pub inventory_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProjectsResp {
+	projects: Vec<ProjectInfo>,
+}
+
+/// `POST /v1/stt` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttResp {
+	/// Recognized draft text.
+	pub text:         String,
+	/// Audio duration in milliseconds.
+	#[serde(default)]
+	pub duration_ms:  u64,
+	/// GigaAM inference duration in milliseconds.
+	#[serde(default)]
+	pub inference_ms: u64,
+}
+
+/// `POST /v1/auth/challenge` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChallengeResp {
+	/// Diagnostic challenge ID.
+	pub challenge_id:      String,
+	/// Single-use nonce.
+	pub nonce:             String,
+	/// Exact UTF-8 string to sign with hardware ECDSA P-256.
+	pub canonical_payload: String,
+	/// Expiry Unix milliseconds.
+	pub expires_at:        i64,
+}
+
+/// Minimal GitLab pipeline summary embedded in MR/tag responses.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineMini {
+	/// Pipeline ID.
+	pub id:       u64,
+	/// Pipeline status (`success`, `running`, `failed`, `manual`, ...).
+	pub status:   String,
+	/// Pipeline commit SHA.
+	pub sha:      String,
+	/// Ref name.
+	pub ref_name: String,
+	/// GitLab web URL.
+	#[serde(default)]
+	pub web_url:  String,
+}
+
+/// One GitLab Merge Request from `GET /v1/gitlab/mrs`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrSummary {
+	/// Repository registry ID.
+	pub repo:          String,
+	/// MR IID.
+	pub iid:           u64,
+	/// MR title.
+	pub title:         String,
+	/// MR state.
+	pub state:         String,
+	/// Whether marked Draft/WIP.
+	pub draft:         bool,
+	/// Author username.
+	pub author:        String,
+	/// Source branch.
+	pub source_branch: String,
+	/// Target branch.
+	pub target_branch: String,
+	/// Head commit SHA.
+	pub head_sha:      String,
+	/// GitLab web URL.
+	#[serde(default)]
+	pub web_url:       String,
+	/// Last update timestamp.
+	#[serde(default)]
+	pub updated_at:    String,
+	/// Head pipeline summary if present.
+	#[serde(default)]
+	pub pipeline:      Option<PipelineMini>,
+}
+
+#[derive(Deserialize)]
+struct MrsResp {
+	mrs: Vec<MrSummary>,
+}
+
+/// One file diff entry from `GET /v1/gitlab/mrs/:repo/:iid/diff`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFile {
+	/// Old file path.
+	pub old_path:     String,
+	/// New file path.
+	pub new_path:     String,
+	/// Created file.
+	pub new_file:     bool,
+	/// Deleted file.
+	pub deleted_file: bool,
+	/// Renamed file.
+	pub renamed_file: bool,
+	/// Unified patch text.
+	pub diff:         String,
+}
+
+/// `GET /v1/gitlab/mrs/:repo/:iid/diff` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrDiffResp {
+	/// Repository ID.
+	pub repo:      String,
+	/// MR IID.
+	pub iid:       u64,
+	/// Head commit SHA.
+	pub head_sha:  String,
+	/// Base commit SHA.
+	#[serde(default)]
+	pub base_sha:  String,
+	/// Whether diff was truncated by host limits.
+	pub truncated: bool,
+	/// Changed files.
+	#[serde(default)]
+	pub files:     Vec<DiffFile>,
+}
+
+/// `POST /v1/gitlab/push-mr` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushMrResp {
+	/// Repository ID.
+	pub repo:     String,
+	/// Pushed branch name.
+	pub branch:   String,
+	/// Pushed commit SHA.
+	pub head_sha: String,
+	/// True if a new MR was created, false if an existing open MR was reused.
+	pub created:  bool,
+	/// Resulting MR summary.
+	pub mr:       MrSummary,
+}
+
+/// `POST /v1/gitlab/mrs/:repo/:iid/merge` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeResp {
+	/// Whether merge succeeded.
+	pub merged:             bool,
+	/// Merge commit SHA if returned.
+	#[serde(default)]
+	pub merge_commit_sha:   Option<String>,
+	/// Freshly read-back HEAD SHA of the target (`dev`) branch.
+	pub dev_head_sha:       String,
+	/// Suggested next semver release tag if detected.
+	#[serde(default)]
+	pub suggested_next_tag: Option<String>,
+}
+
+/// `POST /v1/gitlab/tags` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagResp {
+	/// Repository ID.
+	pub repo:       String,
+	/// Created tag name.
+	pub tag_name:   String,
+	/// Target branch ref.
+	pub ref_name:   String,
+	/// Tagged commit SHA.
+	pub commit_sha: String,
+	/// Triggered tag pipeline if available.
+	#[serde(default)]
+	pub pipeline:   Option<PipelineMini>,
+}
+
+/// One job inside `GET /v1/gitlab/pipelines/:repo/:id`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineJob {
+	/// Job ID.
+	pub id:       u64,
+	/// Job name.
+	pub name:     String,
+	/// Stage name.
+	pub stage:    String,
+	/// Job status.
+	pub status:   String,
+	/// Whether job is manual.
+	pub manual:   bool,
+	/// Whether job is currently playable.
+	pub playable: bool,
+	/// GitLab web URL.
+	#[serde(default)]
+	pub web_url:  String,
+}
+
+/// `GET /v1/gitlab/pipelines/:repo/:id` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineDetailResp {
+	/// Repository ID.
+	pub repo:     String,
+	/// Pipeline ID.
+	pub id:       u64,
+	/// Pipeline commit SHA.
+	pub sha:      String,
+	/// Pipeline status.
+	pub status:   String,
+	/// Ref name.
+	pub ref_name: String,
+	/// GitLab web URL.
+	#[serde(default)]
+	pub web_url:  String,
+	/// Pipeline jobs.
+	#[serde(default)]
+	pub jobs:     Vec<PipelineJob>,
+}
+
+/// `POST /v1/gitlab/jobs/:repo/:id/play` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayJobResp {
+	/// Job ID.
+	pub job_id:     u64,
+	/// Job name.
+	pub name:       String,
+	/// New job status.
+	pub status:     String,
+	/// Job commit SHA.
+	pub commit_sha: String,
+}
+
+#[derive(Deserialize)]
+struct ErrorResp {
+	#[serde(default)]
+	error: String,
+}
+
+/// Calls `GET /v1/health` (no Bearer required).
+///
+/// # Errors
+/// Returns an error if the tunnel or companion is unreachable.
+pub fn health(endpoint: &Endpoint) -> Result<HealthResp, String> {
+	let body = request(endpoint, "GET", "/v1/health", None, None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid health JSON: {e}"))
+}
+
+/// Calls `GET /v1/projects`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn projects(endpoint: &Endpoint, bearer: &str) -> Result<Vec<ProjectInfo>, String> {
+	let body = request(endpoint, "GET", "/v1/projects", Some(bearer), None, None, &[])?;
+	let parsed: ProjectsResp =
+		serde_json::from_slice(&body).map_err(|e| format!("invalid projects JSON: {e}"))?;
+	Ok(parsed.projects)
+}
+
+/// Sends raw 16 kHz mono PCM16LE bytes to `POST /v1/stt`.
+///
+/// # Errors
+/// Returns an error if STT fails or is unavailable.
+pub fn transcribe_pcm16(
+	endpoint: &Endpoint,
+	bearer: &str,
+	pcm16le: &[u8],
+) -> Result<SttResp, String> {
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/stt",
+		Some(bearer),
+		None,
+		Some("audio/pcm;rate=16000;channels=1"),
+		pcm16le,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid stt JSON: {e}"))
+}
+
+/// Registers this device's hardware ECDSA P-256 public key using the one-shot
+/// pairing token.
+///
+/// # Errors
+/// Returns an error if pairing is disabled, token is invalid, or key conflicts.
+pub fn register_device(
+	endpoint: &Endpoint,
+	bearer: &str,
+	pairing_token: &str,
+	device_id: &str,
+	public_key_spki_b64: &str,
+) -> Result<(), String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		device_id:           &'a str,
+		public_key_spki_b64: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { device_id, public_key_spki_b64 })
+		.map_err(|e| format!("encode register body: {e}"))?;
+	let _ = request(
+		endpoint,
+		"POST",
+		"/v1/auth/register-device",
+		Some(bearer),
+		Some(pairing_token),
+		Some("application/json"),
+		&raw,
+	)?;
+	Ok(())
+}
+
+/// Requests a single-use 60 s biometric challenge and verifies the returned
+/// canonical payload matches the locally composed `(nonce, action, target_id,
+/// expected_head_sha)` before any biometric prompt is shown.
+///
+/// # Errors
+/// Returns an error if the challenge fails or mismatches the intended action.
+pub fn challenge(
+	endpoint: &Endpoint,
+	bearer: &str,
+	device_id: &str,
+	action: &str,
+	target_id: &str,
+	expected_head_sha: &str,
+) -> Result<ChallengeResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		device_id:         &'a str,
+		action:            &'a str,
+		target_id:         &'a str,
+		expected_head_sha: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { device_id, action, target_id, expected_head_sha })
+		.map_err(|e| format!("encode challenge: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/auth/challenge",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	let resp: ChallengeResp =
+		serde_json::from_slice(&body).map_err(|e| format!("invalid challenge JSON: {e}"))?;
+	let expected = format!("{}|{action}|{target_id}|{expected_head_sha}", resp.nonce);
+	if resp.canonical_payload != expected {
+		return Err(String::from("challenge canonicalPayload mismatch"));
+	}
+	Ok(resp)
+}
+
+/// Lists GitLab MRs for `repo`.
+///
+/// # Errors
+/// Returns an error on GitLab or companion failure.
+pub fn list_mrs(
+	endpoint: &Endpoint,
+	bearer: &str,
+	repo: &str,
+	state: &str,
+) -> Result<Vec<MrSummary>, String> {
+	let path = format!("/v1/gitlab/mrs?repo={repo}&state={state}");
+	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
+	let parsed: MrsResp =
+		serde_json::from_slice(&body).map_err(|e| format!("invalid mrs JSON: {e}"))?;
+	Ok(parsed.mrs)
+}
+
+/// Fetches unified diff for a GitLab MR.
+///
+/// # Errors
+/// Returns an error on GitLab or companion failure.
+pub fn mr_diff(
+	endpoint: &Endpoint,
+	bearer: &str,
+	repo: &str,
+	iid: u64,
+) -> Result<MrDiffResp, String> {
+	let path = format!("/v1/gitlab/mrs/{repo}/{iid}/diff");
+	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid diff JSON: {e}"))
+}
+
+/// Executes a biometric-signed `POST /v1/gitlab/push-mr`.
+///
+/// # Errors
+/// Returns an error on signature, worktree, or GitLab failure.
+pub fn push_mr(
+	endpoint: &Endpoint,
+	bearer: &str,
+	device_id: &str,
+	nonce: &str,
+	expected_head_sha: &str,
+	signature_der_b64: &str,
+	repo: &str,
+	branch: &str,
+) -> Result<PushMrResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		device_id:         &'a str,
+		nonce:             &'a str,
+		expected_head_sha: &'a str,
+		signature_der_b64: &'a str,
+		repo:              &'a str,
+		branch:            &'a str,
+	}
+	let raw = serde_json::to_vec(&Body {
+		device_id,
+		nonce,
+		expected_head_sha,
+		signature_der_b64,
+		repo,
+		branch,
+	})
+	.map_err(|e| format!("encode push-mr: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/gitlab/push-mr",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid push-mr JSON: {e}"))
+}
+
+/// Executes a biometric-signed `POST /v1/gitlab/mrs/:repo/:iid/merge`.
+///
+/// # Errors
+/// Returns an error on signature, SHA, pipeline, or GitLab failure.
+pub fn merge_mr(
+	endpoint: &Endpoint,
+	bearer: &str,
+	device_id: &str,
+	nonce: &str,
+	expected_head_sha: &str,
+	signature_der_b64: &str,
+	repo: &str,
+	iid: u64,
+) -> Result<MergeResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		device_id:         &'a str,
+		nonce:             &'a str,
+		expected_head_sha: &'a str,
+		signature_der_b64: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body {
+		device_id,
+		nonce,
+		expected_head_sha,
+		signature_der_b64,
+	})
+	.map_err(|e| format!("encode merge: {e}"))?;
+	let path = format!("/v1/gitlab/mrs/{repo}/{iid}/merge");
+	let body = request(
+		endpoint,
+		"POST",
+		&path,
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid merge JSON: {e}"))
+}
+
+/// Executes a biometric-signed `POST /v1/gitlab/tags`.
+///
+/// # Errors
+/// Returns an error on signature, ref, SHA, or GitLab failure.
+pub fn create_tag(
+	endpoint: &Endpoint,
+	bearer: &str,
+	device_id: &str,
+	nonce: &str,
+	expected_head_sha: &str,
+	signature_der_b64: &str,
+	repo: &str,
+	tag_name: &str,
+	ref_name: &str,
+) -> Result<TagResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		device_id:         &'a str,
+		nonce:             &'a str,
+		expected_head_sha: &'a str,
+		signature_der_b64: &'a str,
+		repo:              &'a str,
+		tag_name:          &'a str,
+		#[serde(rename = "ref")]
+		ref_name:          &'a str,
+	}
+	let raw = serde_json::to_vec(&Body {
+		device_id,
+		nonce,
+		expected_head_sha,
+		signature_der_b64,
+		repo,
+		tag_name,
+		ref_name,
+	})
+	.map_err(|e| format!("encode tag: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/gitlab/tags",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid tag JSON: {e}"))
+}
+
+/// Polls a GitLab pipeline and its jobs (`GET /v1/gitlab/pipelines/:repo/:id`).
+///
+/// # Errors
+/// Returns an error on GitLab or companion failure.
+pub fn pipeline_detail(
+	endpoint: &Endpoint,
+	bearer: &str,
+	repo: &str,
+	pipeline_id: u64,
+) -> Result<PipelineDetailResp, String> {
+	let path = format!("/v1/gitlab/pipelines/{repo}/{pipeline_id}");
+	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid pipeline JSON: {e}"))
+}
+
+/// Executes a biometric-signed `POST /v1/gitlab/jobs/:repo/:id/play`.
+///
+/// # Errors
+/// Returns an error on signature, job state, or GitLab failure.
+pub fn play_job(
+	endpoint: &Endpoint,
+	bearer: &str,
+	device_id: &str,
+	nonce: &str,
+	expected_head_sha: &str,
+	signature_der_b64: &str,
+	repo: &str,
+	job_id: u64,
+) -> Result<PlayJobResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		device_id:         &'a str,
+		nonce:             &'a str,
+		expected_head_sha: &'a str,
+		signature_der_b64: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body {
+		device_id,
+		nonce,
+		expected_head_sha,
+		signature_der_b64,
+	})
+	.map_err(|e| format!("encode play job: {e}"))?;
+	let path = format!("/v1/gitlab/jobs/{repo}/{job_id}/play");
+	let body = request(
+		endpoint,
+		"POST",
+		&path,
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid play job JSON: {e}"))
+}
+
+/// Minimal HTTP/1.1 request over either a `PageProxy` (`CONNECT` tunnel) or
+/// direct loopback TCP.
+fn request(
+	endpoint: &Endpoint,
+	method: &str,
+	path: &str,
+	bearer: Option<&str>,
+	pairing_token: Option<&str>,
+	content_type: Option<&str>,
+	body: &[u8],
+) -> Result<Vec<u8>, String> {
+	let mut stream = connect(endpoint)?;
+	let mut head = String::with_capacity(256);
+	let _ = write!(
+		head,
+		"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{COMPANION_PORT}\r\nConnection: close\r\n"
+	);
+	if let Some(tok) = bearer
+		&& !tok.trim().is_empty()
+	{
+		let _ = write!(head, "Authorization: Bearer {}\r\n", tok.trim());
+	}
+	if let Some(pair) = pairing_token
+		&& !pair.trim().is_empty()
+	{
+		let _ = write!(head, "X-Pairing-Token: {}\r\n", pair.trim());
+	}
+	if let Some(ct) = content_type {
+		let _ = write!(head, "Content-Type: {ct}\r\n");
+	}
+	if !body.is_empty() || method == "POST" {
+		let _ = write!(head, "Content-Length: {}\r\n", body.len());
+	}
+	head.push_str("\r\n");
+
+	stream
+		.write_all(head.as_bytes())
+		.map_err(|e| format!("write request head: {e}"))?;
+	if !body.is_empty() {
+		stream
+			.write_all(body)
+			.map_err(|e| format!("write request body: {e}"))?;
+	}
+	stream.flush().map_err(|e| format!("flush request: {e}"))?;
+
+	let mut raw = Vec::with_capacity(4096);
+	let mut buf = [0u8; 8192];
+	loop {
+		match stream.read(&mut buf) {
+			Ok(0) => break,
+			Ok(n) => {
+				if raw.len() + n > MAX_RESP_BYTES {
+					return Err(String::from("companion response exceeded 8 MiB limit"));
+				}
+				raw.extend_from_slice(&buf[..n]);
+			},
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+			Err(e) => return Err(format!("read response: {e}")),
+		}
+	}
+	parse_http_response(&raw)
+}
+
+fn connect(endpoint: &Endpoint) -> Result<TcpStream, String> {
+	match endpoint {
+		Endpoint::Direct => {
+			let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, COMPANION_PORT));
+			let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+				.map_err(|e| format!("companion loopback connect failed: {e}"))?;
+			let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+			let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+			Ok(stream)
+		},
+		Endpoint::Proxy(proxy) => {
+			let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, proxy.port));
+			let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+				.map_err(|e| format!("proxy connect failed: {e}"))?;
+			let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+			let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+			let auth = STANDARD.encode(format!("{}:{}", proxy.user, proxy.password));
+			let connect_req = format!(
+				"CONNECT 127.0.0.1:{COMPANION_PORT} HTTP/1.1\r\nHost: 127.0.0.1:{COMPANION_PORT}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+			);
+			stream
+				.write_all(connect_req.as_bytes())
+				.map_err(|e| format!("proxy CONNECT write failed: {e}"))?;
+			let mut head = Vec::with_capacity(256);
+			let mut b = [0u8; 1];
+			loop {
+				stream
+					.read_exact(&mut b)
+					.map_err(|e| format!("proxy CONNECT read failed: {e}"))?;
+				head.push(b[0]);
+				if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
+					break;
+				}
+				if head.len() > 8192 {
+					return Err(String::from("proxy CONNECT response too large"));
+				}
+			}
+			let line = String::from_utf8_lossy(&head);
+			let first = line.lines().next().unwrap_or_default();
+			if !first.contains(" 200") {
+				return Err(format!("QUIC tunnel refused: {first}"));
+			}
+			Ok(stream)
+		},
+	}
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+	let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+		return Err(String::from("malformed HTTP response from companion"));
+	};
+	let head_str = String::from_utf8_lossy(&raw[..sep]);
+	let status_line = head_str.lines().next().unwrap_or_default();
+	let status: u16 = status_line
+		.split_whitespace()
+		.nth(1)
+		.and_then(|s| s.parse().ok())
+		.unwrap_or(0);
+	let chunked = head_str.lines().any(|l| {
+		l.to_ascii_lowercase().starts_with("transfer-encoding:")
+			&& l.to_ascii_lowercase().contains("chunked")
+	});
+	let payload = &raw[sep + 4..];
+	let body = if chunked {
+		decode_chunked(payload)?
+	} else {
+		payload.to_vec()
+	};
+	if (200..300).contains(&status) {
+		Ok(body)
+	} else {
+		let code = serde_json::from_slice::<ErrorResp>(&body)
+			.ok()
+			.map(|e| e.error)
+			.filter(|s| !s.is_empty())
+			.unwrap_or_else(|| String::from_utf8_lossy(&body).trim().to_owned());
+		Err(format!("HTTP {status}: {code}"))
+	}
+}
+
+fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
+	let mut out = Vec::new();
+	loop {
+		let Some(crlf) = src.windows(2).position(|w| w == b"\r\n") else {
+			break;
+		};
+		let len_str = std::str::from_utf8(&src[..crlf])
+			.unwrap_or_default()
+			.split(';')
+			.next()
+			.unwrap_or_default()
+			.trim();
+		let len = usize::from_str_radix(len_str, 16)
+			.map_err(|e| format!("invalid chunk length '{len_str}': {e}"))?;
+		src = &src[crlf + 2..];
+		if len == 0 {
+			break;
+		}
+		if src.len() < len {
+			return Err(String::from("truncated chunked response"));
+		}
+		out.extend_from_slice(&src[..len]);
+		src = &src[len..];
+		if src.starts_with(b"\r\n") {
+			src = &src[2..];
+		}
+	}
+	Ok(out)
+}
