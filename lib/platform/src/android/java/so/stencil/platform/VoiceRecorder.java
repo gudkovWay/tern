@@ -5,6 +5,7 @@ import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.media.audiofx.NoiseSuppressor;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
 
@@ -22,8 +23,10 @@ final class VoiceRecorder {
 
     private static final Object LOCK = new Object();
     private static volatile boolean recording;
+    private static volatile boolean paused;
     private static volatile float rms;
     private static AudioRecord audioRecord;
+    private static NoiseSuppressor noiseSuppressor;
     private static Thread worker;
     private static ByteArrayOutputStream pcm;
 
@@ -66,16 +69,43 @@ final class VoiceRecorder {
                 return "error: AudioRecord failed to initialize";
             }
             ByteArrayOutputStream out = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 4);
+            NoiseSuppressor ns = null;
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    ns = NoiseSuppressor.create(rec.getAudioSessionId());
+                    if (ns != null) {
+                        ns.setEnabled(true);
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "NoiseSuppressor unavailable: " + t.getMessage());
+                if (ns != null) {
+                    try {
+                        ns.release();
+                    } catch (Throwable ignored) {
+                    }
+                    ns = null;
+                }
+            }
             audioRecord = rec;
+            noiseSuppressor = ns;
             pcm = out;
             rms = 0f;
+            paused = false;
             recording = true;
             try {
                 rec.startRecording();
             } catch (IllegalStateException e) {
                 recording = false;
+                if (ns != null) {
+                    try {
+                        ns.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 rec.release();
                 audioRecord = null;
+                noiseSuppressor = null;
                 pcm = null;
                 return "error: " + e.getMessage();
             }
@@ -84,6 +114,10 @@ final class VoiceRecorder {
                 while (recording) {
                     int n = rec.read(chunk, 0, chunk.length);
                     if (n > 0) {
+                        if (paused) {
+                            rms = 0f;
+                            continue;
+                        }
                         double sumSq = 0.0;
                         int samples = n / 2;
                         for (int i = 0; i + 1 < n; i += 2) {
@@ -118,15 +152,45 @@ final class VoiceRecorder {
 
     /** Stops recording and returns the captured 16 kHz mono PCM16LE bytes. */
     static byte[] stop() {
+        return finish(true);
+    }
+
+    /** Stops recording and discards captured bytes. */
+    static void cancel() {
+        finish(false);
+    }
+
+    static void pause() {
+        if (recording) {
+            paused = true;
+            rms = 0f;
+        }
+    }
+
+    static void resume() {
+        if (recording) {
+            paused = false;
+        }
+    }
+
+    static boolean isPaused() {
+        return recording && paused;
+    }
+
+    private static byte[] finish(boolean keepBytes) {
         AudioRecord rec;
+        NoiseSuppressor ns;
         Thread t;
         ByteArrayOutputStream out;
         synchronized (LOCK) {
             recording = false;
+            paused = false;
             rec = audioRecord;
+            ns = noiseSuppressor;
             t = worker;
             out = pcm;
             audioRecord = null;
+            noiseSuppressor = null;
             worker = null;
             pcm = null;
             rms = 0f;
@@ -144,10 +208,16 @@ final class VoiceRecorder {
                 Thread.currentThread().interrupt();
             }
         }
+        if (ns != null) {
+            try {
+                ns.release();
+            } catch (Throwable ignored) {
+            }
+        }
         if (rec != null) {
             rec.release();
         }
-        if (out == null) {
+        if (!keepBytes || out == null) {
             return new byte[0];
         }
         synchronized (out) {
@@ -160,6 +230,6 @@ final class VoiceRecorder {
     }
 
     static float rmsLevel() {
-        return recording ? rms : 0f;
+        return (recording && !paused) ? rms : 0f;
     }
 }

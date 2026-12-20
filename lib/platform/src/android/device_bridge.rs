@@ -206,6 +206,30 @@ pub fn voice_stop() -> Result<Vec<u8>, String> {
 	})
 }
 
+/// Cancels active microphone recording and discards captured bytes.
+pub fn voice_cancel() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("voiceCancel"), jni_sig!("()V"), &[])?;
+		Ok(())
+	});
+}
+
+/// Pauses active microphone recording (keeps the session open).
+pub fn voice_pause() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("voicePause"), jni_sig!("()V"), &[])?;
+		Ok(())
+	});
+}
+
+/// Resumes paused microphone recording.
+pub fn voice_resume() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("voiceResume"), jni_sig!("()V"), &[])?;
+		Ok(())
+	});
+}
+
 /// Returns whether voice recording is currently active.
 pub fn voice_is_recording() -> bool {
 	with_activity(|env, activity| {

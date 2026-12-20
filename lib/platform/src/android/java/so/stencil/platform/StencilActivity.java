@@ -220,6 +220,18 @@ public final class StencilActivity extends NativeActivity {
         return VoiceRecorder.stop();
     }
 
+    public void voiceCancel() {
+        VoiceRecorder.cancel();
+    }
+
+    public void voicePause() {
+        VoiceRecorder.pause();
+    }
+
+    public void voiceResume() {
+        VoiceRecorder.resume();
+    }
+
     public boolean voiceIsRecording() {
         return VoiceRecorder.isRecording();
     }
