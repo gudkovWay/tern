@@ -128,7 +128,10 @@ final class VoiceRecorder {
                             sumSq += norm * norm;
                         }
                         if (samples > 0) {
-                            rms = (float) Math.min(1.0, Math.sqrt(sumSq / samples) * 3.0);
+                            double raw = Math.sqrt(sumSq / samples);
+                            // Perceptual curve so conversational speech produces lively waveform bars.
+                            double scaled = Math.min(1.0, raw * 7.5);
+                            rms = (float) Math.pow(scaled, 0.65);
                         }
                         synchronized (out) {
                             if (out.size() + n <= MAX_BYTES) {

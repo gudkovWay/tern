@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use stencil_kit::{ToastLevel, toast_level};
-use stencil_ui::{NodeId, TimerId, css::{Length, Property}, ui};
+use stencil_ui::{NodeId, Tag, TimerId, css::{Length, Property}, ui};
 use tern_icons::Icon;
 
 use super::{
@@ -30,7 +30,7 @@ use crate::{
 /// Stylesheet attached to the phone shell (`phone.rs`).
 pub(super) const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-voice.css");
 
-const WAVE_BARS: usize = 18;
+const WAVE_BARS: usize = 24;
 const TICK_MS: f64 = 65.0;
 
 /// Where a dictation session should insert its recognized text.
@@ -455,8 +455,9 @@ fn render(app: &mut Tern) {
 			);
 			for level in samples {
 				let h = (4.0 + level * 24.0).round();
-				let mut bar = NodeId::default();
-				ui!(retain &mut app.ui, wave_box => <span ref={&mut bar} class="pv-bar"/>);
+				let bar = app.ui.create(Tag::Span);
+				app.ui.add_class(bar, "pv-bar");
+				app.ui.append(wave_box, bar);
 				app.ui.style(bar).set(Property::Height, Length::Px(h));
 			}
 		},

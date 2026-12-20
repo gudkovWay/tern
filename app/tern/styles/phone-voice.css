@@ -7,25 +7,29 @@
 @scope (html.tn-phone) {
 	#tn-ph-voice {
 		position: fixed;
-		z-index: 42;
-		left: var(--ph-island);
-		right: var(--ph-island);
-		bottom: calc(var(--ph-island) + 6px);
-		height: 52px;
+		z-index: 48;
+		left: 10px;
+		right: 10px;
+		bottom: calc(var(--tn-home, 0px) + 8px);
+		height: 54px;
 		padding: 0;
 		display: flex;
 		align-items: stretch;
-		border-radius: 26px;
-		background: var(--pop-fill);
-		backdrop-filter: var(--pop-filter);
+		border-radius: 27px;
+		background: var(--ph-rise, var(--bg-5));
 		box-shadow:
-			0 0 0 0.5px var(--pop-edge),
-			var(--ph-bar-shadow);
+			0 0 0 1px var(--l2),
+			0 12px 32px rgba(0, 0, 0, 0.45);
 		color: var(--t1);
 		touch-action: none;
 		&[hidden] {
 			display: none;
 		}
+	}
+
+	#tn-ph-win:has(#tn-ph-voice:not([hidden])) [data-keyrow] {
+		visibility: hidden;
+		pointer-events: none;
 	}
 
 	.pv-inner {
@@ -40,7 +44,7 @@
 	#tn-ph-win:has(#panel.ph-typing) #tn-ph-voice {
 		left: 8px;
 		right: 8px;
-		bottom: 8px;
+		bottom: 6px;
 	}
 
 	.pv-cancel,
