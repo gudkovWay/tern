@@ -312,6 +312,8 @@ pub(super) fn fetched(app: &mut Tern, fetch: Fetch) {
 		// Handed over as its pieces came.
 		#[cfg(native)]
 		Fetching::Page(_) => {},
+		// Delivered directly to the media decoder thread in `events.rs`.
+		Fetching::Stream(_) => {},
 	}
 }
 

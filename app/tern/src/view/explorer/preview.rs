@@ -416,6 +416,18 @@ fn on_fetched(
 			}
 			return set_status(app, pane_id, Load::Ready, None);
 		},
+		file::PreviewData::Stream(stream) => {
+			if let Some(v) = app
+				.stage
+				.registered_mut::<crate::view::explorer::ExplorerView>(pane_id)
+			{
+				v.preview.copy = None;
+				if let Some(handle) = v.preview.view {
+					handle.with_view(&mut app.ui, |ui, fv| fv.show_media_stream(ui, &stream));
+				}
+			}
+			return set_status(app, pane_id, Load::Ready, None);
+		},
 		file::PreviewData::External => {
 			let path = hosts::on_this_machine(target.host).then_some(target.path.as_path());
 			if let Some(handle) = app

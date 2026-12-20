@@ -865,6 +865,10 @@ fn inspect(app: &mut Tern, id: u64, file: &FileRef) {
 			match ReadFrom::here(target.host, false) {
 				ReadFrom::Disk => show(app, id, Media::on_disk(kind, &target.path)),
 				ReadFrom::Nowhere => not_in_browser(app, id),
+				ReadFrom::Copy if file::streams_remotely(kind) => {
+					let stream = file::open_remote_stream(app, &target, head.into(), size);
+					show(app, id, Media::from_stream(kind, &stream));
+				},
 				ReadFrom::Copy => {
 					file::stream_copy(app, owner, &target, head, size, move |app, copy| match copy {
 						Ok(copy) => copied(app, id, kind, copy),

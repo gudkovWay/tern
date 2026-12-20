@@ -45,6 +45,8 @@ pub(in crate::view) fn preview_text(
 pub(in crate::view) enum PreviewData {
 	/// A native player reads the file itself, or a streamed local copy.
 	Player(Option<LocalCopy>),
+	/// A native player streams remote bytes on demand without copying locally.
+	Stream(stencil_av::StreamSource),
 	/// The platform opens the file; another host's path is never passed to it.
 	External,
 	TooLarge,
@@ -84,6 +86,9 @@ pub(in crate::view) fn preview_file(
 			done(app, Ok(PreviewData::External));
 		} else if matches!(kind, Kind::Audio | Kind::Video) && source == ReadFrom::Disk {
 			done(app, Ok(PreviewData::Player(None)));
+		} else if matches!(kind, Kind::Audio | Kind::Video) && streams_remotely(kind) {
+			let stream = open_remote_stream(app, &file, head.into(), size);
+			done(app, Ok(PreviewData::Stream(stream)));
 		} else if !kind.is_text() && kind != Kind::Hex && size > stencil_code::limits::FULL {
 			done(app, Ok(PreviewData::TooLarge));
 		} else if matches!(kind, Kind::Audio | Kind::Video) {

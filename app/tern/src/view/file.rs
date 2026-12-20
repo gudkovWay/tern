@@ -194,6 +194,7 @@ pub mod send;
 #[cfg(native)]
 pub mod served;
 pub mod sheets;
+mod stream;
 mod undo;
 mod views;
 mod web;
@@ -268,6 +269,7 @@ pub(super) use preview::{PreviewData, TEXT_BYTES, preview_file, preview_text};
 pub use quick::quick_look;
 use saves::*;
 pub use saves::{auto_save_pending, save, saving, window_blurred};
+pub(crate) use stream::{open_remote_stream, streams_remotely};
 use views::*;
 pub use views::{record_soon, tick};
 
@@ -314,6 +316,8 @@ pub struct Files {
 	fetches:              Vec<Fetch>,
 	/// Disk work whose result is delivered on the next file service wake.
 	io:                   Vec<(ReadOwner, IoPoll)>,
+	/// Background media range requests drained into `client.bytes` on `poll`.
+	streams:              stream::StreamBridge,
 	/// Downloads of the web images rendered Markdown shows.
 	web:                  web::Downloads,
 	/// On-demand Tree-sitter WebAssembly grammar downloads.
@@ -601,6 +605,8 @@ enum Fetching {
 	/// come ([`served`]).
 	#[cfg(native)]
 	Page(crate::daemon::remote::FileAsk),
+	/// One chunk read for a background seekable media stream ([`stream`]).
+	Stream(stream::StreamReply),
 }
 
 type ReadReply = Box<dyn FnOnce(&mut Tern, Result<(Vec<u8>, u64), wire::Error>)>;
@@ -846,6 +852,8 @@ struct Doc {
 	fetch:       Option<(u64, Vec<u8>)>,
 	/// The local copy of a remote External file, once it arrived.
 	local:       Option<LocalCopy>,
+	/// Seekable remote media stream (chunked on-demand reads over the hub).
+	stream:      Option<stencil_av::StreamSource>,
 	/// Where the load stands.
 	load:        Load,
 	/// The file on disk as last seen (`None`: new or removed).
@@ -944,6 +952,7 @@ impl Doc {
 			pages: None,
 			fetch: None,
 			local: None,
+			stream: None,
 			load: Load::Opening,
 			disk: None,
 			new_file: false,

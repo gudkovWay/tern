@@ -229,6 +229,8 @@ impl Reaction for FilePane {
 					Mode::Audio | Mode::Video if doc.bytes.is_none() => {
 						if crate::session::hosts::on_this_machine(doc.file.host) {
 							view.show_media_path(ui, &doc.file.path);
+						} else if let Some(stream) = &doc.stream {
+							view.show_media_stream(ui, stream);
 						} else if let Some(copy) = &doc.local {
 							view.show_media_path(ui, copy.path());
 						}

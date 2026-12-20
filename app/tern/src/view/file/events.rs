@@ -10,6 +10,7 @@ pub fn poll(app: &mut Tern) {
 	let _span = tracing::trace_span!("file_poll").entered();
 	web::land(app);
 	wiki::poll(app);
+	stream::poll(app);
 	let now = app.ui.now;
 	let events: Vec<FileEvent> = app.files.client.poll().collect();
 	let mut render = poll_io(app);
@@ -241,6 +242,24 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 					}
 					if !last && !reading {
 						app.files.client.cancel_bytes(ticket);
+					}
+					return false;
+				}
+				// A seekable media stream chunk goes straight to its decoder thread.
+				if let Fetching::Stream(reply) = &fetch.what {
+					if reply.is_disconnected() {
+						app.files.fetches.remove(at);
+						if !last {
+							app.files.client.cancel_bytes(ticket);
+						}
+						return false;
+					}
+					fetch.bytes.extend_from_slice(&bytes);
+					if last {
+						let fetch = app.files.fetches.remove(at);
+						if let Fetching::Stream(reply) = fetch.what {
+							let _ = reply.send(Ok(fetch.bytes));
+						}
 					}
 					return false;
 				}
@@ -623,8 +642,12 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				let page = matches!(app.files.fetches[at].what, Fetching::Page(_));
 				#[cfg(not(native))]
 				let page = false;
-				if page || matches!(app.files.fetches[at].what, Fetching::Thumbnail(_)) {
-					tracing::debug!(id = ticket, error = %error, "preview or page file unread");
+				if page
+					|| matches!(
+						app.files.fetches[at].what,
+						Fetching::Thumbnail(_) | Fetching::Stream(_)
+					) {
+					tracing::debug!(id = ticket, error = %error, "preview, stream, or page file unread");
 				} else {
 					tracing::warn!(id = ticket, error = %error, "cannot fetch file bytes");
 				}
@@ -650,6 +673,10 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 					#[cfg(native)]
 					Fetching::Page(ask) => {
 						ask.fail(error);
+						return false;
+					},
+					Fetching::Stream(reply) => {
+						let _ = reply.send(Err(std::io::Error::other(error.to_string())));
 						return false;
 					},
 				}

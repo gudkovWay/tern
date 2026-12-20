@@ -1061,6 +1061,15 @@ fn present_preview(app: &mut Tern, kind: Kind, size: u64, data: file::PreviewDat
 			}
 			return status(app, Load::Ready, None);
 		},
+		file::PreviewData::Stream(stream) => {
+			pop.copy = None;
+			if let Some(preview) = &pop.preview {
+				preview
+					.handle
+					.with_view(&mut app.ui, |ui, view| view.show_media_stream(ui, &stream));
+			}
+			return status(app, Load::Ready, None);
+		},
 		file::PreviewData::External => {
 			let path =
 				crate::session::hosts::on_this_machine(file.host).then_some(file.path.as_path());

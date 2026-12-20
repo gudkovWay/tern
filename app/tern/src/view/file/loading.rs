@@ -76,11 +76,19 @@ pub(super) fn inspect_document(app: &mut Tern, id: u64, size: u64, large: bool, 
 		d.bytes = None;
 		d.pages = None;
 		d.local = None;
+		d.stream = None;
 		if matches!(kind, Kind::External | Kind::Audio | Kind::Video) {
 			d.kind = kind;
 			let head: Arc<[u8]> = head.into();
 			d.head = Some(Arc::clone(&head));
 			match from {
+				ReadFrom::Copy if streams_remotely(kind) => {
+					let stream = open_remote_stream(app, &file, head, size);
+					if let Some(d) = app.files.doc_mut(id) {
+						d.stream = Some(stream);
+						d.load = Load::Ready;
+					}
+				},
 				ReadFrom::Copy => copy_external(app, id, &file, head, size),
 				ReadFrom::Nowhere if kind != Kind::External => {
 					d.load = Load::Failed(browser_player_failure());
