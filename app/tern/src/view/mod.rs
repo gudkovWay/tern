@@ -143,6 +143,8 @@ pub mod phone;
 #[cfg(native)]
 pub mod phone_cockpit;
 #[cfg(native)]
+pub mod phone_hostctl;
+#[cfg(native)]
 pub mod phone_overlay;
 #[cfg(native)]
 pub mod phone_plugins;
@@ -666,6 +668,9 @@ pub struct PhoneUi {
 	/// Personal Mobile Cockpit (launcher, GigaAM dictation, GitLab Release Gate).
 	#[cfg(native)]
 	pub cockpit:     phone_cockpit::Cockpit,
+	/// Native PC control & live system telemetry card/sheet.
+	#[cfg(native)]
+	pub hostctl:     phone_hostctl::HostCtl,
 	/// Unified inline voice dictation controller (GigaAM across omp/agy/Agent/Carly).
 	#[cfg(native)]
 	pub voice:       phone_voice::DictationController,

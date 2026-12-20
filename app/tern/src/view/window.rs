@@ -1780,6 +1780,7 @@ impl Doc for Tern {
 			if let Some(locked) = stencil_platform::android::device_bridge::take_app_lock_changed() {
 				if locked {
 					super::phone_voice::on_background(self);
+					super::phone_hostctl::on_background(self);
 				} else {
 					self.session.settle_daemon();
 					self.render();
@@ -2029,6 +2030,7 @@ impl HasSystem for Tern {
 				#[cfg(native)]
 				if matches!(phase, stencil_system::AppPhase::Background) {
 					super::phone_voice::on_background(self);
+					super::phone_hostctl::on_background(self);
 				}
 				super::notices::phase(self, *phase);
 				return;

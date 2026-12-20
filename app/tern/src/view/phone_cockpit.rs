@@ -1884,13 +1884,21 @@ fn platform_ensure_biometric_key() -> Result<String, String> {
 }
 
 #[cfg(target_os = "android")]
-fn platform_sign_blocking(title: &str, subtitle: &str, payload: &str) -> Result<String, String> {
+pub(super) fn platform_sign_blocking(
+	title: &str,
+	subtitle: &str,
+	payload: &str,
+) -> Result<String, String> {
 	let rx = stencil_platform::android::device_bridge::sign_biometric(title, subtitle, payload)?;
 	rx.recv()
 		.map_err(|_| String::from("канал биометрии закрыт"))?
 }
 
 #[cfg(not(target_os = "android"))]
-fn platform_sign_blocking(_title: &str, _subtitle: &str, _payload: &str) -> Result<String, String> {
+pub(super) fn platform_sign_blocking(
+	_title: &str,
+	_subtitle: &str,
+	_payload: &str,
+) -> Result<String, String> {
 	Err(String::from("Подпись отпечатком доступна только на Android"))
 }

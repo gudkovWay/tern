@@ -20,6 +20,9 @@ use crate::daemon::remote::PageProxy;
 
 /// Host-side loopback port of `tern-companion`.
 pub const COMPANION_PORT: u16 = 7390;
+/// 64-zero hex SHA used as `expectedHeadSha` for host power biometric challenges.
+pub const SYSTEM_ZERO_SHA: &str =
+	"0000000000000000000000000000000000000000000000000000000000000000";
 /// Secret store key for the companion Bearer token.
 pub const SECRET_BEARER: &str = "tern-companion-token";
 /// Secret store key for the enrolled device identifier.
@@ -461,6 +464,196 @@ pub struct PlayJobResp {
 	pub commit_sha: String,
 }
 
+/// Cooling / noise profile for host Screen Off mode (`POST /v1/system/noise-mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoiseMode {
+	/// Quietest night cap (`≤35%`, `power-saver`).
+	Whisper,
+	/// Quiet cap (`≤55%`, `balanced`).
+	Quiet,
+	/// Full automatic fan curve (`100%`).
+	Auto,
+}
+
+impl NoiseMode {
+	/// Wire string accepted by `tern-companion`.
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Whisper => "whisper",
+			Self::Quiet => "quiet",
+			Self::Auto => "auto",
+		}
+	}
+
+	/// Parses a wire noise mode string (defaults to `Whisper` if unknown).
+	pub fn from_wire(s: &str) -> Self {
+		match s.trim() {
+			"quiet" => Self::Quiet,
+			"auto" => Self::Auto,
+			_ => Self::Whisper,
+		}
+	}
+
+	/// Short Russian label for mobile UI chips.
+	pub const fn label(self) -> &'static str {
+		match self {
+			Self::Whisper => "Ночь",
+			Self::Quiet => "Тихо",
+			Self::Auto => "Авто",
+		}
+	}
+
+	/// Compact detail hint shown in the System Detail Sheet.
+	pub const fn detail(self) -> &'static str {
+		match self {
+			Self::Whisper => "≤35% · power-saver",
+			Self::Quiet => "≤55% · balanced",
+			Self::Auto => "100%",
+		}
+	}
+}
+
+/// Biometric-signed host power action (`POST /v1/system/shutdown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemPowerAction {
+	/// Power off the host (`systemctl poweroff`).
+	Poweroff,
+	/// Reboot the host (`systemctl reboot`).
+	Reboot,
+}
+
+impl SystemPowerAction {
+	/// Wire action string for `POST /v1/system/shutdown`.
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Poweroff => "poweroff",
+			Self::Reboot => "reboot",
+		}
+	}
+
+	/// Wire action string for `POST /v1/auth/challenge`.
+	pub const fn challenge_action(self) -> &'static str {
+		match self {
+			Self::Poweroff => "system_poweroff",
+			Self::Reboot => "system_reboot",
+		}
+	}
+}
+
+/// One hardware fan channel reported by `GET /v1/system/stats`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FanInfo {
+	/// PWM channel number (`1`, `3`, `4`, `5`, …).
+	pub channel: u8,
+	/// Configured role (`aio`, `case`, `pump`, …).
+	pub role:    String,
+	/// Live tachometer reading in RPM.
+	pub rpm:     u32,
+	/// Current PWM duty cycle (`0..=100`).
+	pub pwm_pct: u8,
+	/// Hardware `pwmN_enable` mode (`1` manual, `5` smart/auto, …).
+	pub enable:  u8,
+}
+
+/// Live host telemetry from `GET /v1/system/stats`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStats {
+	/// Companion status flag.
+	#[serde(default)]
+	pub ok:            bool,
+	/// Hostname (also used as `targetId` for biometric power challenges).
+	pub hostname:      String,
+	/// Host uptime in seconds.
+	pub uptime_secs:   u64,
+	/// Aggregate CPU utilization percentage (`0.0..=100.0`).
+	pub cpu_pct:       f32,
+	/// CPU package/die temperature in °C (`k10temp`).
+	#[serde(default)]
+	pub cpu_temp_c:    Option<f32>,
+	/// GPU temperature in °C.
+	#[serde(default)]
+	pub gpu_temp_c:    Option<f32>,
+	/// GPU power draw in watts.
+	#[serde(default)]
+	pub gpu_power_w:   Option<f32>,
+	/// GPU utilization percentage.
+	#[serde(default)]
+	pub gpu_util_pct:  Option<u32>,
+	/// GPU fan speed percentage.
+	#[serde(default)]
+	pub gpu_fan_pct:   Option<u32>,
+	/// Hottest NVMe sensor temperature in °C.
+	#[serde(default)]
+	pub nvme_temp_c:   Option<f32>,
+	/// Used physical RAM in MiB.
+	pub ram_used_mib:  u64,
+	/// Total physical RAM in MiB.
+	pub ram_total_mib: u64,
+	/// RAM utilization percentage.
+	pub ram_pct:       u32,
+	/// Compressed zram usage in MiB.
+	#[serde(default)]
+	pub zram_used_mib: u64,
+	/// Active `powerprofilesctl` profile (`power-saver`, `balanced`, `performance`).
+	#[serde(default)]
+	pub power_profile: Option<String>,
+	/// Whether host monitors are currently awake.
+	pub screen_on:     bool,
+	/// Active Screen Off noise mode (`whisper`, `quiet`, `auto`).
+	pub noise_mode:    String,
+	/// Hardware fan channels (`it8689` / hwmon).
+	#[serde(default)]
+	pub fans:          Vec<FanInfo>,
+	/// Live coding agent processes (`omp` / `agy` / `claude`).
+	#[serde(default)]
+	pub active_agents: u32,
+}
+
+/// `POST /v1/system/screen` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemScreenResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:         bool,
+	/// Requested state (`off` | `on` | `toggle`).
+	pub requested:  String,
+	/// Resulting screen power state.
+	pub screen_on:  bool,
+	/// Resulting Screen Off noise mode.
+	pub noise_mode: String,
+}
+
+/// `POST /v1/system/noise-mode` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemNoiseResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:            bool,
+	/// Active Screen Off noise mode.
+	pub noise_mode:    String,
+	/// Active power profile if updated.
+	#[serde(default)]
+	pub power_profile: Option<String>,
+}
+
+/// `POST /v1/system/shutdown` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemShutdownResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:         bool,
+	/// Scheduled action (`poweroff` | `reboot`).
+	pub action:     String,
+	/// Delay in seconds before systemd executes the action.
+	#[serde(default)]
+	pub delay_secs: u32,
+}
+
 #[derive(Deserialize)]
 struct ErrorResp {
 	#[serde(default)]
@@ -885,6 +1078,116 @@ pub fn play_job(
 	serde_json::from_slice(&body).map_err(|e| format!("invalid play job JSON: {e}"))
 }
 
+/// Fetches live host telemetry via `GET /v1/system/stats`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn system_stats(endpoint: &Endpoint, bearer: &str) -> Result<SystemStats, String> {
+	let body = request(endpoint, "GET", "/v1/system/stats", Some(bearer), None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid system stats JSON: {e}"))
+}
+
+/// Toggles or sets host display power via `POST /v1/system/screen`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or host script failure.
+pub fn system_screen(
+	endpoint: &Endpoint,
+	bearer: &str,
+	state: &str,
+	noise_mode: Option<&str>,
+) -> Result<SystemScreenResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		state:      &'a str,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		noise_mode: Option<&'a str>,
+	}
+	let raw = serde_json::to_vec(&Body { state, noise_mode })
+		.map_err(|e| format!("encode screen body: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/system/screen",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid screen JSON: {e}"))
+}
+
+/// Switches host Screen Off cooling/noise profile via `POST /v1/system/noise-mode`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or host script failure.
+pub fn system_noise_mode(
+	endpoint: &Endpoint,
+	bearer: &str,
+	mode: NoiseMode,
+) -> Result<SystemNoiseResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		mode: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { mode: mode.as_str() })
+		.map_err(|e| format!("encode noise-mode body: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/system/noise-mode",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid noise-mode JSON: {e}"))
+}
+
+/// Executes a biometric-signed host power action via `POST /v1/system/shutdown`.
+///
+/// # Errors
+/// Returns an error on signature, auth, or host failure.
+pub fn system_shutdown(
+	endpoint: &Endpoint,
+	bearer: &str,
+	action: SystemPowerAction,
+	device_id: &str,
+	nonce: &str,
+	expected_head_sha: &str,
+	signature_der_b64: &str,
+) -> Result<SystemShutdownResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		action:            &'a str,
+		device_id:         &'a str,
+		nonce:             &'a str,
+		expected_head_sha: &'a str,
+		signature_der_b64: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body {
+		action: action.as_str(),
+		device_id,
+		nonce,
+		expected_head_sha,
+		signature_der_b64,
+	})
+	.map_err(|e| format!("encode shutdown body: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/system/shutdown",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid shutdown JSON: {e}"))
+}
+
 /// Minimal HTTP/1.1 request over either a `PageProxy` (`CONNECT` tunnel) or
 /// direct loopback TCP.
 fn request(
@@ -1056,4 +1359,103 @@ fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
 		}
 	}
 	Ok(out)
+}
+
+#[cfg(test)]
+mod system_tests {
+	use super::*;
+
+	#[test]
+	fn parses_system_stats_contract() {
+		let json = r#"{
+			"ok": true,
+			"hostname": "owl",
+			"uptimeSecs": 123456,
+			"cpuPct": 18.4,
+			"cpuTempC": 52.3,
+			"gpuTempC": 44.0,
+			"gpuPowerW": 28.5,
+			"gpuUtilPct": 12,
+			"gpuFanPct": 31,
+			"nvmeTempC": 43.8,
+			"ramUsedMib": 12480,
+			"ramTotalMib": 31200,
+			"ramPct": 40,
+			"zramUsedMib": 3177,
+			"powerProfile": "performance",
+			"screenOn": true,
+			"noiseMode": "whisper",
+			"fans": [
+				{"channel": 1, "role": "aio", "rpm": 1210, "pwmPct": 45, "enable": 5},
+				{"channel": 3, "role": "case", "rpm": 960, "pwmPct": 40, "enable": 5},
+				{"channel": 4, "role": "case", "rpm": 1150, "pwmPct": 32, "enable": 5},
+				{"channel": 5, "role": "pump", "rpm": 2650, "pwmPct": 100, "enable": 5}
+			],
+			"activeAgents": 3
+		}"#;
+		let s: SystemStats = serde_json::from_str(json).expect("valid SystemStats");
+		assert!(s.ok);
+		assert_eq!(s.hostname, "owl");
+		assert_eq!(s.uptime_secs, 123_456);
+		assert_eq!(s.ram_pct, 40);
+		assert_eq!(s.zram_used_mib, 3177);
+		assert_eq!(s.power_profile.as_deref(), Some("performance"));
+		assert!(s.screen_on);
+		assert_eq!(NoiseMode::from_wire(&s.noise_mode), NoiseMode::Whisper);
+		assert_eq!(s.fans.len(), 4);
+		assert_eq!(s.fans[3].role, "pump");
+		assert_eq!(s.active_agents, 3);
+	}
+
+	#[test]
+	fn parses_nullable_stats_and_control_replies() {
+		let minimal = r#"{
+			"ok": true,
+			"hostname": "owl",
+			"uptimeSecs": 60,
+			"cpuPct": 0.0,
+			"cpuTempC": null,
+			"gpuTempC": null,
+			"gpuPowerW": null,
+			"gpuUtilPct": null,
+			"gpuFanPct": null,
+			"nvmeTempC": null,
+			"ramUsedMib": 1024,
+			"ramTotalMib": 16384,
+			"ramPct": 6,
+			"zramUsedMib": 0,
+			"powerProfile": null,
+			"screenOn": false,
+			"noiseMode": "quiet",
+			"fans": [],
+			"activeAgents": 0
+		}"#;
+		let s: SystemStats = serde_json::from_str(minimal).expect("nullable SystemStats");
+		assert!(s.cpu_temp_c.is_none());
+		assert!(s.gpu_temp_c.is_none());
+		assert!(!s.screen_on);
+		assert_eq!(NoiseMode::from_wire(&s.noise_mode), NoiseMode::Quiet);
+
+		let scr: SystemScreenResp = serde_json::from_str(
+			r#"{"ok":true,"requested":"off","screenOn":false,"noiseMode":"whisper"}"#,
+		)
+		.expect("screen resp");
+		assert!(!scr.screen_on);
+		assert_eq!(scr.requested, "off");
+
+		let noise: SystemNoiseResp = serde_json::from_str(
+			r#"{"ok":true,"noiseMode":"whisper","powerProfile":"power-saver"}"#,
+		)
+		.expect("noise resp");
+		assert_eq!(noise.power_profile.as_deref(), Some("power-saver"));
+
+		let sd: SystemShutdownResp =
+			serde_json::from_str(r#"{"ok":true,"action":"poweroff","delaySecs":2}"#)
+				.expect("shutdown resp");
+		assert_eq!(sd.action, "poweroff");
+		assert_eq!(sd.delay_secs, 2);
+		assert_eq!(SYSTEM_ZERO_SHA.len(), 64);
+		assert_eq!(SystemPowerAction::Poweroff.challenge_action(), "system_poweroff");
+		assert_eq!(SystemPowerAction::Reboot.challenge_action(), "system_reboot");
+	}
 }

@@ -136,6 +136,8 @@ impl Reaction for Phone {
 		#[cfg(native)]
 		super::phone_cockpit::SHEET,
 		#[cfg(native)]
+		super::phone_hostctl::SHEET,
+		#[cfg(native)]
 		super::phone_plugins::SHEET,
 		#[cfg(native)]
 		super::phone_voice::SHEET,
@@ -635,6 +637,7 @@ pub fn mount(app: &mut Tern) {
 					<i:files/><span class="dw-tx"><span class="lbl">{tr!("phone.shell.files")}</span><span id="tn-dw-files" class="dw-sub"/></span>
 				</button>
 				<div class="dw-sep"/>
+				<div id="tn-dw-hostctl" class="dw-hc" hidden/>
 				<div id="tn-dw-widgets" class="dw-widgets" hidden/>
 				<button id="tn-dw-plugins" class="dw-row tp-press" aria-haspopup="dialog" hidden
 					on:click={|doc, _| crate::view::defer(doc, |app| {
@@ -660,6 +663,8 @@ pub fn mount(app: &mut Tern) {
 	ui.attach_component_sheets(d_root, "tn-drawer", &[
 		super::tabbar::TABS,
 		PHONE,
+		#[cfg(native)]
+		super::phone_hostctl::SHEET,
 		#[cfg(native)]
 		super::phone_plugins::SHEET,
 	]);
@@ -1459,6 +1464,8 @@ fn sync_drawer(app: &mut Tern) {
 	ui.set_text(slot(ui, "tn-dw-count"), next.parked.format_into(&mut std::fmt::NumBuffer::new()));
 	ui.set_text(slot(ui, "tn-dw-files"), next.files.as_deref().unwrap_or_default());
 	#[cfg(native)]
+	super::phone_hostctl::sync_drawer(app);
+	#[cfg(native)]
 	super::phone_plugins::sync_drawer(app);
 }
 
@@ -1881,8 +1888,13 @@ fn set_open(app: &mut Tern, open: bool) {
 		if app.phone_ui.bar.settle_ms == 0.0 {
 			reveal_tab(ui, root);
 		}
+		#[cfg(native)]
+		super::phone_hostctl::on_drawer_open(app, true);
 		return;
 	}
+	#[cfg(native)]
+	super::phone_hostctl::on_drawer_open(app, false);
+	let ui = &mut app.ui;
 	if ui
 		.focused()
 		.is_some_and(|f| f == root || ui.ancestors(f).any(|a| a == root))
