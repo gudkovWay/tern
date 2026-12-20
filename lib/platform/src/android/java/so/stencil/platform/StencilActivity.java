@@ -189,6 +189,44 @@ public final class StencilActivity extends NativeActivity {
 
     private static native void nativeShared(String target);
     private static native String nativeShareType(String first, String next);
+    private static native void nativeBiometricSigned(long reqId, String sigB64, String error);
+
+    static void deliverBiometricSigned(long reqId, String sigB64, String error) {
+        try {
+            nativeBiometricSigned(reqId, sigB64, error);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeBiometricSigned not bound", e);
+        }
+    }
+
+    public String ensureBiometricPublicKey() {
+        try {
+            return BiometricSigner.ensurePublicKeySpkiB64();
+        } catch (Exception e) {
+            Log.w(TAG, "ensureBiometricPublicKey failed", e);
+            return "error:" + e.getMessage();
+        }
+    }
+
+    public void signBiometric(long reqId, String title, String subtitle, String canonicalPayload) {
+        BiometricSigner.sign(this, reqId, title, subtitle, canonicalPayload);
+    }
+
+    public String voiceStart() {
+        return VoiceRecorder.start(this);
+    }
+
+    public byte[] voiceStop() {
+        return VoiceRecorder.stop();
+    }
+
+    public boolean voiceIsRecording() {
+        return VoiceRecorder.isRecording();
+    }
+
+    public float voiceRms() {
+        return VoiceRecorder.rmsLevel();
+    }
 
     // The request codes of the pickers' results (picker.rs).
     private static final int PICK_PHOTOS = 0x5701;

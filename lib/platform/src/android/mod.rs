@@ -79,6 +79,7 @@ pub mod secrets;
 mod share;
 #[cfg(feature = "spelling")]
 pub mod spelling;
+pub mod device_bridge;
 pub mod storage;
 
 use std::{
