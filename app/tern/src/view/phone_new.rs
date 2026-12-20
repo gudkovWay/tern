@@ -201,6 +201,42 @@ fn fill(app: &mut Tern) {
 			});
 		})
 		.mount(ui, group);
+	#[cfg(native)]
+	if let Some(limits) = super::phone_plugins::ai_limits_widget(app) {
+		let val = limits
+			.view
+			.as_ref()
+			.map(|v| v.text.clone())
+			.filter(|s| !s.is_empty())
+			.unwrap_or_else(|| String::from("Claude · Codex · AGY · Балансы"));
+		Row::new("Лимиты моделей")
+			.icon(Icon::Gauge)
+			.value(val)
+			.chevron()
+			.on_click(|doc| {
+				super::defer(doc, |app| {
+					phone_sheet::close(app);
+					super::phone_plugins::open_widget(app, "ai-limits", "limits");
+				});
+			})
+			.mount(&mut app.ui, group);
+	}
+	#[cfg(native)]
+	if super::phone_plugins::ready_plugin_count(app) > 0 {
+		let n = super::phone_plugins::ready_plugin_count(app);
+		Row::new("Плагины хоста")
+			.icon(Icon::Puzzle)
+			.value(format!("{n} актив."))
+			.chevron()
+			.on_click(|doc| {
+				super::defer(doc, |app| {
+					phone_sheet::close(app);
+					super::phone_plugins::open_hub(app);
+				});
+			})
+			.mount(&mut app.ui, group);
+	}
+	let ui = &mut app.ui;
 	let more = [
 		(
 			tr!("phone.new.browser_preview"),

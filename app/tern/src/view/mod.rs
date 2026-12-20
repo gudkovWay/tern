@@ -143,6 +143,8 @@ pub mod phone;
 #[cfg(native)]
 pub mod phone_cockpit;
 #[cfg(native)]
+pub mod phone_plugins;
+#[cfg(native)]
 pub mod phone_voice;
 pub mod phone_actions;
 pub mod phone_agent;
@@ -665,6 +667,9 @@ pub struct PhoneUi {
 	/// Unified inline voice dictation controller (GigaAM across omp/agy/Agent/Carly).
 	#[cfg(native)]
 	pub voice:       phone_voice::DictationController,
+	/// Host plugins & live widget cards on the phone.
+	#[cfg(native)]
+	pub plugins:     phone_plugins::PhonePlugins,
 	/// The phone's word on a lost connection.
 	pub link:        link::Link,
 	/// The phone shell: its top bar and drawer.

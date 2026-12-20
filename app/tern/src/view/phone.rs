@@ -136,6 +136,8 @@ impl Reaction for Phone {
 		#[cfg(native)]
 		super::phone_cockpit::SHEET,
 		#[cfg(native)]
+		super::phone_plugins::SHEET,
+		#[cfg(native)]
 		super::phone_voice::SHEET,
 	];
 
@@ -153,6 +155,8 @@ impl Reaction for Phone {
 		sync_top(app);
 		super::file::phone::sync_bar(app, page_tools(app), top_bar(app));
 		super::phone_hosts::sync(app);
+		#[cfg(native)]
+		super::phone_plugins::sync_live(app);
 		if app.phone_ui.bar.open
 			&& (palette::is_open(app) || prefs::is_open(app) || inbox::is_open(app))
 		{
@@ -630,6 +634,16 @@ pub fn mount(app: &mut Tern) {
 				<button class="dw-row dw-files tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Files))}>
 					<i:files/><span class="dw-tx"><span class="lbl">{tr!("phone.shell.files")}</span><span id="tn-dw-files" class="dw-sub"/></span>
 				</button>
+				<div class="dw-sep"/>
+				<div id="tn-dw-widgets" class="dw-widgets" hidden/>
+				<button id="tn-dw-plugins" class="dw-row tp-press" aria-haspopup="dialog" hidden
+					on:click={|doc, _| crate::view::defer(doc, |app| {
+						close(app);
+						#[cfg(native)]
+						super::phone_plugins::open_hub(app);
+					})}>
+					<i:puzzle/><span class="lbl">"Плагины"</span><span id="tn-dw-plugins-count" class="meta"/>
+				</button>
 				<button class="dw-row tp-press" on:click={|doc, _| crate::view::defer(doc, |app| {
 					close(app);
 					prefs::open(app, None);
@@ -643,7 +657,12 @@ pub fn mount(app: &mut Tern) {
 	// The drawer translates as one surface; its text and vector icons only
 	// need rasterizing when the account, sessions or selection change.
 	ui.set_retention(d_root, Retention::FRAGMENT);
-	ui.attach_component_sheets(d_root, "tn-drawer", &[super::tabbar::TABS, PHONE]);
+	ui.attach_component_sheets(d_root, "tn-drawer", &[
+		super::tabbar::TABS,
+		PHONE,
+		#[cfg(native)]
+		super::phone_plugins::SHEET,
+	]);
 	ui.set_focus_boundary(d_root, true);
 	// The strip a finger pulls the drawer in from.
 	let edge = ui!(retain ui, body =>
@@ -1439,6 +1458,8 @@ fn sync_drawer(app: &mut Tern) {
 	ui.set_attr(slot(ui, "tn-dw-parked"), "hidden", next.parked == 0);
 	ui.set_text(slot(ui, "tn-dw-count"), next.parked.format_into(&mut std::fmt::NumBuffer::new()));
 	ui.set_text(slot(ui, "tn-dw-files"), next.files.as_deref().unwrap_or_default());
+	#[cfg(native)]
+	super::phone_plugins::sync_drawer(app);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
