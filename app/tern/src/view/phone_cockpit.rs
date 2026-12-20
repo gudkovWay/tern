@@ -47,6 +47,8 @@ enum Reply {
 	Projects(Result<Vec<ProjectInfo>, String>),
 	Stt(Result<companion::SttResp, String>),
 	Registered(Result<String, String>),
+	PairClaimed(Result<companion::PairClaimResp, String>),
+	BiometricTest(Result<usize, String>),
 	Mrs { repo: String, res: Result<Vec<MrSummary>, String> },
 	Diff(Result<MrDiffResp, String>),
 	Pushed(Result<companion::PushMrResp, String>),
@@ -97,6 +99,7 @@ pub struct Cockpit {
 	transcribing:       bool,
 	status_line:        Option<String>,
 	// Setup form nodes
+	pair_code_node:     Option<NodeId>,
 	bearer_node:        Option<NodeId>,
 	pairing_node:       Option<NodeId>,
 	device_node:        Option<NodeId>,
@@ -122,17 +125,39 @@ pub struct Cockpit {
 	poll_timer:         Option<TimerId>,
 }
 
-/// Handles `tern://cockpit` and `tern://voice` deep links (including Quick
-/// Settings Tile launches).
+/// Handles `tern://cockpit`, `tern://voice`, and `tern://cockpit-pair?code=…`
+/// deep links (including Quick Settings Tile launches and one-shot pairing).
 pub fn open_url(app: &mut Tern, url: &str) -> bool {
-	let lower = url.trim().to_ascii_lowercase();
-	let base = lower.split('?').next().unwrap_or_default().trim_end_matches('/');
+	let trimmed = url.trim();
+	let (raw_base, raw_query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+	let base = raw_base.to_ascii_lowercase();
+	let base = base.trim_end_matches('/');
 	if base == "tern://cockpit" {
 		open(app, false);
 		return true;
 	}
 	if base == "tern://voice" {
 		open(app, true);
+		return true;
+	}
+	if base == "tern://cockpit-pair" {
+		let mut code = String::new();
+		let mut device = None;
+		for pair in raw_query.split('&') {
+			if let Some((k, v)) = pair.split_once('=') {
+				match k {
+					"code" => code = v.trim().to_owned(),
+					"device" if !v.trim().is_empty() => device = Some(v.trim().to_owned()),
+					_ => {},
+				}
+			}
+		}
+		open(app, false);
+		if !code.is_empty() {
+			claim_pairing_code_direct(app, code, device);
+		} else {
+			push_setup(app);
+		}
 		return true;
 	}
 	false
@@ -159,6 +184,7 @@ pub fn open(app: &mut Tern, start_voice: bool) {
 		Spec::new("Кокпит")
 			.sub(host_label)
 			.class("ck-sheet")
+			.skins(&[SHEET])
 			.at(Detent::Large),
 		|app, parts| {
 			app.phone_ui.cockpit.home_page = Some(parts.page);
@@ -183,6 +209,7 @@ fn on_sheet_closed(app: &mut Tern) {
 	ck.mr_page = None;
 	ck.pipeline_page = None;
 	ck.prompt_node = None;
+	ck.pair_code_node = None;
 	ck.bearer_node = None;
 	ck.pairing_node = None;
 	ck.device_node = None;
@@ -357,6 +384,54 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 			touch::haptic(app, Haptic::Error);
 			app.phone_ui.cockpit.status_line = Some(err.clone());
 			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка регистрации", &err);
+		},
+		Reply::PairClaimed(Ok(resp)) => {
+			let creds = Credentials {
+				bearer:    resp.bearer_token,
+				device_id: resp.device_id.clone(),
+			};
+			match creds.save() {
+				Ok(()) => {
+					touch::haptic(app, Haptic::Success);
+					app.phone_ui.cockpit.status_line = Some(format!(
+						"Устройство '{}' привязано (Bearer + ключ P-256)",
+						resp.device_id
+					));
+					app.phone_ui.cockpit.projects_err = None;
+					toast_level(
+						&mut app.ui,
+						ToastLevel::Info,
+						"Привязано!",
+						&format!("{} · Bearer и ключ P-256 сохранены", resp.device_id),
+					);
+					refresh_health_and_projects(app);
+				},
+				Err(err) => {
+					touch::haptic(app, Haptic::Error);
+					toast_level(&mut app.ui, ToastLevel::Error, "Ошибка Keystore", &err);
+				},
+			}
+		},
+		Reply::PairClaimed(Err(err)) => {
+			touch::haptic(app, Haptic::Error);
+			app.phone_ui.cockpit.status_line = Some(err.clone());
+			toast_level(&mut app.ui, ToastLevel::Error, "Ошибка привязки по коду", &err);
+		},
+		Reply::BiometricTest(Ok(sig_len)) => {
+			touch::haptic(app, Haptic::Success);
+			app.phone_ui.cockpit.status_line =
+				Some(format!("Отпечаток работает (подпись ECDSA P-256 · {sig_len} байт)"));
+			toast_level(
+				&mut app.ui,
+				ToastLevel::Info,
+				"Отпечаток подтверждён",
+				&format!("Аппаратная подпись P-256 OK ({sig_len} B)"),
+			);
+		},
+		Reply::BiometricTest(Err(err)) => {
+			touch::haptic(app, Haptic::Error);
+			app.phone_ui.cockpit.status_line = Some(err.clone());
+			toast_level(&mut app.ui, ToastLevel::Error, "Тест биометрии", &err);
 		},
 		Reply::Mrs { repo, res } => match res {
 			Ok(list) => {
@@ -577,6 +652,7 @@ fn push_setup(app: &mut Tern) {
 	let creds = Credentials::load();
 	phone_sheet::push(app, "Подключение и биометрия", move |app, page| {
 		let ui = &mut app.ui;
+		let mut pair_code_in = NodeId::default();
 		let mut bearer_in = NodeId::default();
 		let mut pairing_in = NodeId::default();
 		let mut device_in = NodeId::default();
@@ -586,48 +662,138 @@ fn push_setup(app: &mut Tern) {
 			.status_line
 			.clone()
 			.unwrap_or_else(|| {
-				String::from(
-					"Запусти scripts/start-local.sh --pair на ПК, введи Bearer и разовый Pairing токен, затем зарегистрируй ключ отпечатка.",
-				)
+				if creds.bearer.is_empty() {
+					String::from(
+						"Быстрая привязка: запусти start-local.sh --pair на ПК и введи 6-значный код. Bearer токен и ключ P-256 приедут сами по QUIC.",
+					)
+				} else {
+					format!("Токен сохранён для устройства '{}'.", creds.device_id)
+				}
 			});
 
 		ui!(retain ui, page =>
 			<div class="ck-pad">
 				<div class="ck-note">{status}</div>
 				<div class="ck-field-wrap">
+					<span class="ck-label">"6-значный код с ПК (start-local.sh --pair)"</span>
+					<input ref={&mut pair_code_in} class="ck-input" type="text" placeholder="123-456" autocomplete="off" spellcheck="false"/>
+				</div>
+				<div class="ck-field-wrap">
 					<span class="ck-label">"Device ID"</span>
 					<input ref={&mut device_in} class="ck-input" type="text" placeholder="poco" autocomplete="off" spellcheck="false"/>
 				</div>
+			</div>
+		);
+		ui.set_input_value(device_in, &creds.device_id);
+		app.phone_ui.cockpit.pair_code_node = Some(pair_code_in);
+		app.phone_ui.cockpit.device_node = Some(device_in);
+
+		let group = phone_sheet::group(ui, page, "Быстрая привязка");
+		Row::new("Привязать по коду (токен + P-256)")
+			.icon(Icon::Lock)
+			.on_click(|doc| {
+				super::defer(doc, claim_pairing_code_from_form);
+			})
+			.mount(ui, group);
+
+		Row::new("Проверить отпечаток (тест P-256)")
+			.icon(Icon::Shield)
+			.on_click(|doc| {
+				super::defer(doc, test_biometric_prompt);
+			})
+			.mount(ui, group);
+
+		phone_sheet::section(ui, page, "Ручной ввод (запасной вариант)");
+		ui!(retain ui, page =>
+			<div class="ck-pad">
 				<div class="ck-field-wrap">
 					<span class="ck-label">"Bearer токен (~/.config/tern-companion/token)"</span>
 					<input ref={&mut bearer_in} class="ck-input" type="password" placeholder="48 hex символов" autocomplete="off" spellcheck="false"/>
 				</div>
 				<div class="ck-field-wrap">
-					<span class="ck-label">"Одноразовый Pairing токен (только для регистрации ключа)"</span>
+					<span class="ck-label">"Одноразовый Pairing токен"</span>
 					<input ref={&mut pairing_in} class="ck-input" type="password" placeholder="~/.config/tern-companion/pairing-token" autocomplete="off" spellcheck="false"/>
 				</div>
 			</div>
 		);
-		ui.set_input_value(device_in, &creds.device_id);
 		ui.set_input_value(bearer_in, &creds.bearer);
-		app.phone_ui.cockpit.device_node = Some(device_in);
 		app.phone_ui.cockpit.bearer_node = Some(bearer_in);
 		app.phone_ui.cockpit.pairing_node = Some(pairing_in);
 
-		let group = phone_sheet::group(ui, page, "Действия");
+		let manual = phone_sheet::group(ui, page, "Вручную");
 		Row::new("Сохранить Bearer токен")
 			.icon(Icon::Check)
 			.on_click(|doc| {
 				super::defer(doc, save_setup_credentials);
 			})
-			.mount(ui, group);
+			.mount(ui, manual);
 
-		Row::new("Зарегистрировать ключ P-256 (Биометрия)")
+		Row::new("Зарегистрировать ключ P-256 вручную")
 			.icon(Icon::Lock)
 			.on_click(|doc| {
 				super::defer(doc, register_biometric_device);
 			})
-			.mount(ui, group);
+			.mount(ui, manual);
+	});
+}
+
+fn claim_pairing_code_from_form(app: &mut Tern) {
+	let code = app
+		.phone_ui
+		.cockpit
+		.pair_code_node
+		.map(|n| app.ui.input_value(n).trim().to_owned())
+		.unwrap_or_default();
+	let device = app
+		.phone_ui
+		.cockpit
+		.device_node
+		.map(|n| app.ui.input_value(n).trim().to_owned())
+		.filter(|s| !s.is_empty());
+	if code.is_empty() {
+		toast_level(&mut app.ui, ToastLevel::Error, "Введи код", "Укажи 6-значный код с ПК");
+		return;
+	}
+	claim_pairing_code_direct(app, code, device);
+}
+
+fn claim_pairing_code_direct(app: &mut Tern, code: String, device_override: Option<String>) {
+	let endpoint = match resolve_endpoint(app) {
+		Ok(ep) => ep,
+		Err(err) => {
+			toast_level(&mut app.ui, ToastLevel::Error, "Нет туннеля", &err);
+			return;
+		},
+	};
+	let pub_b64 = match platform_ensure_biometric_key() {
+		Ok(k) => k,
+		Err(err) => {
+			toast_level(&mut app.ui, ToastLevel::Error, "Keystore ошибка", &err);
+			return;
+		},
+	};
+	let device_id = device_override
+		.filter(|s| !s.is_empty())
+		.unwrap_or_else(|| Credentials::load().device_id);
+	toast_level(&mut app.ui, ToastLevel::Info, "Привязка…", "Обмениваю 6-значный код по QUIC");
+	spawn_job(app, "tern-ck-pair-claim", move || {
+		Reply::PairClaimed(companion::pair_claim(&endpoint, &code, &device_id, &pub_b64))
+	});
+}
+
+fn test_biometric_prompt(app: &mut Tern) {
+	if let Err(err) = platform_ensure_biometric_key() {
+		toast_level(&mut app.ui, ToastLevel::Error, "Keystore ошибка", &err);
+		return;
+	}
+	spawn_job(app, "tern-ck-bio-test", move || {
+		let res = platform_sign_blocking(
+			"Проверка отпечатка Tern",
+			"Тестовая аппаратная подпись ECDSA P-256",
+			"tern-biometric-selftest",
+		)
+		.map(|b64| b64.len());
+		Reply::BiometricTest(res)
 	});
 }
 

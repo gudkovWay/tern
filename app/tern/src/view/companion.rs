@@ -167,6 +167,19 @@ pub struct SttResp {
 	pub inference_ms: u64,
 }
 
+/// `POST /v1/auth/pair-claim` response.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairClaimResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:           bool,
+	/// Enrolled device identifier.
+	pub device_id:    String,
+	/// Companion Bearer token delivered over Tern's encrypted QUIC tunnel.
+	pub bearer_token: String,
+}
+
 /// `POST /v1/auth/challenge` response.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -425,6 +438,39 @@ pub fn transcribe_pcm16(
 		pcm16le,
 	)?;
 	serde_json::from_slice(&body).map_err(|e| format!("invalid stt JSON: {e}"))
+}
+
+/// Claims a one-shot 6-digit pairing code while `tern-companion` is running
+/// with `--pair`, enrolling this device's hardware ECDSA P-256 public key and
+/// returning the Bearer token over Tern's encrypted QUIC tunnel.
+///
+/// # Errors
+/// Returns an error if pairing is disabled, locked, expired, or the code is wrong.
+pub fn pair_claim(
+	endpoint: &Endpoint,
+	code: &str,
+	device_id: &str,
+	public_key_spki_b64: &str,
+) -> Result<PairClaimResp, String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		code:                &'a str,
+		device_id:           &'a str,
+		public_key_spki_b64: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { code, device_id, public_key_spki_b64 })
+		.map_err(|e| format!("encode pair-claim body: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/auth/pair-claim",
+		None,
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid pair-claim JSON: {e}"))
 }
 
 /// Registers this device's hardware ECDSA P-256 public key using the one-shot
