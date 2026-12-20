@@ -1,6 +1,7 @@
 package so.stencil.platform;
 
 import android.animation.ValueAnimator;
+import android.app.Dialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -12,14 +13,21 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.RadialGradient;
 import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -27,7 +35,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -36,30 +47,35 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
-import java.util.List;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Floating system overlay assistant dot and compact glass card drawn over other apps
- * via {@code TYPE_APPLICATION_OVERLAY}.
+ * Floating cloud mascot and compact bottom glass overlay card drawn over other
+ * apps via {@code TYPE_APPLICATION_OVERLAY}.
  *
- * Security invariants:
- * - Immediately removes all overlay windows, cancels active microphone recording, and
- *   clears visible reply/attachment contents whenever the host app engages biometric lock
- *   or {@code ACTION_SCREEN_OFF} fires.
- * - Never focuses or launches the main activity when dispatching overlay actions or
- *   receiving shared items from other apps.
+ * Design & security invariants:
+ * - Starts fail-closed ({@code appLocked = true}) until the host activity confirms
+ *   biometric unlock; immediately tears down all windows, stops audio capture, and
+ *   clears sensitive reply/attachment/draft buffers on lock or {@code ACTION_SCREEN_OFF}.
+ * - Automatically hides the floating mascot while the main host activity is in the
+ *   foreground or while the overlay card is expanded.
+ * - Uses a translucent {@code Dialog} window with {@code Window.setBackgroundBlurRadius}
+ *   on Android 12+ when cross-window blur is enabled, falling back to a solid opaque
+ *   dark graphite surface ({@code #FF1C1F27}) when blur is unavailable so underlying
+ *   app text never bleeds through.
  */
 public final class FloatingAssistantService extends Service {
     private static final String TAG = "stencil";
@@ -70,23 +86,41 @@ public final class FloatingAssistantService extends Service {
     private static final String CHANNEL_ID = "stencil_floating_overlay";
     private static final int NOTIFICATION_ID = 42401;
 
+    // Cloud-glass palette (Android adaptation of dark Geist glass)
+    private static final int COL_CARD_BLUR = 0xDE181B22;
+    private static final int COL_CARD_SOLID = 0xFF1C1F27;
+    private static final int COL_COMPOSER_BG = 0xFF2A2E38;
+    private static final int COL_SUB_SURFACE = 0x12FFFFFF;
+    private static final int COL_ROW_ACTIVE = 0x1AFFFFFF;
+    private static final int COL_TEXT_PRIMARY = 0xFFF5F6FA;
+    private static final int COL_TEXT_SECONDARY = 0xFFB9BFCC;
+    private static final int COL_PLACEHOLDER = 0xFF989FAF;
+    private static final int COL_HAIRLINE_CARD = 0x24FFFFFF;
+    private static final int COL_HAIRLINE_COMP = 0x1FFFFFFF;
+    private static final int COL_ACCENT = 0xFFFF967A;
+    private static final int COL_ERROR = 0xFFFF918E;
+    private static final int COL_SEND_INK = 0xFF191C22;
+    private static final int COL_REC_DOT = 0xFFFF6B6B;
+
     static final String ACTION_START = "so.stencil.platform.overlay.START";
     static final String ACTION_STOP = "so.stencil.platform.overlay.STOP";
-    static final String ACTION_LOCK_CHANGED = "so.stencil.platform.overlay.LOCK_CHANGED";
     static final String ACTION_OPEN_SHARE = "so.stencil.platform.overlay.OPEN_SHARE";
-    static final String EXTRA_LOCKED = "locked";
     static final String EXTRA_SHARED_TEXT = "shared_text";
     static final String EXTRA_IMAGE_PATHS = "image_paths";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicLong NEXT_REQ_ID = new AtomicLong(1);
+    private static final Random RNG = new Random();
 
     private static volatile FloatingAssistantService instance;
-    private static volatile boolean appLocked = false;
-    private static volatile String headerTitle = "Assistant";
+    // Fail-closed until the host activity reports unlocked state.
+    private static volatile boolean appLocked = true;
+    private static volatile boolean hostForeground = false;
+
+    private static volatile String hostLabel = "host";
     private static volatile String[] modeIds = new String[] {"assistant", "agent1", "agent2"};
     private static volatile String[] modeLabels = new String[] {"Assistant", "Agent 1", "Agent 2"};
-    private static volatile String[] actionLabels = new String[] {"Спросить", "Вкладку", "Вкладку"};
+    private static volatile String[] modeSubs = new String[] {"Быстрый ответ", "Новая вкладка", "Новая вкладка"};
     private static volatile String lastStatus = "";
     private static volatile String lastReply = "";
     private static volatile boolean lastBusy = false;
@@ -95,39 +129,107 @@ public final class FloatingAssistantService extends Service {
     private WindowManager wm;
     private BroadcastReceiver screenOffReceiver;
 
-    private View dotRoot;
+    // Floating mascot window
+    private FrameLayout dotRoot;
     private WindowManager.LayoutParams dotParams;
-    private DotDrawable dotDrawable;
+    private MascotView dotMascot;
 
+    // Bottom dismiss zone while dragging
     private View dismissRoot;
     private WindowManager.LayoutParams dismissParams;
 
-    private View cardRoot;
-    private WindowManager.LayoutParams cardParams;
-    private TextView cardTitleView;
-    private TextView cardStatusView;
-    private TextView cardReplyView;
-    private ScrollView cardReplyScroll;
-    private LinearLayout cardShareStrip;
-    private TextView cardShareLabel;
-    private EditText cardInput;
-    private Button cardVoiceBtn;
-    private Button cardSendBtn;
-    private final List<Button> modeButtons = new ArrayList<>();
+    // Expanded bottom glass card (Dialog owns a real Window for API 31+ blur)
+    private Dialog cardDialog;
+    private LinearLayout cardRoot;
+    private MascotView headerMascot;
+    private TextView modeNameView;
+    private ChevronView modeChevronView;
+    private TextView hostLabelView;
+    private LinearLayout modeMenuBox;
+    private ScrollView replyScroll;
+    private TextView replyView;
+    private TextView statusLineView;
+    private LinearLayout sharePreviewBox;
+    private ImageView shareThumbView;
+    private TextView shareTitleView;
+    private TextView shareSubView;
+
+    // Single unified bottom composer capsule (text mode <-> voice recording <-> transcribing)
+    private FrameLayout composerFrame;
+    private LinearLayout textComposerRow;
+    private EditText promptInput;
+    private FrameLayout micBtn;
+    private FrameLayout sendBtn;
+
+    private LinearLayout voiceComposerRow;
+    private TextView voiceTimerView;
+    private WaveformView voiceWaveView;
+    private FrameLayout voicePauseBtn;
+    private GlyphView voicePauseGlyph;
+
+    private LinearLayout transcribingRow;
+    private TextView transcribingLabel;
 
     private int selectedMode = 0;
+    private boolean modeMenuOpen = false;
     private boolean cardVisible = false;
     private boolean voiceRecording = false;
+    private boolean voicePaused = false;
+    private boolean voiceTranscribing = false;
+    private long voiceElapsedMs = 0L;
+    private long voiceStartedAtMs = 0L;
+    private int savedSelectionStart = -1;
+    private int savedSelectionEnd = -1;
+    private String savedDraftText = "";
     private String pendingSharedText = "";
     private final ArrayList<String> pendingImagePaths = new ArrayList<>();
 
     private float downRawX;
     private float downRawY;
+    private float lastRawX;
+    private float lastRawY;
     private int startX;
     private int startY;
     private boolean dragging;
 
-    /** Shared preference check for whether the user enabled the floating dot. */
+    private final Runnable blinkLoop = new Runnable() {
+        @Override
+        public void run() {
+            if (appLocked || dotRoot == null) {
+                return;
+            }
+            if (!cardVisible && !hostForeground && dotMascot != null && !lastBusy) {
+                dotMascot.triggerBlink();
+            }
+            MAIN.postDelayed(this, 4200L + RNG.nextInt(3800));
+        }
+    };
+
+    private final Runnable voiceTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!voiceRecording || appLocked) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long totalMs = voiceElapsedMs + (voicePaused ? 0L : Math.max(0L, now - voiceStartedAtMs));
+            int secs = (int) (totalMs / 1000L);
+            if (voiceTimerView != null) {
+                voiceTimerView.setText(String.format("%d:%02d", secs / 60, secs % 60));
+            }
+            float rms = voicePaused ? 0f : VoiceRecorder.rmsLevel();
+            if (voiceWaveView != null) {
+                voiceWaveView.pushLevel(rms);
+            }
+            if (headerMascot != null) {
+                headerMascot.setListeningLevel(rms);
+            }
+            MAIN.postDelayed(this, 65L);
+        }
+    };
+
+    private final Runnable autoCollapseRunnable = this::hideCard;
+
     static boolean isEnabled(Context context) {
         SharedPreferences sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         return sp.getBoolean(PREF_ENABLED, false);
@@ -144,6 +246,14 @@ public final class FloatingAssistantService extends Service {
             startOverlay(context);
         } else {
             stopOverlay(context);
+        }
+    }
+
+    static void setHostForeground(boolean foreground) {
+        hostForeground = foreground;
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(svc::syncDotVisibility);
         }
     }
 
@@ -167,18 +277,19 @@ public final class FloatingAssistantService extends Service {
 
     static void configureLabels(
             String title,
-            String id0, String label0, String act0,
-            String id1, String label1, String act1,
-            String id2, String label2, String act2) {
+            String id0, String label0, String sub0,
+            String id1, String label1, String sub1,
+            String id2, String label2, String sub2) {
         if (title != null && !title.isEmpty()) {
-            headerTitle = title;
+            int dot = title.indexOf('·');
+            hostLabel = dot >= 0 ? title.substring(dot + 1).trim() : title.trim();
         }
         modeIds = new String[] {id0, id1, id2};
         modeLabels = new String[] {label0, label1, label2};
-        actionLabels = new String[] {act0, act1, act2};
+        modeSubs = new String[] {sub0, sub1, sub2};
         FloatingAssistantService svc = instance;
         if (svc != null) {
-            MAIN.post(svc::refreshLabels);
+            MAIN.post(svc::refreshHeaderAndMenu);
         }
     }
 
@@ -244,7 +355,8 @@ public final class FloatingAssistantService extends Service {
         Intent intent = new Intent(context, FloatingAssistantService.class);
         intent.setAction(ACTION_OPEN_SHARE);
         intent.putExtra(EXTRA_SHARED_TEXT, sharedText != null ? sharedText : "");
-        intent.putStringArrayListExtra(EXTRA_IMAGE_PATHS, imagePaths != null ? imagePaths : new ArrayList<>());
+        intent.putStringArrayListExtra(
+                EXTRA_IMAGE_PATHS, imagePaths != null ? imagePaths : new ArrayList<>());
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent);
@@ -279,6 +391,7 @@ public final class FloatingAssistantService extends Service {
             return START_NOT_STICKY;
         }
         ensureDotMounted();
+        syncDotVisibility();
         if (ACTION_OPEN_SHARE.equals(action) && intent != null) {
             String text = intent.getStringExtra(EXTRA_SHARED_TEXT);
             ArrayList<String> imgs = intent.getStringArrayListExtra(EXTRA_IMAGE_PATHS);
@@ -288,14 +401,18 @@ public final class FloatingAssistantService extends Service {
                 pendingImagePaths.addAll(imgs);
             }
             showCard();
-            refreshShareStrip();
+            refreshSharePreview();
+            refreshComposerVisibility();
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
+        MAIN.removeCallbacks(blinkLoop);
+        MAIN.removeCallbacks(voiceTick);
+        MAIN.removeCallbacks(autoCollapseRunnable);
         if (instance == this) {
             instance = null;
         }
@@ -329,8 +446,8 @@ public final class FloatingAssistantService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         Notification notif = nb
-                .setContentTitle(headerTitle)
-                .setContentText("Плавающий кружок активен поверх приложений")
+                .setContentTitle(modeLabels[0])
+                .setContentText("Плавающий ассистент активен поверх приложений")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
                 .setContentIntent(pi)
@@ -373,17 +490,23 @@ public final class FloatingAssistantService extends Service {
     }
 
     private void handleLocked() {
+        MAIN.removeCallbacks(blinkLoop);
+        MAIN.removeCallbacks(voiceTick);
+        MAIN.removeCallbacks(autoCollapseRunnable);
         if (voiceRecording) {
             voiceRecording = false;
+            voicePaused = false;
             VoiceRecorder.cancel();
         }
+        voiceTranscribing = false;
+        savedDraftText = "";
         pendingSharedText = "";
         pendingImagePaths.clear();
         teardownAllViews();
     }
 
     private void teardownAllViews() {
-        hideCard();
+        dismissCardImmediate();
         hideDismissTarget();
         if (dotRoot != null && wm != null) {
             try {
@@ -391,12 +514,18 @@ public final class FloatingAssistantService extends Service {
             } catch (Exception ignored) {
             }
             dotRoot = null;
+            dotMascot = null;
         }
     }
 
-    private int dp(int value) {
+    private int dp(float value) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    }
+
+    private float dpf(float value) {
+        return TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
     }
 
     private int overlayType() {
@@ -405,32 +534,44 @@ public final class FloatingAssistantService extends Service {
                 : WindowManager.LayoutParams.TYPE_PHONE;
     }
 
+    private boolean isCrossWindowBlurSupported() {
+        if (Build.VERSION.SDK_INT < 31 || wm == null) {
+            return false;
+        }
+        try {
+            return wm.isCrossWindowBlurEnabled();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // ── Floating Cloud Mascot ────────────────────────────────────────────────
+
     private void ensureDotMounted() {
         if (dotRoot != null || wm == null || appLocked || !canDrawOverlays(this)) {
             return;
         }
-        int size = dp(48);
+        int winSz = dp(56);
         FrameLayout container = new FrameLayout(this);
-        container.setAlpha(0.84f);
+        container.setClipChildren(false);
+        container.setClipToPadding(false);
 
-        View orb = new View(this);
-        dotDrawable = new DotDrawable(dp(38));
-        dotDrawable.setState(lastBusy, lastUnread);
-        orb.setBackground(dotDrawable);
-        FrameLayout.LayoutParams orbLp = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER);
-        container.addView(orb, orbLp);
+        MascotView mv = new MascotView(this, true);
+        mv.setStatus(lastBusy, lastUnread);
+        FrameLayout.LayoutParams mvLp = new FrameLayout.LayoutParams(winSz, winSz, Gravity.CENTER);
+        container.addView(mv, mvLp);
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         boolean onRight = sp.getBoolean(PREF_DOT_RIGHT, true);
-        float yRatio = sp.getFloat(PREF_DOT_Y, 0.38f);
-        int margin = dp(8);
-        int initX = onRight ? (dm.widthPixels - size - margin) : margin;
-        int initY = Math.max(dp(72), Math.min(dm.heightPixels - dp(160), Math.round(dm.heightPixels * yRatio)));
+        float yRatio = sp.getFloat(PREF_DOT_Y, 0.62f);
+        int margin = dp(4);
+        int initX = onRight ? (dm.widthPixels - winSz - margin) : margin;
+        int initY = Math.max(dp(64), Math.min(dm.heightPixels - dp(148), Math.round(dm.heightPixels * yRatio)));
 
         dotParams = new WindowManager.LayoutParams(
-                size,
-                size,
+                winSz,
+                winSz,
                 overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -444,9 +585,20 @@ public final class FloatingAssistantService extends Service {
         try {
             wm.addView(container, dotParams);
             dotRoot = container;
+            dotMascot = mv;
+            MAIN.removeCallbacks(blinkLoop);
+            MAIN.postDelayed(blinkLoop, 3500L);
         } catch (Exception e) {
-            Log.w(TAG, "failed to attach floating dot", e);
+            Log.w(TAG, "failed to attach floating mascot", e);
         }
+    }
+
+    private void syncDotVisibility() {
+        if (dotRoot == null) {
+            return;
+        }
+        boolean show = !appLocked && !cardVisible && !hostForeground;
+        dotRoot.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
     }
 
     private boolean handleDotTouch(MotionEvent ev) {
@@ -458,14 +610,22 @@ public final class FloatingAssistantService extends Service {
             case MotionEvent.ACTION_DOWN:
                 downRawX = ev.getRawX();
                 downRawY = ev.getRawY();
+                lastRawX = downRawX;
+                lastRawY = downRawY;
                 startX = dotParams.x;
                 startY = dotParams.y;
                 dragging = false;
-                dotRoot.setAlpha(1.0f);
+                if (dotMascot != null) {
+                    dotMascot.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90).start();
+                }
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 float dx = ev.getRawX() - downRawX;
                 float dy = ev.getRawY() - downRawY;
+                float vx = ev.getRawX() - lastRawX;
+                float vy = ev.getRawY() - lastRawY;
+                lastRawX = ev.getRawX();
+                lastRawY = ev.getRawY();
                 if (!dragging && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
                     dragging = true;
                     showDismissTarget();
@@ -473,6 +633,9 @@ public final class FloatingAssistantService extends Service {
                 if (dragging) {
                     dotParams.x = Math.round(startX + dx);
                     dotParams.y = Math.round(startY + dy);
+                    if (dotMascot != null) {
+                        dotMascot.setEyeLook(vx, vy);
+                    }
                     try {
                         wm.updateViewLayout(dotRoot, dotParams);
                     } catch (Exception ignored) {
@@ -480,25 +643,38 @@ public final class FloatingAssistantService extends Service {
                 }
                 return true;
             }
-            case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
+                if (dotMascot != null) {
+                    dotMascot.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
+                    dotMascot.setEyeLook(0f, 0f);
+                }
+                if (dragging) {
+                    hideDismissTarget();
+                    snapDotToEdge();
+                }
+                dragging = false;
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (dotMascot != null) {
+                    dotMascot.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
+                    dotMascot.setEyeLook(0f, 0f);
+                }
                 if (dragging) {
                     hideDismissTarget();
                     DisplayMetrics dm = getResources().getDisplayMetrics();
-                    boolean inDismiss = ev.getRawY() > dm.heightPixels - dp(110)
+                    boolean inDismiss = ev.getRawY() > dm.heightPixels - dp(112)
                             && Math.abs(ev.getRawX() - dm.widthPixels * 0.5f) < dp(72);
                     if (inDismiss) {
                         setEnabled(this, false);
-                        Toast.makeText(this, "Кружок скрыт (включи снова в Настройках)", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "Ассистент скрыт (включи снова в Настройках)", Toast.LENGTH_SHORT).show();
+                        dragging = false;
                         return true;
                     }
                     snapDotToEdge();
                 } else {
-                    toggleCard();
+                    showCard();
                 }
-                if (dotRoot != null) {
-                    dotRoot.setAlpha(cardVisible ? 1.0f : 0.84f);
-                }
+                dragging = false;
                 return true;
             default:
                 return false;
@@ -510,11 +686,11 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int margin = dp(8);
+        int margin = dp(4);
         int dotW = dotParams.width;
         boolean snapRight = (dotParams.x + dotW / 2) >= (dm.widthPixels / 2);
         int targetX = snapRight ? (dm.widthPixels - dotW - margin) : margin;
-        int clampedY = Math.max(dp(48), Math.min(dm.heightPixels - dp(120), dotParams.y));
+        int clampedY = Math.max(dp(52), Math.min(dm.heightPixels - dp(128), dotParams.y));
         dotParams.y = clampedY;
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -525,7 +701,7 @@ public final class FloatingAssistantService extends Service {
 
         final int fromX = dotParams.x;
         ValueAnimator anim = ValueAnimator.ofInt(fromX, targetX);
-        anim.setDuration(180);
+        anim.setDuration(190);
         anim.setInterpolator(new DecelerateInterpolator());
         anim.addUpdateListener(a -> {
             if (dotRoot == null || dotParams == null || wm == null) {
@@ -545,16 +721,14 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         int sz = dp(52);
-        TextView tv = new TextView(this);
-        tv.setText("×");
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        tv.setGravity(Gravity.CENTER);
+        FrameLayout pill = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0xCC24262C);
-        bg.setStroke(dp(1), 0x66FFFFFF);
-        tv.setBackground(bg);
+        bg.setColor(0xE01C1F27);
+        bg.setStroke(dp(1), COL_HAIRLINE_CARD);
+        pill.setBackground(bg);
+        GlyphView x = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_PRIMARY, dp(16));
+        pill.addView(x, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
 
         dismissParams = new WindowManager.LayoutParams(
                 sz,
@@ -564,10 +738,10 @@ public final class FloatingAssistantService extends Service {
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                 PixelFormat.TRANSLUCENT);
         dismissParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        dismissParams.y = dp(36);
+        dismissParams.y = dp(40);
         try {
-            wm.addView(tv, dismissParams);
-            dismissRoot = tv;
+            wm.addView(pill, dismissParams);
+            dismissRoot = pill;
         } catch (Exception ignored) {
         }
     }
@@ -582,391 +756,763 @@ public final class FloatingAssistantService extends Service {
         }
     }
 
-    private void toggleCard() {
-        if (cardVisible) {
-            hideCard();
-        } else {
-            showCard();
-        }
-    }
+    // ── Expanded Bottom Glass Card (Dialog with real API 31+ Window Blur) ───
 
     private void showCard() {
         if (appLocked || wm == null || !canDrawOverlays(this)) {
             return;
         }
+        MAIN.removeCallbacks(autoCollapseRunnable);
         lastUnread = false;
-        if (dotDrawable != null) {
-            dotDrawable.setState(lastBusy, false);
+        if (dotMascot != null) {
+            dotMascot.setStatus(lastBusy, false);
         }
-        if (cardVisible && cardRoot != null) {
+        if (cardVisible && cardDialog != null && cardDialog.isShowing()) {
+            refreshHeaderAndMenu();
             refreshStatusUi();
-            refreshShareStrip();
+            refreshSharePreview();
+            refreshComposerVisibility();
             return;
         }
-        buildCardView();
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        int width = Math.min(dm.widthPixels - dp(24), dp(384));
-        cardParams = new WindowManager.LayoutParams(
-                width,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                overlayType(),
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
-                PixelFormat.TRANSLUCENT);
-        cardParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        cardParams.y = dp(64);
-        cardParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
-        try {
-            wm.addView(cardRoot, cardParams);
-            cardVisible = true;
-            refreshLabels();
-            refreshStatusUi();
-            refreshShareStrip();
-        } catch (Exception e) {
-            Log.w(TAG, "failed to open floating assistant card", e);
-            cardRoot = null;
-            cardVisible = false;
-        }
-    }
 
-    private void hideCard() {
-        if (voiceRecording) {
-            voiceRecording = false;
-            VoiceRecorder.cancel();
-        }
-        if (cardInput != null) {
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) {
-                imm.hideSoftInputFromWindow(cardInput.getWindowToken(), 0);
-            }
-        }
-        if (cardRoot != null && wm != null) {
-            try {
-                wm.removeView(cardRoot);
-            } catch (Exception ignored) {
-            }
-        }
-        cardRoot = null;
-        cardVisible = false;
-        modeButtons.clear();
-    }
+        boolean hasBlur = isCrossWindowBlurSupported();
+        buildCardView(hasBlur);
 
-    private void buildCardView() {
-        LinearLayout root = new LinearLayout(this) {
+        Dialog dlg = new Dialog(this, android.R.style.Theme_Translucent_NoTitleBar) {
             @Override
             public boolean dispatchKeyEvent(KeyEvent event) {
                 if (event.getKeyCode() == KeyEvent.KEYCODE_BACK
                         && event.getAction() == KeyEvent.ACTION_UP) {
+                    if (modeMenuOpen) {
+                        modeMenuOpen = false;
+                        refreshHeaderAndMenu();
+                        return true;
+                    }
                     hideCard();
                     return true;
                 }
                 return super.dispatchKeyEvent(event);
             }
         };
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(14), dp(12), dp(14), dp(12));
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setCornerRadius(dp(22));
-        cardBg.setColor(0xF01C1E24);
-        cardBg.setStroke(dp(1), 0x33FFFFFF);
-        root.setBackground(cardBg);
-        root.setElevation(dp(16));
-        root.setOnTouchListener((v, ev) -> {
-            if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
-                hideCard();
-                return true;
-            }
-            return false;
-        });
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dlg.setCanceledOnTouchOutside(true);
+        dlg.setOnCancelListener(d -> hideCard());
+        dlg.setContentView(cardRoot);
 
-        // Header row: title + close button
+        Window w = dlg.getWindow();
+        if (w != null) {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            int cardWidth = Math.min(dm.widthPixels - dp(24), dp(400));
+
+            GradientDrawable winBg = new GradientDrawable();
+            winBg.setCornerRadius(dpf(28));
+            winBg.setColor(hasBlur ? COL_CARD_BLUR : COL_CARD_SOLID);
+            winBg.setStroke(dp(1), COL_HAIRLINE_CARD);
+            w.setBackgroundDrawable(winBg);
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH);
+            if (Build.VERSION.SDK_INT >= 31 && hasBlur) {
+                try {
+                    w.setBackgroundBlurRadius(80);
+                } catch (Throwable ignored) {
+                }
+            }
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.type = overlayType();
+            lp.width = cardWidth;
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            lp.y = dp(16);
+            lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+            w.setAttributes(lp);
+        }
+
+        try {
+            dlg.show();
+            cardDialog = dlg;
+            cardVisible = true;
+            syncDotVisibility();
+            if (!savedDraftText.isEmpty() && promptInput != null) {
+                promptInput.setText(savedDraftText);
+                promptInput.setSelection(savedDraftText.length());
+            }
+            refreshHeaderAndMenu();
+            refreshStatusUi();
+            refreshSharePreview();
+            refreshComposerVisibility();
+        } catch (Exception e) {
+            Log.w(TAG, "failed to show floating assistant dialog", e);
+            cardDialog = null;
+            cardRoot = null;
+            cardVisible = false;
+            syncDotVisibility();
+        }
+    }
+
+    private void hideCard() {
+        MAIN.removeCallbacks(autoCollapseRunnable);
+        if (promptInput != null) {
+            savedDraftText = promptInput.getText().toString();
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(promptInput.getWindowToken(), 0);
+            }
+        }
+        if (voiceRecording) {
+            cancelVoiceCapture();
+        }
+        dismissCardImmediate();
+        syncDotVisibility();
+    }
+
+    private void dismissCardImmediate() {
+        MAIN.removeCallbacks(voiceTick);
+        if (cardDialog != null) {
+            try {
+                if (cardDialog.isShowing()) {
+                    cardDialog.dismiss();
+                }
+            } catch (Exception ignored) {
+            }
+            cardDialog = null;
+        }
+        cardRoot = null;
+        cardVisible = false;
+        modeMenuOpen = false;
+    }
+
+    private void buildCardView(boolean hasBlur) {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(10), dp(6), dp(10), dp(10));
+        // Card background lives on Window so API 31+ blur clips cleanly to the 28dp rounded shape.
+        root.setBackground(new ColorDrawable(Color.TRANSPARENT));
+
+        // ── 1. Compact Header (48dp) ─────────────────────────────────────────
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setMinimumHeight(dp(48));
+        head.setPadding(dp(4), 0, 0, 0);
 
-        cardTitleView = new TextView(this);
-        cardTitleView.setText(headerTitle);
-        cardTitleView.setTextColor(0xFFF4F6FA);
-        cardTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        cardTitleView.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        head.addView(cardTitleView, titleLp);
+        headerMascot = new MascotView(this, false);
+        headerMascot.setStatus(lastBusy, false);
+        LinearLayout.LayoutParams hmLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        hmLp.rightMargin = dp(8);
+        head.addView(headerMascot, hmLp);
 
-        Button closeBtn = makePillButton("×", false);
-        closeBtn.setMinWidth(dp(32));
-        closeBtn.setMinimumWidth(dp(32));
-        closeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
-        closeBtn.setOnClickListener(v -> hideCard());
-        head.addView(closeBtn);
+        // Mode selector button: "<ModeName> ⌄"
+        LinearLayout modeTrigger = new LinearLayout(this);
+        modeTrigger.setOrientation(LinearLayout.HORIZONTAL);
+        modeTrigger.setGravity(Gravity.CENTER_VERTICAL);
+        modeTrigger.setPadding(dp(6), dp(6), dp(8), dp(6));
+        modeTrigger.setMinimumHeight(dp(36));
+        modeTrigger.setOnClickListener(v -> {
+            modeMenuOpen = !modeMenuOpen;
+            refreshHeaderAndMenu();
+        });
+
+        modeNameView = new TextView(this);
+        modeNameView.setTextColor(COL_TEXT_PRIMARY);
+        modeNameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        modeNameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        modeNameView.setIncludeFontPadding(false);
+        modeTrigger.addView(modeNameView);
+
+        modeChevronView = new ChevronView(this, COL_TEXT_SECONDARY);
+        LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+        chLp.leftMargin = dp(4);
+        modeTrigger.addView(modeChevronView, chLp);
+
+        head.addView(modeTrigger);
+
+        hostLabelView = new TextView(this);
+        hostLabelView.setTextColor(COL_PLACEHOLDER);
+        hostLabelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        hostLabelView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlLp.leftMargin = dp(4);
+        head.addView(hostLabelView, hlLp);
+
+        View spacer = new View(this);
+        head.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        // 48×48dp touch target containing a crisp 28×28dp circular close icon
+        FrameLayout closeHit = new FrameLayout(this);
+        FrameLayout closeCircle = new FrameLayout(this);
+        GradientDrawable closeBg = new GradientDrawable();
+        closeBg.setShape(GradientDrawable.OVAL);
+        closeBg.setColor(COL_SUB_SURFACE);
+        closeCircle.setBackground(closeBg);
+        GlyphView closeGlyph = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_SECONDARY, dp(12));
+        closeCircle.addView(closeGlyph, new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER));
+        closeHit.addView(closeCircle, new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
+        closeHit.setOnClickListener(v -> hideCard());
+        head.addView(closeHit, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
         root.addView(head);
 
-        // Mode switcher row
-        LinearLayout modes = new LinearLayout(this);
-        modes.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams modesLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        modesLp.topMargin = dp(8);
-        modeButtons.clear();
-        for (int i = 0; i < 3; i++) {
-            final int idx = i;
-            Button b = makePillButton(modeLabels[i], i == selectedMode);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(32), 1f);
-            if (i > 0) {
-                blp.leftMargin = dp(6);
-            }
-            b.setOnClickListener(v -> {
-                selectedMode = idx;
-                refreshLabels();
-            });
-            modes.addView(b, blp);
-            modeButtons.add(b);
-        }
-        root.addView(modes, modesLp);
+        // ── 2. Inline Mode Switcher Menu (GONE unless toggled) ───────────────
+        modeMenuBox = new LinearLayout(this);
+        modeMenuBox.setOrientation(LinearLayout.VERTICAL);
+        modeMenuBox.setPadding(dp(2), dp(2), dp(2), dp(6));
+        modeMenuBox.setVisibility(View.GONE);
+        root.addView(modeMenuBox);
 
-        // Optional shared attachment strip
-        cardShareStrip = new LinearLayout(this);
-        cardShareStrip.setOrientation(LinearLayout.HORIZONTAL);
-        cardShareStrip.setGravity(Gravity.CENTER_VERTICAL);
-        cardShareStrip.setPadding(dp(10), dp(6), dp(8), dp(6));
-        GradientDrawable shareBg = new GradientDrawable();
-        shareBg.setCornerRadius(dp(12));
-        shareBg.setColor(0x22FFFFFF);
-        cardShareStrip.setBackground(shareBg);
-        LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(
+        // ── 3. Status / Streaming Answer Area (GONE when empty) ──────────────
+        statusLineView = new TextView(this);
+        statusLineView.setTextColor(COL_PLACEHOLDER);
+        statusLineView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        statusLineView.setIncludeFontPadding(false);
+        statusLineView.setPadding(dp(8), dp(2), dp(8), dp(6));
+        statusLineView.setVisibility(View.GONE);
+        root.addView(statusLineView);
+
+        replyScroll = new ScrollView(this);
+        replyScroll.setVerticalScrollBarEnabled(false);
+        replyView = new TextView(this);
+        replyView.setTextColor(COL_TEXT_PRIMARY);
+        replyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        replyView.setLineSpacing(dpf(3), 1f);
+        replyView.setIncludeFontPadding(false);
+        replyView.setTextIsSelectable(true);
+        replyView.setPadding(dp(8), dp(2), dp(8), dp(10));
+        replyScroll.addView(replyView);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int maxReplyH = Math.min(dp(220), Math.round(dm.heightPixels * 0.28f));
+        LinearLayout.LayoutParams repLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        shareLp.topMargin = dp(8);
-        cardShareLabel = new TextView(this);
-        cardShareLabel.setTextColor(0xFFD5DAE5);
-        cardShareLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        cardShareLabel.setMaxLines(2);
-        cardShareLabel.setEllipsize(TextUtils.TruncateAt.END);
-        cardShareStrip.addView(cardShareLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button clearShare = makePillButton("×", false);
-        clearShare.setPadding(dp(8), dp(2), dp(8), dp(2));
-        clearShare.setOnClickListener(v -> {
+        replyScroll.setVisibility(View.GONE);
+        // Cap max height cleanly during measure via wrapper callback.
+        replyScroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
+            if (b - t > maxReplyH) {
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (lp.height != maxReplyH) {
+                    lp.height = maxReplyH;
+                    v.setLayoutParams(lp);
+                }
+            }
+        });
+        root.addView(replyScroll, repLp);
+
+        // ── 4. Share Attachment Preview (real thumbnail + link, GONE when empty)
+        sharePreviewBox = new LinearLayout(this);
+        sharePreviewBox.setOrientation(LinearLayout.HORIZONTAL);
+        sharePreviewBox.setGravity(Gravity.CENTER_VERTICAL);
+        sharePreviewBox.setPadding(dp(8), dp(8), dp(6), dp(8));
+        GradientDrawable shBg = new GradientDrawable();
+        shBg.setCornerRadius(dpf(16));
+        shBg.setColor(COL_SUB_SURFACE);
+        sharePreviewBox.setBackground(shBg);
+
+        shareThumbView = new ImageView(this);
+        shareThumbView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        shareThumbView.setClipToOutline(true);
+        GradientDrawable thumbOutline = new GradientDrawable();
+        thumbOutline.setCornerRadius(dpf(11));
+        thumbOutline.setColor(0xFF282C36);
+        shareThumbView.setBackground(thumbOutline);
+        LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(dp(50), dp(50));
+        thLp.rightMargin = dp(10);
+        sharePreviewBox.addView(shareThumbView, thLp);
+
+        LinearLayout shMeta = new LinearLayout(this);
+        shMeta.setOrientation(LinearLayout.VERTICAL);
+        shareTitleView = new TextView(this);
+        shareTitleView.setTextColor(COL_TEXT_PRIMARY);
+        shareTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        shareTitleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        shareTitleView.setMaxLines(1);
+        shareTitleView.setEllipsize(TextUtils.TruncateAt.END);
+        shareTitleView.setIncludeFontPadding(false);
+        shMeta.addView(shareTitleView);
+
+        shareSubView = new TextView(this);
+        shareSubView.setTextColor(COL_PLACEHOLDER);
+        shareSubView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        shareSubView.setMaxLines(1);
+        shareSubView.setEllipsize(TextUtils.TruncateAt.END);
+        shareSubView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(3);
+        shMeta.addView(shareSubView, subLp);
+        sharePreviewBox.addView(shMeta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout clearShareHit = new FrameLayout(this);
+        GlyphView clearX = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_SECONDARY, dp(12));
+        clearShareHit.addView(clearX, new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER));
+        clearShareHit.setOnClickListener(v -> {
             pendingSharedText = "";
             pendingImagePaths.clear();
-            refreshShareStrip();
+            refreshSharePreview();
+            refreshComposerVisibility();
         });
-        cardShareStrip.addView(clearShare);
-        cardShareStrip.setVisibility(View.GONE);
-        root.addView(cardShareStrip, shareLp);
+        sharePreviewBox.addView(clearShareHit, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-        // Status & reply box
-        cardStatusView = new TextView(this);
-        cardStatusView.setTextColor(0xFF9AA3B5);
-        cardStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams shBoxLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stLp.topMargin = dp(6);
-        cardStatusView.setVisibility(View.GONE);
-        root.addView(cardStatusView, stLp);
+        shBoxLp.bottomMargin = dp(8);
+        sharePreviewBox.setVisibility(View.GONE);
+        root.addView(sharePreviewBox, shBoxLp);
 
-        cardReplyScroll = new ScrollView(this);
-        cardReplyView = new TextView(this);
-        cardReplyView.setTextColor(0xFFEAECEF);
-        cardReplyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        cardReplyView.setTextIsSelectable(true);
-        cardReplyScroll.addView(cardReplyView);
-        LinearLayout.LayoutParams repLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(120));
-        repLp.topMargin = dp(6);
-        cardReplyScroll.setVisibility(View.GONE);
-        root.addView(cardReplyScroll, repLp);
+        // ── 5. Unified Bottom Composer Capsule (54dp min height, 27dp radius)
+        composerFrame = new FrameLayout(this);
+        GradientDrawable compBg = new GradientDrawable();
+        compBg.setCornerRadius(dpf(27));
+        compBg.setColor(COL_COMPOSER_BG);
+        compBg.setStroke(dp(1), COL_HAIRLINE_COMP);
+        composerFrame.setBackground(compBg);
+        composerFrame.setMinimumHeight(dp(54));
 
-        // Input box
-        cardInput = new EditText(this);
-        cardInput.setHint("Напиши или продиктуй задачу…");
-        cardInput.setHintTextColor(0xFF7D8596);
-        cardInput.setTextColor(0xFFF5F7FA);
-        cardInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        cardInput.setMinLines(2);
-        cardInput.setMaxLines(4);
-        cardInput.setGravity(Gravity.TOP | Gravity.START);
-        cardInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setCornerRadius(dp(14));
-        inputBg.setColor(0xFF262A33);
-        inputBg.setStroke(dp(1), 0x26FFFFFF);
-        cardInput.setBackground(inputBg);
-        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inLp.topMargin = dp(10);
-        root.addView(cardInput, inLp);
+        // 5a. Text Composer Row
+        textComposerRow = new LinearLayout(this);
+        textComposerRow.setOrientation(LinearLayout.HORIZONTAL);
+        textComposerRow.setGravity(Gravity.CENTER_VERTICAL);
+        textComposerRow.setPadding(dp(16), dp(6), dp(8), dp(6));
 
-        // Action bar: Voice + Submit
-        LinearLayout acts = new LinearLayout(this);
-        acts.setOrientation(LinearLayout.HORIZONTAL);
-        acts.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams actsLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actsLp.topMargin = dp(10);
+        promptInput = new EditText(this);
+        promptInput.setBackground(null);
+        promptInput.setTextColor(COL_TEXT_PRIMARY);
+        promptInput.setHintTextColor(COL_PLACEHOLDER);
+        promptInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        promptInput.setIncludeFontPadding(false);
+        promptInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        promptInput.setMaxLines(4);
+        promptInput.setPadding(0, dp(8), dp(8), dp(8));
+        promptInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                refreshComposerVisibility();
+            }
+            @Override
+            public void afterTextChanged(Editable s) {}
+        });
+        textComposerRow.addView(
+                promptInput,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        cardVoiceBtn = makePillButton("Голос", false);
-        cardVoiceBtn.setOnClickListener(v -> toggleVoiceCapture());
-        LinearLayout.LayoutParams voiceLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
-        voiceLp.rightMargin = dp(8);
-        acts.addView(cardVoiceBtn, voiceLp);
+        micBtn = new FrameLayout(this);
+        GlyphView micGlyph = new GlyphView(this, GlyphView.KIND_MIC, COL_TEXT_PRIMARY, dp(19));
+        micBtn.addView(micGlyph, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        micBtn.setOnClickListener(v -> startVoiceCapture());
+        textComposerRow.addView(micBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
-        cardSendBtn = makePillButton(actionLabels[selectedMode], true);
-        cardSendBtn.setOnClickListener(v -> submitOverlayPrompt());
-        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(0, dp(38), 1.35f);
-        acts.addView(cardSendBtn, sendLp);
+        sendBtn = new FrameLayout(this);
+        GradientDrawable sendCircle = new GradientDrawable();
+        sendCircle.setShape(GradientDrawable.OVAL);
+        sendCircle.setColor(COL_TEXT_PRIMARY);
+        sendBtn.setBackground(sendCircle);
+        GlyphView arrowGlyph = new GlyphView(this, GlyphView.KIND_SEND_UP, COL_SEND_INK, dp(16));
+        sendBtn.addView(arrowGlyph, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        sendBtn.setOnClickListener(v -> submitOverlayPrompt());
+        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        sendLp.leftMargin = dp(4);
+        sendBtn.setVisibility(View.GONE);
+        textComposerRow.addView(sendBtn, sendLp);
 
-        root.addView(acts, actsLp);
+        composerFrame.addView(
+                textComposerRow,
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+
+        // 5b. Inline Voice Recording Row (replaces text inside same capsule)
+        voiceComposerRow = new LinearLayout(this);
+        voiceComposerRow.setOrientation(LinearLayout.HORIZONTAL);
+        voiceComposerRow.setGravity(Gravity.CENTER_VERTICAL);
+        voiceComposerRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+        voiceComposerRow.setVisibility(View.GONE);
+
+        FrameLayout voiceCancelBtn = new FrameLayout(this);
+        GlyphView vcGlyph = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_SECONDARY, dp(14));
+        voiceCancelBtn.addView(vcGlyph, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+        voiceCancelBtn.setOnClickListener(v -> cancelVoiceCapture());
+        voiceComposerRow.addView(voiceCancelBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        View recDot = new View(this);
+        GradientDrawable rd = new GradientDrawable();
+        rd.setShape(GradientDrawable.OVAL);
+        rd.setColor(COL_REC_DOT);
+        recDot.setBackground(rd);
+        LinearLayout.LayoutParams rdLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        rdLp.leftMargin = dp(2);
+        rdLp.rightMargin = dp(6);
+        voiceComposerRow.addView(recDot, rdLp);
+
+        voiceTimerView = new TextView(this);
+        voiceTimerView.setText("0:00");
+        voiceTimerView.setTextColor(COL_TEXT_PRIMARY);
+        voiceTimerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        voiceTimerView.setIncludeFontPadding(false);
+        voiceComposerRow.addView(voiceTimerView);
+
+        voiceWaveView = new WaveformView(this, COL_ACCENT);
+        LinearLayout.LayoutParams wvLp = new LinearLayout.LayoutParams(0, dp(28), 1f);
+        wvLp.leftMargin = dp(10);
+        wvLp.rightMargin = dp(8);
+        voiceComposerRow.addView(voiceWaveView, wvLp);
+
+        voicePauseBtn = new FrameLayout(this);
+        voicePauseGlyph = new GlyphView(this, GlyphView.KIND_PAUSE, COL_TEXT_PRIMARY, dp(15));
+        voicePauseBtn.addView(voicePauseGlyph, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        voicePauseBtn.setOnClickListener(v -> toggleVoicePause());
+        voiceComposerRow.addView(voicePauseBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        FrameLayout voiceDoneBtn = new FrameLayout(this);
+        GradientDrawable doneBg = new GradientDrawable();
+        doneBg.setShape(GradientDrawable.OVAL);
+        doneBg.setColor(COL_TEXT_PRIMARY);
+        voiceDoneBtn.setBackground(doneBg);
+        GlyphView doneCheck = new GlyphView(this, GlyphView.KIND_CHECK, COL_SEND_INK, dp(16));
+        voiceDoneBtn.addView(doneCheck, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        voiceDoneBtn.setOnClickListener(v -> finishVoiceCapture());
+        LinearLayout.LayoutParams dnLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        dnLp.leftMargin = dp(4);
+        voiceComposerRow.addView(voiceDoneBtn, dnLp);
+
+        composerFrame.addView(
+                voiceComposerRow,
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54), Gravity.CENTER_VERTICAL));
+
+        // 5c. Inline Transcribing Row
+        transcribingRow = new LinearLayout(this);
+        transcribingRow.setOrientation(LinearLayout.HORIZONTAL);
+        transcribingRow.setGravity(Gravity.CENTER_VERTICAL);
+        transcribingRow.setPadding(dp(10), dp(6), dp(14), dp(6));
+        transcribingRow.setVisibility(View.GONE);
+
+        FrameLayout trCancel = new FrameLayout(this);
+        GlyphView trX = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_SECONDARY, dp(14));
+        trCancel.addView(trX, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+        trCancel.setOnClickListener(v -> {
+            voiceTranscribing = false;
+            refreshComposerVisibility();
+        });
+        transcribingRow.addView(trCancel, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        transcribingLabel = new TextView(this);
+        transcribingLabel.setText("Распознаю речь…");
+        transcribingLabel.setTextColor(COL_TEXT_SECONDARY);
+        transcribingLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        transcribingLabel.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlLp.leftMargin = dp(6);
+        transcribingRow.addView(transcribingLabel, tlLp);
+
+        composerFrame.addView(
+                transcribingRow,
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54), Gravity.CENTER_VERTICAL));
+
+        root.addView(composerFrame);
         cardRoot = root;
     }
 
-    private Button makePillButton(String label, boolean primary) {
-        Button b = new Button(this);
-        b.setAllCaps(false);
-        b.setText(label);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        b.setTextColor(primary ? Color.WHITE : 0xFFE3E7F0);
-        b.setPadding(dp(12), dp(4), dp(12), dp(4));
-        b.setStateListAnimator(null);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(18));
-        bg.setColor(primary ? 0xFFE07A5F : 0x26FFFFFF);
-        b.setBackground(bg);
-        return b;
+    private void refreshHeaderAndMenu() {
+        if (modeNameView != null && selectedMode < modeLabels.length) {
+            modeNameView.setText(modeLabels[selectedMode]);
+        }
+        if (hostLabelView != null) {
+            hostLabelView.setText(hostLabel);
+        }
+        if (modeChevronView != null) {
+            modeChevronView.setExpanded(modeMenuOpen);
+        }
+        if (promptInput != null) {
+            if (selectedMode == 0) {
+                promptInput.setHint(TextUtils.isEmpty(lastReply)
+                        ? ("Спроси " + modeLabels[0] + "…")
+                        : "Уточнить…");
+            } else {
+                promptInput.setHint("Задача для " + modeLabels[selectedMode] + "…");
+            }
+        }
+        if (modeMenuBox != null) {
+            modeMenuBox.removeAllViews();
+            if (!modeMenuOpen) {
+                modeMenuBox.setVisibility(View.GONE);
+            } else {
+                modeMenuBox.setVisibility(View.VISIBLE);
+                for (int i = 0; i < modeLabels.length; i++) {
+                    final int idx = i;
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(12), 0, dp(12), 0);
+                    row.setMinimumHeight(dp(44));
+                    if (i == selectedMode) {
+                        GradientDrawable selBg = new GradientDrawable();
+                        selBg.setCornerRadius(dpf(13));
+                        selBg.setColor(COL_ROW_ACTIVE);
+                        row.setBackground(selBg);
+                    }
+                    TextView name = new TextView(this);
+                    name.setText(modeLabels[i]);
+                    name.setTextColor(COL_TEXT_PRIMARY);
+                    name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+                    name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                    name.setIncludeFontPadding(false);
+                    LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT);
+                    row.addView(name, nlp);
+
+                    TextView desc = new TextView(this);
+                    desc.setText(i < modeSubs.length ? modeSubs[i] : "");
+                    desc.setTextColor(COL_PLACEHOLDER);
+                    desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    desc.setIncludeFontPadding(false);
+                    row.addView(desc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    if (i == selectedMode) {
+                        GlyphView chk = new GlyphView(this, GlyphView.KIND_CHECK, COL_ACCENT, dp(15));
+                        row.addView(chk, new LinearLayout.LayoutParams(dp(18), dp(18)));
+                    }
+                    row.setOnClickListener(v -> {
+                        selectedMode = idx;
+                        modeMenuOpen = false;
+                        refreshHeaderAndMenu();
+                    });
+                    modeMenuBox.addView(row);
+                }
+            }
+        }
     }
 
-    private void stylePillButton(Button b, boolean active) {
-        b.setTextColor(active ? Color.WHITE : 0xFFD0D5E0);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(16));
-        bg.setColor(active ? 0xFFE07A5F : 0x22FFFFFF);
-        b.setBackground(bg);
-    }
+    private void refreshComposerVisibility() {
+        if (textComposerRow == null || voiceComposerRow == null || transcribingRow == null) {
+            return;
+        }
+        textComposerRow.setVisibility(!voiceRecording && !voiceTranscribing ? View.VISIBLE : View.GONE);
+        voiceComposerRow.setVisibility(voiceRecording ? View.VISIBLE : View.GONE);
+        transcribingRow.setVisibility(voiceTranscribing ? View.VISIBLE : View.GONE);
 
-    private void refreshLabels() {
-        if (cardTitleView != null) {
-            cardTitleView.setText(headerTitle);
-        }
-        for (int i = 0; i < modeButtons.size() && i < modeLabels.length; i++) {
-            Button b = modeButtons.get(i);
-            b.setText(modeLabels[i]);
-            stylePillButton(b, i == selectedMode);
-        }
-        if (cardSendBtn != null && selectedMode < actionLabels.length) {
-            cardSendBtn.setText(actionLabels[selectedMode]);
+        if (sendBtn != null && promptInput != null) {
+            boolean hasDraft = !promptInput.getText().toString().trim().isEmpty()
+                    || !pendingSharedText.isEmpty()
+                    || !pendingImagePaths.isEmpty();
+            sendBtn.setVisibility(hasDraft ? View.VISIBLE : View.GONE);
         }
     }
 
     private void refreshStatusUi() {
-        if (dotDrawable != null) {
-            dotDrawable.setState(lastBusy, !cardVisible && lastUnread);
+        if (dotMascot != null) {
+            dotMascot.setStatus(lastBusy, !cardVisible && lastUnread);
         }
-        if (cardStatusView != null) {
-            boolean showSt = !TextUtils.isEmpty(lastStatus);
-            cardStatusView.setText(lastStatus);
-            cardStatusView.setVisibility(showSt ? View.VISIBLE : View.GONE);
+        if (headerMascot != null) {
+            headerMascot.setStatus(lastBusy, false);
         }
-        if (cardReplyScroll != null && cardReplyView != null) {
-            boolean showRep = !TextUtils.isEmpty(lastReply);
-            cardReplyView.setText(lastReply);
-            cardReplyScroll.setVisibility(showRep ? View.VISIBLE : View.GONE);
+        if (statusLineView != null) {
+            boolean showStatus = !TextUtils.isEmpty(lastStatus)
+                    && (TextUtils.isEmpty(lastReply) || lastBusy);
+            statusLineView.setText(lastStatus);
+            statusLineView.setTextColor(lastStatus.startsWith("Ошибка") ? COL_ERROR : COL_PLACEHOLDER);
+            statusLineView.setVisibility(showStatus ? View.VISIBLE : View.GONE);
+        }
+        if (replyScroll != null && replyView != null) {
+            boolean showReply = !TextUtils.isEmpty(lastReply);
+            replyView.setText(lastReply);
+            replyScroll.setVisibility(showReply ? View.VISIBLE : View.GONE);
+            if (showReply) {
+                replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
+            }
+        }
+        refreshHeaderAndMenu();
+
+        // After launching a background agent tab, show crisp confirmation briefly then collapse.
+        if (cardVisible && !lastBusy && lastReply.isEmpty() && lastStatus.endsWith("✓") && selectedMode != 0) {
+            MAIN.removeCallbacks(autoCollapseRunnable);
+            MAIN.postDelayed(autoCollapseRunnable, 1500L);
         }
     }
 
-    private void refreshShareStrip() {
-        if (cardShareStrip == null || cardShareLabel == null) {
+    private void refreshSharePreview() {
+        if (sharePreviewBox == null) {
             return;
         }
         boolean hasText = !TextUtils.isEmpty(pendingSharedText);
         boolean hasImgs = !pendingImagePaths.isEmpty();
         if (!hasText && !hasImgs) {
-            cardShareStrip.setVisibility(View.GONE);
+            sharePreviewBox.setVisibility(View.GONE);
             return;
         }
-        StringBuilder sb = new StringBuilder();
         if (hasImgs) {
-            sb.append("📎 ").append(pendingImagePaths.size()).append(" фото");
-            if (hasText) {
-                sb.append(" · ");
+            Bitmap thumb = decodeThumb(pendingImagePaths.get(0), dp(50));
+            if (thumb != null) {
+                shareThumbView.setImageBitmap(thumb);
+                shareThumbView.setVisibility(View.VISIBLE);
+            } else {
+                shareThumbView.setVisibility(View.GONE);
             }
+            shareTitleView.setText(pendingImagePaths.size() == 1
+                    ? "Изображение"
+                    : ("Изображения (" + pendingImagePaths.size() + ")"));
+            shareSubView.setText(hasText
+                    ? pendingSharedText.replace('\n', ' ').trim()
+                    : "Готово к отправке");
+        } else {
+            shareThumbView.setVisibility(View.GONE);
+            String clean = pendingSharedText.replace('\n', ' ').trim();
+            shareTitleView.setText(clean);
+            shareSubView.setText(clean.startsWith("http") ? "Ссылка из Share" : "Фрагмент из Share");
         }
-        if (hasText) {
-            sb.append(pendingSharedText.replace('\n', ' ').trim());
-        }
-        cardShareLabel.setText(sb.toString());
-        cardShareStrip.setVisibility(View.VISIBLE);
+        sharePreviewBox.setVisibility(View.VISIBLE);
     }
 
-    private void toggleVoiceCapture() {
-        if (appLocked) {
+    private static Bitmap decodeThumb(String path, int reqPx) {
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, opts);
+            int w = opts.outWidth;
+            int h = opts.outHeight;
+            int sample = 1;
+            while (w / sample > reqPx * 2 && h / sample > reqPx * 2) {
+                sample *= 2;
+            }
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    // ── Voice Capture Inside Capsule ─────────────────────────────────────────
+
+    private void startVoiceCapture() {
+        if (appLocked || voiceRecording) {
             return;
         }
+        if (promptInput != null) {
+            savedSelectionStart = Math.max(0, promptInput.getSelectionStart());
+            savedSelectionEnd = Math.max(savedSelectionStart, promptInput.getSelectionEnd());
+        }
+        String res = VoiceRecorder.startWithContext(this);
+        if (!"ok".equals(res)) {
+            String msg = res.startsWith("error:") ? res.substring(6).trim() : res;
+            if (statusLineView != null) {
+                statusLineView.setText(msg.isEmpty() ? "Микрофон недоступен в фоне" : msg);
+                statusLineView.setTextColor(COL_ERROR);
+                statusLineView.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        voiceRecording = true;
+        voicePaused = false;
+        voiceElapsedMs = 0L;
+        voiceStartedAtMs = System.currentTimeMillis();
+        if (voiceTimerView != null) {
+            voiceTimerView.setText("0:00");
+        }
+        if (voiceWaveView != null) {
+            voiceWaveView.reset();
+        }
+        if (voicePauseGlyph != null) {
+            voicePauseGlyph.setKind(GlyphView.KIND_PAUSE);
+        }
+        refreshComposerVisibility();
+        MAIN.removeCallbacks(voiceTick);
+        MAIN.post(voiceTick);
+    }
+
+    private void toggleVoicePause() {
         if (!voiceRecording) {
-            String res = VoiceRecorder.startWithContext(this);
-            if ("ok".equals(res)) {
-                voiceRecording = true;
-                if (cardVoiceBtn != null) {
-                    cardVoiceBtn.setText("Стоп ●");
-                    stylePillButton(cardVoiceBtn, true);
-                }
-                if (cardStatusView != null) {
-                    cardStatusView.setText("Запись голоса…");
-                    cardStatusView.setVisibility(View.VISIBLE);
-                }
-            } else {
-                String msg = res.startsWith("error:") ? res.substring(6).trim() : res;
-                if (cardStatusView != null) {
-                    cardStatusView.setText(msg.isEmpty() ? "Микрофон недоступен в фоне" : msg);
-                    cardStatusView.setVisibility(View.VISIBLE);
-                }
+            return;
+        }
+        if (voicePaused) {
+            VoiceRecorder.resume();
+            voicePaused = false;
+            voiceStartedAtMs = System.currentTimeMillis();
+            if (voicePauseGlyph != null) {
+                voicePauseGlyph.setKind(GlyphView.KIND_PAUSE);
             }
         } else {
-            voiceRecording = false;
-            if (cardVoiceBtn != null) {
-                cardVoiceBtn.setText("Голос");
-                stylePillButton(cardVoiceBtn, false);
+            VoiceRecorder.pause();
+            voiceElapsedMs += Math.max(0L, System.currentTimeMillis() - voiceStartedAtMs);
+            voicePaused = true;
+            if (voicePauseGlyph != null) {
+                voicePauseGlyph.setKind(GlyphView.KIND_PLAY);
             }
-            byte[] pcm = VoiceRecorder.stop();
-            if (pcm == null || pcm.length < 1600) {
-                if (cardStatusView != null) {
-                    cardStatusView.setText("Слишком короткая запись");
-                    cardStatusView.setVisibility(View.VISIBLE);
-                }
-                return;
-            }
-            if (cardStatusView != null) {
-                cardStatusView.setText("Распознаю речь…");
-                cardStatusView.setVisibility(View.VISIBLE);
-            }
-            try {
-                StencilActivity.deliverOverlayVoicePcm(pcm);
-            } catch (Throwable t) {
-                Log.w(TAG, "overlay voice JNI unavailable", t);
-            }
+        }
+    }
+
+    private void cancelVoiceCapture() {
+        MAIN.removeCallbacks(voiceTick);
+        voiceRecording = false;
+        voicePaused = false;
+        VoiceRecorder.cancel();
+        if (headerMascot != null) {
+            headerMascot.setListeningLevel(0f);
+        }
+        refreshComposerVisibility();
+    }
+
+    private void finishVoiceCapture() {
+        if (!voiceRecording) {
+            return;
+        }
+        MAIN.removeCallbacks(voiceTick);
+        voiceRecording = false;
+        voicePaused = false;
+        if (headerMascot != null) {
+            headerMascot.setListeningLevel(0f);
+        }
+        byte[] pcm = VoiceRecorder.stop();
+        if (pcm == null || pcm.length < 1600) {
+            refreshComposerVisibility();
+            return;
+        }
+        voiceTranscribing = true;
+        refreshComposerVisibility();
+        try {
+            StencilActivity.deliverOverlayVoicePcm(pcm);
+        } catch (Throwable t) {
+            Log.w(TAG, "overlay voice JNI unavailable", t);
+            voiceTranscribing = false;
+            refreshComposerVisibility();
         }
     }
 
     private void applyVoiceDraft(String text, String error) {
-        if (cardStatusView != null) {
-            if (!TextUtils.isEmpty(error)) {
-                cardStatusView.setText(error);
-                cardStatusView.setVisibility(View.VISIBLE);
-            } else {
-                cardStatusView.setVisibility(View.GONE);
+        voiceTranscribing = false;
+        refreshComposerVisibility();
+        if (!TextUtils.isEmpty(error)) {
+            if (statusLineView != null) {
+                statusLineView.setText(error);
+                statusLineView.setTextColor(COL_ERROR);
+                statusLineView.setVisibility(View.VISIBLE);
             }
+            return;
         }
-        if (cardInput != null && !TextUtils.isEmpty(text)) {
-            String cur = cardInput.getText().toString();
-            if (!cur.trim().isEmpty() && !cur.endsWith(" ") && !cur.endsWith("\n")) {
-                cur = cur + " ";
+        if (promptInput != null && !TextUtils.isEmpty(text)) {
+            Editable ed = promptInput.getText();
+            int len = ed.length();
+            int s = (savedSelectionStart >= 0 && savedSelectionStart <= len) ? savedSelectionStart : len;
+            int e = (savedSelectionEnd >= s && savedSelectionEnd <= len) ? savedSelectionEnd : s;
+            String insert = text.trim();
+            if (s > 0 && !Character.isWhitespace(ed.charAt(s - 1))) {
+                insert = " " + insert;
             }
-            cardInput.setText(cur + text);
-            cardInput.setSelection(cardInput.getText().length());
+            if (e < len && !Character.isWhitespace(ed.charAt(e))) {
+                insert = insert + " ";
+            }
+            ed.replace(s, e, insert);
+            promptInput.setSelection(Math.min(ed.length(), s + insert.length()));
+            savedDraftText = ed.toString();
+            refreshComposerVisibility();
         }
     }
 
+    // ── Submit Prompt ────────────────────────────────────────────────────────
+
     private void submitOverlayPrompt() {
-        if (appLocked || cardInput == null) {
+        if (appLocked || promptInput == null) {
             return;
         }
-        String prompt = cardInput.getText().toString().trim();
+        String prompt = promptInput.getText().toString().trim();
         if (prompt.isEmpty() && pendingSharedText.isEmpty() && pendingImagePaths.isEmpty()) {
             return;
         }
@@ -975,108 +1521,392 @@ public final class FloatingAssistantService extends Service {
         String sharedText = pendingSharedText;
         String[] imgs = pendingImagePaths.toArray(new String[0]);
 
-        cardInput.setText("");
-        pendingSharedText = "";
-        pendingImagePaths.clear();
-        refreshShareStrip();
-
-        lastBusy = true;
-        lastStatus = selectedMode == 0 ? "Отправляю запрос…" : "Создаю вкладку на хосте…";
-        refreshStatusUi();
-
         try {
             StencilActivity.deliverOverlayAction(reqId, mode, prompt, sharedText, imgs);
         } catch (Throwable t) {
             Log.w(TAG, "overlay action JNI unavailable", t);
-            lastBusy = false;
-            lastStatus = "Основной процесс не запущен — открой приложение один раз";
-            refreshStatusUi();
+            if (statusLineView != null) {
+                statusLineView.setText("Открой основное приложение один раз");
+                statusLineView.setTextColor(COL_ERROR);
+                statusLineView.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+
+        promptInput.setText("");
+        savedDraftText = "";
+        pendingSharedText = "";
+        pendingImagePaths.clear();
+        refreshSharePreview();
+        refreshComposerVisibility();
+
+        lastBusy = true;
+        lastReply = "";
+        lastStatus = selectedMode == 0 ? "Думаю…" : ("Запускаю " + modeLabels[selectedMode] + "…");
+        refreshStatusUi();
+    }
+
+    // ── Custom Views & Drawables ─────────────────────────────────────────────
+
+    /**
+     * Soft volumetric milky-white cloud mascot with expressive dark eyes,
+     * subtle drop shadow, blinking, drag-gaze tracking, listening pulse,
+     * and unread indicator dot.
+     */
+    private static final class MascotView extends View {
+        private final boolean showShadowAndBadge;
+        private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint eyePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint badgeRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path basePath = new Path();
+        private final Path scaledPath = new Path();
+        private final Matrix matrix = new Matrix();
+
+        private boolean busy;
+        private boolean unread;
+        private float blinkClose = 0f; // 0 = open, 1 = closed
+        private float lookDx = 0f;
+        private float lookDy = 0f;
+        private float pulseScale = 1f;
+        private ValueAnimator busyAnim;
+
+        MascotView(Context context, boolean showShadowAndBadge) {
+            super(context);
+            this.showShadowAndBadge = showShadowAndBadge;
+            setLayerType(LAYER_TYPE_SOFTWARE, null);
+
+            basePath.moveTo(8f, 21f);
+            basePath.cubicTo(4f, 14f, 10f, 8f, 16f, 10f);
+            basePath.cubicTo(19f, 3f, 29f, 4f, 32f, 10f);
+            basePath.cubicTo(40f, 8f, 45f, 15f, 42f, 22f);
+            basePath.cubicTo(49f, 29f, 42f, 37f, 35f, 37f);
+            basePath.cubicTo(31f, 45f, 22f, 45f, 17f, 40f);
+            basePath.cubicTo(9f, 43f, 3f, 36f, 6f, 30f);
+            basePath.cubicTo(1f, 27f, 3f, 22f, 8f, 21f);
+            basePath.close();
+
+            shadowPaint.setColor(0x38000000);
+            shadowPaint.setStyle(Paint.Style.FILL);
+
+            bodyPaint.setStyle(Paint.Style.FILL);
+
+            rimPaint.setColor(0x55FFFFFF);
+            rimPaint.setStyle(Paint.Style.STROKE);
+
+            eyePaint.setColor(0xFF181B25);
+            eyePaint.setStyle(Paint.Style.FILL);
+
+            badgePaint.setColor(COL_ACCENT);
+            badgePaint.setStyle(Paint.Style.FILL);
+            badgeRing.setColor(0xFF181B22);
+            badgeRing.setStyle(Paint.Style.STROKE);
+        }
+
+        void setStatus(boolean busy, boolean unread) {
+            boolean wasBusy = this.busy;
+            this.busy = busy;
+            this.unread = unread;
+            if (busy && !wasBusy) {
+                startBusyPulse();
+            } else if (!busy && wasBusy) {
+                stopBusyPulse();
+            }
+            invalidate();
+        }
+
+        void setListeningLevel(float rms) {
+            float target = 1f + Math.min(1f, Math.max(0f, rms)) * 0.06f;
+            pulseScale = pulseScale * 0.65f + target * 0.35f;
+            invalidate();
+        }
+
+        void setEyeLook(float vx, float vy) {
+            float maxShift = 1.6f;
+            lookDx = Math.max(-maxShift, Math.min(maxShift, vx * 0.14f));
+            lookDy = Math.max(-maxShift, Math.min(maxShift, vy * 0.14f));
+            invalidate();
+        }
+
+        void triggerBlink() {
+            ValueAnimator a = ValueAnimator.ofFloat(0f, 1f, 1f, 0f);
+            a.setDuration(190L);
+            a.addUpdateListener(anim -> {
+                blinkClose = (Float) anim.getAnimatedValue();
+                invalidate();
+            });
+            a.start();
+        }
+
+        private void startBusyPulse() {
+            stopBusyPulse();
+            busyAnim = ValueAnimator.ofFloat(0.97f, 1.04f);
+            busyAnim.setDuration(800L);
+            busyAnim.setRepeatMode(ValueAnimator.REVERSE);
+            busyAnim.setRepeatCount(ValueAnimator.INFINITE);
+            busyAnim.addUpdateListener(anim -> {
+                pulseScale = (Float) anim.getAnimatedValue();
+                invalidate();
+            });
+            busyAnim.start();
+        }
+
+        private void stopBusyPulse() {
+            if (busyAnim != null) {
+                busyAnim.cancel();
+                busyAnim = null;
+            }
+            pulseScale = 1f;
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopBusyPulse();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float pad = showShadowAndBadge ? w * 0.13f : w * 0.04f;
+            float avail = Math.min(w, h) - pad * 2f;
+            float scale = avail / 48f;
+            float ox = (w - avail) * 0.5f;
+            float oy = (h - avail) * 0.5f;
+
+            canvas.save();
+            canvas.scale(pulseScale, pulseScale, w * 0.5f, h * 0.5f);
+
+            matrix.reset();
+            matrix.setScale(scale, scale);
+            matrix.postTranslate(ox, oy);
+            scaledPath.reset();
+            basePath.transform(matrix, scaledPath);
+
+            if (showShadowAndBadge) {
+                shadowPaint.setShadowLayer(avail * 0.14f, 0f, avail * 0.07f, 0x44000000);
+                canvas.drawPath(scaledPath, shadowPaint);
+            }
+
+            RadialGradient grad = new RadialGradient(
+                    ox + 15f * scale,
+                    oy + 11f * scale,
+                    39f * scale,
+                    new int[] {0xFFFFFFFF, 0xFFF0EFF8, 0xFFD9DCEC, 0xFFB9C1D8},
+                    new float[] {0f, 0.42f, 0.80f, 1f},
+                    Shader.TileMode.CLAMP);
+            bodyPaint.setShader(grad);
+            canvas.drawPath(scaledPath, bodyPaint);
+
+            rimPaint.setStrokeWidth(Math.max(1f, scale * 0.55f));
+            canvas.drawPath(scaledPath, rimPaint);
+
+            // Expressive eyes
+            float exOff = lookDx * scale + (busy ? 0.9f * scale : 0f);
+            float eyOff = lookDy * scale + (busy ? -1.4f * scale : 0f);
+            float rx = 1.9f * scale;
+            float ry = Math.max(0.55f * scale, 3.2f * scale * (1f - blinkClose * 0.86f));
+            float cy = oy + 21f * scale + eyOff;
+            float lx = ox + 20f * scale + exOff;
+            float rxPos = ox + 28f * scale + exOff;
+
+            canvas.drawOval(lx - rx, cy - ry, lx + rx, cy + ry, eyePaint);
+            canvas.drawOval(rxPos - rx, cy - ry, rxPos + rx, cy + ry, eyePaint);
+
+            canvas.restore();
+
+            if (showShadowAndBadge && (unread || busy)) {
+                float br = avail * 0.115f;
+                float bx = ox + 40f * scale;
+                float by = oy + 9f * scale;
+                badgePaint.setColor(unread ? COL_ACCENT : 0xFF9EA6BA);
+                badgeRing.setStrokeWidth(Math.max(2f, avail * 0.045f));
+                canvas.drawCircle(bx, by, br, badgePaint);
+                canvas.drawCircle(bx, by, br, badgeRing);
+            }
         }
     }
 
-    /** Crisp translucent glass orb with a 4-point star glyph and status badge. */
-    private static final class DotDrawable extends Drawable {
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint star = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint badge = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final int sizePx;
-        private boolean busy;
-        private boolean unread;
+    /** Crisp animated chevron for the inline mode selector. */
+    private static final class ChevronView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean expanded;
 
-        DotDrawable(int sizePx) {
-            this.sizePx = sizePx;
-            fill.setColor(0xE81C1E26);
-            fill.setStyle(Paint.Style.FILL);
-            ring.setColor(0x66E07A5F);
-            ring.setStyle(Paint.Style.STROKE);
-            ring.setStrokeWidth(Math.max(2f, sizePx * 0.055f));
-            star.setColor(0xFFF6F7FB);
-            star.setStyle(Paint.Style.FILL);
-            badge.setStyle(Paint.Style.FILL);
+        ChevronView(Context context, int color) {
+            super(context);
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
         }
 
-        void setState(boolean busy, boolean unread) {
-            this.busy = busy;
-            this.unread = unread;
-            ring.setColor(busy ? 0xFFE07A5F : (unread ? 0xFF6BCB77 : 0x66E07A5F));
-            invalidateSelf();
+        void setExpanded(boolean expanded) {
+            this.expanded = expanded;
+            invalidate();
         }
 
         @Override
-        public void draw(Canvas canvas) {
-            Rect b = getBounds();
-            float cx = b.exactCenterX();
-            float cy = b.exactCenterY();
-            float r = Math.min(b.width(), b.height()) * 0.46f;
-            canvas.drawCircle(cx, cy, r, fill);
-            canvas.drawCircle(cx, cy, r, ring);
-
-            // 4-point sparkle mascot glyph
-            float outer = r * 0.56f;
-            float inner = r * 0.19f;
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            paint.setStrokeWidth(Math.max(2f, w * 0.12f));
+            float mx = w * 0.5f;
+            float my = h * 0.52f;
+            float dx = w * 0.28f;
+            float dy = h * 0.18f;
             Path p = new Path();
-            p.moveTo(cx, cy - outer);
-            p.quadTo(cx + inner * 0.45f, cy - inner * 0.45f, cx + outer, cy);
-            p.quadTo(cx + inner * 0.45f, cy + inner * 0.45f, cx, cy + outer);
-            p.quadTo(cx - inner * 0.45f, cy + inner * 0.45f, cx - outer, cy);
-            p.quadTo(cx - inner * 0.45f, cy - inner * 0.45f, cx, cy - outer);
-            p.close();
-            canvas.drawPath(p, star);
+            if (expanded) {
+                p.moveTo(mx - dx, my + dy);
+                p.lineTo(mx, my - dy);
+                p.lineTo(mx + dx, my + dy);
+            } else {
+                p.moveTo(mx - dx, my - dy);
+                p.lineTo(mx, my + dy);
+                p.lineTo(mx + dx, my - dy);
+            }
+            canvas.drawPath(p, paint);
+        }
+    }
 
-            if (busy || unread) {
-                badge.setColor(busy ? 0xFFE07A5F : 0xFF6BCB77);
-                float br = r * 0.22f;
-                canvas.drawCircle(cx + r * 0.66f, cy - r * 0.66f, br, badge);
+    /** Crisp custom vector icons (close, mic, send-up, pause, play, check). */
+    private static final class GlyphView extends View {
+        static final int KIND_CLOSE = 1;
+        static final int KIND_MIC = 2;
+        static final int KIND_SEND_UP = 3;
+        static final int KIND_PAUSE = 4;
+        static final int KIND_PLAY = 5;
+        static final int KIND_CHECK = 6;
+
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int kind;
+        private final int glyphPx;
+
+        GlyphView(Context context, int kind, int color, int glyphPx) {
+            super(context);
+            this.kind = kind;
+            this.glyphPx = glyphPx;
+            stroke.setColor(color);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+            fill.setColor(color);
+            fill.setStyle(Paint.Style.FILL);
+        }
+
+        void setKind(int kind) {
+            this.kind = kind;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float cx = getWidth() * 0.5f;
+            float cy = getHeight() * 0.5f;
+            float r = glyphPx * 0.45f;
+            stroke.setStrokeWidth(Math.max(2.5f, glyphPx * 0.115f));
+
+            switch (kind) {
+                case KIND_CLOSE:
+                    canvas.drawLine(cx - r * 0.72f, cy - r * 0.72f, cx + r * 0.72f, cy + r * 0.72f, stroke);
+                    canvas.drawLine(cx + r * 0.72f, cy - r * 0.72f, cx - r * 0.72f, cy + r * 0.72f, stroke);
+                    break;
+                case KIND_MIC: {
+                    float mw = r * 0.46f;
+                    float mh = r * 0.85f;
+                    RectF capsule = new RectF(cx - mw, cy - mh * 1.05f, cx + mw, cy + mh * 0.25f);
+                    canvas.drawRoundRect(capsule, mw, mw, stroke);
+                    RectF arc = new RectF(cx - r * 0.82f, cy - r * 0.45f, cx + r * 0.82f, cy + r * 0.65f);
+                    canvas.drawArc(arc, 0f, 180f, false, stroke);
+                    canvas.drawLine(cx, cy + r * 0.65f, cx, cy + r * 1.05f, stroke);
+                    break;
+                }
+                case KIND_SEND_UP: {
+                    canvas.drawLine(cx, cy + r * 0.78f, cx, cy - r * 0.78f, stroke);
+                    Path head = new Path();
+                    head.moveTo(cx - r * 0.62f, cy - r * 0.16f);
+                    head.lineTo(cx, cy - r * 0.80f);
+                    head.lineTo(cx + r * 0.62f, cy - r * 0.16f);
+                    canvas.drawPath(head, stroke);
+                    break;
+                }
+                case KIND_PAUSE: {
+                    float barW = r * 0.34f;
+                    float barH = r * 1.25f;
+                    canvas.drawRoundRect(cx - r * 0.58f, cy - barH * 0.5f, cx - r * 0.58f + barW, cy + barH * 0.5f, barW * 0.5f, barW * 0.5f, fill);
+                    canvas.drawRoundRect(cx + r * 0.58f - barW, cy - barH * 0.5f, cx + r * 0.58f, cy + barH * 0.5f, barW * 0.5f, barW * 0.5f, fill);
+                    break;
+                }
+                case KIND_PLAY: {
+                    Path tri = new Path();
+                    tri.moveTo(cx - r * 0.45f, cy - r * 0.68f);
+                    tri.lineTo(cx + r * 0.72f, cy);
+                    tri.lineTo(cx - r * 0.45f, cy + r * 0.68f);
+                    tri.close();
+                    canvas.drawPath(tri, fill);
+                    break;
+                }
+                case KIND_CHECK: {
+                    Path chk = new Path();
+                    chk.moveTo(cx - r * 0.72f, cy + r * 0.04f);
+                    chk.lineTo(cx - r * 0.16f, cy + r * 0.60f);
+                    chk.lineTo(cx + r * 0.78f, cy - r * 0.56f);
+                    canvas.drawPath(chk, stroke);
+                    break;
+                }
+                default:
+                    break;
             }
         }
+    }
 
-        @Override
-        public int getIntrinsicWidth() {
-            return sizePx;
+    /** Live scrolling RMS waveform bars inside the voice capsule. */
+    private static final class WaveformView extends View {
+        private static final int BARS = 26;
+        private final float[] samples = new float[BARS];
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        WaveformView(Context context, int color) {
+            super(context);
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.FILL);
+            reset();
+        }
+
+        void reset() {
+            for (int i = 0; i < BARS; i++) {
+                samples[i] = 0.08f;
+            }
+            invalidate();
+        }
+
+        void pushLevel(float rms) {
+            System.arraycopy(samples, 1, samples, 0, BARS - 1);
+            samples[BARS - 1] = Math.max(0.08f, Math.min(1f, rms));
+            invalidate();
         }
 
         @Override
-        public int getIntrinsicHeight() {
-            return sizePx;
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-            fill.setAlpha(alpha);
-            ring.setAlpha(alpha);
-            star.setAlpha(alpha);
-        }
-
-        @Override
-        public void setColorFilter(ColorFilter cf) {
-            fill.setColorFilter(cf);
-            star.setColorFilter(cf);
-        }
-
-        @Override
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float step = (float) w / BARS;
+            float barW = Math.max(3f, step * 0.52f);
+            float cy = h * 0.5f;
+            for (int i = 0; i < BARS; i++) {
+                float bh = Math.max(barW, samples[i] * (h - 4f));
+                float x = i * step + (step - barW) * 0.5f;
+                canvas.drawRoundRect(x, cy - bh * 0.5f, x + barW, cy + bh * 0.5f, barW * 0.5f, barW * 0.5f, paint);
+            }
         }
     }
 }

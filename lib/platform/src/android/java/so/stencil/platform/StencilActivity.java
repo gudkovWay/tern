@@ -2010,6 +2010,7 @@ public final class StencilActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        FloatingAssistantService.setHostForeground(true);
         if (appLocked) {
             if (lockDialog != null && !lockDialog.isShowing() && !isFinishing() && !isDestroyed()) {
                 try {
@@ -2025,6 +2026,7 @@ public final class StencilActivity extends NativeActivity {
     @Override
     protected void onPause() {
         resumed = false;
+        FloatingAssistantService.setHostForeground(false);
         lockHandler.removeCallbacks(autoUnlockRunnable);
         super.onPause();
     }
