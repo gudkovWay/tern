@@ -46,7 +46,10 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
@@ -54,6 +57,7 @@ import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -61,6 +65,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -170,6 +175,9 @@ public final class FloatingAssistantService extends Service {
     // Expanded bottom glass card (Dialog owns a real Window for API 31+ blur)
     private Dialog cardDialog;
     private LinearLayout cardRoot;
+    private int cardImeLiftY = 0;
+    private ViewTreeObserver.OnGlobalLayoutListener cardImeLayoutListener;
+    private final Runnable cardImeSyncRunnable = this::syncCardImeOffset;
     private MascotView headerMascot;
     private TextView modeNameView;
     private ChevronView modeChevronView;
@@ -919,10 +927,17 @@ public final class FloatingAssistantService extends Service {
         DockCapsuleView capsule = new DockCapsuleView(this);
         capsule.setPadding(dp(6), dp(5), dp(6), dp(5));
 
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.setFillViewport(false);
+
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        capsule.addView(row, new FrameLayout.LayoutParams(
+        scroll.addView(row, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+        capsule.addView(scroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
 
         outer.addView(capsule, new FrameLayout.LayoutParams(
@@ -1116,19 +1131,24 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int w = dockRoot.getWidth();
-        int h = dockRoot.getHeight();
+        int margin = dp(10);
+        int maxAllowedW = Math.max(dp(180), dm.widthPixels - margin * 2);
+        dockRoot.measure(
+                View.MeasureSpec.makeMeasureSpec(maxAllowedW, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST));
+        int w = Math.min(maxAllowedW, Math.max(dockRoot.getMeasuredWidth(), dockRoot.getWidth()));
+        int h = Math.max(dockRoot.getMeasuredHeight(), dockRoot.getHeight());
         if (w <= 0) {
             return;
         }
-        int margin = dp(8);
         int targetX;
-        if (w >= dm.widthPixels - margin * 2) {
-            targetX = Math.max(0, (dm.widthPixels - w) / 2);
+        if (dockExpandedGroup != DOCK_GROUP_NONE || w >= dm.widthPixels - margin * 2 - dp(8)) {
+            targetX = Math.max(margin, (dm.widthPixels - w) / 2);
         } else {
             targetX = dotOnRight ? Math.max(margin, dm.widthPixels - w - margin) : margin;
         }
         int clampedY = Math.max(dp(48), Math.min(dm.heightPixels - Math.max(dp(112), h + dp(40)), dockParams.y));
+        dockParams.width = WindowManager.LayoutParams.WRAP_CONTENT;
         dockParams.x = targetX;
         dockParams.y = clampedY;
         try {
@@ -1153,17 +1173,8 @@ public final class FloatingAssistantService extends Service {
         dockRow.addView(mascot, mLp);
         dockMascot = mascot;
 
-        // 2. Voice quick action (direct dictation into Carly card)
-        DockIconButton voiceBtn = new DockIconButton(
-                this, GlyphView.KIND_MIC, COL_TEXT_PRIMARY, false, false);
-        voiceBtn.setContentDescription("Голос");
-        voiceBtn.setOnClickListener(v -> {
-            resetDockIdleSleep();
-            openCardAndStartVoice();
-        });
-        addDockSlot(voiceBtn);
-
-        // 3. Screen parent tool (inline recessed sub-capsule: [× | Screen | Анализ | Текст | Сводка])
+        // When a parent tool expands its inline sub-capsule, fold away non-active
+        // sibling icons so the capsule stays compact and never clips off narrow phones.
         if (dockExpandedGroup == DOCK_GROUP_SCREEN) {
             LinearLayout recess = buildInlineSubCapsule(
                     GlyphView.KIND_SCREEN,
@@ -1174,20 +1185,8 @@ public final class FloatingAssistantService extends Service {
                     new DockSubOption(GlyphView.KIND_SUMMARY, "Суть",
                             () -> captureScreenFromDock("Кратко объясни что сейчас на экране и что важно.")));
             dockRow.addView(recess, makeRecessLayoutParams());
-        } else {
-            int scrCol = ScreenCaptureService.isAvailable(this) ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY;
-            DockIconButton scrBtn = new DockIconButton(this, GlyphView.KIND_SCREEN, scrCol, true, false);
-            scrBtn.setContentDescription("Экран");
-            scrBtn.setOnClickListener(v -> {
-                if (dockMascot != null) {
-                    dockMascot.setEyeLook(4f, 0f);
-                }
-                setDockExpandedGroup(DOCK_GROUP_SCREEN);
-            });
-            addDockSlot(scrBtn);
+            return;
         }
-
-        // 4. Rewrite parent tool (inline recessed sub-capsule: [× | Rewrite | Правка | Короче | EN])
         if (dockExpandedGroup == DOCK_GROUP_REWRITE) {
             LinearLayout recess = buildInlineSubCapsule(
                     GlyphView.KIND_REWRITE,
@@ -1199,19 +1198,8 @@ public final class FloatingAssistantService extends Service {
                     new DockSubOption(GlyphView.KIND_TRANSLATE, "EN",
                             () -> openCardWithRewritePreset("Переведи на естественный английский:\n")));
             dockRow.addView(recess, makeRecessLayoutParams());
-        } else {
-            DockIconButton rwBtn = new DockIconButton(this, GlyphView.KIND_REWRITE, COL_TEXT_PRIMARY, true, false);
-            rwBtn.setContentDescription("Переписать");
-            rwBtn.setOnClickListener(v -> {
-                if (dockMascot != null) {
-                    dockMascot.setEyeLook(6f, 0f);
-                }
-                setDockExpandedGroup(DOCK_GROUP_REWRITE);
-            });
-            addDockSlot(rwBtn);
+            return;
         }
-
-        // 5. Ask / Agent parent tool (inline recessed sub-capsule: [× | Agent | Carly | OMP | AGY])
         if (dockExpandedGroup == DOCK_GROUP_AGENT) {
             DockSubOption[] agentOpts = new DockSubOption[modeLabels.length];
             for (int i = 0; i < modeLabels.length; i++) {
@@ -1225,17 +1213,52 @@ public final class FloatingAssistantService extends Service {
             }
             LinearLayout recess = buildInlineSubCapsule(GlyphView.KIND_AGENT, animateInline, agentOpts);
             dockRow.addView(recess, makeRecessLayoutParams());
-        } else {
-            DockIconButton agBtn = new DockIconButton(this, GlyphView.KIND_AGENT, COL_TEXT_PRIMARY, true, false);
-            agBtn.setContentDescription("Спросить / Агент");
-            agBtn.setOnClickListener(v -> {
-                if (dockMascot != null) {
-                    dockMascot.setEyeLook(8f, -1f);
-                }
-                setDockExpandedGroup(DOCK_GROUP_AGENT);
-            });
-            addDockSlot(agBtn);
+            return;
         }
+
+        // 2. Voice quick action (direct dictation into Carly card)
+        DockIconButton voiceBtn = new DockIconButton(
+                this, GlyphView.KIND_MIC, COL_TEXT_PRIMARY, false, false);
+        voiceBtn.setContentDescription("Голос");
+        voiceBtn.setOnClickListener(v -> {
+            resetDockIdleSleep();
+            openCardAndStartVoice();
+        });
+        addDockSlot(voiceBtn);
+
+        // 3. Screen parent tool
+        int scrCol = ScreenCaptureService.isAvailable(this) ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY;
+        DockIconButton scrBtn = new DockIconButton(this, GlyphView.KIND_SCREEN, scrCol, true, false);
+        scrBtn.setContentDescription("Экран");
+        scrBtn.setOnClickListener(v -> {
+            if (dockMascot != null) {
+                dockMascot.setEyeLook(4f, 0f);
+            }
+            setDockExpandedGroup(DOCK_GROUP_SCREEN);
+        });
+        addDockSlot(scrBtn);
+
+        // 4. Rewrite parent tool
+        DockIconButton rwBtn = new DockIconButton(this, GlyphView.KIND_REWRITE, COL_TEXT_PRIMARY, true, false);
+        rwBtn.setContentDescription("Переписать");
+        rwBtn.setOnClickListener(v -> {
+            if (dockMascot != null) {
+                dockMascot.setEyeLook(6f, 0f);
+            }
+            setDockExpandedGroup(DOCK_GROUP_REWRITE);
+        });
+        addDockSlot(rwBtn);
+
+        // 5. Ask / Agent parent tool
+        DockIconButton agBtn = new DockIconButton(this, GlyphView.KIND_AGENT, COL_TEXT_PRIMARY, true, false);
+        agBtn.setContentDescription("Спросить / Агент");
+        agBtn.setOnClickListener(v -> {
+            if (dockMascot != null) {
+                dockMascot.setEyeLook(8f, -1f);
+            }
+            setDockExpandedGroup(DOCK_GROUP_AGENT);
+        });
+        addDockSlot(agBtn);
 
         // 6. PC quick jump (returns straight to Tern workspace)
         DockIconButton pcBtn = new DockIconButton(this, GlyphView.KIND_PC, COL_TEXT_SECONDARY, false, false);
@@ -1668,7 +1691,44 @@ public final class FloatingAssistantService extends Service {
             lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             lp.y = dp(16);
             lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+            if (Build.VERSION.SDK_INT >= 30) {
+                lp.setFitInsetsTypes(WindowInsets.Type.statusBars()
+                        | WindowInsets.Type.navigationBars()
+                        | WindowInsets.Type.ime());
+                lp.setFitInsetsSides(WindowInsets.Side.all());
+                lp.setFitInsetsIgnoringVisibility(false);
+                w.setDecorFitsSystemWindows(true);
+            }
             w.setAttributes(lp);
+            cardImeLiftY = 0;
+            View decor = w.getDecorView();
+            if (decor != null) {
+                decor.setOnApplyWindowInsetsListener((v, insets) -> {
+                    WindowInsets applied = v.onApplyWindowInsets(insets);
+                    scheduleCardImeSync();
+                    return applied;
+                });
+                if (Build.VERSION.SDK_INT >= 30) {
+                    decor.setWindowInsetsAnimationCallback(
+                            new WindowInsetsAnimation.Callback(
+                                    WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                                @Override
+                                public WindowInsets onProgress(
+                                        WindowInsets insets,
+                                        List<WindowInsetsAnimation> runningAnimations) {
+                                    syncCardImeOffset();
+                                    return insets;
+                                }
+
+                                @Override
+                                public void onEnd(WindowInsetsAnimation animation) {
+                                    scheduleCardImeSync();
+                                }
+                            });
+                }
+                cardImeLayoutListener = this::syncCardImeOffset;
+                decor.getViewTreeObserver().addOnGlobalLayoutListener(cardImeLayoutListener);
+            }
         }
 
         try {
@@ -1676,6 +1736,7 @@ public final class FloatingAssistantService extends Service {
             cardDialog = dlg;
             cardVisible = true;
             syncDotVisibility();
+            scheduleCardImeSync();
             MAIN.removeCallbacks(blinkLoop);
             MAIN.postDelayed(blinkLoop, 2200L);
             if (!savedDraftText.isEmpty() && promptInput != null) {
@@ -1714,7 +1775,16 @@ public final class FloatingAssistantService extends Service {
 
     private void dismissCardImmediate() {
         MAIN.removeCallbacks(voiceTick);
+        MAIN.removeCallbacks(cardImeSyncRunnable);
         if (cardDialog != null) {
+            try {
+                Window w = cardDialog.getWindow();
+                View decor = w != null ? w.getDecorView() : null;
+                if (decor != null && cardImeLayoutListener != null) {
+                    decor.getViewTreeObserver().removeOnGlobalLayoutListener(cardImeLayoutListener);
+                }
+            } catch (Exception ignored) {
+            }
             try {
                 if (cardDialog.isShowing()) {
                     cardDialog.dismiss();
@@ -1723,9 +1793,114 @@ public final class FloatingAssistantService extends Service {
             }
             cardDialog = null;
         }
+        cardImeLayoutListener = null;
+        cardImeLiftY = 0;
         cardRoot = null;
         cardVisible = false;
         modeMenuOpen = false;
+    }
+
+    private int getRealScreenHeight() {
+        if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            try {
+                return wm.getCurrentWindowMetrics().getBounds().height();
+            } catch (Throwable ignored) {
+            }
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        return dm.heightPixels;
+    }
+
+    private void scheduleCardImeSync() {
+        MAIN.removeCallbacks(cardImeSyncRunnable);
+        MAIN.post(cardImeSyncRunnable);
+        MAIN.postDelayed(cardImeSyncRunnable, 120L);
+        MAIN.postDelayed(cardImeSyncRunnable, 320L);
+    }
+
+    /**
+     * Closed-loop IME inset lifting for the {@code TYPE_APPLICATION_OVERLAY} card.
+     * On HyperOS / Android 14–16, {@code SOFT_INPUT_ADJUST_RESIZE} on a {@code WRAP_CONTENT}
+     * overlay dialog is often ignored so the soft keyboard draws over the card. We compare
+     * the card's actual on-screen bottom against {@code screenHeight - imeBottom} and lift
+     * {@code lp.y} only by the remaining overlap (zero double-lift if WM already moved it).
+     */
+    private void syncCardImeOffset() {
+        if (!cardVisible || cardDialog == null || !cardDialog.isShowing()) {
+            return;
+        }
+        Window w = cardDialog.getWindow();
+        if (w == null) {
+            return;
+        }
+        View decor = w.getDecorView();
+        if (decor == null || !decor.isAttachedToWindow()) {
+            return;
+        }
+        int screenH = getRealScreenHeight();
+        int statusTop = dp(32);
+        int imeBottom = 0;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsets rootInsets = decor.getRootWindowInsets();
+            if (rootInsets != null) {
+                imeBottom = Math.max(imeBottom, rootInsets.getInsets(WindowInsets.Type.ime()).bottom);
+                statusTop = Math.max(statusTop, rootInsets.getInsets(WindowInsets.Type.statusBars()).top);
+            }
+            if (wm != null) {
+                try {
+                    WindowInsets wmInsets = wm.getCurrentWindowMetrics().getWindowInsets();
+                    if (wmInsets != null) {
+                        imeBottom = Math.max(imeBottom, wmInsets.getInsets(WindowInsets.Type.ime()).bottom);
+                        statusTop = Math.max(statusTop, wmInsets.getInsets(WindowInsets.Type.statusBars()).top);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        Rect vis = new Rect();
+        decor.getWindowVisibleDisplayFrame(vis);
+        if (vis.bottom > 0 && screenH > vis.bottom) {
+            int visGap = screenH - vis.bottom;
+            if (visGap > dp(120)) {
+                imeBottom = Math.max(imeBottom, visGap);
+            }
+        }
+
+        WindowManager.LayoutParams lp = w.getAttributes();
+        if (imeBottom <= 0) {
+            if (cardImeLiftY != 0 || lp.y != dp(16)) {
+                cardImeLiftY = 0;
+                lp.y = dp(16);
+                try {
+                    w.setAttributes(lp);
+                } catch (Exception ignored) {
+                }
+            }
+            return;
+        }
+
+        int[] loc = new int[2];
+        decor.getLocationOnScreen(loc);
+        int cardH = decor.getHeight();
+        if (cardH <= 0 && cardRoot != null) {
+            cardH = cardRoot.getMeasuredHeight();
+        }
+        if (cardH <= 0) {
+            cardH = dp(160);
+        }
+        int desiredBottom = screenH - imeBottom - dp(10);
+        int currentBottom = loc[1] + cardH;
+        int overlap = currentBottom - desiredBottom;
+        int maxLift = Math.max(0, screenH - statusTop - cardH - dp(24));
+        int nextLift = Math.max(0, Math.min(maxLift, cardImeLiftY + overlap));
+        if (Math.abs(nextLift - cardImeLiftY) > dp(2)) {
+            cardImeLiftY = nextLift;
+            lp.y = dp(16) + cardImeLiftY;
+            try {
+                w.setAttributes(lp);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void buildCardView(boolean hasBlur) {
@@ -1944,6 +2119,8 @@ public final class FloatingAssistantService extends Service {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         promptInput.setMaxLines(4);
         promptInput.setPadding(0, dp(8), dp(8), dp(8));
+        promptInput.setOnFocusChangeListener((v, hasFocus) -> scheduleCardImeSync());
+        promptInput.setOnClickListener(v -> scheduleCardImeSync());
         promptInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -2539,6 +2716,23 @@ public final class FloatingAssistantService extends Service {
                 float d = getResources().getDisplayMetrics().density;
                 setElevation(10f * d);
             }
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            int maxW = Math.max(
+                    Math.round(180f * dm.density),
+                    dm.widthPixels - Math.round(20f * dm.density));
+            int mode = MeasureSpec.getMode(widthMeasureSpec);
+            int size = MeasureSpec.getSize(widthMeasureSpec);
+            int clampedSpec;
+            if (mode == MeasureSpec.UNSPECIFIED || size > maxW) {
+                clampedSpec = MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST);
+            } else {
+                clampedSpec = widthMeasureSpec;
+            }
+            super.onMeasure(clampedSpec, heightMeasureSpec);
         }
 
         @Override
