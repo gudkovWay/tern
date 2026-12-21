@@ -1,5 +1,7 @@
 package so.stencil.platform;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Dialog;
 import android.app.Service;
@@ -13,9 +15,11 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.Rect;
@@ -45,6 +49,8 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.LinearInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -83,6 +89,10 @@ public final class FloatingAssistantService extends Service {
     // Cloud-glass palette (Android adaptation of dark Geist glass)
     private static final int COL_CARD_BLUR = 0xDE181B22;
     private static final int COL_CARD_SOLID = 0xFF1C1F27;
+    private static final int COL_PILL_BG = 0xEB181B22;
+    private static final int COL_DOCK_RECESS = 0xD60E1117;
+    private static final int COL_DOCK_SPECULAR = 0x32FFFFFF;
+    private static final int COL_DOCK_ACTIVE_BG = 0xFFE07A5F;
     private static final int COL_COMPOSER_BG = 0xFF2A2E38;
     private static final int COL_SUB_SURFACE = 0x12FFFFFF;
     private static final int COL_ROW_ACTIVE = 0x1AFFFFFF;
@@ -92,9 +102,17 @@ public final class FloatingAssistantService extends Service {
     private static final int COL_HAIRLINE_CARD = 0x24FFFFFF;
     private static final int COL_HAIRLINE_COMP = 0x1FFFFFFF;
     private static final int COL_ACCENT = 0xFFFF967A;
+    private static final int COL_AURORA_EMBER = 0xFFFF8F71;
+    private static final int COL_AURORA_VIOLET = 0xFFA87FFB;
+    private static final int COL_AURORA_CYAN = 0xFF4BC8D7;
     private static final int COL_ERROR = 0xFFFF918E;
     private static final int COL_SEND_INK = 0xFF191C22;
     private static final int COL_REC_DOT = 0xFFFF6B6B;
+
+    private static final int DOCK_GROUP_NONE = 0;
+    private static final int DOCK_GROUP_SCREEN = 1;
+    private static final int DOCK_GROUP_REWRITE = 2;
+    private static final int DOCK_GROUP_AGENT = 3;
 
     static final String ACTION_START = "so.stencil.platform.overlay.START";
     static final String ACTION_STOP = "so.stencil.platform.overlay.STOP";
@@ -134,6 +152,20 @@ public final class FloatingAssistantService extends Service {
     // Bottom dismiss zone while dragging
     private View dismissRoot;
     private WindowManager.LayoutParams dismissParams;
+
+    // InlineFoldDock floating dark-glass capsule (expands inline from edge handle)
+    private FrameLayout dockRoot;
+    private WindowManager.LayoutParams dockParams;
+    private DockCapsuleView dockCapsule;
+    private LinearLayout dockRow;
+    private MascotView dockMascot;
+    private boolean dockVisible = false;
+    private int dockExpandedGroup = DOCK_GROUP_NONE;
+    private ValueAnimator dockAnim;
+    private float dockDownRawX;
+    private float dockDownRawY;
+    private int dockStartY;
+    private boolean dockDragging;
 
     // Expanded bottom glass card (Dialog owns a real Window for API 31+ blur)
     private Dialog cardDialog;
@@ -196,13 +228,25 @@ public final class FloatingAssistantService extends Service {
     private final Runnable blinkLoop = new Runnable() {
         @Override
         public void run() {
-            if (appLocked || !cardVisible) {
+            if (appLocked || (!cardVisible && !dockVisible)) {
                 return;
             }
-            if (headerMascot != null && !lastBusy) {
+            if (cardVisible && headerMascot != null && !lastBusy && !headerMascot.isSleeping()) {
                 headerMascot.triggerBlink();
             }
+            if (dockVisible && dockMascot != null && !lastBusy && !dockMascot.isSleeping()) {
+                dockMascot.triggerBlink();
+            }
             MAIN.postDelayed(this, 4200L + RNG.nextInt(3800));
+        }
+    };
+
+    private final Runnable dockIdleSleepRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (dockVisible && dockMascot != null && !appLocked && !lastBusy && !voiceRecording) {
+                dockMascot.setSleeping(true);
+            }
         }
     };
 
@@ -337,6 +381,20 @@ public final class FloatingAssistantService extends Service {
         return appLocked;
     }
 
+    static boolean isReducedMotion(Context context) {
+        if (context == null) {
+            return false;
+        }
+        try {
+            return Settings.Global.getFloat(
+                    context.getContentResolver(),
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f) == 0f;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static void startOverlay(Context context) {
         if (!canDrawOverlays(context) || appLocked) {
             return;
@@ -424,6 +482,7 @@ public final class FloatingAssistantService extends Service {
         MAIN.removeCallbacks(blinkLoop);
         MAIN.removeCallbacks(voiceTick);
         MAIN.removeCallbacks(autoCollapseRunnable);
+        MAIN.removeCallbacks(dockIdleSleepRunnable);
         if (instance == this) {
             instance = null;
         }
@@ -455,6 +514,14 @@ public final class FloatingAssistantService extends Service {
                     if (StencilActivity.isAppLockEnabledStatic(context)) {
                         appLocked = true;
                         handleLocked();
+                    } else {
+                        // Save battery while screen is off: fold dock & pause mascot animators.
+                        MAIN.post(() -> {
+                            dismissDockImmediate();
+                            if (headerMascot != null) {
+                                headerMascot.pauseAnimations();
+                            }
+                        });
                     }
                 }
             }
@@ -492,6 +559,7 @@ public final class FloatingAssistantService extends Service {
         MAIN.removeCallbacks(blinkLoop);
         MAIN.removeCallbacks(voiceTick);
         MAIN.removeCallbacks(autoCollapseRunnable);
+        MAIN.removeCallbacks(dockIdleSleepRunnable);
         if (voiceRecording) {
             voiceRecording = false;
             voicePaused = false;
@@ -508,6 +576,7 @@ public final class FloatingAssistantService extends Service {
     }
 
     private void teardownAllViews() {
+        dismissDockImmediate();
         dismissCardImmediate();
         hideDismissTarget();
         if (dotRoot != null && wm != null) {
@@ -593,10 +662,13 @@ public final class FloatingAssistantService extends Service {
     }
 
     private void syncDotVisibility() {
+        if (hostForeground || appLocked || dictationOverlayActive) {
+            dismissDockImmediate();
+        }
         if (dotRoot == null) {
             return;
         }
-        boolean show = !appLocked && !cardVisible && !hostForeground && !dictationOverlayActive;
+        boolean show = !appLocked && !cardVisible && !dockVisible && !hostForeground && !dictationOverlayActive;
         dotRoot.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
     }
 
@@ -800,11 +872,9 @@ public final class FloatingAssistantService extends Service {
     }
 
     /**
-     * Opens the card from the slim edge handle. When the opt-in screen capture
-     * service is enabled and no share payload is pending, grabs a clean
-     * unobstructed screenshot of the app underneath before drawing the card so
-     * the user can ask about the current screen in zero extra taps (and still
-     * dismiss the thumbnail with one tap on ×).
+     * Opens the compact {@code InlineFoldDock} capsule from the slim edge
+     * handle, or jumps directly to the full Carly card when a Share payload or
+     * unread reply is waiting.
      */
     private void openCardFromHandle() {
         if (appLocked || wm == null || !canDrawOverlays(this) || capturingScreen) {
@@ -814,12 +884,597 @@ public final class FloatingAssistantService extends Service {
             showCard();
             return;
         }
-        if (!pendingSharedText.isEmpty() || !pendingImagePaths.isEmpty()
-                || !ScreenCaptureService.isAvailable(this)) {
+        if (!pendingSharedText.isEmpty() || !pendingImagePaths.isEmpty() || lastUnread) {
             showCard();
             return;
         }
+        showInlineFoldDock();
+    }
+
+    // ── Carly InlineFoldDock (floating dark-glass capsule with inline sub-modes)
+
+    private void showInlineFoldDock() {
+        if (appLocked || wm == null || !canDrawOverlays(this) || hostForeground || dictationOverlayActive) {
+            return;
+        }
+        if (dockVisible && dockRoot != null) {
+            resetDockIdleSleep();
+            return;
+        }
+        dismissCardImmediate();
+        dockExpandedGroup = DOCK_GROUP_NONE;
+
+        FrameLayout outer = new FrameLayout(this);
+        outer.setClipChildren(false);
+        outer.setClipToPadding(false);
+        outer.setPadding(dp(4), dp(8), dp(4), dp(10));
+        outer.setOnTouchListener((v, ev) -> {
+            if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                hideInlineFoldDock();
+                return true;
+            }
+            return false;
+        });
+
+        DockCapsuleView capsule = new DockCapsuleView(this);
+        capsule.setPadding(dp(6), dp(5), dp(6), dp(5));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        capsule.addView(row, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+
+        outer.addView(capsule, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        dotOnRight = sp.getBoolean(PREF_DOT_RIGHT, true);
+        float yRatio = sp.getFloat(PREF_DOT_Y, 0.36f);
+        int initY = Math.max(dp(56), Math.min(dm.heightPixels - dp(148), Math.round(dm.heightPixels * yRatio)));
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.x = dotOnRight ? Math.max(dp(8), dm.widthPixels - dp(280)) : dp(8);
+        lp.y = initY;
+
+        dockRoot = outer;
+        dockParams = lp;
+        dockCapsule = capsule;
+        dockRow = row;
+        dockVisible = true;
+
+        rebuildDockContent(false);
+
+        try {
+            wm.addView(outer, lp);
+            syncDotVisibility();
+            outer.post(() -> {
+                updateDockWindowAnchor();
+                animateDockEntrance();
+            });
+            MAIN.removeCallbacks(blinkLoop);
+            MAIN.postDelayed(blinkLoop, 2400L);
+            resetDockIdleSleep();
+        } catch (Exception e) {
+            Log.w(TAG, "failed to mount InlineFoldDock", e);
+            dockRoot = null;
+            dockParams = null;
+            dockCapsule = null;
+            dockRow = null;
+            dockMascot = null;
+            dockVisible = false;
+            syncDotVisibility();
+        }
+    }
+
+    private void animateDockEntrance() {
+        if (dockCapsule == null) {
+            return;
+        }
+        cancelDockAnim();
+        if (isReducedMotion(this)) {
+            dockCapsule.setAlpha(1f);
+            dockCapsule.setScaleX(1f);
+            dockCapsule.setScaleY(1f);
+            return;
+        }
+        int w = Math.max(dp(180), dockCapsule.getWidth());
+        int h = Math.max(dp(48), dockCapsule.getHeight());
+        dockCapsule.setPivotX(dotOnRight ? w : 0f);
+        dockCapsule.setPivotY(h * 0.5f);
+        dockCapsule.setAlpha(0f);
+        dockCapsule.setScaleX(0.56f);
+        dockCapsule.setScaleY(0.86f);
+
+        dockAnim = ValueAnimator.ofFloat(0f, 1f);
+        dockAnim.setDuration(240L);
+        dockAnim.setInterpolator(new OvershootInterpolator(1.05f));
+        dockAnim.addUpdateListener(a -> {
+            if (dockCapsule == null) {
+                return;
+            }
+            float t = (Float) a.getAnimatedValue();
+            float clamped = Math.max(0f, Math.min(1f, t));
+            dockCapsule.setAlpha(Math.min(1f, clamped * 1.45f));
+            dockCapsule.setScaleX(0.56f + 0.44f * t);
+            dockCapsule.setScaleY(0.86f + 0.14f * t);
+        });
+        dockAnim.start();
+    }
+
+    private void hideInlineFoldDock() {
+        if (!dockVisible || dockRoot == null) {
+            dismissDockImmediate();
+            return;
+        }
+        MAIN.removeCallbacks(dockIdleSleepRunnable);
+        if (isReducedMotion(this) || dockCapsule == null) {
+            dismissDockImmediate();
+            syncDotVisibility();
+            return;
+        }
+        cancelDockAnim();
+        int w = Math.max(dp(180), dockCapsule.getWidth());
+        int h = Math.max(dp(48), dockCapsule.getHeight());
+        dockCapsule.setPivotX(dotOnRight ? w : 0f);
+        dockCapsule.setPivotY(h * 0.5f);
+
+        dockAnim = ValueAnimator.ofFloat(1f, 0f);
+        dockAnim.setDuration(150L);
+        dockAnim.setInterpolator(new DecelerateInterpolator());
+        dockAnim.addUpdateListener(a -> {
+            if (dockCapsule == null) {
+                return;
+            }
+            float t = (Float) a.getAnimatedValue();
+            dockCapsule.setAlpha(t);
+            dockCapsule.setScaleX(0.62f + 0.38f * t);
+            dockCapsule.setScaleY(0.88f + 0.12f * t);
+        });
+        dockAnim.addListener(new AnimatorListenerAdapter() {
+            private boolean cancelled;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cancelled = true;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (!cancelled) {
+                    dismissDockImmediate();
+                    syncDotVisibility();
+                }
+            }
+        });
+        dockAnim.start();
+    }
+
+    private void dismissDockImmediate() {
+        MAIN.removeCallbacks(dockIdleSleepRunnable);
+        cancelDockAnim();
+        if (dockMascot != null) {
+            dockMascot.pauseAnimations();
+        }
+        if (dockRoot != null && wm != null) {
+            try {
+                wm.removeView(dockRoot);
+            } catch (Exception ignored) {
+            }
+        }
+        dockRoot = null;
+        dockParams = null;
+        dockCapsule = null;
+        dockRow = null;
+        dockMascot = null;
+        dockVisible = false;
+        dockExpandedGroup = DOCK_GROUP_NONE;
+        dockDragging = false;
+    }
+
+    private void cancelDockAnim() {
+        if (dockAnim != null) {
+            dockAnim.cancel();
+            dockAnim = null;
+        }
+    }
+
+    private void resetDockIdleSleep() {
+        MAIN.removeCallbacks(dockIdleSleepRunnable);
+        if (dockMascot != null) {
+            dockMascot.setSleeping(false);
+        }
+        if (dockVisible && !appLocked) {
+            MAIN.postDelayed(dockIdleSleepRunnable, 11000L);
+        }
+    }
+
+    private void setDockExpandedGroup(int group) {
+        if (!dockVisible || dockRow == null) {
+            return;
+        }
+        resetDockIdleSleep();
+        dockExpandedGroup = (dockExpandedGroup == group) ? DOCK_GROUP_NONE : group;
+        rebuildDockContent(true);
+        if (dockRoot != null) {
+            dockRoot.post(this::updateDockWindowAnchor);
+        }
+    }
+
+    private void updateDockWindowAnchor() {
+        if (dockRoot == null || dockParams == null || wm == null) {
+            return;
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int w = dockRoot.getWidth();
+        int h = dockRoot.getHeight();
+        if (w <= 0) {
+            return;
+        }
+        int margin = dp(8);
+        int targetX;
+        if (w >= dm.widthPixels - margin * 2) {
+            targetX = Math.max(0, (dm.widthPixels - w) / 2);
+        } else {
+            targetX = dotOnRight ? Math.max(margin, dm.widthPixels - w - margin) : margin;
+        }
+        int clampedY = Math.max(dp(48), Math.min(dm.heightPixels - Math.max(dp(112), h + dp(40)), dockParams.y));
+        dockParams.x = targetX;
+        dockParams.y = clampedY;
+        try {
+            wm.updateViewLayout(dockRoot, dockParams);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void rebuildDockContent(boolean animateInline) {
+        if (dockRow == null) {
+            return;
+        }
+        dockRow.removeAllViews();
+
+        // 1. Living Carly mascot anchor (drag vertically, tap wakes/folds, long-press opens full card)
+        MascotView mascot = new MascotView(this, false);
+        mascot.setStatus(lastBusy, lastUnread);
+        mascot.setOnTouchListener((v, ev) -> handleDockMascotTouch(ev));
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        mLp.leftMargin = dp(2);
+        mLp.rightMargin = dp(3);
+        dockRow.addView(mascot, mLp);
+        dockMascot = mascot;
+
+        // 2. Voice quick action (direct dictation into Carly card)
+        DockIconButton voiceBtn = new DockIconButton(
+                this, GlyphView.KIND_MIC, COL_TEXT_PRIMARY, false, false);
+        voiceBtn.setContentDescription("Голос");
+        voiceBtn.setOnClickListener(v -> {
+            resetDockIdleSleep();
+            openCardAndStartVoice();
+        });
+        addDockSlot(voiceBtn);
+
+        // 3. Screen parent tool (inline recessed sub-capsule: [× | Screen | Анализ | Текст | Сводка])
+        if (dockExpandedGroup == DOCK_GROUP_SCREEN) {
+            LinearLayout recess = buildInlineSubCapsule(
+                    GlyphView.KIND_SCREEN,
+                    animateInline,
+                    new DockSubOption(GlyphView.KIND_SCREEN, "Экран", () -> captureScreenFromDock(null)),
+                    new DockSubOption(GlyphView.KIND_OCR, "Текст",
+                            () -> captureScreenFromDock("Выпиши текст с экрана точно и без лишнего.")),
+                    new DockSubOption(GlyphView.KIND_SUMMARY, "Суть",
+                            () -> captureScreenFromDock("Кратко объясни что сейчас на экране и что важно.")));
+            dockRow.addView(recess, makeRecessLayoutParams());
+        } else {
+            int scrCol = ScreenCaptureService.isAvailable(this) ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY;
+            DockIconButton scrBtn = new DockIconButton(this, GlyphView.KIND_SCREEN, scrCol, true, false);
+            scrBtn.setContentDescription("Экран");
+            scrBtn.setOnClickListener(v -> {
+                if (dockMascot != null) {
+                    dockMascot.setEyeLook(4f, 0f);
+                }
+                setDockExpandedGroup(DOCK_GROUP_SCREEN);
+            });
+            addDockSlot(scrBtn);
+        }
+
+        // 4. Rewrite parent tool (inline recessed sub-capsule: [× | Rewrite | Правка | Короче | EN])
+        if (dockExpandedGroup == DOCK_GROUP_REWRITE) {
+            LinearLayout recess = buildInlineSubCapsule(
+                    GlyphView.KIND_REWRITE,
+                    animateInline,
+                    new DockSubOption(GlyphView.KIND_REWRITE, "Правка",
+                            () -> openCardWithRewritePreset("Исправь грамматику и стиль, сохранив смысл:\n")),
+                    new DockSubOption(GlyphView.KIND_TRIM, "Короче",
+                            () -> openCardWithRewritePreset("Сделай короче и яснее:\n")),
+                    new DockSubOption(GlyphView.KIND_TRANSLATE, "EN",
+                            () -> openCardWithRewritePreset("Переведи на естественный английский:\n")));
+            dockRow.addView(recess, makeRecessLayoutParams());
+        } else {
+            DockIconButton rwBtn = new DockIconButton(this, GlyphView.KIND_REWRITE, COL_TEXT_PRIMARY, true, false);
+            rwBtn.setContentDescription("Переписать");
+            rwBtn.setOnClickListener(v -> {
+                if (dockMascot != null) {
+                    dockMascot.setEyeLook(6f, 0f);
+                }
+                setDockExpandedGroup(DOCK_GROUP_REWRITE);
+            });
+            addDockSlot(rwBtn);
+        }
+
+        // 5. Ask / Agent parent tool (inline recessed sub-capsule: [× | Agent | Carly | OMP | AGY])
+        if (dockExpandedGroup == DOCK_GROUP_AGENT) {
+            DockSubOption[] agentOpts = new DockSubOption[modeLabels.length];
+            for (int i = 0; i < modeLabels.length; i++) {
+                final int idx = i;
+                String lbl = TextUtils.isEmpty(modeLabels[i]) ? ("Mode " + i) : modeLabels[i];
+                agentOpts[i] = new DockSubOption(0, lbl, () -> {
+                    selectedMode = idx;
+                    dismissDockImmediate();
+                    showCard();
+                });
+            }
+            LinearLayout recess = buildInlineSubCapsule(GlyphView.KIND_AGENT, animateInline, agentOpts);
+            dockRow.addView(recess, makeRecessLayoutParams());
+        } else {
+            DockIconButton agBtn = new DockIconButton(this, GlyphView.KIND_AGENT, COL_TEXT_PRIMARY, true, false);
+            agBtn.setContentDescription("Спросить / Агент");
+            agBtn.setOnClickListener(v -> {
+                if (dockMascot != null) {
+                    dockMascot.setEyeLook(8f, -1f);
+                }
+                setDockExpandedGroup(DOCK_GROUP_AGENT);
+            });
+            addDockSlot(agBtn);
+        }
+
+        // 6. PC quick jump (returns straight to Tern workspace)
+        DockIconButton pcBtn = new DockIconButton(this, GlyphView.KIND_PC, COL_TEXT_SECONDARY, false, false);
+        pcBtn.setContentDescription("ПК / Tern");
+        pcBtn.setOnClickListener(v -> bringHostToFrontFromDock());
+        addDockSlot(pcBtn);
+    }
+
+    private void addDockSlot(View btn) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        lp.leftMargin = dp(1);
+        lp.rightMargin = dp(1);
+        dockRow.addView(btn, lp);
+    }
+
+    private LinearLayout.LayoutParams makeRecessLayoutParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        return lp;
+    }
+
+    private LinearLayout buildInlineSubCapsule(
+            int parentGlyphKind, boolean animateInline, DockSubOption... options) {
+        LinearLayout recess = new LinearLayout(this);
+        recess.setOrientation(LinearLayout.HORIZONTAL);
+        recess.setGravity(Gravity.CENTER_VERTICAL);
+        recess.setPadding(dp(3), dp(3), dp(5), dp(3));
+
+        GradientDrawable recessBg = new GradientDrawable();
+        recessBg.setCornerRadius(dpf(19));
+        recessBg.setColor(COL_DOCK_RECESS);
+        recessBg.setStroke(Math.max(1, dp(1)), 0x1EFFFFFF);
+        recess.setBackground(recessBg);
+
+        // [×] fold sub-capsule back to compact dock
+        FrameLayout closeSub = new FrameLayout(this);
+        GlyphView xGlyph = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_SECONDARY, dp(12));
+        closeSub.addView(xGlyph, new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER));
+        closeSub.setOnClickListener(v -> setDockExpandedGroup(DOCK_GROUP_NONE));
+        recess.addView(closeSub, new LinearLayout.LayoutParams(dp(28), dp(32)));
+
+        // [Active parent pill] ember-coral pill echoing the selected fold tool
+        FrameLayout activePill = new FrameLayout(this);
+        GradientDrawable actBg = new GradientDrawable();
+        actBg.setCornerRadius(dpf(13));
+        actBg.setColor(COL_DOCK_ACTIVE_BG);
+        activePill.setBackground(actBg);
+        GlyphView parentGlyph = new GlyphView(this, parentGlyphKind, COL_SEND_INK, dp(15));
+        activePill.addView(parentGlyph, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        activePill.setOnClickListener(v -> setDockExpandedGroup(DOCK_GROUP_NONE));
+        LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(dp(32), dp(30));
+        apLp.leftMargin = dp(1);
+        apLp.rightMargin = dp(4);
+        recess.addView(activePill, apLp);
+
+        // [Inline sub-option chips]
+        for (int i = 0; i < options.length; i++) {
+            final DockSubOption opt = options[i];
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(7), 0, dp(7), 0);
+            GradientDrawable chipBg = new GradientDrawable();
+            chipBg.setCornerRadius(dpf(13));
+            chipBg.setColor(0x14FFFFFF);
+            chip.setBackground(chipBg);
+
+            if (opt.glyphKind != 0) {
+                GlyphView g = new GlyphView(this, opt.glyphKind, COL_TEXT_PRIMARY, dp(13));
+                LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+                gLp.rightMargin = dp(4);
+                chip.addView(g, gLp);
+            }
+            TextView tv = new TextView(this);
+            tv.setText(opt.label);
+            tv.setTextColor(COL_TEXT_PRIMARY);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            tv.setIncludeFontPadding(false);
+            tv.setMaxLines(1);
+            chip.addView(tv);
+
+            chip.setOnClickListener(v -> opt.action.run());
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+            if (i > 0) {
+                cLp.leftMargin = dp(4);
+            }
+            recess.addView(chip, cLp);
+        }
+
+        if (animateInline && !isReducedMotion(this)) {
+            recess.setAlpha(0f);
+            recess.setScaleX(0.74f);
+            recess.setScaleY(0.92f);
+            recess.post(() -> {
+                recess.setPivotX(dotOnRight ? recess.getWidth() : 0f);
+                recess.setPivotY(recess.getHeight() * 0.5f);
+                recess.animate()
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(210L)
+                        .setInterpolator(new OvershootInterpolator(0.85f))
+                        .start();
+            });
+        }
+        return recess;
+    }
+
+    private boolean handleDockMascotTouch(MotionEvent ev) {
+        if (dockRoot == null || dockParams == null || wm == null) {
+            return false;
+        }
+        int slop = dp(8);
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                dockDownRawX = ev.getRawX();
+                dockDownRawY = ev.getRawY();
+                dockStartY = dockParams.y;
+                dockDragging = false;
+                if (dockMascot != null && dockMascot.isSleeping()) {
+                    resetDockIdleSleep();
+                }
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                float dx = ev.getRawX() - dockDownRawX;
+                float dy = ev.getRawY() - dockDownRawY;
+                if (dockMascot != null) {
+                    dockMascot.setEyeLook(dx * 0.25f, dy * 0.25f);
+                }
+                if (!dockDragging && Math.abs(dy) > slop) {
+                    dockDragging = true;
+                    resetDockIdleSleep();
+                }
+                if (dockDragging) {
+                    DisplayMetrics dm = getResources().getDisplayMetrics();
+                    int h = Math.max(dp(56), dockRoot.getHeight());
+                    dockParams.y = Math.max(dp(48), Math.min(dm.heightPixels - h - dp(40), Math.round(dockStartY + dy)));
+                    try {
+                        wm.updateViewLayout(dockRoot, dockParams);
+                    } catch (Exception ignored) {
+                    }
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL:
+                if (dockMascot != null) {
+                    dockMascot.resetEyeLook();
+                }
+                dockDragging = false;
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (dockMascot != null) {
+                    dockMascot.resetEyeLook();
+                }
+                if (dockDragging) {
+                    DisplayMetrics dm = getResources().getDisplayMetrics();
+                    float yRatio = (float) dockParams.y / Math.max(1, dm.heightPixels);
+                    SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+                    sp.edit().putFloat(PREF_DOT_Y, yRatio).apply();
+                    if (dotParams != null) {
+                        dotParams.y = dockParams.y;
+                    }
+                } else {
+                    hideInlineFoldDock();
+                }
+                dockDragging = false;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void openCardAndStartVoice() {
+        dismissDockImmediate();
+        showCard();
+        MAIN.post(this::startVoiceCapture);
+    }
+
+    private void openCardWithRewritePreset(String prefix) {
+        dismissDockImmediate();
+        selectedMode = 0;
+        if (!savedDraftText.isEmpty() && !savedDraftText.startsWith(prefix)) {
+            savedDraftText = prefix + savedDraftText;
+        } else if (savedDraftText.isEmpty()) {
+            savedDraftText = prefix;
+        }
+        showCard();
+        if (promptInput != null) {
+            promptInput.requestFocus();
+            promptInput.setSelection(promptInput.getText().length());
+        }
+    }
+
+    private void bringHostToFrontFromDock() {
+        dismissDockImmediate();
+        syncDotVisibility();
+        Intent open = new Intent(this, StencilActivity.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        try {
+            startActivity(open);
+        } catch (Exception e) {
+            Log.w(TAG, "failed to bring Tern host to front from InlineFoldDock", e);
+        }
+    }
+
+    /**
+     * Captures an unobstructed screenshot from the InlineFoldDock preserving
+     * exact {@link ScreenCaptureService} IPC and fail-closed keyguard checks.
+     * When {@code autoPrompt} is non-empty, submits directly to Carly and opens
+     * the card to stream the answer; otherwise attaches the screenshot for
+     * manual prompt input.
+     */
+    private void captureScreenFromDock(String autoPrompt) {
+        if (appLocked || capturingScreen) {
+            return;
+        }
+        if (!ScreenCaptureService.isAvailable(this)) {
+            String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
+                    ? modeLabels[0]
+                    : "Assistant";
+            boolean enabledInSettings = ScreenCaptureService.isEnabledInSettings(this);
+            String toastMsg = enabledInSettings
+                    ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
+                    : "Включи «Экран для " + name + "» в Спец. возможностях";
+            dismissDockImmediate();
+            syncDotVisibility();
+            Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
+            ScreenCaptureService.openSettings(this);
+            return;
+        }
         capturingScreen = true;
+        removeAutoScreenshotFile();
+        dismissDockImmediate();
         if (dotRoot != null) {
             dotRoot.setVisibility(View.INVISIBLE);
         }
@@ -835,12 +1490,38 @@ public final class FloatingAssistantService extends Service {
                     return;
                 }
                 if (!TextUtils.isEmpty(path)) {
+                    pendingImagePaths.clear();
                     pendingImagePaths.add(path);
                     pendingIsScreenshot = true;
                 }
+                selectedMode = 0;
                 showCard();
+                if (!TextUtils.isEmpty(path) && !TextUtils.isEmpty(autoPrompt)) {
+                    if (promptInput != null) {
+                        promptInput.setText(autoPrompt);
+                        submitOverlayPrompt();
+                    }
+                } else if (TextUtils.isEmpty(path) && !TextUtils.isEmpty(err) && statusLineView != null) {
+                    statusLineView.setText("rate_limited".equals(err)
+                            ? "Подожди секунду перед новым снимком"
+                            : err);
+                    statusLineView.setTextColor(COL_ERROR);
+                    statusLineView.setVisibility(View.VISIBLE);
+                }
             });
-        }, 45L);
+        }, 90L);
+    }
+
+    private static final class DockSubOption {
+        final int glyphKind;
+        final String label;
+        final Runnable action;
+
+        DockSubOption(int glyphKind, String label, Runnable action) {
+            this.glyphKind = glyphKind;
+            this.label = label;
+            this.action = action;
+        }
     }
 
     /**
@@ -923,6 +1604,7 @@ public final class FloatingAssistantService extends Service {
         if (appLocked || wm == null || !canDrawOverlays(this)) {
             return;
         }
+        dismissDockImmediate();
         MAIN.removeCallbacks(autoCollapseRunnable);
         lastUnread = false;
         if (edgeHandle != null) {
@@ -1485,6 +2167,12 @@ public final class FloatingAssistantService extends Service {
         if (edgeHandle != null) {
             edgeHandle.setStatus(lastBusy, !cardVisible && lastUnread);
         }
+        if (dockMascot != null) {
+            dockMascot.setStatus(lastBusy, !cardVisible && lastUnread);
+            if (lastBusy) {
+                dockMascot.setSleeping(false);
+            }
+        }
         if (headerMascot != null) {
             headerMascot.setStatus(lastBusy, false);
         }
@@ -1620,12 +2308,19 @@ public final class FloatingAssistantService extends Service {
             if (voicePauseGlyph != null) {
                 voicePauseGlyph.setKind(GlyphView.KIND_PAUSE);
             }
+            if (headerMascot != null) {
+                headerMascot.setSleeping(false);
+            }
         } else {
             VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
             voiceElapsedMs += Math.max(0L, System.currentTimeMillis() - voiceStartedAtMs);
             voicePaused = true;
             if (voicePauseGlyph != null) {
                 voicePauseGlyph.setKind(GlyphView.KIND_PLAY);
+            }
+            if (headerMascot != null) {
+                headerMascot.setListeningLevel(0f);
+                headerMascot.setSleeping(true);
             }
         }
     }
@@ -1637,6 +2332,7 @@ public final class FloatingAssistantService extends Service {
         VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
+            headerMascot.setSleeping(false);
         }
         refreshComposerVisibility();
     }
@@ -1650,6 +2346,7 @@ public final class FloatingAssistantService extends Service {
         voicePaused = false;
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
+            headerMascot.setSleeping(false);
         }
         byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
         if (pcm == null || pcm.length < 1600) {
@@ -1821,29 +2518,177 @@ public final class FloatingAssistantService extends Service {
     }
 
     /**
-     * Soft volumetric milky-white cloud mascot with expressive dark eyes,
-     * subtle drop shadow, blinking, drag-gaze tracking, listening pulse,
-     * and unread indicator dot.
+     * Dark-glass floating capsule container for Carly {@code InlineFoldDock}:
+     * {@code COL_PILL_BG} fill, subtle top specular sheen, and gradient hairline border.
+     */
+    private static final class DockCapsuleView extends FrameLayout {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF bounds = new RectF();
+        private final RectF sheenBounds = new RectF();
+
+        DockCapsuleView(Context context) {
+            super(context);
+            setWillNotDraw(false);
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(COL_PILL_BG);
+            sheenPaint.setStyle(Paint.Style.FILL);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            if (Build.VERSION.SDK_INT >= 21) {
+                float d = getResources().getDisplayMetrics().density;
+                setElevation(10f * d);
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float d = getResources().getDisplayMetrics().density;
+            float stroke = Math.max(1f, 1f * d);
+            float half = stroke * 0.5f;
+            float radius = h * 0.5f;
+
+            bounds.set(half, half, w - half, h - half);
+            canvas.drawRoundRect(bounds, radius, radius, fillPaint);
+
+            // Subtle top specular glass sheen
+            sheenBounds.set(stroke, stroke, w - stroke, h * 0.52f);
+            sheenPaint.setShader(new LinearGradient(
+                    0f, stroke, 0f, h * 0.52f,
+                    0x16FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(sheenBounds, radius, radius, sheenPaint);
+
+            // Hairline specular border (brighter at top rim, softer at bottom)
+            borderPaint.setStrokeWidth(stroke);
+            borderPaint.setShader(new LinearGradient(
+                    0f, 0f, 0f, h,
+                    COL_DOCK_SPECULAR, 0x16FFFFFF, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(bounds, radius, radius, borderPaint);
+        }
+    }
+
+    /**
+     * Compact icon button inside {@code InlineFoldDock} with subtle press pill
+     * feedback and an optional tiny bottom-right corner disclosure triangle for
+     * parent tools that expand inline sub-modes.
+     */
+    private static final class DockIconButton extends FrameLayout {
+        private final boolean hasSubModes;
+        private final Paint triPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pressPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path triPath = new Path();
+        private final RectF pressRect = new RectF();
+        private boolean pressedState = false;
+
+        DockIconButton(Context context, int glyphKind, int color, boolean hasSubModes, boolean active) {
+            super(context);
+            this.hasSubModes = hasSubModes;
+            setWillNotDraw(false);
+            triPaint.setColor(0x88B9BFCC);
+            triPaint.setStyle(Paint.Style.FILL);
+            pressPaint.setColor(active ? COL_DOCK_ACTIVE_BG : 0x1FFFFFFF);
+            pressPaint.setStyle(Paint.Style.FILL);
+
+            int iconPx = Math.round(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP, 17f, getResources().getDisplayMetrics()));
+            int boxPx = Math.round(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP, 22f, getResources().getDisplayMetrics()));
+            GlyphView g = new GlyphView(context, glyphKind, active ? COL_SEND_INK : color, iconPx);
+            addView(g, new LayoutParams(boxPx, boxPx, Gravity.CENTER));
+        }
+
+        @Override
+        protected void drawableStateChanged() {
+            super.drawableStateChanged();
+            boolean nowPressed = isPressed();
+            if (nowPressed != pressedState) {
+                pressedState = nowPressed;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float d = getResources().getDisplayMetrics().density;
+            if (pressedState) {
+                float inset = 2f * d;
+                float r = 13f * d;
+                pressRect.set(inset, inset, w - inset, h - inset);
+                canvas.drawRoundRect(pressRect, r, r, pressPaint);
+            }
+            if (hasSubModes) {
+                float sz = 4.2f * d;
+                float rx = w - 4.5f * d;
+                float by = h - 4.5f * d;
+                triPath.reset();
+                triPath.moveTo(rx, by - sz);
+                triPath.lineTo(rx, by);
+                triPath.lineTo(rx - sz, by);
+                triPath.close();
+                canvas.drawPath(triPath, triPaint);
+            }
+        }
+    }
+
+    /**
+     * Expressive {@code LivingMascotMorph} cloud mascot shared by Carly and the
+     * floating voice pill:
+     * <ul>
+     *   <li><b>Active / Listening / Busy:</b> crisp volumetric cloud silhouette,
+     *       smooth eye-tracking toward recent touch/drag vector, attentive blink,
+     *       and soft ember→violet→cyan reactive glow.</li>
+     *   <li><b>Sleeping / Idle / Paused:</b> smooth silhouette morph toward a
+     *       softened muted circular orb, horizontal sleepy dash eyes, and gentle
+     *       drifting {@code Z z} particles whose {@code ValueAnimator} pauses
+     *       cleanly when detached, hidden, or when reduced motion is active.</li>
+     * </ul>
      */
     static final class MascotView extends View {
+        private static final int MORPH_STEPS = 48;
+
         private final boolean showShadowAndBadge;
+        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint eyePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint zPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint badgeRing = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path basePath = new Path();
+        private final Path morphPath = new Path();
         private final Path scaledPath = new Path();
         private final Matrix matrix = new Matrix();
+        private final float[] awakePts = new float[MORPH_STEPS * 2];
+        private final float[] sleepPts = new float[MORPH_STEPS * 2];
 
         private boolean busy;
         private boolean unread;
+        private boolean sleeping;
+        private float sleepProgress = 0f; // 0 = awake cloud, 1 = sleeping orb
+        private float sleepZPhase = 0f;
         private float blinkClose = 0f; // 0 = open, 1 = closed
         private float lookDx = 0f;
         private float lookDy = 0f;
+        private float targetLookDx = 0f;
+        private float targetLookDy = 0f;
+        private float listeningLevel = 0f;
         private float pulseScale = 1f;
         private ValueAnimator busyAnim;
+        private ValueAnimator sleepMorphAnim;
+        private ValueAnimator sleepZAnim;
+        private ValueAnimator gazeAnim;
+        private ValueAnimator blinkAnim;
 
         MascotView(Context context, boolean showShadowAndBadge) {
             super(context);
@@ -1860,16 +2705,37 @@ public final class FloatingAssistantService extends Service {
             basePath.cubicTo(1f, 27f, 3f, 22f, 8f, 21f);
             basePath.close();
 
+            // Pre-sample awake cloud perimeter and angle-matched circular sleeping orb
+            // so the morph smoothly relaxes cloud lobes without twisting.
+            PathMeasure pm = new PathMeasure(basePath, true);
+            float totalLen = pm.getLength();
+            float[] pos = new float[2];
+            float cx = 24f;
+            float cy = 24f;
+            float sleepR = 17.2f;
+            for (int i = 0; i < MORPH_STEPS; i++) {
+                float dist = (totalLen * i) / MORPH_STEPS;
+                pm.getPosTan(dist, pos, null);
+                awakePts[i * 2] = pos[0];
+                awakePts[i * 2 + 1] = pos[1];
+                double angle = Math.atan2(pos[1] - cy, pos[0] - cx);
+                sleepPts[i * 2] = cx + (float) (Math.cos(angle) * sleepR);
+                sleepPts[i * 2 + 1] = cy + (float) (Math.sin(angle) * sleepR);
+            }
+
+            glowPaint.setStyle(Paint.Style.FILL);
             shadowPaint.setColor(0x38000000);
             shadowPaint.setStyle(Paint.Style.FILL);
-
             bodyPaint.setStyle(Paint.Style.FILL);
-
             rimPaint.setColor(0x55FFFFFF);
             rimPaint.setStyle(Paint.Style.STROKE);
-
             eyePaint.setColor(0xFF181B25);
             eyePaint.setStyle(Paint.Style.FILL);
+
+            zPaint.setColor(0xFFD0D6E4);
+            zPaint.setStyle(Paint.Style.FILL);
+            zPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            zPaint.setTextAlign(Paint.Align.CENTER);
 
             badgePaint.setColor(COL_ACCENT);
             badgePaint.setStyle(Paint.Style.FILL);
@@ -1877,11 +2743,63 @@ public final class FloatingAssistantService extends Service {
             badgeRing.setStyle(Paint.Style.STROKE);
         }
 
+        boolean isSleeping() {
+            return sleeping;
+        }
+
+        void setSleeping(boolean sleeping) {
+            if (this.sleeping == sleeping) {
+                if (sleeping && sleepZAnim == null && isAttachedToWindow() && getWindowVisibility() == VISIBLE) {
+                    startSleepZAnim();
+                }
+                return;
+            }
+            this.sleeping = sleeping;
+            if (sleeping) {
+                stopBusyPulse();
+                resetEyeLook();
+            } else if (busy) {
+                startBusyPulse();
+            }
+
+            if (sleepMorphAnim != null) {
+                sleepMorphAnim.cancel();
+                sleepMorphAnim = null;
+            }
+            float target = sleeping ? 1f : 0f;
+            if (isReducedMotion(getContext())) {
+                sleepProgress = target;
+                stopSleepZAnim();
+                invalidate();
+                return;
+            }
+
+            sleepMorphAnim = ValueAnimator.ofFloat(sleepProgress, target);
+            sleepMorphAnim.setDuration(sleeping ? 360L : 320L);
+            sleepMorphAnim.setInterpolator(sleeping
+                    ? new DecelerateInterpolator()
+                    : new OvershootInterpolator(0.8f));
+            sleepMorphAnim.addUpdateListener(anim -> {
+                sleepProgress = (Float) anim.getAnimatedValue();
+                invalidate();
+            });
+            sleepMorphAnim.start();
+
+            if (sleeping) {
+                startSleepZAnim();
+            } else {
+                stopSleepZAnim();
+            }
+        }
+
         void setStatus(boolean busy, boolean unread) {
             boolean wasBusy = this.busy;
             this.busy = busy;
             this.unread = unread;
-            if (busy && !wasBusy) {
+            if (busy && sleeping) {
+                setSleeping(false);
+            }
+            if (busy && !wasBusy && !sleeping) {
                 startBusyPulse();
             } else if (!busy && wasBusy) {
                 stopBusyPulse();
@@ -1890,32 +2808,95 @@ public final class FloatingAssistantService extends Service {
         }
 
         void setListeningLevel(float rms) {
-            float target = 1f + Math.min(1f, Math.max(0f, rms)) * 0.06f;
-            pulseScale = pulseScale * 0.65f + target * 0.35f;
+            float clamped = Math.min(1f, Math.max(0f, rms));
+            listeningLevel = listeningLevel * 0.58f + clamped * 0.42f;
+            if (!sleeping) {
+                float target = 1f + listeningLevel * 0.065f;
+                pulseScale = pulseScale * 0.65f + target * 0.35f;
+            }
             invalidate();
         }
 
         void setEyeLook(float vx, float vy) {
-            float maxShift = 1.6f;
-            lookDx = Math.max(-maxShift, Math.min(maxShift, vx * 0.14f));
-            lookDy = Math.max(-maxShift, Math.min(maxShift, vy * 0.14f));
-            invalidate();
+            float maxShift = 2.0f;
+            float nx = Math.max(-maxShift, Math.min(maxShift, vx * 0.16f));
+            float ny = Math.max(-maxShift, Math.min(maxShift, vy * 0.16f));
+            animateGazeTo(nx, ny, 95L);
+        }
+
+        void resetEyeLook() {
+            animateGazeTo(0f, 0f, 180L);
+        }
+
+        private void animateGazeTo(float nx, float ny, long durationMs) {
+            targetLookDx = nx;
+            targetLookDy = ny;
+            if (gazeAnim != null) {
+                gazeAnim.cancel();
+                gazeAnim = null;
+            }
+            if (isReducedMotion(getContext())) {
+                lookDx = nx;
+                lookDy = ny;
+                invalidate();
+                return;
+            }
+            final float startDx = lookDx;
+            final float startDy = lookDy;
+            gazeAnim = ValueAnimator.ofFloat(0f, 1f);
+            gazeAnim.setDuration(durationMs);
+            gazeAnim.setInterpolator(new DecelerateInterpolator());
+            gazeAnim.addUpdateListener(anim -> {
+                float f = (Float) anim.getAnimatedValue();
+                lookDx = startDx + (targetLookDx - startDx) * f;
+                lookDy = startDy + (targetLookDy - startDy) * f;
+                invalidate();
+            });
+            gazeAnim.start();
         }
 
         void triggerBlink() {
-            ValueAnimator a = ValueAnimator.ofFloat(0f, 1f, 1f, 0f);
-            a.setDuration(190L);
-            a.addUpdateListener(anim -> {
+            if (sleeping || sleepProgress > 0.3f || isReducedMotion(getContext())) {
+                return;
+            }
+            if (blinkAnim != null) {
+                blinkAnim.cancel();
+            }
+            blinkAnim = ValueAnimator.ofFloat(0f, 1f, 1f, 0f);
+            blinkAnim.setDuration(190L);
+            blinkAnim.addUpdateListener(anim -> {
                 blinkClose = (Float) anim.getAnimatedValue();
                 invalidate();
             });
-            a.start();
+            blinkAnim.start();
+        }
+
+        void pauseAnimations() {
+            stopBusyPulse();
+            stopSleepZAnim();
+            if (sleepMorphAnim != null) {
+                sleepMorphAnim.cancel();
+                sleepMorphAnim = null;
+            }
+            if (gazeAnim != null) {
+                gazeAnim.cancel();
+                gazeAnim = null;
+            }
+            if (blinkAnim != null) {
+                blinkAnim.cancel();
+                blinkAnim = null;
+                blinkClose = 0f;
+            }
         }
 
         private void startBusyPulse() {
             stopBusyPulse();
-            busyAnim = ValueAnimator.ofFloat(0.97f, 1.04f);
-            busyAnim.setDuration(800L);
+            if (isReducedMotion(getContext())) {
+                pulseScale = 1f;
+                return;
+            }
+            busyAnim = ValueAnimator.ofFloat(0.97f, 1.045f);
+            busyAnim.setDuration(820L);
             busyAnim.setRepeatMode(ValueAnimator.REVERSE);
             busyAnim.setRepeatCount(ValueAnimator.INFINITE);
             busyAnim.addUpdateListener(anim -> {
@@ -1933,10 +2914,69 @@ public final class FloatingAssistantService extends Service {
             pulseScale = 1f;
         }
 
+        private void startSleepZAnim() {
+            stopSleepZAnim();
+            if (!sleeping || isReducedMotion(getContext())) {
+                sleepZPhase = 0.35f;
+                invalidate();
+                return;
+            }
+            if (!isAttachedToWindow() || getWindowVisibility() != VISIBLE) {
+                return;
+            }
+            sleepZAnim = ValueAnimator.ofFloat(0f, 1f);
+            sleepZAnim.setDuration(3000L);
+            sleepZAnim.setInterpolator(new LinearInterpolator());
+            sleepZAnim.setRepeatCount(ValueAnimator.INFINITE);
+            sleepZAnim.addUpdateListener(anim -> {
+                sleepZPhase = (Float) anim.getAnimatedValue();
+                invalidate();
+            });
+            sleepZAnim.start();
+        }
+
+        private void stopSleepZAnim() {
+            if (sleepZAnim != null) {
+                sleepZAnim.cancel();
+                sleepZAnim = null;
+            }
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (sleeping) {
+                startSleepZAnim();
+            } else if (busy) {
+                startBusyPulse();
+            }
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility != VISIBLE) {
+                pauseAnimations();
+            } else if (sleeping) {
+                startSleepZAnim();
+            } else if (busy) {
+                startBusyPulse();
+            }
+        }
+
         @Override
         protected void onDetachedFromWindow() {
-            stopBusyPulse();
+            pauseAnimations();
             super.onDetachedFromWindow();
+        }
+
+        private static int blendColor(int from, int to, float t) {
+            float c = Math.max(0f, Math.min(1f, t));
+            int a = Math.round(Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * c);
+            int r = Math.round(Color.red(from) + (Color.red(to) - Color.red(from)) * c);
+            int g = Math.round(Color.green(from) + (Color.green(to) - Color.green(from)) * c);
+            int b = Math.round(Color.blue(from) + (Color.blue(to) - Color.blue(from)) * c);
+            return Color.argb(a, r, g, b);
         }
 
         @Override
@@ -1946,52 +2986,130 @@ public final class FloatingAssistantService extends Service {
             if (w <= 0 || h <= 0) {
                 return;
             }
-            float pad = showShadowAndBadge ? w * 0.13f : w * 0.04f;
+            float pad = showShadowAndBadge ? w * 0.13f : w * 0.06f;
             float avail = Math.min(w, h) - pad * 2f;
             float scale = avail / 48f;
             float ox = (w - avail) * 0.5f;
             float oy = (h - avail) * 0.5f;
+            float sp = Math.max(0f, Math.min(1f, sleepProgress));
 
             canvas.save();
-            canvas.scale(pulseScale, pulseScale, w * 0.5f, h * 0.5f);
+            float sleepShrink = 1f - sp * 0.07f;
+            float effScale = pulseScale * sleepShrink;
+            canvas.scale(effScale, effScale, w * 0.5f, h * 0.5f);
 
+            // Reactive soft aurora glow when listening or busy (awake only)
+            float glowStrength = (1f - sp) * Math.max(listeningLevel, busy ? 0.45f : 0f);
+            if (glowStrength > 0.04f) {
+                int centerCol = busy ? COL_AURORA_VIOLET : COL_AURORA_EMBER;
+                int outerCol = busy ? COL_AURORA_CYAN : COL_AURORA_VIOLET;
+                int alpha1 = Math.min(150, Math.round(glowStrength * 135f));
+                int alpha2 = Math.min(70, Math.round(glowStrength * 64f));
+                RadialGradient halo = new RadialGradient(
+                        w * 0.5f,
+                        h * 0.54f,
+                        avail * (0.56f + glowStrength * 0.10f),
+                        new int[] {
+                            Color.argb(alpha1, Color.red(centerCol), Color.green(centerCol), Color.blue(centerCol)),
+                            Color.argb(alpha2, Color.red(outerCol), Color.green(outerCol), Color.blue(outerCol)),
+                            0x00000000
+                        },
+                        new float[] {0f, 0.58f, 1f},
+                        Shader.TileMode.CLAMP);
+                glowPaint.setShader(halo);
+                canvas.drawCircle(w * 0.5f, h * 0.54f, avail * 0.62f, glowPaint);
+            }
+
+            // Build silhouette path (exact cloud when sp==0, smooth morphed orb when sp>0)
             matrix.reset();
             matrix.setScale(scale, scale);
             matrix.postTranslate(ox, oy);
             scaledPath.reset();
-            basePath.transform(matrix, scaledPath);
+            if (sp <= 0.005f) {
+                basePath.transform(matrix, scaledPath);
+            } else {
+                morphPath.reset();
+                for (int i = 0; i < MORPH_STEPS; i++) {
+                    float px = awakePts[i * 2] + (sleepPts[i * 2] - awakePts[i * 2]) * sp;
+                    float py = awakePts[i * 2 + 1] + (sleepPts[i * 2 + 1] - awakePts[i * 2 + 1]) * sp;
+                    if (i == 0) {
+                        morphPath.moveTo(px, py);
+                    } else {
+                        morphPath.lineTo(px, py);
+                    }
+                }
+                morphPath.close();
+                morphPath.transform(matrix, scaledPath);
+            }
 
             if (showShadowAndBadge) {
                 shadowPaint.setShadowLayer(avail * 0.14f, 0f, avail * 0.07f, 0x44000000);
                 canvas.drawPath(scaledPath, shadowPaint);
             }
 
+            int c0 = blendColor(0xFFFFFFFF, 0xFFD2D7E2, sp);
+            int c1 = blendColor(0xFFF0EFF8, 0xFFB0B8C9, sp);
+            int c2 = blendColor(0xFFD9DCEC, 0xFF8C96AA, sp);
+            int c3 = blendColor(0xFFB9C1D8, 0xFF6E778B, sp);
             RadialGradient grad = new RadialGradient(
-                    ox + 15f * scale,
-                    oy + 11f * scale,
+                    ox + (15f + sp * 3f) * scale,
+                    oy + (11f + sp * 3f) * scale,
                     39f * scale,
-                    new int[] {0xFFFFFFFF, 0xFFF0EFF8, 0xFFD9DCEC, 0xFFB9C1D8},
+                    new int[] {c0, c1, c2, c3},
                     new float[] {0f, 0.42f, 0.80f, 1f},
                     Shader.TileMode.CLAMP);
             bodyPaint.setShader(grad);
             canvas.drawPath(scaledPath, bodyPaint);
 
+            rimPaint.setColor(blendColor(0x55FFFFFF, 0x2EFFFFFF, sp));
             rimPaint.setStrokeWidth(Math.max(1f, scale * 0.55f));
             canvas.drawPath(scaledPath, rimPaint);
 
-            // Expressive eyes
-            float exOff = lookDx * scale + (busy ? 0.9f * scale : 0f);
-            float eyOff = lookDy * scale + (busy ? -1.4f * scale : 0f);
-            float rx = 1.9f * scale;
-            float ry = Math.max(0.55f * scale, 3.2f * scale * (1f - blinkClose * 0.86f));
-            float cy = oy + 21f * scale + eyOff;
-            float lx = ox + 20f * scale + exOff;
-            float rxPos = ox + 28f * scale + exOff;
+            // Expressive eyes: awake capsule pills (with gaze + blink) <-> sleepy horizontal dashes
+            float awakeAttentiveX = busy ? 0.9f * scale : 0f;
+            float awakeAttentiveY = busy ? -1.4f * scale : 0f;
+            float exOff = (lookDx * scale + awakeAttentiveX) * (1f - sp);
+            float eyOff = (lookDy * scale + awakeAttentiveY) * (1f - sp) + (sp * 2.2f * scale);
 
-            canvas.drawOval(lx - rx, cy - ry, lx + rx, cy + ry, eyePaint);
-            canvas.drawOval(rxPos - rx, cy - ry, rxPos + rx, cy + ry, eyePaint);
+            float awakeRx = 1.9f * scale;
+            float awakeRy = Math.max(0.55f * scale, 3.2f * scale * (1f - blinkClose * 0.86f));
+            float sleepRx = 2.65f * scale;
+            float sleepRy = 0.65f * scale;
+
+            float rx = awakeRx + (sleepRx - awakeRx) * sp;
+            float ry = awakeRy + (sleepRy - awakeRy) * sp;
+            float eyeSpread = (4.0f + sp * 0.9f) * scale;
+            float cy = oy + 21.5f * scale + eyOff;
+            float cxMid = ox + 24f * scale + exOff;
+            float lx = cxMid - eyeSpread;
+            float rxPos = cxMid + eyeSpread;
+
+            eyePaint.setColor(blendColor(0xFF181B25, 0xFF343B4A, sp));
+            canvas.drawRoundRect(lx - rx, cy - ry, lx + rx, cy + ry, ry, ry, eyePaint);
+            canvas.drawRoundRect(rxPos - rx, cy - ry, rxPos + rx, cy + ry, ry, ry, eyePaint);
 
             canvas.restore();
+
+            // Drifting Z z sleep particles (drawn outside scale transform so they float above top-right)
+            if (sp > 0.35f) {
+                float zVis = Math.min(1f, (sp - 0.35f) / 0.65f);
+                for (int i = 0; i < 3; i++) {
+                    float p = (sleepZPhase + i * 0.333f) % 1f;
+                    float alphaCurve = (p < 0.25f)
+                            ? (p / 0.25f)
+                            : (p > 0.72f ? (1f - p) / 0.28f : 1f);
+                    int alpha = Math.max(0, Math.min(235, Math.round(alphaCurve * zVis * 220f)));
+                    if (alpha <= 4) {
+                        continue;
+                    }
+                    float zSize = (6.2f + p * 4.4f) * scale;
+                    float zx = ox + (34.5f + p * 9.5f + (float) Math.sin(p * Math.PI * 2.0) * 1.4f) * scale;
+                    float zy = oy + (15.5f - p * 14.5f) * scale;
+                    zPaint.setTextSize(zSize);
+                    zPaint.setAlpha(alpha);
+                    canvas.drawText(i % 2 == 0 ? "Z" : "z", zx, zy, zPaint);
+                }
+            }
 
             if (showShadowAndBadge && (unread || busy)) {
                 float br = avail * 0.115f;
@@ -2046,7 +3164,7 @@ public final class FloatingAssistantService extends Service {
         }
     }
 
-    /** Crisp custom vector icons (close, mic, send-up, pause, play, check, screen). */
+    /** Crisp custom vector icons for Carly InlineFoldDock, card, and voice pill. */
     static final class GlyphView extends View {
         static final int KIND_CLOSE = 1;
         static final int KIND_MIC = 2;
@@ -2055,6 +3173,13 @@ public final class FloatingAssistantService extends Service {
         static final int KIND_PLAY = 5;
         static final int KIND_CHECK = 6;
         static final int KIND_SCREEN = 7;
+        static final int KIND_REWRITE = 8;
+        static final int KIND_AGENT = 9;
+        static final int KIND_PC = 10;
+        static final int KIND_OCR = 11;
+        static final int KIND_SUMMARY = 12;
+        static final int KIND_TRANSLATE = 13;
+        static final int KIND_TRIM = 14;
 
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2162,6 +3287,72 @@ public final class FloatingAssistantService extends Service {
                     p.lineTo(cx - b, cy + b - leg);
                     canvas.drawPath(p, stroke);
                     canvas.drawCircle(cx, cy, r * 0.18f, fill);
+                    break;
+                }
+                case KIND_REWRITE: {
+                    // Stylus pen nib + sparkle dot
+                    Path pen = new Path();
+                    pen.moveTo(cx - r * 0.78f, cy + r * 0.78f);
+                    pen.lineTo(cx - r * 0.56f, cy + r * 0.14f);
+                    pen.lineTo(cx + r * 0.34f, cy - r * 0.76f);
+                    pen.lineTo(cx + r * 0.76f, cy - r * 0.34f);
+                    pen.lineTo(cx - r * 0.14f, cy + r * 0.56f);
+                    pen.close();
+                    canvas.drawPath(pen, stroke);
+                    canvas.drawCircle(cx - r * 0.62f, cy - r * 0.62f, r * 0.16f, fill);
+                    break;
+                }
+                case KIND_AGENT: {
+                    // 4-point AI spark star
+                    Path star = new Path();
+                    star.moveTo(cx, cy - r * 0.92f);
+                    star.quadTo(cx + r * 0.12f, cy - r * 0.12f, cx + r * 0.92f, cy);
+                    star.quadTo(cx + r * 0.12f, cy + r * 0.12f, cx, cy + r * 0.92f);
+                    star.quadTo(cx - r * 0.12f, cy + r * 0.12f, cx - r * 0.92f, cy);
+                    star.quadTo(cx - r * 0.12f, cy - r * 0.12f, cx, cy - r * 0.92f);
+                    star.close();
+                    canvas.drawPath(star, stroke);
+                    break;
+                }
+                case KIND_PC: {
+                    // Minimal monitor frame + stand
+                    RectF monitor = new RectF(cx - r * 0.90f, cy - r * 0.68f, cx + r * 0.90f, cy + r * 0.36f);
+                    canvas.drawRoundRect(monitor, r * 0.20f, r * 0.20f, stroke);
+                    canvas.drawLine(cx, cy + r * 0.36f, cx, cy + r * 0.76f, stroke);
+                    canvas.drawLine(cx - r * 0.46f, cy + r * 0.76f, cx + r * 0.46f, cy + r * 0.76f, stroke);
+                    break;
+                }
+                case KIND_OCR: {
+                    // Text lines for OCR extract
+                    canvas.drawLine(cx - r * 0.72f, cy - r * 0.48f, cx + r * 0.72f, cy - r * 0.48f, stroke);
+                    canvas.drawLine(cx - r * 0.72f, cy, cx + r * 0.72f, cy, stroke);
+                    canvas.drawLine(cx - r * 0.72f, cy + r * 0.48f, cx + r * 0.28f, cy + r * 0.48f, stroke);
+                    break;
+                }
+                case KIND_SUMMARY: {
+                    // Bullet points summary
+                    canvas.drawCircle(cx - r * 0.68f, cy - r * 0.42f, r * 0.14f, fill);
+                    canvas.drawLine(cx - r * 0.26f, cy - r * 0.42f, cx + r * 0.76f, cy - r * 0.42f, stroke);
+                    canvas.drawCircle(cx - r * 0.68f, cy + r * 0.36f, r * 0.14f, fill);
+                    canvas.drawLine(cx - r * 0.26f, cy + r * 0.36f, cx + r * 0.56f, cy + r * 0.36f, stroke);
+                    break;
+                }
+                case KIND_TRANSLATE: {
+                    // Minimal globe meridians for translate
+                    canvas.drawCircle(cx, cy, r * 0.80f, stroke);
+                    canvas.drawLine(cx - r * 0.78f, cy, cx + r * 0.78f, cy, stroke);
+                    RectF oval = new RectF(cx - r * 0.38f, cy - r * 0.80f, cx + r * 0.38f, cy + r * 0.80f);
+                    canvas.drawOval(oval, stroke);
+                    break;
+                }
+                case KIND_TRIM: {
+                    // Compress inward arrows for concise rewrite
+                    canvas.drawLine(cx - r * 0.80f, cy, cx - r * 0.18f, cy, stroke);
+                    canvas.drawLine(cx + r * 0.80f, cy, cx + r * 0.18f, cy, stroke);
+                    canvas.drawLine(cx - r * 0.40f, cy - r * 0.34f, cx - r * 0.16f, cy, stroke);
+                    canvas.drawLine(cx - r * 0.40f, cy + r * 0.34f, cx - r * 0.16f, cy, stroke);
+                    canvas.drawLine(cx + r * 0.40f, cy - r * 0.34f, cx + r * 0.16f, cy, stroke);
+                    canvas.drawLine(cx + r * 0.40f, cy + r * 0.34f, cx + r * 0.16f, cy, stroke);
                     break;
                 }
                 default:
