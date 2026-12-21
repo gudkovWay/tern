@@ -6,7 +6,7 @@ use std::{
 	collections::{HashMap, HashSet},
 	io,
 	sync::Arc,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -52,13 +52,21 @@ pub(super) const PANE_PRIORITY: i32 = 1;
 /// has anything to send.
 pub(super) const HISTORY_PRIORITY: i32 = 0;
 
+/// How often [`downstream`] scans for idle pane/history reply lanes to close.
+const IDLE_LANE_SWEEP: Duration = Duration::from_secs(30);
+/// How long a pane or history reply lane stays open without frames before its
+/// QUIC stream and Zstandard encoder context are released.
+const IDLE_LANE_TTL: Duration = Duration::from_secs(60);
+
 /// A reply stream's writer: the frames for it, and its send priority.
 pub(super) struct Lane {
 	/// Frames to write, in order.
-	pub(super) frames:   Outbox,
+	pub(super) frames:    Outbox,
 	/// Its priority, which changes as its pane comes on screen or leaves it
 	/// ([`Lanes::show`]).
-	pub(super) priority: watch::Sender<i32>,
+	pub(super) priority:  watch::Sender<i32>,
+	/// When [`downstream`] last queued a frame on this lane.
+	pub(super) last_used: Instant,
 }
 
 /// The reply streams of one connection besides control.
@@ -122,6 +130,18 @@ impl Lanes {
 				lane.priority.send_replace(self.priority(route));
 			}
 		}
+	}
+
+	/// Drops pane and history lanes that received no frames for at least `ttl`,
+	/// releasing their QUIC streams and Zstandard encoder contexts. Returns how
+	/// many lanes were evicted.
+	pub(super) fn evict_idle(&mut self, now: Instant, ttl: Duration) -> usize {
+		let before = self.open.len();
+		self.open.retain(|route, lane| {
+			let evictable = matches!(route, Route::Pane(_) | Route::History(_));
+			!evictable || now.saturating_duration_since(lane.last_used) < ttl
+		});
+		before - self.open.len()
 	}
 }
 
@@ -256,11 +276,25 @@ pub(super) async fn downstream(
 	mut writers: Writers,
 ) -> io::Result<()> {
 	let control = writers.spawn(async move { Ok(send) }, FRONT_PRIORITY);
+	let mut sweep = tokio::time::interval(IDLE_LANE_SWEEP);
+	sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	// Consume the immediate first tick so the first sweep runs after `IDLE_LANE_SWEEP`.
+	sweep.tick().await;
 	loop {
-		let payload = match read_frame(&mut from_daemon, wire::MAX_FRAME).await {
-			Ok(payload) => Bytes::from(payload),
-			Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-			Err(error) => return Err(error),
+		let payload = tokio::select! {
+			_ = sweep.tick() => {
+				let evicted = lanes.lock().evict_idle(Instant::now(), IDLE_LANE_TTL);
+				while writers.jobs.try_join_next().is_some() {}
+				if evicted > 0 {
+					tracing::debug!(evicted, "evicted idle remote reply lanes");
+				}
+				continue;
+			},
+			frame = read_frame(&mut from_daemon, wire::MAX_FRAME) => match frame {
+				Ok(payload) => Bytes::from(payload),
+				Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+				Err(error) => return Err(error),
+			},
 		};
 		// A reply this build cannot read goes down control: the client
 		// decides what it is.
@@ -290,6 +324,7 @@ pub(super) async fn downstream(
 			};
 			writers.spawn(open, priority)
 		});
+		lane.last_used = Instant::now();
 		match lane.frames.send(payload) {
 			// A stream the client stopped only loses its own replies.
 			Ok(()) | Err(SendError::Closed) => {},
@@ -358,7 +393,7 @@ impl Writers {
 			},
 			tracing::trace_span!("remote_writer"),
 		));
-		Lane { frames, priority }
+		Lane { frames, priority, last_used: Instant::now() }
 	}
 }
 
@@ -401,5 +436,38 @@ async fn write_lane(
 				}
 			},
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn dummy_lane(last_used: Instant) -> Lane {
+		let budget = Budget::default();
+		let (frames, _rx) = budget.channel();
+		let (priority, _asked) = watch::channel(PANE_PRIORITY);
+		Lane { frames, priority, last_used }
+	}
+
+	#[test]
+	fn evict_idle_drops_stale_pane_and_history_lanes_only() {
+		let now = Instant::now();
+		let stale = now.checked_sub(Duration::from_secs(120)).unwrap_or(now);
+		let fresh = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+		let mut lanes = Lanes::default();
+		lanes.open.insert(Route::Pane(1), dummy_lane(stale));
+		lanes.open.insert(Route::History(1), dummy_lane(stale));
+		lanes.open.insert(Route::Pane(2), dummy_lane(fresh));
+		lanes.open.insert(Route::Screen(3), dummy_lane(stale));
+		lanes.open.insert(Route::Audio(3), dummy_lane(stale));
+
+		let evicted = lanes.evict_idle(now, Duration::from_secs(60));
+		assert_eq!(evicted, 2);
+		assert!(!lanes.open.contains_key(&Route::Pane(1)));
+		assert!(!lanes.open.contains_key(&Route::History(1)));
+		assert!(lanes.open.contains_key(&Route::Pane(2)));
+		assert!(lanes.open.contains_key(&Route::Screen(3)));
+		assert!(lanes.open.contains_key(&Route::Audio(3)));
 	}
 }

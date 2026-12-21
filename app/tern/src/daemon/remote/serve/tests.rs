@@ -315,7 +315,9 @@ fn sound_goes_ahead_of_frames_and_shown_panes_go_ahead_of_the_others() {
 			|route| {
 				let (priority, rx) = watch::channel(lanes.priority(route));
 				let (frames, _) = Budget::default().channel();
-				lanes.open.insert(route, Lane { frames, priority });
+				lanes
+					.open
+					.insert(route, Lane { frames, priority, last_used: Instant::now() });
 				rx
 			},
 		);

@@ -621,11 +621,16 @@ pub(super) enum Codec {
 /// scrollback shrink about six times at a few milliseconds a megabyte.
 #[cfg(any(desktop, test))]
 const ZSTD_LEVEL: i32 = 3;
-/// The Zstandard window (log 2 of its bytes, 1 MiB) of each stream: as
-/// large as a busy pane's screen, so one repeats much of the last, while
-/// each stream's decoder holds about this much (a phone reads dozens).
+/// The Zstandard window (log 2 of its bytes, 256 KiB) of each stream:
+/// still captures repeated terminal screens while keeping each stream's
+/// libzstd encoder context compact (~4x smaller than a 1 MiB window).
 #[cfg(any(desktop, test))]
-const ZSTD_WINDOW_LOG: u32 = 20;
+const ZSTD_WINDOW_LOG: u32 = 18;
+/// Largest scratch buffer capacity [`Compressor::out`] keeps across frames:
+/// a one-off huge snapshot or file frame releases its backing allocation
+/// immediately instead of pinning a multi-megabyte mmap VMA per stream.
+#[cfg(any(desktop, test))]
+const COMPRESS_OUT_KEEP: usize = 256 << 10;
 /// The compressed bytes a [`Reader`] takes from its stream at once.
 const ZSTD_INPUT: usize = 32 << 10;
 
@@ -776,7 +781,11 @@ impl Compressor {
 				break;
 			}
 		}
-		Ok(Wire::Packed([Bytes::copy_from_slice(&self.out)]))
+		let packed = Bytes::copy_from_slice(&self.out);
+		if self.out.capacity() > COMPRESS_OUT_KEEP {
+			self.out = Vec::new();
+		}
+		Ok(Wire::Packed([packed]))
 	}
 }
 
@@ -1261,5 +1270,52 @@ mod tests {
 			.expect("a frame");
 			assert_eq!(back, frame[..]);
 		}
+	}
+
+	/// A large burst frame must not leave [`Compressor::out`] holding a
+	/// multi-megabyte scratch buffer for the life of the stream, while small
+	/// frames keep reusing the buffer.
+	#[tokio::test(flavor = "current_thread")]
+	async fn large_compressed_frame_releases_scratch_capacity() {
+		let mut compressor = Compressor::new(Codec::Zstd).expect("compressor");
+
+		let small = Bytes::from(vec![b'a'; 4 << 10]);
+		let _ = compressor.frame(small).expect("small frame");
+		let small_cap = compressor.out.capacity();
+		assert!(small_cap > 0 && small_cap <= COMPRESS_OUT_KEEP, "small_cap={small_cap}");
+
+		// Incompressible pseudo-random payload > 1 MiB forces a large output buffer.
+		let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+		let big_vec: Vec<u8> = (0..(2 << 20))
+			.map(|_| {
+				state ^= state << 13;
+				state ^= state >> 7;
+				state ^= state << 17;
+				state as u8
+			})
+			.collect();
+		let big = Bytes::from(big_vec.clone());
+		let mut wire = compressor.frame(big).expect("big frame");
+		assert_eq!(
+			compressor.out.capacity(),
+			0,
+			"oversized scratch buffer should be released after large frame"
+		);
+
+		let mut encoded = Vec::new();
+		for chunk in wire.chunks() {
+			encoded.extend_from_slice(chunk);
+		}
+		let (mut host, client) = tokio::io::duplex(4 << 20);
+		let mut reader =
+			Reader::new(client, Codec::Zstd, Arc::new(Tally::default())).expect("reader");
+		let writer = tokio::spawn(async move {
+			tokio::io::AsyncWriteExt::write_all(&mut host, &encoded)
+				.await
+				.expect("write");
+		});
+		let back = read_frame(&mut reader, 4 << 20).await.expect("decode big frame");
+		writer.await.expect("writer join");
+		assert_eq!(back, big_vec);
 	}
 }
