@@ -239,11 +239,13 @@ pub enum WelcomeIntro {
 	Shockwave,
 	/// A printhead printing braille.
 	DotMatrix,
+	/// A continuous orbital particle field curving around the composer.
+	OrbitField,
 }
 
 impl WelcomeIntro {
 	/// Every choice, in Settings' order.
-	pub const ALL: [Self; 3] = [Self::Random, Self::Shockwave, Self::DotMatrix];
+	pub const ALL: [Self; 4] = [Self::Random, Self::Shockwave, Self::DotMatrix, Self::OrbitField];
 
 	/// Label for Settings.
 	pub const fn label(self) -> &'static str {
@@ -251,6 +253,7 @@ impl WelcomeIntro {
 			Self::Random => "Random",
 			Self::Shockwave => "Shockwave",
 			Self::DotMatrix => "Dot-matrix",
+			Self::OrbitField => "Orbit field",
 		}
 	}
 
@@ -260,6 +263,7 @@ impl WelcomeIntro {
 			Self::Random => stencil_i18n::tr!("core.settings_welcome_intro_label.random"),
 			Self::Shockwave => stencil_i18n::tr!("core.settings_welcome_intro_label.shockwave"),
 			Self::DotMatrix => stencil_i18n::tr!("core.settings_welcome_intro_label.dot_matrix"),
+			Self::OrbitField => stencil_i18n::tr!("core.settings_welcome_intro_label.orbit_field"),
 		}
 	}
 
@@ -272,6 +276,7 @@ impl WelcomeIntro {
 			Self::Random => None,
 			Self::Shockwave => Some(Intro::Shockwave),
 			Self::DotMatrix => Some(Intro::DotMatrix),
+			Self::OrbitField => Some(Intro::OrbitField),
 		}
 	}
 }

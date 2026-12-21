@@ -914,6 +914,11 @@
 		&.sf-intro-dot-matrix {
 			--rd-intro: braille;
 		}
+		&.sf-intro-orbit-field {
+			--rd-intro: orbit;
+			/* Ember -> Carly Violet -> Cyan -> Blue spectrum around the composer */
+			--rd-omp: #ff8f71, #a87ffb, #4bc8d7, #4f8cff;
+		}
 	}
 	/* The opening frame is also the prelude to a resume. Reveal the
 	   centered layout with the aurora, not before it. Input is live already. */
@@ -992,6 +997,44 @@
 	}
 	:scope:is(.sf-blurred, .sf-unfocused, .sf-paused) .sf-slot.open::before {
 		animation-play-state: running, paused;
+	}
+	/* OrbitField: continuous low-power orbital lensing field enveloping the
+	   floating composer slot (not clipped above the horizon), pausing when
+	   blurred/unfocused and settling into a crisp static frame under reduced
+	   motion. */
+	:scope.sf-intro-orbit-field .sf-slot {
+		&::before {
+			top: calc(50% - 420px);
+			bottom: auto;
+			height: 840px;
+			background-image: omp-intro(
+				orbit band,
+				var(--t1),
+				var(--rd-omp),
+				0px 0px var(--sf-orbit-energy, 14px),
+				var(--sf-composer-hy, 66px) var(--sf-composer-hx, 368px)
+			);
+		}
+		&.open::before {
+			opacity: 1;
+			animation:
+				rd-fade-in 0.7s var(--out) 0.45s both,
+				rd-intro-clock 3600s steps(72000) infinite;
+		}
+	}
+	:scope.sf-still .sf-slot.open::after {
+		animation: none;
+		opacity: 0;
+	}
+	:scope.sf-still .sf-slot.open::before {
+		animation: none;
+		opacity: 1;
+		-stencil-time: 12s;
+	}
+	:scope.sf-still.sf-fresh [data-role='omp.welcome']:has(.sf-slot) [data-role='omp.welcome.logo']::after {
+		animation: none;
+		opacity: 1;
+		-stencil-time: 12s;
 	}
 	/* the lockup's mark in a chat that opened empty (its card holds the slot): the intro's medium
 	   fills it (the logo's ::after) from the burst landing it until the first prompt, when the logo
@@ -1230,6 +1273,11 @@
    Its draft takes less of the pane (omp-composer.css), so the lockup over it stays in a short
    one. Folded, it is the same 36px pill as any other */
 @scope (.sf-chat-reader) to (.sf-chat-spine, .sf-chat-console) {
+	/* the empty chat's composer: three lines tall inside a machined double
+	   concentric glass bezel (outer smoked-glass cradle + crisp specular rim +
+	   elevated depth); it settles smoothly to the docked size as it glides down.
+	   Its draft takes less of the pane (omp-composer.css), so the lockup over it
+	   stays in a short one. Folded, it is the same 36px pill as any other */
 	:scope.sf-dock.sf-fresh:not(.sf-folded) .sf-col[data-role^='omp.editor'] {
 		--sf-draft-share: 0.3;
 		--bud-at: 26px;
@@ -1238,6 +1286,24 @@
 		.sf-editor {
 			min-height: 66px;
 		}
+		&:not([data-role='omp.editor.btw']) {
+			--bezel-seam: light-dark(rgba(0, 0, 0, 0.08), rgba(0, 0, 0, 0.56));
+			--bezel-cradle: light-dark(rgba(255, 255, 255, 0.44), rgba(20, 23, 30, 0.62));
+			--bezel-hairline: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.14));
+			box-shadow:
+				0 0 0 1px var(--bezel-seam),
+				0 0 0 6px var(--bezel-cradle),
+				0 0 0 7px var(--bezel-hairline),
+				0 14px 36px -8px light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.52)),
+				0 28px 64px -18px light-dark(rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.68));
+		}
+	}
+	:scope.sf-dock.sf-fresh:not(.sf-folded, .sf-unfocused, .sf-blurred)
+		.sf-col[data-role^='omp.editor']:not([data-role='omp.editor.btw']) {
+		--bezel-hairline: light-dark(
+			color-mix(in srgb, var(--accent) 26%, rgba(0, 0, 0, 0.12)),
+			color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.22))
+		);
 	}
 	/* the room omp leaves around the welcome card (main's padding, the spacers before the card and at
 	   the end, the card's top padding) only pushes the composer off the pane's middle, and the lift
