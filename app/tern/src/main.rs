@@ -119,6 +119,37 @@ static TAG_MIMALLOC_MEMORY: extern "C" fn() = {
 	tag_mimalloc_memory
 };
 
+/// Process-local Linux memory hygiene, run before the first Rust allocation:
+/// - disables transparent huge pages for Tern's own arenas (`PR_SET_THP_DISABLE`;
+///   child PTY shells and external ACP agents reset it back to 0 in `pre_exec`),
+/// - caps glibc per-thread malloc arenas (`M_ARENA_MAX = 2`) for C/GPU libs
+///   without leaking environment variables to user shells,
+/// - sets mimalloc's default purge delay to 0 ms (respecting explicit
+///   `MIMALLOC_PURGE_DELAY` overrides) and disables large OS pages by default.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static CONFIGURE_LINUX_MEMORY: extern "C" fn() = {
+	/// `mi_option_purge_delay` in mimalloc v2/v3 (`include/mimalloc.h`).
+	const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+	extern "C" fn configure_linux_memory() {
+		// SAFETY: plain process-local syscalls and mimalloc option setters,
+		// safe to run in `.init_array` before any Rust thread or arena starts.
+		unsafe {
+			libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+			#[cfg(target_env = "gnu")]
+			libc::mallopt(libc::M_ARENA_MAX, 2);
+			libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+			libmimalloc_sys::mi_option_set_enabled_default(
+				libmimalloc_sys::mi_option_large_os_pages,
+				false,
+			);
+		}
+	}
+	configure_linux_memory
+};
+
 /// Runs `tern` with this process's arguments.
 ///
 /// `tern daemon`, `tern remote …`, `tern whoami` and the scripting

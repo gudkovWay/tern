@@ -585,6 +585,10 @@ unsafe fn prepare(plan: &mut Plan) -> Failure {
 	// SAFETY: system calls on the prepared plan's strings and descriptors,
 	// valid for the child's run; no allocation, no locks.
 	unsafe {
+		// Re-enable normal system THP policy for child shells and commands if
+		// the parent terminal process disabled THP for its own arenas.
+		#[cfg(target_os = "linux")]
+		let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0);
 		for signal in 1..SIGNALS {
 			libc::signal(signal, libc::SIG_DFL);
 		}

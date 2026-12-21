@@ -207,8 +207,9 @@ sha1.workspace = true
 tempfile.workspace = true
 tern-clawdi = { workspace = true, default-features = false }
 
-# mimalloc's options: its heap tagged as app memory, not IOAccelerator (`main.rs`).
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# mimalloc's options: retag heap on Apple (`main.rs`), tune purging/collection
+# on Linux (`main.rs`, `memory.rs`).
+[target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
 libmimalloc-sys.workspace = true
 
 # The session daemon's named pipe, its DACL and user checks on Windows;

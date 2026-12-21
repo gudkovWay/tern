@@ -245,6 +245,9 @@ fn detach(command: &mut Command) {
 			if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, DEATH) } != 0 {
 				return Err(io::Error::last_os_error());
 			}
+			// Restore normal system THP policy for external ACP agent processes.
+			// SAFETY: plain async-signal-safe syscall between fork and exec.
+			let _ = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0) };
 			// The caller died before the death signal was set: it would
 			// never come.
 			if std::os::unix::process::parent_id() != parent {

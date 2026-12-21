@@ -300,7 +300,11 @@ fn show_click(ui: &mut Document, el: NodeId, s: &mut ImageState, click: Click) {
 }
 
 /// Most decoded bytes retained after their last mounted image leaves.
-const IDLE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const IDLE_IMAGE_BYTES: usize = if cfg!(target_os = "linux") {
+	32 * 1024 * 1024
+} else {
+	64 * 1024 * 1024
+};
 /// Bound the bookkeeping for very small images too.
 const IDLE_IMAGES: usize = 256;
 

@@ -71,8 +71,12 @@ impl Default for RenderOptions {
 			vsync:                 true,
 			paced:                 true,
 			frame_latency:         2,
-			fragment_retain_bytes: 64 << 20,
-			fragment_retain_age:   Duration::from_secs(30),
+			fragment_retain_bytes: if cfg!(target_os = "linux") { 32 << 20 } else { 64 << 20 },
+			fragment_retain_age:   if cfg!(target_os = "linux") {
+				Duration::from_secs(15)
+			} else {
+				Duration::from_secs(30)
+			},
 			planner_lanes:         4,
 		}
 	}

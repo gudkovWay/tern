@@ -104,6 +104,7 @@ pub mod live_audio;
 pub mod managed;
 #[cfg(desktop)]
 pub mod manual;
+pub mod memory;
 pub mod needs;
 pub mod notebook;
 #[cfg(desktop)]

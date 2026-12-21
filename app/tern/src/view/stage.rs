@@ -723,9 +723,11 @@ struct PaneView {
 	/// Laid out by the last [`sync`]: shown, or warming up out of sight. A
 	/// pane not placed lets go of its views when memory runs short
 	/// ([`shed`]).
-	placed:    bool,
+	placed:       bool,
+	/// When this pane left sight (used by desktop idle view shedding).
+	hidden_since: Option<web_time::Instant>,
 	/// Coalesces writes to the grid and the program's surface views.
-	pace:      PanePace,
+	pace:         PanePace,
 	/// Its failed wake ([`crate::session::Pane::wake_error`]) was toasted:
 	/// the next one toasts once this one cleared.
 	wake_told: bool,
@@ -910,6 +912,9 @@ pub struct Stage {
 	last_size:          gfx::Size,
 	/// How many panes each tab shown held at its last sync ([`balance`]).
 	counts:             HashMap<u64, usize>,
+	/// Last wall-clock check for shedding long-hidden desktop pane views.
+	#[cfg(desktop)]
+	last_idle_shed:     Option<web_time::Instant>,
 }
 
 impl Stage {
@@ -1722,6 +1727,7 @@ fn mount_pane(app: &mut Tern, id: u64) {
 		tmux: super::tmux::Layer::default(),
 		warm: false,
 		placed: false,
+		hidden_since: None,
 		pace: PanePace::default(),
 		wake_told: false,
 		asleep: super::asleep::Asleep::default(),
@@ -1806,7 +1812,61 @@ pub(super) fn shed(app: &mut Tern) {
 	for view in &stage.panes {
 		view.surfaces.release_idle_images(ui);
 	}
+	crate::memory::collect();
 	app.render();
+}
+
+/// How often desktop Tern scans for hidden panes eligible for idle view
+/// shedding.
+#[cfg(desktop)]
+const IDLE_SHED_SCAN: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an off-screen pane stays hidden before desktop Tern drops its
+/// surface DOM views and idle decoded images (remounted on tab switch).
+#[cfg(desktop)]
+const IDLE_SHED_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Periodically drops mounted surface DOMs and idle decoded images for desktop
+/// panes that have been hidden off-screen for at least [`IDLE_SHED_AFTER`],
+/// keeping awake panes with unsent composer drafts intact.
+#[cfg(desktop)]
+fn shed_idle(app: &mut Tern) {
+	let now = web_time::Instant::now();
+	if app
+		.stage
+		.last_idle_shed
+		.is_some_and(|last| now.saturating_duration_since(last) < IDLE_SHED_SCAN)
+	{
+		return;
+	}
+	app.stage.last_idle_shed = Some(now);
+	let held: Vec<Held> = app
+		.stage
+		.panes
+		.iter()
+		.filter(|view| {
+			view
+				.hidden_since
+				.is_some_and(|since| now.saturating_duration_since(since) >= IDLE_SHED_AFTER)
+		})
+		.map(|view| Held {
+			id:      view.id,
+			placed:  view.placed,
+			mounted: !view.surfaces.is_empty(),
+			asleep:  app.session.pane(view.id).is_some_and(|p| p.hibernated),
+			draft:   view.surfaces.has_draft(&app.ui),
+		})
+		.collect();
+	let dropped = sheddable(held);
+	if dropped.is_empty() {
+		return;
+	}
+	tracing::debug!(panes = dropped.len(), "idle hidden panes: shedding surface views");
+	drop_views(app, &dropped);
+	let Tern { ui, stage, .. } = app;
+	for view in &stage.panes {
+		view.surfaces.release_idle_images(ui);
+	}
+	crate::memory::collect();
 }
 
 /// Lays the theme each pane's omp profile shows over its body.
@@ -2724,7 +2784,13 @@ fn sync(app: &mut Tern, change: Change) {
 			Some((_, r, warm_look)) => (Some(*r), warm_look),
 			None => (rect, &look),
 		};
+		let was_placed = view.placed;
 		view.placed = rect.is_some();
+		if view.placed {
+			view.hidden_since = None;
+		} else if was_placed || view.hidden_since.is_none() {
+			view.hidden_since = Some(web_time::Instant::now());
+		}
 		let visible = rect.is_some() && warming.is_none();
 		ui.toggle_class(view.root, "off", !visible);
 		if pacing {
@@ -5030,6 +5096,8 @@ pub fn tick(app: &mut Tern) -> bool {
 	frames |= super::sqlite::tick(app, window);
 	frames |= super::notebook::tick(app, window);
 	frames |= super::explorer::tick_all(app, window);
+	#[cfg(desktop)]
+	shed_idle(app);
 	frames
 }
 

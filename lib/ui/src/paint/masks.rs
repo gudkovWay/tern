@@ -13,7 +13,7 @@ const MAX_AGE: u64 = 300;
 const MAX_IDLE_AGE: u64 = 7200;
 /// Texel bytes of idle masks kept; the least recently used go first beyond
 /// this, down to three quarters of it.
-const IDLE_BYTES: usize = 32 << 20;
+const IDLE_BYTES: usize = if cfg!(target_os = "linux") { 16 << 20 } else { 32 << 20 };
 /// Most masks kept; the least recently used go first beyond this. Room for
 /// a dozen Spindle marks at two rest positions each and the scales a pop
 /// passes through (144 frames apiece), beside terminal glyph masks.

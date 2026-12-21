@@ -325,9 +325,12 @@ libfreeform = "2.1.0"
 # run time so hosts without PipeWire still start. 0.8, the version ash and
 # khronos-egl build on, so it compiles once (0.9 is out).
 libloading = "0.8.9"
-# tern (Apple): `mi_option_set` to retag mimalloc's OS memory; same version
-# `mimalloc` builds on, so the C library compiles once.
-libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+# tern (Apple, Linux): `mi_option_set` to retag mimalloc's OS memory on Apple
+# and tune Linux purging/THP; same version `mimalloc` builds on, so the C
+# library compiles once. `no_thp` sets `MI_NO_THP=1` on Linux/Android only
+# (dropping mimalloc v3's minimal purge size from 2 MiB to 64 KiB and keeping
+# sparse arenas from being promoted to 2 MiB transparent huge pages).
+libmimalloc-sys = { version = "0.1.49", features = ["extended", "no_thp"] }
 # stencil-trace: what dependencies log through the `log` facade (naga, ureq,
 # rustls) arrives as tracing events; its max level gates their callsites.
 # `std`, one build: runtime enables it; prost-build leaves it off.

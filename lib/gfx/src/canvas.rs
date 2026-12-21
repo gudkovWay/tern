@@ -933,7 +933,7 @@ const POOL_FRAMES: u64 = 30;
 const STREAM_IDLE_FRAMES: u64 = 300;
 /// Most texel bytes of free targets the [`Recycler`] keeps (the oldest
 /// arrivals are dropped beyond it).
-const RECYCLE_BYTES: u64 = 64 << 20;
+const RECYCLE_BYTES: u64 = if cfg!(target_os = "linux") { 32 << 20 } else { 64 << 20 };
 /// Frames a target stays in the [`Recycler`] at most.
 const RECYCLE_FRAMES: u64 = 300;
 
