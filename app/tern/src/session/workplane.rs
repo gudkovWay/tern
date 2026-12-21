@@ -344,6 +344,47 @@ impl Session {
 		self.new_tile(Pane::file_block(id, FileBlock::new(file, true)), sheet)
 	}
 
+	/// Hangs a plugin block of type `kind` with `args` off sheet `sheet`; the
+	/// focus stays where it is. Its id; `None` when a tile of the sheet shows
+	/// the same `(kind, args)` already, `kind` is not ready or fullscreen on
+	/// `sheet`'s host, or `sheet` is no sheet.
+	pub fn hang_plugin_block(
+		&mut self,
+		sheet: u64,
+		kind: &str,
+		args: Vec<String>,
+		cwd: Option<PathBuf>,
+	) -> Option<u64> {
+		let held = self.tabs.iter().find_map(|t| t.sheet(sheet))?;
+		let host = hosts::host_of(sheet);
+		let plugin = self.plugin_pane(host, kind, args)?;
+		if plugin.fullscreen {
+			return None;
+		}
+		let shown = held.tiles.iter().any(|t| {
+			self
+				.pane(t.pane)
+				.and_then(|p| p.plugin.as_ref())
+				.is_some_and(|existing| existing.kind == plugin.kind && existing.args == plugin.args)
+		});
+		if shown {
+			return None;
+		}
+		let cwd = cwd.unwrap_or_else(|| match host {
+			_ if host == self.current_host() => self.start_dir(),
+			hosts::LOCAL => self.local_home(),
+			_ => hosts::remote_home(),
+		});
+		let id = self.id_on(host);
+		self.created(id);
+		let id = self.new_tile(Pane { plugin: Some(plugin), ..Pane::new(id, cwd, None) }, sheet)?;
+		if self.wakes.ready {
+			let limits = self.tab_of(sheet).and_then(|at| self.tab_limits(at));
+			self.start_in(id, limits, false);
+		}
+		Some(id)
+	}
+
 	/// The tile pane `pane` is.
 	pub fn tile(&self, pane: u64) -> Option<Tile> {
 		self
@@ -839,6 +880,39 @@ mod tests {
 		let before = s.panes.len();
 		for no_sheet in [tile, plane] {
 			assert_eq!(s.hang_file(no_sheet, FileRef::local("/tmp/session/local/notes.md")), None);
+		}
+		assert_eq!(s.panes.len(), before);
+	}
+
+	#[test]
+	fn a_plugin_block_hangs_off_its_sheet_once_and_leaves_the_focus_alone() {
+		let (mut s, _, plane) = session();
+		let (sheet, other) = (agent(&mut s, plane), agent(&mut s, plane));
+		let args = vec![String::from("/tmp/session/local/deploy.artifact.json")];
+		let tile = s
+			.hang_plugin_block(sheet, tern_plugins::catalog::CANVAS, args.clone(), None)
+			.expect("hangs");
+		assert_eq!((tiles(&s, sheet), tiles(&s, other)), (vec![tile], vec![]));
+		assert_eq!(s.focus_id(), Some(other), "the agent used last keeps the keys");
+		let plugin = s.pane(tile).and_then(|p| p.plugin.as_ref()).expect("a plugin block");
+		assert_eq!((plugin.kind.as_str(), &plugin.args), (tern_plugins::catalog::CANVAS, &args));
+		// Shown there already: not twice, though another sheet may show it too.
+		assert_eq!(
+			s.hang_plugin_block(sheet, tern_plugins::catalog::CANVAS, args.clone(), None),
+			None
+		);
+		assert!(
+			s.hang_plugin_block(other, tern_plugins::catalog::CANVAS, args.clone(), None)
+				.is_some()
+		);
+		// Unknown block kind or non-sheet targets fail closed without creating panes.
+		let before = s.panes.len();
+		assert_eq!(s.hang_plugin_block(sheet, "missing.block", args.clone(), None), None);
+		for no_sheet in [tile, plane] {
+			assert_eq!(
+				s.hang_plugin_block(no_sheet, tern_plugins::catalog::CANVAS, args.clone(), None),
+				None
+			);
 		}
 		assert_eq!(s.panes.len(), before);
 	}

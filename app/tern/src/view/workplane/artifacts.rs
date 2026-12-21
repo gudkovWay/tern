@@ -4,10 +4,18 @@
 //! session file: `…/<session>.jsonl` has `…/<session>/local/`. A sheet whose
 //! pane runs an omp session on this machine ([`Pane::omp_local_dir`]) gets
 //! a tile for each file its agent writes there: a file block, Markdown shown
-//! rendered, tied to the sheet by a thread like anything else that hangs
-//! off it ([`Session::hang_file`](crate::session::Session::hang_file)).
+//! rendered, or a routed declarative `living-artifact@1` (`*.artifact.json`)
+//! plugin block, tied to the sheet by a thread like anything else that hangs
+//! off it ([`Session::hang_file`](crate::session::Session::hang_file),
+//! [`Session::hang_plugin_block`](crate::session::Session::hang_plugin_block)).
 //! Spills (`<n>.log`: a tool's output the harness kept whole) are the
 //! harness's own and get none.
+//!
+//! Discovery and routing of `*.artifact.json` is strictly static and
+//! non-executing: only declarative `living-artifact@1` kinds (`document`,
+//! `interactive`) are offered to `tern.route.open` plugin blocks; scripted
+//! kinds (`app-luau`, `app-html`) and malformed files are never auto-executed
+//! and fall back to read-only file blocks.
 //!
 //! Nothing watches the directories. An agent writes while it works, and a
 //! working agent draws: a sheet's directory is read, off the UI thread
@@ -28,7 +36,8 @@
 //! [`Pane::omp_local_dir`]: crate::session::Pane::omp_local_dir
 
 use std::{
-	fs, io,
+	fs,
+	io::{self, Read as _},
 	path::{Path, PathBuf},
 	sync::Arc,
 	thread,
@@ -44,16 +53,73 @@ use super::{
 	chrome::{self, Badge},
 	reframe, shown,
 };
-use crate::{layout::Node, session::file::FileRef, view::services::Capability};
+use crate::{
+	layout::Node,
+	plugins::{self, Decision, OpenRequest, Origin},
+	session::{file::FileRef, hosts},
+	view::services::Capability,
+};
 
 /// How long after a directory's read its next one waits: a burst of its
 /// agent's output is one read.
 const GAP: Duration = Duration::from_millis(500);
 /// How many of its agent's files hang off a sheet at once.
 const MAX_TILES: usize = 6;
+/// Expected schema tag for `living-artifact@1` JSON descriptors.
+const LIVING_ARTIFACT_SCHEMA: &str = "living-artifact@1";
+/// Filename suffix for living artifact descriptors written to `local://`.
+const LIVING_ARTIFACT_SUFFIX: &str = ".artifact.json";
+/// Upper bound (bytes) when statically inspecting a `*.artifact.json` header.
+const MAX_ARTIFACT_BYTES: u64 = 512 * 1024;
 
-/// A file of a `local://` directory: its name and when it was last written.
-type Entry = (String, SystemTime);
+/// Static kind classification of a `living-artifact@1` descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivingArtifactKind {
+	/// L1 static/declarative document (`"document"`).
+	Document,
+	/// L2 declarative interactive JSON UI (`"interactive"`).
+	Interactive,
+	/// L3 Luau app (`"app-luau"`): never auto-executed on background discovery.
+	AppLuau,
+	/// L3 HTML app (`"app-html"`): never auto-executed on background discovery.
+	AppHtml,
+}
+
+impl LivingArtifactKind {
+	fn parse(raw: &str) -> Option<Self> {
+		match raw {
+			"document" => Some(Self::Document),
+			"interactive" => Some(Self::Interactive),
+			"app-luau" => Some(Self::AppLuau),
+			"app-html" => Some(Self::AppHtml),
+			_ => None,
+		}
+	}
+
+	/// Only declarative L1/L2 kinds may auto-route to a plugin block on
+	/// Workplane discovery; scripted kinds must never execute automatically.
+	const fn is_auto_routable(self) -> bool {
+		matches!(self, Self::Document | Self::Interactive)
+	}
+}
+
+/// Non-executing metadata parsed from a `*.artifact.json` descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LivingArtifactMeta {
+	id:      Option<String>,
+	title:   Option<String>,
+	kind:    LivingArtifactKind,
+	version: Option<u64>,
+}
+
+/// A file of a `local://` directory: its name, last write time, and optional
+/// statically verified `living-artifact@1` descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+	name:     String,
+	modified: SystemTime,
+	artifact: Option<LivingArtifactMeta>,
+}
 
 /// One sheet's `local://` directory.
 struct Watched {
@@ -88,12 +154,15 @@ impl Watched {
 		} else {
 			files
 				.iter()
-				.filter(|(name, at)| self.offered.get(name) != Some(at))
+				.filter(|entry| self.offered.get(&entry.name) != Some(&entry.modified))
 				.cloned()
 				.collect()
 		};
 		// A file gone and back is news again.
-		self.offered = files.into_iter().collect();
+		self.offered = files
+			.into_iter()
+			.map(|entry| (entry.name, entry.modified))
+			.collect();
 		news
 	}
 }
@@ -159,6 +228,47 @@ fn spill(name: &str) -> bool {
 		.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `name` names a `*.artifact.json` descriptor.
+fn is_living_artifact_name(name: &str) -> bool {
+	name.len() > LIVING_ARTIFACT_SUFFIX.len()
+		&& name
+			.get(name.len() - LIVING_ARTIFACT_SUFFIX.len()..)
+			.is_some_and(|tail| tail.eq_ignore_ascii_case(LIVING_ARTIFACT_SUFFIX))
+}
+
+/// Statically inspects `path` as a `living-artifact@1` JSON descriptor without
+/// executing any script or reading beyond [`MAX_ARTIFACT_BYTES`].
+fn inspect_living_artifact(path: &Path) -> Option<LivingArtifactMeta> {
+	let meta = fs::symlink_metadata(path).ok()?;
+	if !meta.file_type().is_file() || meta.len() > MAX_ARTIFACT_BYTES {
+		return None;
+	}
+	let file = fs::File::open(path).ok()?;
+	let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024));
+	file.take(MAX_ARTIFACT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+	if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+		return None;
+	}
+	let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+	let obj = value.as_object()?;
+	if obj.get("schema").and_then(serde_json::Value::as_str) != Some(LIVING_ARTIFACT_SCHEMA) {
+		return None;
+	}
+	let kind = obj
+		.get("kind")
+		.and_then(serde_json::Value::as_str)
+		.and_then(LivingArtifactKind::parse)?;
+	Some(LivingArtifactMeta {
+		id: obj.get("id").and_then(serde_json::Value::as_str).map(ToOwned::to_owned),
+		title: obj
+			.get("title")
+			.and_then(serde_json::Value::as_str)
+			.map(ToOwned::to_owned),
+		kind,
+		version: obj.get("version").and_then(serde_json::Value::as_u64),
+	})
+}
+
 /// The files an agent wrote in `dir`, oldest first: its regular files but
 /// spills and dotfiles. None while the directory is not there yet.
 fn read(dir: &Path) -> Vec<Entry> {
@@ -173,10 +283,14 @@ fn read(dir: &Path) -> Vec<Entry> {
 				return None;
 			}
 			let meta = entry.metadata().ok().filter(fs::Metadata::is_file)?;
-			Some((name, meta.modified().ok()?))
+			let modified = meta.modified().ok()?;
+			let artifact = is_living_artifact_name(&name)
+				.then(|| inspect_living_artifact(&entry.path()))
+				.flatten();
+			Some(Entry { name, modified, artifact })
 		})
 		.collect();
-	files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+	files.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name)));
 	files
 }
 
@@ -297,6 +411,19 @@ fn flush(app: &mut Tern, id: u64) {
 	}
 }
 
+/// The path a hanging tile represents in `dir`: either a file block's path or
+/// a routed plugin block's first path argument.
+fn tile_path(app: &Tern, pane: u64, dir: &Path) -> Option<PathBuf> {
+	let block = app.session.pane(pane)?;
+	if let Some(file) = block.file() {
+		let path = &file.file.path;
+		return path.starts_with(dir).then(|| path.clone());
+	}
+	let first = block.plugin.as_ref()?.args.first()?;
+	let path = PathBuf::from(first);
+	path.starts_with(dir).then_some(path)
+}
+
 /// The files of `dir` that hang off sheet `sheet` as tiles, each with its
 /// tile.
 fn hanging(app: &Tern, sheet: u64, dir: &Path) -> Vec<(PathBuf, u64)> {
@@ -308,10 +435,59 @@ fn hanging(app: &Tern, sheet: u64, dir: &Path) -> Vec<(PathBuf, u64)> {
 			held
 				.tiles
 				.iter()
-				.filter_map(|t| Some((app.session.pane(t.pane)?.file()?.file.path.clone(), t.pane)))
-				.filter(|(path, _)| path.starts_with(dir))
+				.filter_map(|t| Some((tile_path(app, t.pane, dir)?, t.pane)))
 				.collect()
 		})
+}
+
+/// Hangs a discovered `local://` entry off `sheet`. Declarative
+/// `living-artifact@1` descriptors (`document` / `interactive`) are offered to
+/// `tern.route.open` so a trusted plugin block can render them; scripted kinds
+/// (`app-luau` / `app-html`) and unrouted files always fall back to read-only
+/// file blocks and never auto-execute.
+fn hang_entry(app: &mut Tern, sheet: u64, path: PathBuf, entry: &Entry) -> Option<u64> {
+	if let Some(meta) = &entry.artifact {
+		if meta.kind.is_auto_routable() {
+			let host = app
+				.session
+				.host(hosts::LOCAL)
+				.map_or_default(|h| h.name.clone());
+			let request = OpenRequest {
+				path: path.to_string_lossy().into_owned(),
+				line: None,
+				col: None,
+				host,
+				how: String::from("pip"),
+				origin: Origin::System,
+			};
+			match plugins::route_open(app, &request) {
+				Some(Decision::Block { kind, args }) => {
+					let cwd = path.parent().map(Path::to_path_buf);
+					if let Some(tile) = app.session.hang_plugin_block(sheet, &kind, args, cwd) {
+						tracing::debug!(
+							sheet,
+							tile,
+							artifact_id = meta.id.as_deref().unwrap_or(""),
+							artifact_kind = ?meta.kind,
+							version = meta.version.unwrap_or(1),
+							"living artifact routed to workplane plugin tile",
+						);
+						return Some(tile);
+					}
+				},
+				Some(Decision::Handled) => return None,
+				None | Some(Decision::Url(_) | Decision::Path { .. }) => {},
+			}
+		} else {
+			tracing::debug!(
+				sheet,
+				path = %path.display(),
+				artifact_kind = ?meta.kind,
+				"skipping auto-route for scripted living artifact; hanging read-only file block",
+			);
+		}
+	}
+	app.session.hang_file(sheet, FileRef::local(path))
 }
 
 /// Takes the reads that came back.
@@ -367,8 +543,8 @@ pub(super) fn poll(app: &mut Tern) {
 		let (mut hung, mut badges) = (Vec::new(), Vec::new());
 		for (sheet, dir, mut news) in offers {
 			let shown = hanging(app, sheet, &dir);
-			news.retain(|(name, _)| {
-				let path = dir.join(name);
+			news.retain(|entry| {
+				let path = dir.join(&entry.name);
 				let Some(&(_, tile)) = shown.iter().find(|(held, _)| *held == path) else {
 					return true;
 				};
@@ -377,8 +553,8 @@ pub(super) fn poll(app: &mut Tern) {
 			});
 			// The newest take the room there is, hung oldest first.
 			let room = MAX_TILES.saturating_sub(shown.len());
-			for (name, _) in &news[news.len().saturating_sub(room)..] {
-				if let Some(tile) = app.session.hang_file(sheet, FileRef::local(dir.join(name))) {
+			for entry in &news[news.len().saturating_sub(room)..] {
+				if let Some(tile) = hang_entry(app, sheet, dir.join(&entry.name), entry) {
 					hung.push((tile, sheet));
 					badges.push((tile, Badge::New));
 				}
@@ -433,7 +609,11 @@ mod tests {
 
 	/// File `name` written `secs` after the epoch.
 	fn file(name: &str, secs: u64) -> Entry {
-		(name.to_owned(), SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+		Entry {
+			name:     name.to_owned(),
+			modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+			artifact: None,
+		}
 	}
 
 	#[test]
@@ -488,9 +668,83 @@ mod tests {
 		at("build.log", 10);
 		at(".hidden", 50);
 		fs::create_dir(dir.path().join("sub")).expect("a folder");
-		let names: Vec<String> = read(dir.path()).into_iter().map(|(name, _)| name).collect();
+		let names: Vec<String> = read(dir.path()).into_iter().map(|entry| entry.name).collect();
 		assert_eq!(names, ["build.log", "data.json", "plan.md", "notes.md"]);
 		assert_eq!(read(&dir.path().join("missing")), [], "not there yet");
+	}
+
+	#[test]
+	fn living_artifact_descriptors_are_recognized_and_only_declarative_kinds_auto_route() {
+		let dir = tempfile::tempdir().expect("a directory");
+		fs::write(
+			dir.path().join("plan.artifact.json"),
+			r#"{"schema":"living-artifact@1","id":"art_1","version":2,"title":"Deploy Plan","kind":"interactive","view":{"components":[]}}"#,
+		)
+		.expect("written");
+		fs::write(
+			dir.path().join("brief.artifact.json"),
+			r##"{"schema":"living-artifact@1","id":"art_2","version":1,"title":"Brief","kind":"document","view":{"markdown":"# Hi"}}"##,
+		)
+		.expect("written");
+		fs::write(
+			dir.path().join("scripted.artifact.json"),
+			r#"{"schema":"living-artifact@1","id":"art_3","version":1,"title":"App","kind":"app-luau","view":{"script":"print(1)"}}"#,
+		)
+		.expect("written");
+		fs::write(
+			dir.path().join("html.artifact.json"),
+			r#"{"schema":"living-artifact@1","id":"art_4","version":1,"title":"Html","kind":"app-html","view":{"html":"<script>alert(1)</script>"}}"#,
+		)
+		.expect("written");
+		fs::write(
+			dir.path().join("other.artifact.json"),
+			r#"{"schema":"something-else@1","kind":"interactive"}"#,
+		)
+		.expect("written");
+		fs::write(dir.path().join("broken.artifact.json"), "{not-json").expect("written");
+		fs::write(dir.path().join(".artifact.json"), r#"{"schema":"living-artifact@1","kind":"document"}"#)
+			.expect("written");
+
+		let entries = read(dir.path());
+		let by_name = |n: &str| entries.iter().find(|e| e.name == n).and_then(|e| e.artifact.as_ref());
+
+		let plan = by_name("plan.artifact.json").expect("interactive living artifact");
+		assert_eq!(plan.kind, LivingArtifactKind::Interactive);
+		assert!(plan.kind.is_auto_routable());
+		assert_eq!(plan.id.as_deref(), Some("art_1"));
+		assert_eq!(plan.title.as_deref(), Some("Deploy Plan"));
+		assert_eq!(plan.version, Some(2));
+
+		let brief = by_name("brief.artifact.json").expect("document living artifact");
+		assert_eq!(brief.kind, LivingArtifactKind::Document);
+		assert!(brief.kind.is_auto_routable());
+
+		let scripted = by_name("scripted.artifact.json").expect("app-luau recognized");
+		assert_eq!(scripted.kind, LivingArtifactKind::AppLuau);
+		assert!(!scripted.kind.is_auto_routable(), "scripted Luau must never auto-execute");
+
+		let html = by_name("html.artifact.json").expect("app-html recognized");
+		assert_eq!(html.kind, LivingArtifactKind::AppHtml);
+		assert!(!html.kind.is_auto_routable(), "scripted HTML must never auto-execute");
+
+		assert!(by_name("other.artifact.json").is_none(), "wrong schema ignored");
+		assert!(by_name("broken.artifact.json").is_none(), "malformed JSON ignored");
+		assert!(
+			entries.iter().all(|e| e.name != ".artifact.json"),
+			"hidden dotfile ignored"
+		);
+	}
+
+	#[test]
+	fn oversized_artifact_json_is_rejected_without_auto_routing() {
+		let dir = tempfile::tempdir().expect("a directory");
+		let path = dir.path().join("huge.artifact.json");
+		let mut payload =
+			String::from(r#"{"schema":"living-artifact@1","kind":"document","pad":""#);
+		payload.extend(std::iter::repeat_n('a', (MAX_ARTIFACT_BYTES as usize) + 64));
+		payload.push_str(r#""}"#);
+		fs::write(&path, payload).expect("written");
+		assert_eq!(inspect_living_artifact(&path), None);
 	}
 
 	#[test]
@@ -510,7 +764,7 @@ mod tests {
 			.recv_timeout(Duration::from_secs(10))
 			.expect("the window wakes");
 		let (pane, read, files) = reader.found.try_recv().expect("the read is in by then");
-		let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+		let names: Vec<&str> = files.iter().map(|entry| entry.name.as_str()).collect();
 		assert_eq!((pane, read.as_path(), names), (7, dir.path(), vec!["plan.md"]));
 	}
 
