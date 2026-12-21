@@ -1,5 +1,7 @@
 package so.stencil.platform;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Notification;
@@ -13,7 +15,15 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -30,6 +40,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.LinearInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -84,19 +95,28 @@ public final class VoiceCaptureService extends Service {
     private static final String EXTRA_CAPTURE_ID = "capture_id";
     private static final String EXTRA_TARGET_LABEL = "target_label";
 
-    // Dark cloud-glass palette aligned with FloatingAssistantService.
+    // Dark cloud-glass & ChromaticRimAurora palette aligned with FloatingAssistantService.
     private static final int COL_PILL_BG = 0xEB181B22;
-    private static final int COL_PILL_BORDER = 0x2AFFFFFF;
+    private static final int COL_PILL_BORDER = 0x2EFFFFFF;
     private static final int COL_SUB_BTN = 0x1AFFFFFF;
     private static final int COL_TEXT_PRIMARY = 0xFFF5F6FA;
     private static final int COL_TEXT_SECONDARY = 0xFFB9BFCC;
     private static final int COL_REC_DOT = 0xFFFF6B6B;
     private static final int COL_PAUSED_DOT = 0xFFE5B567;
     private static final int COL_ACCENT = 0xFFFF967A;
+    private static final int COL_AURORA_EMBER = 0xFFFF8F71;
+    private static final int COL_AURORA_VIOLET = 0xFFA87FFB;
+    private static final int COL_AURORA_CYAN = 0xFF4BC8D7;
     private static final int COL_DONE_BG = 0xFFE07A5F;
     private static final int COL_DONE_INK = 0xFF191C22;
     private static final int COL_OK = 0xFF7BD88F;
     private static final int COL_ERROR = 0xFFFF918E;
+
+    private static final int AURORA_MODE_LIVE = 1;
+    private static final int AURORA_MODE_PAUSED = 2;
+    private static final int AURORA_MODE_TRANSCRIBING = 3;
+    private static final int AURORA_MODE_DONE = 4;
+    private static final int AURORA_MODE_ERROR = 5;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile VoiceCaptureService instance;
@@ -114,7 +134,8 @@ public final class VoiceCaptureService extends Service {
     private String deliveryMessage = "";
 
     // Floating corner mascot pill views (mounted only while !hostForeground).
-    private LinearLayout pillRoot;
+    private FrameLayout pillWindowRoot;
+    private ChromaticAuroraPillLayout pillRoot;
     private WindowManager.LayoutParams pillParams;
     private FloatingAssistantService.MascotView mascotView;
     private View recDotView;
@@ -125,6 +146,8 @@ public final class VoiceCaptureService extends Service {
     private FrameLayout cancelBtn;
     private FrameLayout doneBtn;
     private boolean pillOnRight = true;
+    private ValueAnimator launchAnim;
+    private boolean launchAnimRunning = false;
 
     private float downRawX;
     private float downRawY;
@@ -148,6 +171,9 @@ public final class VoiceCaptureService extends Service {
                 float rms = paused ? 0f : VoiceRecorder.rmsLevel();
                 if (mascotView != null) {
                     mascotView.setListeningLevel(rms);
+                }
+                if (pillRoot != null) {
+                    pillRoot.setAudioLevel(rms);
                 }
             }
             MAIN.postDelayed(this, 65L);
@@ -677,16 +703,18 @@ public final class VoiceCaptureService extends Service {
         if (wm == null || pillRoot != null) {
             return;
         }
-        LinearLayout root = new LinearLayout(this);
+        boolean runMorphLaunch = recording && !FloatingAssistantService.isReducedMotion(this);
+
+        FrameLayout windowRoot = new FrameLayout(this);
+        windowRoot.setClipChildren(false);
+        windowRoot.setClipToPadding(false);
+        int vPad = runMorphLaunch ? dp(22) : dp(4);
+        windowRoot.setPadding(dp(4), vPad, dp(4), vPad);
+
+        ChromaticAuroraPillLayout root = new ChromaticAuroraPillLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setGravity(Gravity.CENTER_VERTICAL);
-        root.setPadding(dp(8), dp(6), dp(8), dp(6));
-
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dpf(24));
-        bg.setColor(COL_PILL_BG);
-        bg.setStroke(dp(1), COL_PILL_BORDER);
-        root.setBackground(bg);
+        root.setPadding(dp(8), dp(6), dp(8), dp(8));
 
         // Mascot avatar (tap returns to Tern chat; drag repositions pill)
         mascotView = new FloatingAssistantService.MascotView(this, false);
@@ -774,6 +802,9 @@ public final class VoiceCaptureService extends Service {
         doneBtn.setOnClickListener(v -> handleFinish(activeCaptureId));
         root.addView(doneBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
+        windowRoot.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
         // Drag on mascot/meta moves the pill; tap returns to the chat in Tern.
         View.OnTouchListener dragOrOpen = (v, ev) -> handlePillTouch(ev);
         mascotView.setOnTouchListener(dragOrOpen);
@@ -797,18 +828,168 @@ public final class VoiceCaptureService extends Service {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         pillParams.gravity = Gravity.TOP | Gravity.START;
-        int initY = Math.max(dp(56), Math.min(dm.heightPixels - dp(140), Math.round(dm.heightPixels * yRatio)));
-        pillParams.x = pillOnRight ? Math.max(dp(10), dm.widthPixels - dp(236)) : dp(10);
-        pillParams.y = initY;
+        final int targetY = Math.max(dp(56), Math.min(dm.heightPixels - dp(140), Math.round(dm.heightPixels * yRatio)));
+        final int startY = runMorphLaunch
+                ? Math.min(dm.heightPixels - dp(128), targetY + dp(148))
+                : targetY;
+        pillParams.x = pillOnRight ? Math.max(dp(6), dm.widthPixels - dp(244)) : dp(6);
+        pillParams.y = startY;
+
+        if (runMorphLaunch) {
+            root.setAlpha(0f);
+            root.setScaleX(0.74f);
+            root.setScaleY(1.44f);
+            root.setRimBloom(1f);
+            setPillControlsAlpha(0f);
+        }
 
         try {
-            wm.addView(root, pillParams);
+            wm.addView(windowRoot, pillParams);
+            pillWindowRoot = windowRoot;
             pillRoot = root;
-            // Re-align precisely once measured so right-edge margin is exact.
-            root.post(this::snapPillToEdgeImmediate);
+            windowRoot.post(() -> {
+                snapPillToEdgeImmediate();
+                if (runMorphLaunch) {
+                    runDirectionalMorphLaunch(startY, targetY);
+                }
+            });
         } catch (Exception e) {
             Log.w(TAG, "failed to mount voice pill overlay", e);
         }
+    }
+
+    /**
+     * Directional vertical capsule stretch-morph entrance (inspired by Lookaway Orb):
+     * launches upward from lower Y while elastically stretching height→normal with
+     * specular rim bloom, overshooting slightly above the saved {@code PREF_Y_RATIO}
+     * corner anchor before spring-settling into place.
+     */
+    private void runDirectionalMorphLaunch(final int fromY, final int toY) {
+        if (pillRoot == null || pillWindowRoot == null || pillParams == null || wm == null) {
+            return;
+        }
+        cancelLaunchAnim();
+        launchAnimRunning = true;
+        final int overshootY = Math.max(dp(36), toY - dp(11));
+
+        pillRoot.setPivotX(pillOnRight ? pillRoot.getWidth() : 0f);
+        pillRoot.setPivotY(pillRoot.getHeight() * 0.5f);
+
+        launchAnim = ValueAnimator.ofFloat(0f, 1f);
+        launchAnim.setDuration(440L);
+        launchAnim.setInterpolator(new LinearInterpolator());
+        launchAnim.addUpdateListener(anim -> {
+            if (pillRoot == null || pillWindowRoot == null || pillParams == null || wm == null) {
+                return;
+            }
+            float t = (Float) anim.getAnimatedValue();
+            float curY;
+            float sx;
+            float sy;
+            float bloom;
+            if (t < 0.56f) {
+                // Phase 1: fast upward acceleration + vertical stretch releasing into arrival compression
+                float p = t / 0.56f;
+                float easeOutCubic = 1f - (1f - p) * (1f - p) * (1f - p);
+                curY = fromY + (overshootY - fromY) * easeOutCubic;
+                // Peak stretch early in flight, then compress slightly on arrival
+                float stretchBell = (float) Math.sin(p * Math.PI);
+                sy = 1.44f - 0.50f * easeOutCubic + 0.10f * stretchBell;
+                sx = 0.74f + 0.29f * easeOutCubic;
+                bloom = 1f - 0.55f * p;
+            } else {
+                // Phase 2: damped spring settle into saved corner anchor
+                float p = (t - 0.56f) / 0.44f;
+                float easeOutQuad = 1f - (1f - p) * (1f - p);
+                curY = overshootY + (toY - overshootY) * easeOutQuad;
+                sy = 0.94f + 0.06f * easeOutQuad;
+                sx = 1.03f - 0.03f * easeOutQuad;
+                bloom = 0.45f * (1f - easeOutQuad);
+            }
+
+            pillParams.y = Math.round(curY);
+            pillRoot.setAlpha(Math.min(1f, t * 3.4f));
+            pillRoot.setScaleX(sx);
+            pillRoot.setScaleY(sy);
+            pillRoot.setRimBloom(Math.max(0f, bloom));
+
+            float ctrlAlpha = Math.max(0f, Math.min(1f, (t - 0.30f) / 0.50f));
+            setPillControlsAlpha(ctrlAlpha);
+
+            try {
+                wm.updateViewLayout(pillWindowRoot, pillParams);
+            } catch (Exception ignored) {
+            }
+        });
+        launchAnim.addListener(new AnimatorListenerAdapter() {
+            private boolean cancelled;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cancelled = true;
+                launchAnimRunning = false;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                launchAnimRunning = false;
+                if (!cancelled) {
+                    settleLaunchVisuals(toY);
+                }
+            }
+        });
+        launchAnim.start();
+    }
+
+    private void settleLaunchVisuals(int finalY) {
+        if (pillRoot != null) {
+            pillRoot.setAlpha(1f);
+            pillRoot.setScaleX(1f);
+            pillRoot.setScaleY(1f);
+            pillRoot.setRimBloom(0f);
+        }
+        setPillControlsAlpha(1f);
+        if (pillWindowRoot != null && pillParams != null && wm != null) {
+            // Tighten vertical padding once morph settles so resting hitbox stays exact.
+            int prevTop = pillWindowRoot.getPaddingTop();
+            int compactPad = dp(4);
+            if (prevTop != compactPad) {
+                pillWindowRoot.setPadding(dp(4), compactPad, dp(4), compactPad);
+                pillParams.y = Math.max(dp(40), finalY + (prevTop - compactPad));
+            } else {
+                pillParams.y = finalY;
+            }
+            try {
+                wm.updateViewLayout(pillWindowRoot, pillParams);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void setPillControlsAlpha(float alpha) {
+        if (pauseBtn != null) {
+            pauseBtn.setAlpha(alpha);
+        }
+        if (cancelBtn != null) {
+            cancelBtn.setAlpha(alpha);
+        }
+        if (doneBtn != null) {
+            doneBtn.setAlpha(alpha);
+        }
+        if (timerOrStatusView != null) {
+            timerOrStatusView.setAlpha(alpha);
+        }
+        if (badgeView != null) {
+            badgeView.setAlpha(alpha);
+        }
+    }
+
+    private void cancelLaunchAnim() {
+        if (launchAnim != null) {
+            launchAnim.cancel();
+            launchAnim = null;
+        }
+        launchAnimRunning = false;
     }
 
     private FrameLayout makeCircleButton(int bgColor) {
@@ -842,44 +1023,58 @@ public final class VoiceCaptureService extends Service {
                     ? FloatingAssistantService.GlyphView.KIND_PLAY
                     : FloatingAssistantService.GlyphView.KIND_PAUSE);
             mascotView.setStatus(false, false);
+            mascotView.setSleeping(paused);
+            pillRoot.setAuroraMode(paused ? AURORA_MODE_PAUSED : AURORA_MODE_LIVE);
             if (paused) {
                 mascotView.setListeningLevel(0f);
+                pillRoot.setAudioLevel(0f);
             }
         } else {
             pauseBtn.setVisibility(View.GONE);
             cancelBtn.setVisibility(View.GONE);
             doneBtn.setVisibility(View.GONE);
+            mascotView.setSleeping(false);
             mascotView.setListeningLevel(0f);
+            pillRoot.setAudioLevel(0f);
             if (deliveryStatus == STATUS_TRANSCRIBING) {
                 recDotView.setVisibility(View.GONE);
                 mascotView.setStatus(true, false);
+                pillRoot.setAuroraMode(AURORA_MODE_TRANSCRIBING);
                 timerOrStatusView.setTextColor(COL_TEXT_PRIMARY);
                 timerOrStatusView.setText(
                         TextUtils.isEmpty(deliveryMessage) ? "Распознаю…" : deliveryMessage);
             } else if (deliveryStatus == STATUS_DELIVERED || deliveryStatus == STATUS_QUEUED) {
                 recDotView.setVisibility(View.GONE);
                 mascotView.setStatus(false, true);
+                pillRoot.setAuroraMode(AURORA_MODE_DONE);
                 timerOrStatusView.setTextColor(COL_OK);
                 timerOrStatusView.setText(
                         TextUtils.isEmpty(deliveryMessage) ? "Вставлено ✓" : deliveryMessage);
             } else if (deliveryStatus == STATUS_ERROR) {
                 recDotView.setVisibility(View.GONE);
                 mascotView.setStatus(false, false);
+                pillRoot.setAuroraMode(AURORA_MODE_ERROR);
                 timerOrStatusView.setTextColor(COL_ERROR);
                 timerOrStatusView.setText(
                         TextUtils.isEmpty(deliveryMessage) ? "Ошибка STT" : deliveryMessage);
             }
         }
-        pillRoot.post(this::snapPillToEdgeImmediate);
+        if (pillWindowRoot != null && !launchAnimRunning) {
+            pillWindowRoot.post(this::snapPillToEdgeImmediate);
+        }
     }
 
     private boolean handlePillTouch(MotionEvent ev) {
-        if (pillRoot == null || pillParams == null || wm == null) {
+        if (pillWindowRoot == null || pillRoot == null || pillParams == null || wm == null) {
             return false;
         }
         int slop = dp(8);
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (launchAnimRunning) {
+                    cancelLaunchAnim();
+                    settleLaunchVisuals(pillParams.y);
+                }
                 downRawX = ev.getRawX();
                 downRawY = ev.getRawY();
                 startX = pillParams.x;
@@ -889,29 +1084,38 @@ public final class VoiceCaptureService extends Service {
             case MotionEvent.ACTION_MOVE: {
                 float dx = ev.getRawX() - downRawX;
                 float dy = ev.getRawY() - downRawY;
+                if (mascotView != null) {
+                    mascotView.setEyeLook(dx * 0.25f, dy * 0.25f);
+                }
                 if (!dragging && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
                     dragging = true;
                 }
                 if (dragging) {
                     DisplayMetrics dm = getResources().getDisplayMetrics();
-                    int w = Math.max(dp(120), pillRoot.getWidth());
-                    int h = Math.max(dp(44), pillRoot.getHeight());
-                    pillParams.x = Math.max(dp(6), Math.min(dm.widthPixels - w - dp(6), Math.round(startX + dx)));
+                    int w = Math.max(dp(120), pillWindowRoot.getWidth());
+                    int h = Math.max(dp(44), pillWindowRoot.getHeight());
+                    pillParams.x = Math.max(dp(4), Math.min(dm.widthPixels - w - dp(4), Math.round(startX + dx)));
                     pillParams.y = Math.max(dp(40), Math.min(dm.heightPixels - h - dp(40), Math.round(startY + dy)));
                     try {
-                        wm.updateViewLayout(pillRoot, pillParams);
+                        wm.updateViewLayout(pillWindowRoot, pillParams);
                     } catch (Exception ignored) {
                     }
                 }
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
+                if (mascotView != null) {
+                    mascotView.resetEyeLook();
+                }
                 if (dragging) {
                     snapPillToEdgeAnimated();
                 }
                 dragging = false;
                 return true;
             case MotionEvent.ACTION_UP:
+                if (mascotView != null) {
+                    mascotView.resetEyeLook();
+                }
                 if (dragging) {
                     snapPillToEdgeAnimated();
                 } else {
@@ -925,29 +1129,29 @@ public final class VoiceCaptureService extends Service {
     }
 
     private void snapPillToEdgeImmediate() {
-        if (pillRoot == null || pillParams == null || wm == null) {
+        if (pillWindowRoot == null || pillParams == null || wm == null) {
             return;
         }
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int w = pillRoot.getWidth();
+        int w = pillWindowRoot.getWidth();
         if (w <= 0) {
             return;
         }
-        int margin = dp(10);
+        int margin = dp(6);
         pillParams.x = pillOnRight ? Math.max(margin, dm.widthPixels - w - margin) : margin;
         try {
-            wm.updateViewLayout(pillRoot, pillParams);
+            wm.updateViewLayout(pillWindowRoot, pillParams);
         } catch (Exception ignored) {
         }
     }
 
     private void snapPillToEdgeAnimated() {
-        if (pillRoot == null || pillParams == null || wm == null) {
+        if (pillWindowRoot == null || pillParams == null || wm == null) {
             return;
         }
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int w = Math.max(dp(120), pillRoot.getWidth());
-        int margin = dp(10);
+        int w = Math.max(dp(120), pillWindowRoot.getWidth());
+        int margin = dp(6);
         boolean snapRight = (pillParams.x + w / 2) >= (dm.widthPixels / 2);
         pillOnRight = snapRight;
         int targetX = snapRight ? Math.max(margin, dm.widthPixels - w - margin) : margin;
@@ -960,17 +1164,26 @@ public final class VoiceCaptureService extends Service {
                 .putFloat(PREF_Y_RATIO, (float) clampedY / Math.max(1, dm.heightPixels))
                 .apply();
 
+        if (FloatingAssistantService.isReducedMotion(this)) {
+            pillParams.x = targetX;
+            try {
+                wm.updateViewLayout(pillWindowRoot, pillParams);
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+
         final int fromX = pillParams.x;
         ValueAnimator anim = ValueAnimator.ofInt(fromX, targetX);
         anim.setDuration(180);
         anim.setInterpolator(new DecelerateInterpolator());
         anim.addUpdateListener(a -> {
-            if (pillRoot == null || pillParams == null || wm == null) {
+            if (pillWindowRoot == null || pillParams == null || wm == null) {
                 return;
             }
             pillParams.x = (Integer) a.getAnimatedValue();
             try {
-                wm.updateViewLayout(pillRoot, pillParams);
+                wm.updateViewLayout(pillWindowRoot, pillParams);
             } catch (Exception ignored) {
             }
         });
@@ -990,12 +1203,20 @@ public final class VoiceCaptureService extends Service {
     }
 
     private void removePill() {
-        if (pillRoot != null && wm != null) {
+        cancelLaunchAnim();
+        if (mascotView != null) {
+            mascotView.pauseAnimations();
+        }
+        if (pillRoot != null) {
+            pillRoot.stopAuroraAnim();
+        }
+        if (pillWindowRoot != null && wm != null) {
             try {
-                wm.removeView(pillRoot);
+                wm.removeView(pillWindowRoot);
             } catch (Exception ignored) {
             }
         }
+        pillWindowRoot = null;
         pillRoot = null;
         pillParams = null;
         mascotView = null;
@@ -1006,6 +1227,251 @@ public final class VoiceCaptureService extends Service {
         pauseGlyph = null;
         cancelBtn = null;
         doneBtn = null;
+    }
+
+    /**
+     * Dark-glass floating voice capsule with bottom-edge {@code ChromaticRimAurora}
+     * glow in Tern's native ember ({@code #ff8f71}) → violet ({@code #a87ffb}) →
+     * cyan ({@code #4bc8d7}) spectrum, plus specular rim bloom during
+     * {@code DirectionalMorphLaunch}.
+     */
+    private static final class ChromaticAuroraPillLayout extends LinearLayout {
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint lobePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bloomPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path clipPath = new Path();
+        private final RectF bounds = new RectF();
+        private final RectF sheenRect = new RectF();
+
+        private int auroraMode = AURORA_MODE_LIVE;
+        private float smoothRms = 0f;
+        private float phase = 0f;
+        private float rimBloom = 0f;
+        private ValueAnimator phaseAnim;
+
+        ChromaticAuroraPillLayout(Context context) {
+            super(context);
+            setWillNotDraw(false);
+            bgPaint.setStyle(Paint.Style.FILL);
+            bgPaint.setColor(COL_PILL_BG);
+            sheenPaint.setStyle(Paint.Style.FILL);
+            lobePaint.setStyle(Paint.Style.FILL);
+            rimGlowPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            bloomPaint.setStyle(Paint.Style.STROKE);
+            if (Build.VERSION.SDK_INT >= 21) {
+                setElevation(10f * getResources().getDisplayMetrics().density);
+            }
+        }
+
+        void setAuroraMode(int mode) {
+            if (this.auroraMode == mode) {
+                return;
+            }
+            this.auroraMode = mode;
+            syncPhaseAnim();
+            invalidate();
+        }
+
+        void setAudioLevel(float rms) {
+            float clamped = Math.max(0f, Math.min(1f, rms));
+            float coeff = clamped > smoothRms ? 0.45f : 0.22f;
+            smoothRms = smoothRms + (clamped - smoothRms) * coeff;
+            invalidate();
+        }
+
+        void setRimBloom(float bloom) {
+            this.rimBloom = Math.max(0f, Math.min(1f, bloom));
+            invalidate();
+        }
+
+        private void syncPhaseAnim() {
+            boolean wantAnim = (auroraMode == AURORA_MODE_LIVE || auroraMode == AURORA_MODE_TRANSCRIBING)
+                    && isAttachedToWindow()
+                    && getWindowVisibility() == VISIBLE
+                    && !FloatingAssistantService.isReducedMotion(getContext());
+            if (wantAnim) {
+                if (phaseAnim == null) {
+                    phaseAnim = ValueAnimator.ofFloat(0f, (float) (Math.PI * 2.0));
+                    phaseAnim.setDuration(3600L);
+                    phaseAnim.setInterpolator(new LinearInterpolator());
+                    phaseAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    phaseAnim.addUpdateListener(a -> {
+                        phase = (Float) a.getAnimatedValue();
+                        invalidate();
+                    });
+                    phaseAnim.start();
+                }
+            } else {
+                stopAuroraAnim();
+            }
+        }
+
+        void stopAuroraAnim() {
+            if (phaseAnim != null) {
+                phaseAnim.cancel();
+                phaseAnim = null;
+            }
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            syncPhaseAnim();
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility != VISIBLE) {
+                stopAuroraAnim();
+            } else {
+                syncPhaseAnim();
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopAuroraAnim();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float d = getResources().getDisplayMetrics().density;
+            float stroke = Math.max(1f, 1f * d);
+            float half = stroke * 0.5f;
+            float radius = h * 0.5f;
+
+            bounds.set(half, half, w - half, h - half);
+            clipPath.reset();
+            clipPath.addRoundRect(bounds, radius, radius, Path.Direction.CW);
+
+            // Base dark glass capsule
+            canvas.drawRoundRect(bounds, radius, radius, bgPaint);
+
+            // Clip inner specular sheen & bottom-edge ChromaticRimAurora cleanly to capsule
+            canvas.save();
+            canvas.clipPath(clipPath);
+
+            // Subtle top specular highlight
+            sheenRect.set(stroke, stroke, w - stroke, h * 0.48f);
+            sheenPaint.setShader(new LinearGradient(
+                    0f, stroke, 0f, h * 0.48f,
+                    0x16FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(sheenRect, radius, radius, sheenPaint);
+
+            drawBottomChromaticAurora(canvas, w, h, d);
+            canvas.restore();
+
+            // Crisp hairline glass border
+            borderPaint.setStrokeWidth(stroke);
+            borderPaint.setShader(new LinearGradient(
+                    0f, 0f, 0f, h,
+                    COL_PILL_BORDER, 0x18FFFFFF, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(bounds, radius, radius, borderPaint);
+
+            // Specular rim bloom during DirectionalMorphLaunch
+            if (rimBloom > 0.02f) {
+                int bloomAlpha = Math.min(220, Math.round(rimBloom * 195f));
+                bloomPaint.setStrokeWidth(2.2f * d);
+                bloomPaint.setShader(new LinearGradient(
+                        0f, 0f, w, h,
+                        new int[] {
+                            Color.argb(bloomAlpha, 255, 255, 255),
+                            Color.argb(bloomAlpha, 255, 143, 113),
+                            Color.argb(bloomAlpha, 168, 127, 251),
+                            Color.argb(bloomAlpha, 75, 200, 215)
+                        },
+                        new float[] {0f, 0.34f, 0.68f, 1f},
+                        Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(bounds, radius, radius, bloomPaint);
+            }
+        }
+
+        private void drawBottomChromaticAurora(Canvas canvas, float w, float h, float d) {
+            float energy;
+            if (auroraMode == AURORA_MODE_LIVE) {
+                energy = 0.42f + smoothRms * 0.58f;
+            } else if (auroraMode == AURORA_MODE_TRANSCRIBING) {
+                energy = 0.56f + 0.16f * (float) Math.sin(phase * 1.5);
+            } else if (auroraMode == AURORA_MODE_PAUSED) {
+                energy = 0.20f;
+            } else if (auroraMode == AURORA_MODE_DONE || auroraMode == AURORA_MODE_ERROR) {
+                energy = 0.48f;
+            } else {
+                energy = 0.25f;
+            }
+
+            float drift1 = (float) Math.sin(phase) * w * 0.08f;
+            float drift2 = (float) Math.cos(phase * 0.85f) * w * 0.07f;
+            float drift3 = (float) Math.sin(phase * 1.15f + 1.2f) * w * 0.08f;
+            float lobeY = h * (1.06f - energy * 0.08f);
+            float lobeR = Math.max(h * 0.88f, w * 0.34f) * (0.82f + energy * 0.32f);
+
+            int colLeft = COL_AURORA_EMBER;
+            int colMid = COL_AURORA_VIOLET;
+            int colRight = COL_AURORA_CYAN;
+            if (auroraMode == AURORA_MODE_DONE) {
+                colLeft = COL_AURORA_CYAN;
+                colMid = COL_OK;
+                colRight = COL_AURORA_CYAN;
+            } else if (auroraMode == AURORA_MODE_ERROR) {
+                colLeft = COL_ERROR;
+                colMid = COL_AURORA_EMBER;
+                colRight = COL_ERROR;
+            }
+
+            drawAuroraLobe(canvas, w * 0.26f + drift1, lobeY, lobeR, colLeft, energy * 0.68f);
+            drawAuroraLobe(canvas, w * 0.52f + drift2, lobeY, lobeR * 1.06f, colMid, energy * 0.72f);
+            drawAuroraLobe(canvas, w * 0.78f - drift3, lobeY, lobeR, colRight, energy * 0.66f);
+
+            // Luminous bottom-edge chromatic hairline hugging the inner bottom rim
+            int rimAlpha = Math.min(235, Math.round(energy * 215f));
+            rimGlowPaint.setStrokeWidth(1.8f * d);
+            rimGlowPaint.setShader(new LinearGradient(
+                    w * 0.06f, h, w * 0.94f, h,
+                    new int[] {
+                        0x00000000,
+                        Color.argb(rimAlpha, Color.red(colLeft), Color.green(colLeft), Color.blue(colLeft)),
+                        Color.argb(rimAlpha, Color.red(colMid), Color.green(colMid), Color.blue(colMid)),
+                        Color.argb(rimAlpha, Color.red(colRight), Color.green(colRight), Color.blue(colRight)),
+                        0x00000000
+                    },
+                    new float[] {0f, 0.22f, 0.50f, 0.78f, 1f},
+                    Shader.TileMode.CLAMP));
+            canvas.drawLine(w * 0.08f, h - 1.4f * d, w * 0.92f, h - 1.4f * d, rimGlowPaint);
+        }
+
+        private void drawAuroraLobe(Canvas canvas, float cx, float cy, float radius, int rgb, float intensity) {
+            int aCore = Math.max(0, Math.min(210, Math.round(intensity * 195f)));
+            int aMid = Math.max(0, Math.min(120, Math.round(intensity * 92f)));
+            if (aCore <= 4) {
+                return;
+            }
+            int r = Color.red(rgb);
+            int g = Color.green(rgb);
+            int b = Color.blue(rgb);
+            RadialGradient grad = new RadialGradient(
+                    cx, cy, Math.max(8f, radius),
+                    new int[] {
+                        Color.argb(aCore, r, g, b),
+                        Color.argb(aMid, r, g, b),
+                        0x00000000
+                    },
+                    new float[] {0f, 0.46f, 1f},
+                    Shader.TileMode.CLAMP);
+            lobePaint.setShader(grad);
+            canvas.drawCircle(cx, cy, radius, lobePaint);
+        }
     }
 
     private static String sanitizeLabel(String label) {
