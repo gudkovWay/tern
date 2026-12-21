@@ -268,6 +268,12 @@ impl Requests {
 		self.pending.insert(id, request);
 	}
 
+	/// Records an in-flight request directly for tests without a live client.
+	#[cfg(test)]
+	pub(super) fn track(&mut self, id: u64, request: Request) {
+		self.pending.insert(id, request);
+	}
+
 	/// Sends `request` with `params` on the wire in place of its own: a
 	/// secret goes to the agent but is never kept.
 	pub(super) fn issue_secret(&mut self, client: &Client, request: Request, params: &Value) {

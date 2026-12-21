@@ -15,10 +15,11 @@ use super::{
 	events::{owner, turn_is_ours},
 	input::{Escape, Shortcut, escape, plan_outcome, shortcut},
 	prompts::{
-		Gate, Lane, decoded_len, enqueue, limit_images, preempted_end, run_status, settled_of, taken,
+		Gate, Lane, PromptSettlement, decoded_len, enqueue, limit_images, preempted_end,
+		prompt_settlement, run_status, settled_of, taken,
 	},
 	render::{legacy_current, placeholder},
-	requests::{Cancel, Scope, Sheet, withdrawn_error},
+	requests::{Cancel, Pending, Scope, Sheet, withdrawn_error},
 	session::{
 		config_pick, legacy_find, list_request, mcp_for, merge_meta, place_of, saved_model,
 		usable_dirs,
@@ -146,8 +147,14 @@ fn only_injected_and_started_turns_keep_a_steer_out_of_the_queue() {
 }
 
 /// A gate with a session, an idle agent that takes steers.
-const IDLE: Gate =
-	Gate { session: true, turn: false, stopping: false, steering: false, steers: true };
+const IDLE: Gate = Gate {
+	session:           true,
+	turn:              false,
+	stopping:          false,
+	steering:          false,
+	steers:            true,
+	concurrent_prompt: false,
+};
 
 #[test]
 fn an_unanswered_steer_holds_every_submission_and_the_queue() {
@@ -178,6 +185,109 @@ fn enter_interrupts_a_running_turn_and_a_follow_up_waits_for_it() {
 	assert!(!running.drains());
 	assert_eq!(Gate { session: false, ..IDLE }.lane(Delivery::Interrupt), Lane::Queue);
 	assert!(!Gate { session: false, ..IDLE }.drains());
+}
+
+#[test]
+fn agy_steers_via_concurrent_prompt_without_cancelling_running_turn() {
+	let agy_idle = Gate { steers: false, concurrent_prompt: true, ..IDLE };
+	let agy_running = Gate { turn: true, ..agy_idle };
+	// Idle AGY starts a turn normally.
+	assert_eq!(agy_idle.lane(Delivery::Interrupt), Lane::Prompt);
+	assert_eq!(agy_idle.lane(Delivery::FollowUp), Lane::Prompt);
+	// Enter during a running AGY turn (e.g. active /swarm) sends session/prompt
+	// directly without session/cancel.
+	assert_eq!(agy_running.lane(Delivery::Interrupt), Lane::PromptSteer);
+	// Ctrl+Enter / Ctrl+Q still queues as a follow-up.
+	assert_eq!(agy_running.lane(Delivery::FollowUp), Lane::Queue);
+	// Explicit Esc sets stopping=true, after which new prompts wait in the queue.
+	assert_eq!(Gate { stopping: true, ..agy_running }.lane(Delivery::Interrupt), Lane::Queue);
+	// Non-AGY agents without _session/steering keep the existing Interrupt lane.
+	let plain_running = Gate { turn: true, steers: false, concurrent_prompt: false, ..IDLE };
+	assert_eq!(plain_running.lane(Delivery::Interrupt), Lane::Interrupt);
+	assert_eq!(plain_running.lane(Delivery::FollowUp), Lane::Queue);
+	// If an agent ever advertises _session/steering too, prefer Steer.
+	let both = Gate { steers: true, ..agy_running };
+	assert_eq!(both.lane(Delivery::Interrupt), Lane::Steer);
+}
+
+#[test]
+fn concurrent_prompts_keep_the_turn_open_until_the_last_one_settles() {
+	let done = json!({"stopReason": "end_turn"});
+	// First of two concurrent prompts finishes: turn stays live.
+	assert!(matches!(
+		prompt_settlement(End::Response(done.clone()), true),
+		PromptSettlement::KeepRunning { error: None }
+	));
+	// A cancelled earlier prompt while another is still running keeps the turn live.
+	assert!(matches!(
+		prompt_settlement(End::Interrupted, true),
+		PromptSettlement::KeepRunning { error: None }
+	));
+	// A failed concurrent prompt while another is still running surfaces its error
+	// without tearing down the live turn.
+	assert!(matches!(
+		prompt_settlement(
+			End::Failed { code: -32603, message: "busy".to_owned() },
+			true
+		),
+		PromptSettlement::KeepRunning { error: Some(ref msg) } if msg == "busy"
+	));
+	// Once no other prompt remains in flight, the final answer closes the turn.
+	assert!(matches!(
+		prompt_settlement(End::Response(done), false),
+		PromptSettlement::EndTurn(End::Response(_))
+	));
+	assert!(matches!(
+		prompt_settlement(End::Interrupted, false),
+		PromptSettlement::EndTurn(End::Interrupted)
+	));
+	assert!(matches!(
+		prompt_settlement(
+			End::Failed { code: -32603, message: "quota".to_owned() },
+			false
+		),
+		PromptSettlement::EndTurn(End::Failed { code: -32603, .. })
+	));
+}
+
+#[test]
+fn concurrent_prompt_requests_settle_in_any_order_and_scope_esc_to_all() {
+	let mk = || Request {
+		what:   Pending::Prompt,
+		method: acp::AGENT_METHOD_NAMES.session_prompt,
+		params: json!({}),
+	};
+	let is_prompt = |p: &Pending| matches!(p, Pending::Prompt);
+
+	for order in [[10_u64, 20], [20, 10]] {
+		let mut reqs = Requests::default();
+		reqs.track(10, mk());
+		reqs.track(20, mk());
+
+		// Both concurrent prompts are tracked so Esc cancels elicitations
+		// scoped to either request.
+		let mut ids = reqs.ids(is_prompt);
+		ids.sort_unstable();
+		assert_eq!(ids, [10, 20]);
+
+		// First prompt answers: another prompt is still in flight -> keep running.
+		assert!(reqs.answered(order[0]).is_some());
+		let remaining = reqs.in_flight(is_prompt);
+		assert!(remaining);
+		assert!(matches!(
+			prompt_settlement(End::Response(json!({"stopReason": "end_turn"})), remaining),
+			PromptSettlement::KeepRunning { error: None }
+		));
+
+		// Second prompt answers: no prompt remains -> end the turn.
+		assert!(reqs.answered(order[1]).is_some());
+		let remaining = reqs.in_flight(is_prompt);
+		assert!(!remaining);
+		assert!(matches!(
+			prompt_settlement(End::Response(json!({"stopReason": "end_turn"})), remaining),
+			PromptSettlement::EndTurn(End::Response(_))
+		));
+	}
 }
 
 /// A queued prompt `text` without images, sent with Enter.

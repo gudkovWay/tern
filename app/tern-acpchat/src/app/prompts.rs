@@ -62,6 +62,10 @@ pub(super) fn enqueue(queue: &mut Vec<Queued>, prompt: Queued) {
 pub(super) enum Lane {
 	/// `_session/steering` into the running turn.
 	Steer,
+	/// A concurrent `session/prompt` directly into the running turn without
+	/// `session/cancel` (Antigravity: `session/cancel` tears down background
+	/// `/swarm` workers).
+	PromptSteer,
 	/// The queue, ahead of the follow-ups, once the running turn is told to
 	/// stop (`session/cancel`) so the prompt goes next.
 	Interrupt,
@@ -75,23 +79,28 @@ pub(super) enum Lane {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Gate {
 	/// A session exists.
-	pub(super) session:  bool,
+	pub(super) session:           bool,
 	/// A turn runs.
-	pub(super) turn:     bool,
+	pub(super) turn:              bool,
 	/// The running turn is being cancelled.
-	pub(super) stopping: bool,
+	pub(super) stopping:          bool,
 	/// A steer is unanswered.
-	pub(super) steering: bool,
+	pub(super) steering:          bool,
 	/// The agent takes `_session/steering`.
-	pub(super) steers:   bool,
+	pub(super) steers:            bool,
+	/// The agent accepts a concurrent `session/prompt` while a turn runs
+	/// without cancelling it (Antigravity).
+	pub(super) concurrent_prompt: bool,
 }
 
 impl Gate {
 	/// Where a submission `delivery` asks for goes. Nothing overtakes an
 	/// unanswered steer: while one is out, and while there is no session,
 	/// submissions queue. A running turn takes one that interrupts as a
-	/// steer when the agent supports them, else stops for it; a follow-up,
-	/// and anything while the turn is already stopping, waits for it to end.
+	/// steer when the agent supports them, as a concurrent `session/prompt`
+	/// when the agent takes overlapping prompts, else stops for it; a
+	/// follow-up, and anything while the turn is already stopping, waits for
+	/// it to end.
 	pub(super) const fn lane(self, delivery: Delivery) -> Lane {
 		if !self.session || self.steering {
 			return Lane::Queue;
@@ -103,6 +112,8 @@ impl Gate {
 			Lane::Queue
 		} else if self.steers {
 			Lane::Steer
+		} else if self.concurrent_prompt {
+			Lane::PromptSteer
 		} else {
 			Lane::Interrupt
 		}
@@ -112,6 +123,31 @@ impl Gate {
 	/// steer is unanswered.
 	pub(super) const fn drains(self) -> bool {
 		self.session && !self.turn && !self.steering
+	}
+}
+
+/// How an answered `session/prompt` settles when concurrent prompts may be in
+/// flight.
+#[derive(Debug)]
+pub(super) enum PromptSettlement {
+	/// Other `session/prompt` requests are still in flight: keep the turn
+	/// alive and surface `error` as a notice when this one failed.
+	KeepRunning { error: Option<String> },
+	/// The last in-flight `session/prompt` finished: close the turn.
+	EndTurn(End),
+}
+
+/// Decides whether one settled `session/prompt` ends the turn or keeps it
+/// running while `remaining` other prompt requests are still in flight.
+pub(super) fn prompt_settlement(end: End, remaining: bool) -> PromptSettlement {
+	if remaining {
+		let error = match end {
+			End::Failed { message, .. } => Some(message),
+			_ => None,
+		};
+		PromptSettlement::KeepRunning { error }
+	} else {
+		PromptSettlement::EndTurn(end)
 	}
 }
 
@@ -266,7 +302,14 @@ impl App {
 				&& self.prompts.turn.is_some()
 				&& !self.prompts.queue.is_empty()
 			{
-				self.preempt_turn(ui);
+				if self.gate().lane(Delivery::Interrupt) == Lane::PromptSteer {
+					let next = self.prompts.queue.remove(0);
+					if !self.command(ui, &next.text) {
+						self.prompt_steer(ui, next);
+					}
+				} else {
+					self.preempt_turn(ui);
+				}
 			}
 			return;
 		}
@@ -280,6 +323,7 @@ impl App {
 		};
 		match self.gate().lane(delivery) {
 			Lane::Steer => self.steer(prompt),
+			Lane::PromptSteer => self.prompt_steer(ui, prompt),
 			Lane::Interrupt => {
 				enqueue(&mut self.prompts.queue, prompt);
 				self.preempt_turn(ui);
@@ -306,14 +350,15 @@ impl App {
 		Gate {
 			// A promptly edited message must not reach the old session while
 			// its replacement is still opening.
-			session:  self.session.id.is_some()
+			session:           self.session.id.is_some()
 				&& !self.requests.in_flight(|p| {
 					matches!(p, Pending::New(_) | Pending::Fork | Pending::Load(_) | Pending::Resume(_))
 				}),
-			turn:     self.prompts.turn.is_some(),
-			stopping: self.prompts.turn.as_ref().is_some_and(|t| t.stopping),
-			steering: self.prompts.steering.is_some(),
-			steers:   self.agent.init.as_ref().is_some_and(ext::steering),
+			turn:              self.prompts.turn.is_some(),
+			stopping:          self.prompts.turn.as_ref().is_some_and(|t| t.stopping),
+			steering:          self.prompts.steering.is_some(),
+			steers:            self.agent.init.as_ref().is_some_and(ext::steering),
+			concurrent_prompt: self.is_agy(),
 		}
 	}
 
@@ -406,6 +451,53 @@ impl App {
 			agent:     false,
 		});
 		ui.raw(osc::BUSY);
+	}
+
+	/// Sends `prompt` as a concurrent `session/prompt` into the running turn
+	/// without cancelling it (Antigravity: avoids `session/cancel` tearing down
+	/// active `/swarm` workers).
+	fn prompt_steer(&mut self, ui: &mut Ui, prompt: Queued) {
+		let Some(session) = self.session.id.clone() else {
+			return;
+		};
+		let built = self.build(&prompt.text, prompt.attachments);
+		if built.blocks.is_empty() {
+			return;
+		}
+		self
+			.transcript
+			.steer(prompt.text.as_str(), built.images, now_ms());
+		self.prompts.sent = Some(prompt.text);
+		let request = acp::PromptRequest::new(session, built.blocks);
+		self.request(acp::AGENT_METHOD_NAMES.session_prompt, &request, Pending::Prompt);
+		self.index_session(None);
+		if let Some(turn) = &mut self.prompts.turn {
+			turn.agent = false;
+		} else {
+			self.prompts.turn = Some(Turn {
+				started:   Instant::now(),
+				age:       None,
+				stopping:  false,
+				preempted: false,
+				agent:     false,
+			});
+		}
+		ui.raw(osc::BUSY);
+	}
+
+	/// One `session/prompt` request settled: while another prompt is still in
+	/// flight, keep the turn alive (reporting a failure notice if it errored);
+	/// once the last one settles, close the turn normally.
+	pub(super) fn prompt_settled(&mut self, ui: &mut Ui, end: End) {
+		let remaining = self.requests.in_flight(|p| matches!(p, Pending::Prompt));
+		match prompt_settlement(end, remaining) {
+			PromptSettlement::KeepRunning { error } => {
+				if let Some(message) = error {
+					self.transcript.notice(Tone::Error, message);
+				}
+			},
+			PromptSettlement::EndTurn(end) => self.end_turn(ui, end),
+		}
 	}
 
 	/// The turn ended: the transcript closes it, then the queue drains.

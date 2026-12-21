@@ -511,6 +511,12 @@ impl App {
 		&self.launch.agent.name
 	}
 
+	/// Whether this chat is running the built-in Antigravity (`agy`) agent.
+	pub(super) fn is_agy(&self) -> bool {
+		self.launch.agent.id == "agy"
+			&& self.launch.agent.source == stencil_acp::catalog::Source::BuiltIn
+	}
+
 	/// What wakes the loop from another thread.
 	fn wake(&self) -> Wake {
 		Wake::Later(self.tsp.waker.clone())

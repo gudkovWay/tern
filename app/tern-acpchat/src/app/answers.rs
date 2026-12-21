@@ -184,7 +184,7 @@ impl App {
 					.feed(picker::SESSIONS, Feed::Failed(err.to_string())),
 			},
 			Pending::Prompt => {
-				self.end_turn(ui, End::Response(result));
+				self.prompt_settled(ui, End::Response(result));
 			},
 			Pending::Authenticate => {
 				self.overlays.close(auth::KEY);
@@ -254,6 +254,8 @@ impl App {
 		let auth = need != AuthNeed::None;
 		match request.what {
 			Pending::Prompt if auth => {
+				self.requests
+					.forget(self.agent.client.as_ref(), |p| matches!(p, Pending::Prompt));
 				self.transcript.retract();
 				self.prompts.turn = None;
 				self.status.settled = Some((osc::State::Idle, None));
@@ -262,7 +264,7 @@ impl App {
 				self.open_auth_for(&err, need);
 			},
 			Pending::Prompt => {
-				self.end_turn(ui, End::Failed { code: err.code, message: err.message });
+				self.prompt_settled(ui, End::Failed { code: err.code, message: err.message });
 			},
 			Pending::New(_) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork if auth => {
 				self.sign_in.retry = Some(request);
@@ -326,7 +328,7 @@ impl App {
 	fn request_cancelled(&mut self, ui: &mut Ui, request: Request) {
 		tracing::debug!(method = request.method, "a request was cancelled");
 		match request.what {
-			Pending::Prompt => self.end_turn(ui, End::Interrupted),
+			Pending::Prompt => self.prompt_settled(ui, End::Interrupted),
 			Pending::Load(_) | Pending::Resume(_) => {
 				self.session.opening = None;
 				if self.session.id.is_none() {
