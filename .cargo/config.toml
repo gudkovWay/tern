@@ -19,14 +19,20 @@ rustflags = [
 
 # Profiles' stack samples (stencil-trace's sampler) walk frame pointers, which
 # Linux and Android code otherwise omits; Apple's ABIs keep them, and Windows
-# unwinds by its tables.
-[target.'cfg(any(target_os = "linux", target_os = "android"))']
-rustflags = ["-C", "force-frame-pointers=yes"]
+# unwinds by its tables. On Linux, also link with lld and pack relative dynamic
+# relocations (RELR) to shrink `.rela.dyn` from ~14 MiB to <1 MiB.
+[target.'cfg(target_os = "linux")']
+rustflags = [
+	"-C", "force-frame-pointers=yes",
+	"-C", "link-arg=-fuse-ld=lld",
+	"-C", "link-arg=-Wl,-z,pack-relative-relocs",
+]
 
-# Clippy takes Android's thread locals, emulated in a `thread_local!` of
-# another expansion, for ones whose `const { … }` initializer is missing.
 [target.'cfg(target_os = "android")']
-rustflags = ["-A", "clippy::missing_const_for_thread_local"]
+rustflags = [
+	"-C", "force-frame-pointers=yes",
+	"-A", "clippy::missing_const_for_thread_local",
+]
 
 # Share generic instantiations on mobile cross-builds (macOS/Linux hosts set
 # this in ~/.cargo/config.toml).

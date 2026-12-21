@@ -1229,7 +1229,7 @@ opt-level = 3
 debug = false
 lto = "thin"
 codegen-units = 16
-strip = "debuginfo"
+strip = "symbols"
 # `codegen-units` repeated here: on `package."*"` it outranks build-override's
 # built-in 256, so build scripts' and proc-macros' dependencies share the
 # runtime's build instead of compiling a second copy. Mirrored in
