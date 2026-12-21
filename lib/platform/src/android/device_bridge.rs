@@ -44,6 +44,61 @@ pub enum VoiceStart {
 	PermissionRequested,
 }
 
+/// Outcome of requesting foreground-service-backed background dictation capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictationStart {
+	/// Foreground service was dispatched; authoritative `Started` / `Failed` event follows.
+	Starting,
+	/// System microphone permission dialog was requested; user should retry after granting.
+	PermissionRequested,
+}
+
+/// Event emitted by `VoiceCaptureService` over JNI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictationEventKind {
+	/// Microphone FGS started and `AudioRecord` is actively capturing.
+	Started,
+	/// Capture paused (from app UI, floating mascot pill, or notification).
+	Paused,
+	/// Capture resumed.
+	Resumed,
+	/// Capture finished; `pcm` contains 16 kHz mono signed PCM16LE bytes.
+	Finished,
+	/// Capture cancelled (user cancel, app lock, or `ACTION_SCREEN_OFF`).
+	Cancelled,
+	/// Capture failed to start or encountered a read error (`message` describes why).
+	Failed,
+}
+
+/// One queued dictation event from `VoiceCaptureService`.
+#[derive(Clone, Debug)]
+pub struct DictationEvent {
+	/// Monotonic capture session ID assigned by `phone_voice.rs`.
+	pub capture_id: u64,
+	/// Transition kind.
+	pub kind:       DictationEventKind,
+	/// Optional diagnostic or marker string (`"limit"`, error reason, etc.).
+	pub message:    String,
+	/// Captured 16 kHz mono PCM16LE bytes (non-empty only on `Finished`).
+	pub pcm:        Vec<u8>,
+}
+
+/// Post-recording delivery status pushed back to `VoiceCaptureService`'s corner pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum DictationStatus {
+	/// Dismiss any post-recording status pill and stop the service.
+	Clear        = 0,
+	/// GigaAM STT request is in flight in the background.
+	Transcribing = 1,
+	/// Transcript was inserted directly into the target chat draft.
+	Delivered    = 2,
+	/// Transcript is ready and queued to insert upon returning to Tern.
+	Queued       = 3,
+	/// STT request failed; pill shows brief error before dismissing.
+	Error        = 4,
+}
+
 struct PendingBiometrics {
 	pending: Mutex<HashMap<i64, flume::Sender<Result<String, String>>>>,
 	waker:   AndroidAppWaker,
@@ -57,6 +112,8 @@ static APP_LOCK_CHANGED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_PENDING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_ACTIONS: Mutex<VecDeque<OverlayAction>> = Mutex::new(VecDeque::new());
 static OVERLAY_VOICE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+static DICTATION_PENDING: AtomicBool = AtomicBool::new(false);
+static DICTATION_EVENTS: Mutex<VecDeque<DictationEvent>> = Mutex::new(VecDeque::new());
 
 fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 	if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
@@ -88,6 +145,11 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 					jni_str!("nativeOverlayVoicePcm"),
 					jni_str!("([B)V"),
 					native_overlay_voice_pcm as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeDictationEvent"),
+					jni_str!("(JILjava/lang/String;[B)V"),
+					native_dictation_event as *mut c_void,
 				),
 			])?;
 		}
@@ -168,6 +230,184 @@ extern "system" fn native_overlay_voice_pcm(
 #[must_use]
 pub(crate) fn peek_overlay_events() -> bool {
 	OVERLAY_PENDING.load(Ordering::Acquire)
+}
+
+extern "system" fn native_dictation_event<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	capture_id: i64,
+	kind: i32,
+	message: JString<'local>,
+	pcm: JByteArray<'local>,
+) {
+	let parsed = env.with_env(|env| -> jni::errors::Result<Option<DictationEvent>> {
+		let ev_kind = match kind {
+			1 => DictationEventKind::Started,
+			2 => DictationEventKind::Paused,
+			3 => DictationEventKind::Resumed,
+			4 => DictationEventKind::Finished,
+			5 => DictationEventKind::Cancelled,
+			6 => DictationEventKind::Failed,
+			_ => return Ok(None),
+		};
+		let msg = if message.is_null() {
+			String::new()
+		} else {
+			message.mutf8_chars(env)?.to_str().into_owned()
+		};
+		let bytes = if pcm.is_null() {
+			Vec::new()
+		} else {
+			env.convert_byte_array(pcm)?
+		};
+		Ok(Some(DictationEvent {
+			capture_id: capture_id.cast_unsigned(),
+			kind:       ev_kind,
+			message:    msg,
+			pcm:        bytes,
+		}))
+	});
+	if let jni::Outcome::Ok(Some(ev)) = parsed.into_outcome() {
+		DICTATION_EVENTS.lock().push_back(ev);
+		DICTATION_PENDING.store(true, Ordering::Release);
+		if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+			bridge.waker.wake();
+		}
+	}
+}
+
+/// Returns whether any background dictation event from `VoiceCaptureService` is waiting.
+#[must_use]
+pub(crate) fn peek_dictation_events() -> bool {
+	DICTATION_PENDING.load(Ordering::Acquire)
+}
+
+/// Drains pending background dictation events from `VoiceCaptureService`.
+pub fn take_dictation_events() -> Vec<DictationEvent> {
+	let _ = ensure_registered();
+	let mut q = DICTATION_EVENTS.lock();
+	let out: Vec<_> = q.drain(..).collect();
+	DICTATION_PENDING.store(false, Ordering::Release);
+	out
+}
+
+/// Starts temporary microphone FGS dictation for `capture_id`.
+///
+/// # Errors
+/// Returns an error if capture cannot start (locked, busy, or FGS error).
+pub fn dictation_start(capture_id: u64, target_label: &str) -> Result<DictationStart, String> {
+	let _ = ensure_registered();
+	let status = with_activity(|env, activity| {
+		let j_label = env.new_string(target_label)?;
+		let raw = env
+			.call_method(
+				activity,
+				jni_str!("dictationStart"),
+				jni_sig!("(JLjava/lang/String;)Ljava/lang/String;"),
+				&[JValue::Long(capture_id.cast_signed()), JValue::Object(&j_label)],
+			)?
+			.l()?;
+		if raw.is_null() {
+			return Ok(String::from("error: null response"));
+		}
+		let jstr = env.cast_local::<JString>(raw)?;
+		Ok(jstr.to_string())
+	})?;
+	match status.as_str() {
+		"starting" | "ok" => Ok(DictationStart::Starting),
+		"permission_requested" => Ok(DictationStart::PermissionRequested),
+		other => Err(other.strip_prefix("error:").unwrap_or(other).trim().to_owned()),
+	}
+}
+
+/// Pauses active FGS dictation for `capture_id`.
+pub fn dictation_pause(capture_id: u64) {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("dictationPause"),
+			jni_sig!("(J)V"),
+			&[JValue::Long(capture_id.cast_signed())],
+		)?;
+		Ok(())
+	});
+}
+
+/// Resumes paused FGS dictation for `capture_id`.
+pub fn dictation_resume(capture_id: u64) {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("dictationResume"),
+			jni_sig!("(J)V"),
+			&[JValue::Long(capture_id.cast_signed())],
+		)?;
+		Ok(())
+	});
+}
+
+/// Finishes active FGS dictation for `capture_id` (emits `DictationEventKind::Finished`).
+pub fn dictation_finish(capture_id: u64) {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("dictationFinish"),
+			jni_sig!("(J)V"),
+			&[JValue::Long(capture_id.cast_signed())],
+		)?;
+		Ok(())
+	});
+}
+
+/// Cancels active FGS dictation for `capture_id` and tears down FGS + corner pill.
+pub fn dictation_cancel(capture_id: u64) {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("dictationCancel"),
+			jni_sig!("(J)V"),
+			&[JValue::Long(capture_id.cast_signed())],
+		)?;
+		Ok(())
+	});
+}
+
+/// Updates the post-recording delivery status displayed by the floating mascot pill.
+pub fn dictation_update_status(capture_id: u64, status: DictationStatus, message: &str) {
+	let _ = with_activity(|env, activity| {
+		let j_msg = env.new_string(message)?;
+		env.call_method(
+			activity,
+			jni_str!("dictationUpdateStatus"),
+			jni_sig!("(JILjava/lang/String;)V"),
+			&[
+				JValue::Long(capture_id.cast_signed()),
+				JValue::Int(status as i32),
+				JValue::Object(&j_msg),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Returns the sample-accurate elapsed capture duration in milliseconds.
+#[must_use]
+pub fn dictation_elapsed_ms() -> u64 {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("dictationElapsedMs"), jni_sig!("()J"), &[])?
+			.j()
+	})
+	.map_or(0, |ms| ms.max(0).cast_unsigned())
+}
+
+/// Returns whether the active dictation capture is currently paused.
+#[must_use]
+pub fn dictation_is_paused() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("dictationIsPaused"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
 }
 
 /// Drains pending actions submitted from the floating overlay card.

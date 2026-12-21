@@ -29,6 +29,8 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
@@ -119,6 +121,13 @@
         <service
             android:name="so.stencil.platform.FloatingAssistantService"
             android:exported="false"
+            android:stopWithTask="false" />
+        <!-- Temporary microphone foreground service and floating mascot pill active only while
+             dictating a voice message into an agent chat across app switches. -->
+        <service
+            android:name="so.stencil.platform.VoiceCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="microphone"
             android:stopWithTask="false" />
         <!-- On-demand Android 11+ screenshot helper for the Carly overlay (opt-in via Accessibility Settings;
              canRetrieveWindowContent=false so it never reads UI trees or keystrokes). -->

@@ -224,7 +224,7 @@ pub struct Pane {
 	/// any.
 	pub(crate) restart_id:    Option<u64>,
 	/// Latest daemon instance generation observed for this pane.
-	pub(super) instance:      u64,
+	pub(crate) instance:      u64,
 	/// It sleeps and its wake is under way: its live screen follows.
 	pub waking:               bool,
 	/// Its daemon never puts it to sleep ([`Session::set_keep_awake`]).

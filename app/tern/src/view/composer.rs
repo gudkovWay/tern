@@ -434,6 +434,46 @@ pub fn insert(app: &mut Tern, text: &str) -> bool {
 	apply(app, EditOp::Insert(text))
 }
 
+/// Inserts `text` directly into pane `id`'s native surface composer without
+/// requiring DOM focus on `.tv-input` (safe for background voice delivery while
+/// the Android activity is minimized). Refuses when another pane is focused,
+/// an IME composition is active, or the pane has no active local composer.
+pub fn insert_in_pane(app: &mut Tern, id: u64, text: &str) -> bool {
+	if app.session.focus_id() != Some(id) {
+		return false;
+	}
+	if app
+		.stage
+		.grid(&app.ui, id)
+		.is_some_and(|g| app.ui.node(g.input()).input().preedit().is_some())
+	{
+		return false;
+	}
+	let wake = app.session.settings.hibernate.wake_on_type;
+	let Tern { ui, session, stage, .. } = app;
+	let Some(term) = session
+		.pane_mut(id)
+		.filter(|p| local_editing(p))
+		.and_then(|p| p.term.as_mut())
+	else {
+		return false;
+	};
+	let Some(views) = stage.surfaces_only_mut(id) else {
+		return false;
+	};
+	if views.editing(term).is_none() {
+		return false;
+	}
+	let Some(edited) = views.edit(ui, term, EditOp::Insert(text)) else {
+		return false;
+	};
+	keep_draft(app, id, wake);
+	publish(app);
+	super::keys::publish(app);
+	app.render();
+	!edited.pass
+}
+
 /// Returns the currently published UTF-8 draft text of pane `id`'s native
 /// composer, when available.
 pub fn draft_text(app: &Tern, id: u64) -> Option<String> {

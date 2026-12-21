@@ -13,19 +13,36 @@ import java.io.ByteArrayOutputStream;
 /**
  * Lightweight 16 kHz mono signed PCM16LE microphone recorder for voice dictation.
  * Caps capture at 7.5 MiB (~245 s) to stay safely under host STT upload limits.
+ *
+ * Enforces exclusive ownership ({@link #OWNER_DICTATION} vs {@link #OWNER_OVERLAY})
+ * keyed by {@code captureId} so background chat dictation and the Carly overlay
+ * never steal or cancel each other's audio stream.
  */
 final class VoiceRecorder {
     private static final String TAG = "stencil";
-    private static final String RECORD_AUDIO = "android.permission.RECORD_AUDIO";
+    static final String RECORD_AUDIO = "android.permission.RECORD_AUDIO";
     static final int PERMISSION_REQUEST = 5;
 
+    static final int OWNER_NONE = 0;
+    static final int OWNER_DICTATION = 1;
+    static final int OWNER_OVERLAY = 2;
+
+    interface Listener {
+        void onLimitReached(long captureId, byte[] pcm);
+        void onReadError(long captureId, String error);
+    }
+
     private static final int SAMPLE_RATE = 16000;
+    private static final int BYTES_PER_MS = (SAMPLE_RATE * 2) / 1000; // 32 bytes/ms
     private static final int MAX_BYTES = 7 * 1024 * 1024 + 512 * 1024;
 
     private static final Object LOCK = new Object();
     private static volatile boolean recording;
     private static volatile boolean paused;
     private static volatile float rms;
+    private static volatile int activeOwner = OWNER_NONE;
+    private static volatile long activeCaptureId = 0L;
+    private static volatile long capturedBytes = 0L;
     private static AudioRecord audioRecord;
     private static NoiseSuppressor noiseSuppressor;
     private static Thread worker;
@@ -33,29 +50,36 @@ final class VoiceRecorder {
 
     private VoiceRecorder() {}
 
-    /**
-     * Starts microphone recording. Returns {@code "ok"}, {@code "permission_requested"},
-     * or an error string starting with {@code "error:"}.
-     */
-    static String start(Activity activity) {
-        if (activity.checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            activity.requestPermissions(new String[] {RECORD_AUDIO}, PERMISSION_REQUEST);
-            return "permission_requested";
-        }
-        return startWithContext(activity);
+    static boolean hasPermission(Context context) {
+        return context.checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
 
     /**
-     * Starts microphone recording from a Service or Activity that already holds
-     * {@code RECORD_AUDIO}. Returns {@code "ok"} or an error string.
+     * Starts microphone recording from an Activity (legacy non-FGS entry point).
      */
-    static String startWithContext(Context context) {
-        if (context.checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+    static String start(Activity activity) {
+        if (!hasPermission(activity)) {
+            activity.requestPermissions(new String[] {RECORD_AUDIO}, PERMISSION_REQUEST);
+            return "permission_requested";
+        }
+        return startOwned(activity, OWNER_DICTATION, 0L, null);
+    }
+
+    /**
+     * Starts microphone recording from a Service or Activity holding
+     * {@code RECORD_AUDIO}, enforcing exclusive {@code (owner, captureId)}
+     * ownership.
+     */
+    static String startOwned(Context context, int owner, long captureId, Listener listener) {
+        if (!hasPermission(context)) {
             return "error: Разрешите микрофон в приложении";
         }
         synchronized (LOCK) {
             if (recording) {
-                return "ok";
+                if (activeOwner == owner && activeCaptureId == captureId) {
+                    return "ok";
+                }
+                return "error: Микрофон уже занят";
             }
             int minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
@@ -104,11 +128,16 @@ final class VoiceRecorder {
             pcm = out;
             rms = 0f;
             paused = false;
+            capturedBytes = 0L;
+            activeOwner = owner;
+            activeCaptureId = captureId;
             recording = true;
             try {
                 rec.startRecording();
             } catch (IllegalStateException e) {
                 recording = false;
+                activeOwner = OWNER_NONE;
+                activeCaptureId = 0L;
                 if (ns != null) {
                     try {
                         ns.release();
@@ -121,10 +150,17 @@ final class VoiceRecorder {
                 pcm = null;
                 return "error: " + e.getMessage();
             }
+            final AudioRecord localRec = rec;
+            final NoiseSuppressor localNs = ns;
+            final ByteArrayOutputStream localOut = out;
+            final long localId = captureId;
+            final int localOwner = owner;
             Thread t = new Thread(() -> {
                 byte[] chunk = new byte[3200]; // 100 ms at 16 kHz PCM16LE
+                boolean limitHit = false;
+                String readError = null;
                 while (recording) {
-                    int n = rec.read(chunk, 0, chunk.length);
+                    int n = localRec.read(chunk, 0, chunk.length);
                     if (n > 0) {
                         if (paused) {
                             rms = 0f;
@@ -145,17 +181,69 @@ final class VoiceRecorder {
                             double scaled = Math.min(1.0, raw * 7.5);
                             rms = (float) Math.pow(scaled, 0.65);
                         }
-                        synchronized (out) {
-                            if (out.size() + n <= MAX_BYTES) {
-                                out.write(chunk, 0, n);
-                            } else {
-                                recording = false;
+                        synchronized (localOut) {
+                            int remaining = MAX_BYTES - localOut.size();
+                            if (remaining <= 0) {
+                                limitHit = true;
+                                break;
+                            }
+                            int toWrite = Math.min(n, remaining);
+                            localOut.write(chunk, 0, toWrite);
+                            capturedBytes = localOut.size();
+                            if (localOut.size() >= MAX_BYTES) {
+                                limitHit = true;
                                 break;
                             }
                         }
                     } else if (n < 0) {
                         Log.w(TAG, "AudioRecord.read returned " + n);
+                        if (recording) {
+                            readError = "Ошибка чтения микрофона (" + n + ")";
+                        }
                         break;
+                    }
+                }
+                if (limitHit || readError != null) {
+                    byte[] finalized = null;
+                    boolean shouldRelease = false;
+                    synchronized (LOCK) {
+                        if (audioRecord == localRec
+                                && activeOwner == localOwner
+                                && activeCaptureId == localId) {
+                            recording = false;
+                            paused = false;
+                            activeOwner = OWNER_NONE;
+                            activeCaptureId = 0L;
+                            audioRecord = null;
+                            noiseSuppressor = null;
+                            worker = null;
+                            pcm = null;
+                            rms = 0f;
+                            shouldRelease = true;
+                        }
+                    }
+                    if (shouldRelease) {
+                        try {
+                            localRec.stop();
+                        } catch (IllegalStateException ignored) {
+                        }
+                        if (localNs != null) {
+                            try {
+                                localNs.release();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        localRec.release();
+                        if (limitHit) {
+                            synchronized (localOut) {
+                                finalized = localOut.toByteArray();
+                            }
+                            if (listener != null) {
+                                listener.onLimitReached(localId, finalized);
+                            }
+                        } else if (listener != null) {
+                            listener.onReadError(localId, readError);
+                        }
                     }
                 }
             }, "stencil-voice-rec");
@@ -165,26 +253,63 @@ final class VoiceRecorder {
         }
     }
 
+    static String startWithContext(Context context) {
+        return startOwned(context, OWNER_OVERLAY, 0L, null);
+    }
+
     /** Stops recording and returns the captured 16 kHz mono PCM16LE bytes. */
     static byte[] stop() {
-        return finish(true);
+        return finish(true, OWNER_NONE, 0L, false);
+    }
+
+    static byte[] stopOwned(int owner, long captureId) {
+        return finish(true, owner, captureId, true);
     }
 
     /** Stops recording and discards captured bytes. */
     static void cancel() {
-        finish(false);
+        finish(false, OWNER_NONE, 0L, false);
+    }
+
+    static void cancelOwned(int owner, long captureId) {
+        finish(false, owner, captureId, true);
     }
 
     static void pause() {
-        if (recording) {
-            paused = true;
-            rms = 0f;
+        synchronized (LOCK) {
+            if (recording) {
+                paused = true;
+                rms = 0f;
+            }
+        }
+    }
+
+    static boolean pauseOwned(int owner, long captureId) {
+        synchronized (LOCK) {
+            if (recording && activeOwner == owner && activeCaptureId == captureId) {
+                paused = true;
+                rms = 0f;
+                return true;
+            }
+            return false;
         }
     }
 
     static void resume() {
-        if (recording) {
-            paused = false;
+        synchronized (LOCK) {
+            if (recording) {
+                paused = false;
+            }
+        }
+    }
+
+    static boolean resumeOwned(int owner, long captureId) {
+        synchronized (LOCK) {
+            if (recording && activeOwner == owner && activeCaptureId == captureId) {
+                paused = false;
+                return true;
+            }
+            return false;
         }
     }
 
@@ -192,14 +317,37 @@ final class VoiceRecorder {
         return recording && paused;
     }
 
-    private static byte[] finish(boolean keepBytes) {
+    static boolean isOwnedBy(int owner, long captureId) {
+        synchronized (LOCK) {
+            return recording && activeOwner == owner && activeCaptureId == captureId;
+        }
+    }
+
+    static int activeOwner() {
+        return recording ? activeOwner : OWNER_NONE;
+    }
+
+    static long activeCaptureId() {
+        return recording ? activeCaptureId : 0L;
+    }
+
+    static long capturedMs() {
+        return capturedBytes / BYTES_PER_MS;
+    }
+
+    private static byte[] finish(boolean keepBytes, int owner, long captureId, boolean checkOwner) {
         AudioRecord rec;
         NoiseSuppressor ns;
         Thread t;
         ByteArrayOutputStream out;
         synchronized (LOCK) {
+            if (checkOwner && (!recording || activeOwner != owner || activeCaptureId != captureId)) {
+                return new byte[0];
+            }
             recording = false;
             paused = false;
+            activeOwner = OWNER_NONE;
+            activeCaptureId = 0L;
             rec = audioRecord;
             ns = noiseSuppressor;
             t = worker;
@@ -209,6 +357,7 @@ final class VoiceRecorder {
             worker = null;
             pcm = null;
             rms = 0f;
+            capturedBytes = 0L;
         }
         if (rec != null) {
             try {
@@ -216,7 +365,7 @@ final class VoiceRecorder {
             } catch (IllegalStateException ignored) {
             }
         }
-        if (t != null) {
+        if (t != null && t != Thread.currentThread()) {
             try {
                 t.join(1500);
             } catch (InterruptedException ignored) {

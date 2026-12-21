@@ -110,6 +110,7 @@ public final class FloatingAssistantService extends Service {
     // Fail-closed until the host activity reports unlocked state.
     private static volatile boolean appLocked = true;
     private static volatile boolean hostForeground = false;
+    private static volatile boolean dictationOverlayActive = false;
 
     private static volatile String hostLabel = "host";
     private static volatile String[] modeIds = new String[] {"assistant", "agent1", "agent2"};
@@ -251,6 +252,14 @@ public final class FloatingAssistantService extends Service {
 
     static void setHostForeground(boolean foreground) {
         hostForeground = foreground;
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(svc::syncDotVisibility);
+        }
+    }
+
+    static void setDictationOverlayActive(boolean active) {
+        dictationOverlayActive = active;
         FloatingAssistantService svc = instance;
         if (svc != null) {
             MAIN.post(svc::syncDotVisibility);
@@ -486,7 +495,7 @@ public final class FloatingAssistantService extends Service {
         if (voiceRecording) {
             voiceRecording = false;
             voicePaused = false;
-            VoiceRecorder.cancel();
+            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
         }
         voiceTranscribing = false;
         capturingScreen = false;
@@ -587,7 +596,7 @@ public final class FloatingAssistantService extends Service {
         if (dotRoot == null) {
             return;
         }
-        boolean show = !appLocked && !cardVisible && !hostForeground;
+        boolean show = !appLocked && !cardVisible && !hostForeground && !dictationOverlayActive;
         dotRoot.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
     }
 
@@ -1572,7 +1581,7 @@ public final class FloatingAssistantService extends Service {
             savedSelectionStart = Math.max(0, promptInput.getSelectionStart());
             savedSelectionEnd = Math.max(savedSelectionStart, promptInput.getSelectionEnd());
         }
-        String res = VoiceRecorder.startWithContext(this);
+        String res = VoiceRecorder.startOwned(this, VoiceRecorder.OWNER_OVERLAY, 0L, null);
         if (!"ok".equals(res)) {
             String msg = res.startsWith("error:") ? res.substring(6).trim() : res;
             if (statusLineView != null) {
@@ -1605,14 +1614,14 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         if (voicePaused) {
-            VoiceRecorder.resume();
+            VoiceRecorder.resumeOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
             voicePaused = false;
             voiceStartedAtMs = System.currentTimeMillis();
             if (voicePauseGlyph != null) {
                 voicePauseGlyph.setKind(GlyphView.KIND_PAUSE);
             }
         } else {
-            VoiceRecorder.pause();
+            VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
             voiceElapsedMs += Math.max(0L, System.currentTimeMillis() - voiceStartedAtMs);
             voicePaused = true;
             if (voicePauseGlyph != null) {
@@ -1625,7 +1634,7 @@ public final class FloatingAssistantService extends Service {
         MAIN.removeCallbacks(voiceTick);
         voiceRecording = false;
         voicePaused = false;
-        VoiceRecorder.cancel();
+        VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
         }
@@ -1642,7 +1651,7 @@ public final class FloatingAssistantService extends Service {
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
         }
-        byte[] pcm = VoiceRecorder.stop();
+        byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
         if (pcm == null || pcm.length < 1600) {
             refreshComposerVisibility();
             return;
@@ -1816,7 +1825,7 @@ public final class FloatingAssistantService extends Service {
      * subtle drop shadow, blinking, drag-gaze tracking, listening pulse,
      * and unread indicator dot.
      */
-    private static final class MascotView extends View {
+    static final class MascotView extends View {
         private final boolean showShadowAndBadge;
         private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2038,7 +2047,7 @@ public final class FloatingAssistantService extends Service {
     }
 
     /** Crisp custom vector icons (close, mic, send-up, pause, play, check, screen). */
-    private static final class GlyphView extends View {
+    static final class GlyphView extends View {
         static final int KIND_CLOSE = 1;
         static final int KIND_MIC = 2;
         static final int KIND_SEND_UP = 3;

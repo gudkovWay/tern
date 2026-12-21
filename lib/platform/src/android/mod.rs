@@ -544,7 +544,7 @@ impl Looper {
 		// The looper may return for something else with a wake queued (the
 		// camera's callbacks run on this thread); while the flag stays set,
 		// no proxy wakes the looper again.
-		if device_bridge::peek_overlay_events() {
+		if device_bridge::peek_overlay_events() || device_bridge::peek_dictation_events() {
 			self.state.wake_queued.store(true, Ordering::Release);
 		}
 		if self.attached && self.state.wake_queued.swap(false, Ordering::AcqRel) {

@@ -233,6 +233,8 @@ public final class StencilActivity extends NativeActivity {
     private static native void nativeOverlayAction(
             long reqId, String mode, String prompt, String sharedText, String[] imagePaths);
     private static native void nativeOverlayVoicePcm(byte[] pcm);
+    private static native void nativeDictationEvent(
+            long captureId, int kind, String message, byte[] pcm);
 
     static void deliverBiometricSigned(long reqId, String sigB64, String error) {
         try {
@@ -265,6 +267,18 @@ public final class StencilActivity extends NativeActivity {
             nativeOverlayVoicePcm(pcm);
         } catch (UnsatisfiedLinkError e) {
             Log.w(TAG, "nativeOverlayVoicePcm not bound", e);
+        }
+    }
+
+    static void deliverDictationEvent(long captureId, int kind, String message, byte[] pcm) {
+        try {
+            nativeDictationEvent(
+                    captureId,
+                    kind,
+                    message != null ? message : "",
+                    pcm != null ? pcm : new byte[0]);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeDictationEvent not bound", e);
         }
     }
 
@@ -566,6 +580,7 @@ public final class StencilActivity extends NativeActivity {
         }
         applySecureWindowFlag(true);
         FloatingAssistantService.onAppLockChanged(this, true);
+        VoiceCaptureService.onAppLocked(this);
         if (lockHintView != null) {
             lockHintView.setText("");
             lockHintView.setVisibility(View.INVISIBLE);
@@ -777,6 +792,38 @@ public final class StencilActivity extends NativeActivity {
 
     public float voiceRms() {
         return VoiceRecorder.rmsLevel();
+    }
+
+    public String dictationStart(long captureId, String targetLabel) {
+        return VoiceCaptureService.startCapture(this, captureId, targetLabel);
+    }
+
+    public void dictationPause(long captureId) {
+        VoiceCaptureService.pauseCapture(this, captureId);
+    }
+
+    public void dictationResume(long captureId) {
+        VoiceCaptureService.resumeCapture(this, captureId);
+    }
+
+    public void dictationFinish(long captureId) {
+        VoiceCaptureService.finishCapture(this, captureId);
+    }
+
+    public void dictationCancel(long captureId) {
+        VoiceCaptureService.cancelCapture(this, captureId);
+    }
+
+    public void dictationUpdateStatus(long captureId, int status, String message) {
+        VoiceCaptureService.updateDeliveryStatus(captureId, status, message);
+    }
+
+    public long dictationElapsedMs() {
+        return VoiceRecorder.capturedMs();
+    }
+
+    public boolean dictationIsPaused() {
+        return VoiceRecorder.isPaused();
     }
 
     // The request codes of the pickers' results (picker.rs).
@@ -2011,6 +2058,7 @@ public final class StencilActivity extends NativeActivity {
         super.onResume();
         resumed = true;
         FloatingAssistantService.setHostForeground(true);
+        VoiceCaptureService.setHostForeground(true);
         if (appLocked) {
             if (lockDialog != null && !lockDialog.isShowing() && !isFinishing() && !isDestroyed()) {
                 try {
@@ -2027,6 +2075,7 @@ public final class StencilActivity extends NativeActivity {
     protected void onPause() {
         resumed = false;
         FloatingAssistantService.setHostForeground(false);
+        VoiceCaptureService.setHostForeground(false);
         lockHandler.removeCallbacks(autoUnlockRunnable);
         super.onPause();
     }

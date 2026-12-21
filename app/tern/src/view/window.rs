@@ -1587,7 +1587,10 @@ impl Doc for Tern {
 	fn refresh(&mut self) {
 		self.deliver_services();
 		#[cfg(target_os = "android")]
-		super::phone_overlay::poll(self);
+		{
+			super::phone_overlay::poll(self);
+			super::phone_voice::poll(self);
+		}
 	}
 
 	fn host_event(&mut self, host: &mut Host, event: &Event) -> bool {
@@ -1779,7 +1782,7 @@ impl Doc for Tern {
 		{
 			if let Some(locked) = stencil_platform::android::device_bridge::take_app_lock_changed() {
 				if locked {
-					super::phone_voice::on_background(self);
+					super::phone_voice::on_lock(self);
 					super::phone_hostctl::on_background(self);
 				} else {
 					self.session.settle_daemon();
@@ -1787,6 +1790,7 @@ impl Doc for Tern {
 				}
 			}
 			super::phone_overlay::poll(self);
+			super::phone_voice::poll(self);
 		}
 		self.drain_deferred();
 		// Frames without a host turn (headless sessions) publish here.
@@ -2028,9 +2032,15 @@ impl HasSystem for Tern {
 			// A phone's app came to the front or left it: what posts follows.
 			SystemEvent::AppPhase(phase) => {
 				#[cfg(native)]
-				if matches!(phase, stencil_system::AppPhase::Background) {
-					super::phone_voice::on_background(self);
-					super::phone_hostctl::on_background(self);
+				match phase {
+					stencil_system::AppPhase::Background => {
+						super::phone_voice::on_background(self);
+						super::phone_hostctl::on_background(self);
+					},
+					stencil_system::AppPhase::Active => {
+						super::phone_voice::on_foreground(self);
+					},
+					stencil_system::AppPhase::Inactive => {},
 				}
 				super::notices::phase(self, *phase);
 				return;
