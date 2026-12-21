@@ -18,7 +18,11 @@ use std::path::PathBuf;
 
 use stencil_git::repos::Place;
 use stencil_kit::{ToastLevel, toast_level};
-use stencil_ui::{NodeId, TimerId, ui};
+use stencil_ui::{
+	NodeId, TimerId,
+	css::{Property as P, Transform},
+	ui,
+};
 use tern_icons::Icon;
 
 use super::{
@@ -39,7 +43,8 @@ use crate::{
 };
 
 /// Stylesheet loaded into our native phone sheets via `Spec::skins(&[SHEET])`.
-pub(super) const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-cockpit.css");
+pub(super) const SHEET: stencil_ui::Sheet =
+	stencil_ui::sheet!("../../styles/phone-cockpit.css", effects);
 
 enum Reply {
 	Health { host: HostId, res: Result<HealthResp, String> },
@@ -99,6 +104,9 @@ pub struct Cockpit {
 	prompt_node:            Option<NodeId>,
 	status_line:            Option<String>,
 	// Setup form nodes
+	pair_stage_node:        Option<NodeId>,
+	pair_dial_node:         Option<NodeId>,
+	pair_slots:             [Option<NodeId>; 6],
 	pair_code_node:         Option<NodeId>,
 	bearer_node:            Option<NodeId>,
 	pairing_node:           Option<NodeId>,
@@ -295,6 +303,9 @@ fn on_sheet_closed(app: &mut Tern) {
 	ck.mr_page = None;
 	ck.pipeline_page = None;
 	ck.prompt_node = None;
+	ck.pair_stage_node = None;
+	ck.pair_dial_node = None;
+	ck.pair_slots = [None; 6];
 	ck.pair_code_node = None;
 	ck.bearer_node = None;
 	ck.pairing_node = None;
@@ -479,6 +490,7 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				match save_creds_for_active_host(app, &creds) {
 					Ok(()) => {
 						touch::haptic(app, Haptic::Success);
+						set_pair_vault_state(app, "verified");
 						app.phone_ui.cockpit.status_line = Some(format!(
 							"Устройство '{}' привязано (Bearer + P-256)",
 							resp.device_id
@@ -494,12 +506,14 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 					},
 					Err(err) => {
 						touch::haptic(app, Haptic::Error);
+						set_pair_vault_state(app, "invalid");
 						toast_level(&mut app.ui, ToastLevel::Error, "Ошибка Keystore", &err);
 					},
 				}
 			},
 			Err(err) => {
 				touch::haptic(app, Haptic::Error);
+				set_pair_vault_state(app, "invalid");
 				app.phone_ui.cockpit.status_line = Some(err.clone());
 				toast_level(&mut app.ui, ToastLevel::Error, "Ошибка привязки", &err);
 			},
@@ -796,18 +810,57 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 			.mount(ui, ov);
 	}
 
+	let mut vault_stage = NodeId::default();
+	let mut vault_dial = NodeId::default();
+	let mut slot0 = NodeId::default();
+	let mut slot1 = NodeId::default();
+	let mut slot2 = NodeId::default();
+	let mut slot3 = NodeId::default();
+	let mut slot4 = NodeId::default();
+	let mut slot5 = NodeId::default();
 	let mut pair_code_in = NodeId::default();
 	let mut bearer_in = NodeId::default();
 	let mut pairing_in = NodeId::default();
 	let mut device_in = NodeId::default();
+	let initial_vault_state = if creds.bearer.is_empty() { "idle" } else { "verified" };
 
 	ui!(retain ui, page =>
-		<div class="ck-pad">
-			<div class="ck-note">{status}</div>
-			<div class="ck-field-wrap">
-				<span class="ck-label">"6-значный одноразовый код с ПК"</span>
-				<input ref={&mut pair_code_in} class="ck-input" type="text" placeholder="123-456" autocomplete="off" spellcheck="false"/>
+		<div ref={&mut vault_stage} class="ck-vault-stage" data-state={initial_vault_state}>
+			<div class="ck-vault-glow" aria-hidden="true"/>
+			<div class="ck-vault-head">
+				<div class="ck-vault-dial-wrap" aria-hidden="true">
+					<div ref={&mut vault_dial} class="ck-vault-dial">
+						<span class="ck-vault-notch"/>
+					</div>
+					<div class="ck-vault-core"><i:key-round/></div>
+				</div>
+				<div class="ck-vault-title">"Привязка Companion · Vault"</div>
+				<div class="ck-vault-sub">{status}</div>
 			</div>
+			<div class="ck-dial-slots" role="group" aria-label="6-значный код привязки"
+				on:click={|doc, _| super::defer(doc, focus_pair_code_input)}>
+				<span ref={&mut slot0} class="ck-dial-slot" data-active="true" data-filled="false" style="--slot-delay: 0ms">"·"</span>
+				<span ref={&mut slot1} class="ck-dial-slot" data-active="false" data-filled="false" style="--slot-delay: 45ms">"·"</span>
+				<span ref={&mut slot2} class="ck-dial-slot" data-active="false" data-filled="false" style="--slot-delay: 90ms">"·"</span>
+				<span class="ck-dial-sep" aria-hidden="true">"·"</span>
+				<span ref={&mut slot3} class="ck-dial-slot" data-active="false" data-filled="false" style="--slot-delay: 135ms">"·"</span>
+				<span ref={&mut slot4} class="ck-dial-slot" data-active="false" data-filled="false" style="--slot-delay: 180ms">"·"</span>
+				<span ref={&mut slot5} class="ck-dial-slot" data-active="false" data-filled="false" style="--slot-delay: 225ms">"·"</span>
+			</div>
+			<div class="ck-dial-entry">
+				<input ref={&mut pair_code_in} class="ck-dial-input" type="text" placeholder="123-456"
+					autocomplete="off" spellcheck="false"
+					on:input={|doc, _| super::defer(doc, sync_pair_tumblers)}/>
+			</div>
+			<button class="ck-vault-cta tp-press" type="button"
+				on:click={|doc, _| super::defer(doc, claim_pairing_code_from_form)}>
+				<i:lock/>
+				<span>"Привязать по коду (P-256)"</span>
+			</button>
+		</div>
+	);
+	ui!(retain ui, page =>
+		<div class="ck-pad">
 			<div class="ck-field-wrap">
 				<span class="ck-label">"Device ID"</span>
 				<input ref={&mut device_in} class="ck-input" type="text" placeholder="poco" autocomplete="off" spellcheck="false"/>
@@ -815,6 +868,16 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 		</div>
 	);
 	ui.set_input_value(device_in, &creds.device_id);
+	app.phone_ui.cockpit.pair_stage_node = Some(vault_stage);
+	app.phone_ui.cockpit.pair_dial_node = Some(vault_dial);
+	app.phone_ui.cockpit.pair_slots = [
+		Some(slot0),
+		Some(slot1),
+		Some(slot2),
+		Some(slot3),
+		Some(slot4),
+		Some(slot5),
+	];
 	app.phone_ui.cockpit.pair_code_node = Some(pair_code_in);
 	app.phone_ui.cockpit.device_node = Some(device_in);
 
@@ -864,6 +927,93 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 			super::defer(doc, register_biometric_device);
 		})
 		.mount(ui, manual);
+}
+
+fn extract_pair_chars(raw: &str) -> ([Option<char>; 6], usize) {
+	let mut slots = [None; 6];
+	let mut count = 0;
+	for ch in raw.chars().filter(|c| c.is_ascii_alphanumeric()) {
+		if count >= 6 {
+			break;
+		}
+		slots[count] = Some(ch.to_ascii_uppercase());
+		count += 1;
+	}
+	(slots, count)
+}
+
+const fn pair_dial_degrees(filled: usize) -> f32 {
+	let clamped = if filled > 6 { 6 } else { filled };
+	(clamped as f32) * 60.0
+}
+
+fn focus_pair_code_input(app: &mut Tern) {
+	if let Some(node) = app.phone_ui.cockpit.pair_code_node
+		&& app.ui.contains(node)
+	{
+		app.ui.focus(node);
+	}
+}
+
+fn set_pair_vault_state(app: &mut Tern, state: &'static str) {
+	if let Some(stage) = app.phone_ui.cockpit.pair_stage_node
+		&& app.ui.contains(stage)
+	{
+		app.ui.set_attr(stage, "data-state", state);
+	}
+}
+
+fn sync_pair_tumblers(app: &mut Tern) {
+	let Some(input) = app.phone_ui.cockpit.pair_code_node else {
+		return;
+	};
+	if !app.ui.contains(input) {
+		return;
+	}
+	let raw = app.ui.input_value(input).to_owned();
+	let (chars, filled) = extract_pair_chars(&raw);
+	let slots = app.phone_ui.cockpit.pair_slots;
+	for (idx, maybe_slot) in slots.into_iter().enumerate() {
+		let Some(slot) = maybe_slot else {
+			continue;
+		};
+		if !app.ui.contains(slot) {
+			continue;
+		}
+		match chars[idx] {
+			Some(ch) => {
+				let mut buf = [0u8; 4];
+				app.ui.set_text(slot, ch.encode_utf8(&mut buf));
+				app.ui.set_attr(slot, "data-filled", "true");
+				app.ui.set_attr(slot, "data-active", "false");
+			},
+			None => {
+				app.ui.set_text(slot, "·");
+				app.ui.set_attr(slot, "data-filled", "false");
+				app.ui
+					.set_attr(slot, "data-active", if idx == filled { "true" } else { "false" });
+			},
+		}
+	}
+	if let Some(dial) = app.phone_ui.cockpit.pair_dial_node
+		&& app.ui.contains(dial)
+	{
+		let deg = pair_dial_degrees(filled);
+		if deg == 0.0 {
+			app.ui.style(dial).clear(P::Transform);
+		} else {
+			app.ui.style(dial).set(P::Transform, Transform::rotate(deg));
+		}
+	}
+	let state = if filled == 0 {
+		"idle"
+	} else if filled < 6 {
+		"typing"
+	} else {
+		"ready"
+	};
+	set_pair_vault_state(app, state);
+	touch::haptic(app, if filled == 6 { Haptic::Medium } else { Haptic::Selection });
 }
 
 fn claim_pairing_code_from_form(app: &mut Tern) {
@@ -1901,4 +2051,27 @@ pub(super) fn platform_sign_blocking(
 	_payload: &str,
 ) -> Result<String, String> {
 	Err(String::from("Подпись отпечатком доступна только на Android"))
+}
+
+#[cfg(test)]
+mod pair_vault_tests {
+	use super::*;
+
+	#[test]
+	fn extracts_six_alnum_tumbler_chars_and_rotates_dial() {
+		let (slots, count) = extract_pair_chars("123-456");
+		assert_eq!(count, 6);
+		assert_eq!(slots, [Some('1'), Some('2'), Some('3'), Some('4'), Some('5'), Some('6')]);
+		assert_eq!(pair_dial_degrees(count), 360.0);
+
+		let (partial, count) = extract_pair_chars("ab 9");
+		assert_eq!(count, 3);
+		assert_eq!(partial, [Some('A'), Some('B'), Some('9'), None, None, None]);
+		assert_eq!(pair_dial_degrees(count), 180.0);
+
+		let (over, count) = extract_pair_chars("987654321");
+		assert_eq!(count, 6);
+		assert_eq!(over[5], Some('4'));
+		assert_eq!(pair_dial_degrees(0), 0.0);
+	}
 }
