@@ -35,7 +35,7 @@ use super::{
 	phone_voice,
 	touch::{self, Haptic},
 };
-use crate::session::hosts::HostId;
+use crate::session::hosts::{HostId, LOCAL};
 
 /// Stylesheet loaded into the phone drawer and System Detail Sheet.
 pub(in crate::view) const SHEET: Sheet = sheet!("../../styles/phone-hostctl.css", effects);
@@ -728,7 +728,12 @@ fn render_drawer(app: &mut Tern) {
 	let Some(container) = app.ui.get_element_by_id("tn-dw-hostctl") else {
 		return;
 	};
-	let host_count = app.session.hosts().len();
+	let host_count = app
+		.session
+		.hosts()
+		.iter()
+		.filter(|h| h.id != LOCAL)
+		.count();
 	let hc = &app.phone_ui.hostctl;
 	let Some(stats) = hc.stats.clone() else {
 		let stamp = DrawerStamp {
@@ -893,12 +898,13 @@ fn render_detail(app: &mut Tern, page: NodeId) {
 	app.ui.append(page, root);
 	app.ui.add_class(root, "hc-card");
 
-	// 0. Layered multi-host deck rail when more than one host is configured
+	// 0. Layered multi-host deck rail when more than one remote PC host is configured
 	let hosts: Vec<(HostId, String, bool)> = {
 		let cur = active_host(app);
 		app.session
 			.hosts()
 			.iter()
+			.filter(|h| h.id != LOCAL)
 			.map(|h| (h.id, h.name.clone(), h.id == cur))
 			.collect()
 	};
