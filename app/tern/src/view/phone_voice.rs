@@ -18,7 +18,7 @@ use std::time::Instant;
 use stencil_kit::{ToastLevel, toast_level};
 use stencil_ui::{
 	NodeId, Tag, TimerId,
-	css::{Length, Property},
+	css::{Length, Property, Transform},
 	ui,
 };
 use tern_icons::Icon;
@@ -37,7 +37,7 @@ use crate::{
 /// Stylesheet attached to the phone shell (`phone.rs`).
 pub(super) const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-voice.css");
 
-const WAVE_BARS: usize = 24;
+const WAVE_BARS: usize = 12;
 const TICK_MS: f64 = 65.0;
 
 /// Where a dictation session should insert its recognized text.
@@ -109,6 +109,9 @@ pub struct DictationController {
 	root:             NodeId,
 	timer_node:       Option<NodeId>,
 	bar_nodes:        Vec<NodeId>,
+	aurora_node:      Option<NodeId>,
+	aurora_lobes:     [Option<NodeId>; 3],
+	aurora_rim:       Option<NodeId>,
 	phase:            Phase,
 	target:           Option<VoiceTarget>,
 	capture_id:       u64,
@@ -116,6 +119,8 @@ pub struct DictationController {
 	started_at:       Option<Instant>,
 	elapsed_ms:       u64,
 	wave:             [f32; WAVE_BARS],
+	smooth_level:     f32,
+	aurora_phase:     f32,
 	last_pcm:         Option<Vec<u8>>,
 	pending_delivery: Option<(VoiceTarget, String)>,
 	backgrounded:     bool,
@@ -130,6 +135,9 @@ impl Default for DictationController {
 			root:             NodeId::default(),
 			timer_node:       None,
 			bar_nodes:        Vec::new(),
+			aurora_node:      None,
+			aurora_lobes:     [None; 3],
+			aurora_rim:       None,
 			phase:            Phase::Idle,
 			target:           None,
 			capture_id:       0,
@@ -137,6 +145,8 @@ impl Default for DictationController {
 			started_at:       None,
 			elapsed_ms:       0,
 			wave:             [0.08; WAVE_BARS],
+			smooth_level:     0.0,
+			aurora_phase:     0.0,
 			last_pcm:         None,
 			pending_delivery: None,
 			backgrounded:     false,
@@ -247,6 +257,8 @@ fn drain_android_events(app: &mut Tern) {
 					app.phone_ui.voice.started_at = Some(Instant::now());
 					app.phone_ui.voice.elapsed_ms = 0;
 					app.phone_ui.voice.wave = [0.08; WAVE_BARS];
+					app.phone_ui.voice.smooth_level = 0.14;
+					app.phone_ui.voice.aurora_phase = 0.0;
 					touch::haptic(app, Haptic::Light);
 					render(app);
 					schedule_tick(app);
@@ -360,6 +372,8 @@ fn start(app: &mut Tern, target: VoiceTarget) {
 			vc.started_at = None;
 			vc.elapsed_ms = 0;
 			vc.wave = [0.08; WAVE_BARS];
+			vc.smooth_level = 0.0;
+			vc.aurora_phase = 0.0;
 			vc.last_pcm = None;
 			vc.pending_delivery = None;
 			render(app);
@@ -693,15 +707,19 @@ fn tick(app: &mut Tern) {
 	}
 	if matches!(app.phone_ui.voice.phase, Phase::Recording { paused: false }) {
 		let level = platform_voice_rms().clamp(0.05, 1.0);
-		let w = &mut app.phone_ui.voice.wave;
-		w.copy_within(1.., 0);
-		w[WAVE_BARS - 1] = level;
+		let vc = &mut app.phone_ui.voice;
+		let coeff = if level > vc.smooth_level { 0.46 } else { 0.22 };
+		vc.smooth_level += (level - vc.smooth_level) * coeff;
+		vc.aurora_phase = (vc.aurora_phase + 0.19) % std::f32::consts::TAU;
+		vc.wave.copy_within(1.., 0);
+		vc.wave[WAVE_BARS - 1] = level;
 		update_live_recording(app);
 	}
 }
 
-/// Updates only the timer text and waveform bar heights in place so the
-/// buttons (`×`, `||`, `Готово`) are never torn down mid-tap.
+/// Updates only the timer text, bottom-edge `ChromaticRimAurora` lobes, and
+/// fine harmonic ticks in place so buttons (`×`, `||`, `Готово`) are never
+/// torn down mid-tap.
 fn update_live_recording(app: &mut Tern) {
 	if let Some(t_node) = app.phone_ui.voice.timer_node
 		&& app.ui.contains(t_node)
@@ -710,12 +728,49 @@ fn update_live_recording(app: &mut Tern) {
 		let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
 		app.ui.set_text(t_node, &timer);
 	}
+	let level = app.phone_ui.voice.smooth_level.clamp(0.0, 1.0);
+	let phase = app.phone_ui.voice.aurora_phase;
+	let energy = 0.42 + level * 0.58;
+
+	if let Some(aurora) = app.phone_ui.voice.aurora_node
+		&& app.ui.contains(aurora)
+	{
+		app.ui.style(aurora).set(Property::Opacity, energy);
+	}
+	if let Some(rim) = app.phone_ui.voice.aurora_rim
+		&& app.ui.contains(rim)
+	{
+		let rim_op = (0.52 + level * 0.48).min(1.0);
+		app.ui.style(rim).set(Property::Opacity, rim_op);
+	}
+	let lobes = app.phone_ui.voice.aurora_lobes;
+	let lobe_mods = [
+		(0.92 + level * 0.34 + phase.sin() * 0.06, 0.84 + level * 0.72),
+		(0.96 + level * 0.38 + (phase * 0.85).cos() * 0.07, 0.90 + level * 0.80),
+		(0.92 + level * 0.34 + (phase * 1.15 + 1.3).sin() * 0.06, 0.84 + level * 0.70),
+	];
+	for (lobe_opt, (sx, sy)) in lobes.into_iter().zip(lobe_mods) {
+		if let Some(node) = lobe_opt
+			&& app.ui.contains(node)
+		{
+			app.ui
+				.style(node)
+				.set(Property::Transform, Transform::scale3d(sx, sy, 1.0));
+		}
+	}
+
 	let bars = app.phone_ui.voice.bar_nodes.clone();
 	let samples = app.phone_ui.voice.wave;
-	for (bar, level) in bars.into_iter().zip(samples) {
+	for (idx, (bar, sample)) in bars.into_iter().zip(samples).enumerate() {
 		if app.ui.contains(bar) {
-			let h = (4.0 + level * 24.0).round();
+			// Taper outer harmonic ticks so the center breathes cleanly above the aurora.
+			let norm = (idx as f32 + 0.5) / WAVE_BARS as f32;
+			let envelope = 0.55 + 0.45 * (norm * std::f32::consts::PI).sin();
+			let h = (4.0 + sample * 16.0 * envelope).round();
 			app.ui.style(bar).set(Property::Height, Length::Px(h));
+			app.ui
+				.style(bar)
+				.set(Property::Opacity, (0.45 + sample * 0.50).min(0.95));
 		}
 	}
 }
@@ -923,10 +978,23 @@ fn render(app: &mut Tern) {
 	let phase = app.phone_ui.voice.phase.clone();
 	let is_idle = matches!(phase, Phase::Idle);
 	let is_smart = matches!(phase, Phase::SmartDraft { .. });
+	let is_live = matches!(phase, Phase::Recording { paused: false });
+	let is_paused = matches!(phase, Phase::Recording { paused: true });
+	let is_transcribing = matches!(phase, Phase::Transcribing);
+	let is_starting = matches!(phase, Phase::Starting);
+	let is_error = matches!(phase, Phase::Error(_));
 	app.ui.set_attr(root, "hidden", is_idle);
 	app.ui.toggle_class(root, "pv-smart", is_smart);
+	app.ui.toggle_class(root, "pv-live", is_live);
+	app.ui.toggle_class(root, "pv-paused", is_paused);
+	app.ui.toggle_class(root, "pv-transcribing", is_transcribing);
+	app.ui.toggle_class(root, "pv-starting", is_starting);
+	app.ui.toggle_class(root, "pv-error", is_error);
 	app.phone_ui.voice.timer_node = None;
 	app.phone_ui.voice.bar_nodes.clear();
+	app.phone_ui.voice.aurora_node = None;
+	app.phone_ui.voice.aurora_lobes = [None; 3];
+	app.phone_ui.voice.aurora_rim = None;
 	let kids: Vec<NodeId> = app.ui.children(root).to_vec();
 	for kid in kids {
 		app.ui.remove(kid);
@@ -934,6 +1002,24 @@ fn render(app: &mut Tern) {
 	if is_idle {
 		return;
 	}
+
+	// Bottom-edge ChromaticRimAurora backdrop (ember -> violet -> cyan)
+	let mut aurora_el = NodeId::default();
+	let mut lobe_ember = NodeId::default();
+	let mut lobe_violet = NodeId::default();
+	let mut lobe_cyan = NodeId::default();
+	let mut rim_el = NodeId::default();
+	ui!(retain &mut app.ui, root =>
+		<div ref={&mut aurora_el} class="pv-aurora" aria-hidden="true">
+			<span ref={&mut lobe_ember} class="pv-lobe pv-lobe-ember"/>
+			<span ref={&mut lobe_violet} class="pv-lobe pv-lobe-violet"/>
+			<span ref={&mut lobe_cyan} class="pv-lobe pv-lobe-cyan"/>
+			<span ref={&mut rim_el} class="pv-rim"/>
+		</div>
+	);
+	app.phone_ui.voice.aurora_node = Some(aurora_el);
+	app.phone_ui.voice.aurora_lobes = [Some(lobe_ember), Some(lobe_violet), Some(lobe_cyan)];
+	app.phone_ui.voice.aurora_rim = Some(rim_el);
 
 	match phase {
 		Phase::Idle => {},
@@ -976,15 +1062,28 @@ fn render(app: &mut Tern) {
 			);
 			app.phone_ui.voice.timer_node = Some(timer_el);
 			let mut bars = Vec::with_capacity(WAVE_BARS);
-			for level in samples {
-				let h = (4.0 + level * 24.0).round();
+			for (idx, level) in samples.into_iter().enumerate() {
+				let norm = (idx as f32 + 0.5) / WAVE_BARS as f32;
+				let envelope = 0.55 + 0.45 * (norm * std::f32::consts::PI).sin();
+				let h = (4.0 + level * 16.0 * envelope).round();
 				let bar = app.ui.create(Tag::Span);
 				app.ui.add_class(bar, "pv-bar");
+				let band = if idx < WAVE_BARS / 3 {
+					"pv-bar-ember"
+				} else if idx < (WAVE_BARS * 2) / 3 {
+					"pv-bar-violet"
+				} else {
+					"pv-bar-cyan"
+				};
+				app.ui.add_class(bar, band);
 				app.ui.append(wave_box, bar);
 				app.ui.style(bar).set(Property::Height, Length::Px(h));
 				bars.push(bar);
 			}
 			app.phone_ui.voice.bar_nodes = bars;
+			if !paused {
+				update_live_recording(app);
+			}
 		},
 		Phase::Transcribing => {
 			ui!(retain &mut app.ui, root =>
