@@ -14,18 +14,18 @@
 		left: 10px;
 		right: 10px;
 		bottom: calc(var(--tn-home, 0px) + 8px);
-		height: 54px;
+		height: 52px;
 		padding: 0;
 		display: flex;
 		align-items: stretch;
 		overflow: hidden;
-		border-radius: 27px;
-		background: color-mix(in srgb, #14171f 92%, var(--ph-rise, var(--bg-5)));
+		border-radius: 26px;
+		background: color-mix(in srgb, #12151d 96%, var(--ph-rise, var(--bg-5)));
 		backdrop-filter: var(--pop-filter);
 		box-shadow:
-			inset 0 1px 0 rgba(255, 255, 255, 0.14),
+			inset 0 1px 0 rgba(255, 255, 255, 0.16),
 			0 0 0 1px rgba(255, 255, 255, 0.14),
-			0 12px 32px rgba(0, 0, 0, 0.48);
+			0 12px 32px rgba(0, 0, 0, 0.52);
 		color: var(--t1);
 		touch-action: none;
 		&[hidden] {
@@ -33,9 +33,20 @@
 		}
 	}
 
-	#tn-ph-win:has(#tn-ph-voice:not([hidden]):not(.pv-smart)) [data-keyrow] {
+	/* Hide both SQLite [data-keyrow] and main terminal/chat #tn-ph-keys while
+	   the voice dictation capsule is mounted, and lift #panel above the capsule
+	   so neither keycaps nor the composer's 0% meter bleed behind its corners. */
+	#tn-ph-win:has(#tn-ph-voice:not([hidden]):not(.pv-smart)) :is([data-keyrow], #tn-ph-keys) {
 		visibility: hidden;
 		pointer-events: none;
+	}
+
+	#tn-ph-win:has(#tn-ph-voice:not([hidden]):not(.pv-smart)) #panel {
+		bottom: calc(var(--tn-home, 0px) + 64px);
+	}
+
+	#tn-ph-win:has(#panel.ph-typing):has(#tn-ph-voice:not([hidden]):not(.pv-smart)) #panel {
+		bottom: 62px;
 	}
 
 	#tn-ph-voice.pv-smart {
@@ -222,23 +233,24 @@
 	.pv-cancel,
 	.pv-pause {
 		flex: none;
-		width: 36px;
-		height: 36px;
+		width: 34px;
+		height: 34px;
 		border: 0;
 		border-radius: 50%;
-		background: transparent;
-		color: var(--t2);
+		background: rgba(255, 255, 255, 0.08);
+		color: var(--t1);
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		font: 500 20px/1 var(--sans);
+		font: 500 19px/1 var(--sans);
 		&:active {
-			background: var(--fill-3);
+			background: rgba(255, 255, 255, 0.16);
 			color: var(--t1);
+			transform: scale(0.95);
 		}
 		.ico {
-			width: 16px;
-			height: 16px;
+			width: 15px;
+			height: 15px;
 		}
 	}
 
@@ -275,39 +287,42 @@
 		color: var(--t1);
 	}
 
-	/* Delicate chromatic harmonic ticks floating above the bottom aurora */
+	/* Expressive chromatic voice equalizer floating above the bottom aurora */
 	.pv-wave {
 		flex: 1 1 auto;
 		min-width: 0;
-		height: 24px;
+		height: 28px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		gap: 4px;
+		gap: 3px;
 		overflow: hidden;
 	}
 
 	.pv-bar {
 		flex: none;
-		width: 2.5px;
-		min-height: 4px;
-		max-height: 20px;
+		width: 3px;
+		min-height: 5px;
+		max-height: 26px;
 		border-radius: 999px;
-		background: rgba(255, 255, 255, 0.72);
-		opacity: 0.72;
-		transition: height 75ms ease-out, opacity 90ms ease-out;
+		background: rgba(255, 255, 255, 0.78);
+		opacity: 0.78;
+		transition: height 65ms ease-out, opacity 80ms ease-out;
 	}
 
 	.pv-bar-ember {
-		background: color-mix(in srgb, var(--pv-ember) 72%, #ffffff);
+		background: color-mix(in srgb, var(--pv-ember) 78%, #ffffff);
+		box-shadow: 0 0 6px rgba(255, 143, 113, 0.35);
 	}
 
 	.pv-bar-violet {
-		background: color-mix(in srgb, var(--pv-violet) 72%, #ffffff);
+		background: color-mix(in srgb, var(--pv-violet) 78%, #ffffff);
+		box-shadow: 0 0 6px rgba(168, 127, 251, 0.35);
 	}
 
 	.pv-bar-cyan {
-		background: color-mix(in srgb, var(--pv-cyan) 72%, #ffffff);
+		background: color-mix(in srgb, var(--pv-cyan) 78%, #ffffff);
+		box-shadow: 0 0 6px rgba(75, 200, 215, 0.35);
 	}
 
 	#tn-ph-voice.pv-paused .pv-bar {
@@ -331,19 +346,26 @@
 	.pv-done {
 		flex: none;
 		height: 36px;
-		padding: 0 14px;
+		padding: 0 13px 0 11px;
 		border: 0;
 		border-radius: 18px;
-		background: var(--accent-fill);
-		color: #fff;
-		font: 600 14px/1 var(--sans);
+		background: linear-gradient(180deg, #ff997a 0%, #e07a5f 100%);
+		box-shadow:
+			inset 0 1px 0 rgba(255, 255, 255, 0.28),
+			0 4px 12px rgba(224, 122, 95, 0.32);
+		color: #16181f;
+		font: 600 13.5px/1 var(--sans);
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		gap: 5px;
 		-stencil-vibrancy: none;
+		.ico {
+			width: 14px;
+			height: 14px;
+		}
 		&:active {
-			background: var(--accent-fill-press);
+			filter: brightness(0.92);
 			transform: scale(0.97);
 		}
 	}

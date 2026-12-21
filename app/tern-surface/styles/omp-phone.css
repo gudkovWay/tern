@@ -626,7 +626,23 @@
 		}
 		.sf-chat-reader .sf-voice {
 			margin-left: auto;
-			margin-right: -2px;
+			margin-right: 0;
+		}
+		/* Avoid double dictation buttons and negative-margin overlap when mobile
+		   native GigaAM .sf-voice sits beside Send/Stop in the composer bar. */
+		.sf-chat-reader .sf-row[data-role='omp.composer.bar']:has(.sf-voice)
+			[data-role='omp.composer.dictation'] {
+			display: none;
+		}
+		.sf-chat-reader:not(.sf-folded)
+			.sf-row[data-role='omp.composer.bar']:has(.sf-voice)
+			[data-role='omp.composer.send'].sf-kbd-tap {
+			margin-left: -4px;
+		}
+		.sf-chat-reader:not(.sf-folded)
+			.sf-row[data-role='omp.composer.bar']:has(.sf-voice)
+			[data-role='omp.composer.stop'] {
+			margin-left: 6px;
 		}
 		/* the folded composer's caption (view/composer.rs `sync_caption`): the top bar names the
 		   session, so the pill says who a message goes to, quiet as a placeholder, or shows the draft

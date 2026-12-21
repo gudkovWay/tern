@@ -1778,6 +1778,7 @@
 			[data-role='omp.composer.stop'],
 			[data-role='omp.composer.skip'],
 			.sf-attach,
+			.sf-voice,
 			.sf-place,
 			.sf-tags
 		) {
@@ -1836,6 +1837,7 @@
 			[data-role='omp.composer.stop'],
 			[data-role='omp.composer.skip'],
 			.sf-attach,
+			.sf-voice,
 			.sf-place,
 			.sf-tags
 		) {

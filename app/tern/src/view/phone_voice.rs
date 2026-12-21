@@ -37,8 +37,8 @@ use crate::{
 /// Stylesheet attached to the phone shell (`phone.rs`).
 pub(super) const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-voice.css");
 
-const WAVE_BARS: usize = 12;
-const TICK_MS: f64 = 65.0;
+const WAVE_BARS: usize = 20;
+const TICK_MS: f64 = 60.0;
 
 /// Where a dictation session should insert its recognized text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,14 +763,17 @@ fn update_live_recording(app: &mut Tern) {
 	let samples = app.phone_ui.voice.wave;
 	for (idx, (bar, sample)) in bars.into_iter().zip(samples).enumerate() {
 		if app.ui.contains(bar) {
-			// Taper outer harmonic ticks so the center breathes cleanly above the aurora.
+			// Perceptual RMS boost + gentle harmonic shimmer so speech animates
+			// dynamically from 5px to 26px across the ember -> violet -> cyan spectrum.
 			let norm = (idx as f32 + 0.5) / WAVE_BARS as f32;
-			let envelope = 0.55 + 0.45 * (norm * std::f32::consts::PI).sin();
-			let h = (4.0 + sample * 16.0 * envelope).round();
+			let envelope = 0.48 + 0.52 * (norm * std::f32::consts::PI).sin();
+			let boosted = sample.clamp(0.0, 1.0).powf(0.55);
+			let shimmer = 0.08 * (phase * 1.4 + idx as f32 * 0.55).sin().abs();
+			let h = (5.0 + ((boosted + shimmer).min(1.0)) * 21.0 * envelope).round();
 			app.ui.style(bar).set(Property::Height, Length::Px(h));
 			app.ui
 				.style(bar)
-				.set(Property::Opacity, (0.45 + sample * 0.50).min(0.95));
+				.set(Property::Opacity, (0.48 + boosted * 0.52).min(1.0));
 		}
 	}
 }
@@ -1057,15 +1060,19 @@ fn render(app: &mut Tern) {
 					</button>
 					<button class="pv-done tp-press" type="button"
 						on:pointerdown={|_, ev| ev.keep_focus()}
-						on:click={|doc, _| super::defer(doc, finish_and_transcribe)}>"Готово"</button>
+						on:click={|doc, _| super::defer(doc, finish_and_transcribe)}>
+						<i:check/>
+						<span>"Готово"</span>
+					</button>
 				</div>
 			);
 			app.phone_ui.voice.timer_node = Some(timer_el);
 			let mut bars = Vec::with_capacity(WAVE_BARS);
 			for (idx, level) in samples.into_iter().enumerate() {
 				let norm = (idx as f32 + 0.5) / WAVE_BARS as f32;
-				let envelope = 0.55 + 0.45 * (norm * std::f32::consts::PI).sin();
-				let h = (4.0 + level * 16.0 * envelope).round();
+				let envelope = 0.48 + 0.52 * (norm * std::f32::consts::PI).sin();
+				let boosted = level.clamp(0.0, 1.0).powf(0.55);
+				let h = (5.0 + boosted * 21.0 * envelope).round();
 				let bar = app.ui.create(Tag::Span);
 				app.ui.add_class(bar, "pv-bar");
 				let band = if idx < WAVE_BARS / 3 {
