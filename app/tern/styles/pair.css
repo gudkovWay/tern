@@ -1,132 +1,156 @@
 @layer defaults;
 
-/* ---------- Connect from mobile (`view/pair/sheet.rs`) */
+/* ---------- Connect from mobile (`view/pair/sheet.rs`)
+   EmberSpotlightStage framing: deep obsidian stage with warm radial bottom
+   ember glow (#ff8f71 / #b84a14) behind the high-contrast white QR card
+   (phone cameras never read inverted QR codes). */
 @scope (#pairdlg) {
 	:scope {
-	position: fixed;
-	z-index: 97;
-	padding: 14vh 16px 24px;
-}
-.mdl.tn-pq-dialog {
-	max-width: 440px;
-	zoom: var(--tn-zoom, 1);
-	.mdl-body {
-		padding: 0;
+		position: fixed;
+		z-index: 97;
+		padding: 14vh 16px 24px;
 	}
-	.mdl-foot {
-		display: none;
-	}
-}
-.tn-pq {
-	/* The code sits on white in both themes: phone cameras read no inverted
-	   QR codes. The padding is its quiet zone (over four modules). */
-	.tn-pq-card {
-		position: relative;
-		align-self: center;
-		width: 248px;
-		height: 248px;
-		box-sizing: border-box;
-		margin: 4px 0 2px;
-		padding: 20px;
-		border-radius: 16px;
-		background: #fff;
+	.mdl.tn-pq-dialog {
+		max-width: 440px;
+		zoom: var(--tn-zoom, 1);
+		background:
+			radial-gradient(125% 58% at 52% 106%, rgb(255 143 113 / 24%) 0%, rgb(184 74 20 / 12%) 42%, transparent 72%),
+			var(--modal-fill, var(--bg-6));
 		box-shadow:
-			0 0 0 1px var(--l2),
-			0 8px 24px -8px light-dark(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.7));
-	}
-	.tn-pq-qr {
-		width: 100%;
-		height: 100%;
-		transition: opacity 0.2s var(--ease);
-		&[hidden] {
+			inset 0 0 0 1px color-mix(in srgb, var(--accent) 18%, var(--l2)),
+			var(--modal-shadow);
+		.mdl-body {
+			padding: 0;
+		}
+		.mdl-foot {
 			display: none;
 		}
 	}
-	.tn-pq-busy,
-	.tn-pq-gone,
-	.tn-pq-done {
-		position: absolute;
-		inset: 0;
-		display: none;
-		place-items: center;
-		align-content: center;
-		gap: 10px;
-		font-size: 13px;
-		font-weight: 500;
-		/* Ink for the white card, whatever the theme. */
-		color: #55555c;
-	}
-	.tn-pq-card.busy .tn-pq-busy {
-		display: grid;
-	}
-	.tn-pq-card.expired {
-		.tn-pq-qr {
-			opacity: 0.1;
+	.tn-pq {
+		/* The code sits on white in both themes: phone cameras read no inverted
+		   QR codes. The padding is its quiet zone (over four modules). */
+		.tn-pq-card {
+			position: relative;
+			align-self: center;
+			width: 248px;
+			height: 248px;
+			box-sizing: border-box;
+			margin: 6px 0 4px;
+			padding: 20px;
+			border-radius: 18px;
+			background: #fff;
+			box-shadow:
+				0 0 0 1px color-mix(in srgb, var(--accent) 34%, var(--l2)),
+				0 14px 36px -12px rgb(184 74 20 / 32%),
+				0 8px 24px -8px light-dark(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.72));
+			transition: box-shadow 0.32s var(--ease);
 		}
-		.tn-pq-gone {
+		.tn-pq-qr {
+			width: 100%;
+			height: 100%;
+			transition: opacity 0.2s var(--ease);
+			&[hidden] {
+				display: none;
+			}
+		}
+		.tn-pq-busy,
+		.tn-pq-gone,
+		.tn-pq-done {
+			position: absolute;
+			inset: 0;
+			display: none;
+			place-items: center;
+			align-content: center;
+			gap: 10px;
+			font-size: 13px;
+			font-weight: 500;
+			/* Ink for the white card, whatever the theme. */
+			color: #55555c;
+		}
+		.tn-pq-card.busy .tn-pq-busy {
+			display: grid;
+		}
+		.tn-pq-card.expired {
+			box-shadow:
+				0 0 0 1px color-mix(in srgb, var(--warn) 36%, var(--l2)),
+				0 8px 24px -8px rgba(0, 0, 0, 0.6);
+			.tn-pq-qr {
+				opacity: 0.1;
+			}
+			.tn-pq-gone {
+				display: grid;
+				color: #1d1d21;
+			}
+		}
+		.tn-pq-card.done {
+			box-shadow:
+				0 0 0 1.5px color-mix(in srgb, var(--ok) 65%, transparent),
+				0 14px 36px -10px color-mix(in srgb, var(--ok) 36%, transparent);
+		}
+		.tn-pq-card.done .tn-pq-done {
 			display: grid;
 			color: #1d1d21;
+			font-size: 14px;
+			font-weight: 550;
+			animation: tnPqIn 0.35s var(--out);
 		}
-	}
-	.tn-pq-card.done .tn-pq-done {
-		display: grid;
-		color: #1d1d21;
-		font-size: 14px;
-		font-weight: 550;
-		animation: tnPqIn 0.35s var(--out);
-	}
-	.tn-pq-ok {
-		width: 44px;
-		height: 44px;
-		border-radius: 999px;
-		display: grid;
-		place-items: center;
-		color: #fff;
-		background: var(--ok-fill);
-		animation: tnPqPop 0.45s var(--out);
-		.ico {
-			width: 22px;
-			height: 22px;
-			stroke-width: 2;
+		.tn-pq-ok {
+			width: 44px;
+			height: 44px;
+			border-radius: 999px;
+			display: grid;
+			place-items: center;
+			color: #fff;
+			background: var(--ok-fill);
+			animation: tnPqPop 0.45s var(--out);
+			.ico {
+				width: 22px;
+				height: 22px;
+				stroke-width: 2;
+			}
 		}
-	}
-	.tn-pq-meta {
-		display: flex;
-		align-items: baseline;
-		gap: 8px;
-		padding: 0 2px;
-		font-size: 12.5px;
-	}
-	.tn-pq-host {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-		color: var(--t2);
-		font-weight: 500;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		.ico {
-			width: 14px;
-			height: 14px;
-			flex: none;
+		.tn-pq-meta {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+			padding: 4px 4px 0;
+			font-size: 12.5px;
+		}
+		.tn-pq-host {
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			min-width: 0;
+			color: var(--t2);
+			font-weight: 500;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+			.ico {
+				width: 14px;
+				height: 14px;
+				flex: none;
+				color: var(--accent-ink, var(--accent));
+			}
+		}
+		.tn-pq-left {
+			padding: 2px 8px;
+			border-radius: 999px;
+			background: var(--fill-2);
+			box-shadow: inset 0 0 0 1px var(--l1);
+			font: 500 11.5px/1.3 var(--mono);
+			font-variant-numeric: tabular-nums;
+			color: var(--t2);
+			white-space: nowrap;
+			&.gone {
+				color: var(--warn-ink);
+				background: color-mix(in srgb, var(--warn) 14%, transparent);
+			}
+		}
+		.tn-pq-note {
+			font-size: 12px;
 			color: var(--t3);
 		}
-	}
-	.tn-pq-left {
-		font: 12px var(--sans);
-		font-variant-numeric: tabular-nums;
-		color: var(--t3);
-		white-space: nowrap;
-		&.gone {
-			color: var(--warn-ink);
-		}
-	}
-	.tn-pq-note {
-		font-size: 12px;
-		color: var(--t3);
-	}
 	}
 }
 @keyframes tnPqIn {
@@ -138,5 +162,13 @@
 	from {
 		opacity: 0;
 		transform: scale(0.6);
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	#pairdlg .tn-pq-card,
+	#pairdlg .tn-pq-card.done .tn-pq-done,
+	#pairdlg .tn-pq-ok {
+		animation: none;
+		transition: none;
 	}
 }

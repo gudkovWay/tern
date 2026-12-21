@@ -534,6 +534,20 @@ fn sync_phone(app: &mut Tern) {
 							<div class="tn-pp-m">{format!("{}@{}", f.user, f.name)}</div>
 						</div>
 					</div>
+					if let Some((head, tail)) = key_tumbler_halves(&f.key) {
+						<div class="tn-pp-key-strip" aria-hidden="true">
+							<span class="tn-pp-key-lbl">"KEY"</span>
+							<div class="tn-pp-key-slots">
+								for (i, ch) in head.chars().enumerate(), key = i {
+									<span class="tn-pp-key-cell">{ch.to_string()}</span>
+								}
+								<span class="tn-pp-key-sep">"·"</span>
+								for (i, ch) in tail.chars().enumerate(), key = i {
+									<span class="tn-pp-key-cell">{ch.to_string()}</span>
+								}
+							</div>
+						</div>
+					}
 					<div class="ps-group tn-pp-rows">
 						<div class="ps-row"><span class="ps-lbl">{tr!("stage.scan.acts_as")}</span><span class="ps-val">{f.user.as_str()}</span></div>
 						<div class="ps-row"><span class="ps-lbl">{tr!("stage.scan.host_key")}</span><span class="ps-val">{f.key.as_str()}</span></div>
@@ -628,6 +642,14 @@ fn short_key(fingerprint: &str) -> String {
 	} else {
 		format!("{kind}:{head}…{tail}")
 	}
+}
+
+/// Splits a shortened host fingerprint (`SHA256:q3Yk…Q2wM`) into two 4-char
+/// tactile vault tumbler halves for high-trust visual verification.
+fn key_tumbler_halves(short: &str) -> Option<(&str, &str)> {
+	let hash = short.split_once(':').map_or(short, |(_, h)| h);
+	hash.split_once('…')
+		.filter(|(a, b)| !a.is_empty() && !b.is_empty())
 }
 
 /// The time a code's countdown counts from: the clock, or in a headless
@@ -773,5 +795,7 @@ mod tests {
 		assert_eq!(read(&luma, side), Some(Read::Other));
 		assert_eq!(read(&vec![255; 64 * 64], 64), None);
 		assert_eq!(read(&[], 8), None, "a short frame reads nothing");
+		assert_eq!(key_tumbler_halves("SHA256:q3Yk…Q2wM"), Some(("q3Yk", "Q2wM")));
+		assert_eq!(key_tumbler_halves("short"), None);
 	}
 }

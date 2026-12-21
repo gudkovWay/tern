@@ -119,4 +119,355 @@
 	.ck-note.err {
 		color: var(--bad-ink, var(--err));
 	}
+
+	/* ---------- EmberSpotlightStage + TactileDialCode (Companion 6-digit Pairing Vault) */
+	.ck-vault-stage {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 14px;
+		margin: 8px 16px 12px;
+		padding: 20px 16px 18px;
+		border-radius: 24px;
+		overflow: hidden;
+		background:
+			radial-gradient(122% 58% at 52% 106%, rgb(255 143 113 / 44%) 0%, rgb(184 74 20 / 24%) 42%, transparent 72%),
+			#060507;
+		box-shadow:
+			inset 0 0 0 1px color-mix(in srgb, #ff8f71 26%, var(--l2)),
+			inset 0 1px 0 rgb(255 255 255 / 6%),
+			0 16px 34px -18px rgba(0, 0, 0, 0.78);
+		transition:
+			box-shadow 0.36s var(--ease),
+			background 0.42s var(--ease);
+		&[data-state="ready"] {
+			background:
+				radial-gradient(128% 64% at 52% 104%, rgb(255 143 113 / 58%) 0%, rgb(184 74 20 / 32%) 44%, transparent 74%),
+				#060507;
+			box-shadow:
+				inset 0 0 0 1px color-mix(in srgb, #ff8f71 52%, transparent),
+				0 18px 36px -16px rgb(184 74 20 / 50%);
+		}
+		&[data-state="verified"] {
+			background:
+				radial-gradient(125% 62% at 52% 106%, rgb(147 206 112 / 42%) 0%, rgb(255 143 113 / 22%) 46%, transparent 74%),
+				#060507;
+			box-shadow:
+				inset 0 0 0 1.5px color-mix(in srgb, var(--ok) 68%, transparent),
+				0 18px 36px -16px color-mix(in srgb, var(--ok) 40%, transparent);
+		}
+		&[data-state="invalid"] {
+			box-shadow:
+				inset 0 0 0 1.5px color-mix(in srgb, var(--bad) 72%, transparent),
+				0 16px 32px -18px color-mix(in srgb, var(--bad) 36%, transparent);
+			animation: ckVaultShake 0.28s var(--ease);
+		}
+	}
+
+	/* Ambient GPU color-field warmth anchored at the vault floor */
+	.ck-vault-glow {
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
+		opacity: 0.34;
+		background-image: color-field(
+			anchor(#ff8f71, 52% 104%, 148px),
+			anchor(#b84a14, 24% 98%, 112px),
+			anchor(#b84a14, 82% 98%, 112px)
+		);
+		transition: opacity 0.35s var(--ease);
+	}
+
+	.ck-vault-stage[data-state="ready"] .ck-vault-glow {
+		opacity: 0.56;
+	}
+
+	.ck-vault-stage[data-state="verified"] .ck-vault-glow {
+		opacity: 0.24;
+	}
+
+	/* Machined vault dial rotor + central emblem */
+	.ck-vault-head {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		text-align: center;
+	}
+
+	.ck-vault-dial-wrap {
+		position: relative;
+		display: grid;
+		place-items: center;
+		width: 66px;
+		height: 66px;
+	}
+
+	.ck-vault-dial {
+		position: absolute;
+		inset: 0;
+		border-radius: 999px;
+		background:
+			radial-gradient(circle at 50% 20%, rgb(255 255 255 / 12%), rgb(255 255 255 / 2%) 62%, transparent);
+		box-shadow:
+			inset 0 0 0 1.5px color-mix(in srgb, #ff8f71 34%, rgb(255 255 255 / 12%)),
+			0 6px 18px rgba(0, 0, 0, 0.55);
+		transition: transform 0.32s spring(320ms, 0.16);
+	}
+
+	/* Ember index notch on the rotor rim */
+	.ck-vault-notch {
+		position: absolute;
+		top: 3px;
+		left: 50%;
+		width: 6px;
+		height: 6px;
+		margin-left: -3px;
+		border-radius: 999px;
+		background: #ff8f71;
+		box-shadow: 0 0 10px #ff8f71;
+	}
+
+	.ck-vault-stage[data-state="verified"] .ck-vault-notch {
+		background: var(--ok);
+		box-shadow: 0 0 10px var(--ok);
+	}
+
+	.ck-vault-core {
+		position: relative;
+		z-index: 1;
+		display: grid;
+		place-items: center;
+		width: 42px;
+		height: 42px;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--bg-2) 90%, #0e1015);
+		box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%);
+		color: #ff8f71;
+		.ico {
+			width: 19px;
+			height: 19px;
+		}
+	}
+
+	.ck-vault-stage[data-state="verified"] .ck-vault-core {
+		color: var(--ok);
+	}
+
+	.ck-vault-title {
+		font: 600 16px/1.2 var(--sans);
+		letter-spacing: -0.02em;
+		color: #f5f6fa;
+	}
+
+	.ck-vault-sub {
+		max-width: 290px;
+		font: 400 12.5px/1.4 var(--sans);
+		color: #b4bac8;
+		text-wrap: pretty;
+	}
+
+	/* TactileDialCode: 6 recessed mechanical tumbler slots grouped 3 · 3 */
+	.ck-dial-slots {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 7px;
+		width: 100%;
+		padding: 4px 0;
+		cursor: text;
+	}
+
+	.ck-dial-sep {
+		font: 600 16px/1 var(--mono);
+		color: color-mix(in srgb, #ff8f71 68%, var(--t3));
+		padding: 0 1px;
+		user-select: none;
+	}
+
+	.ck-dial-slot {
+		position: relative;
+		display: grid;
+		place-items: center;
+		width: 42px;
+		height: 54px;
+		border-radius: 13px;
+		background: rgb(255 255 255 / 5%);
+		box-shadow:
+			inset 0 0 0 1px rgb(255 255 255 / 12%),
+			inset 0 2px 6px rgba(0, 0, 0, 0.35);
+		font: 650 22px/1 var(--mono);
+		font-variant-numeric: tabular-nums;
+		color: rgb(255 255 255 / 26%);
+		-stencil-text-effect: numeric;
+		transition:
+			box-shadow 0.2s var(--ease),
+			background-color 0.2s var(--ease),
+			color 0.16s var(--ease),
+			transform 0.2s var(--out);
+		&[data-active="true"] {
+			background: rgb(255 143 113 / 10%);
+			box-shadow:
+				inset 0 0 0 1.5px color-mix(in srgb, #ff8f71 78%, #fff),
+				0 0 16px -4px rgb(255 143 113 / 42%);
+			color: #ff8f71;
+		}
+		&[data-filled="true"] {
+			background: rgb(255 255 255 / 8%);
+			box-shadow:
+				inset 0 0 0 1.5px color-mix(in srgb, #ff8f71 62%, transparent),
+				0 4px 14px -6px rgb(255 143 113 / 45%);
+			color: #f5f6fa;
+			animation: ckSlotPop 0.24s var(--out);
+		}
+	}
+
+	/* Left-to-right staggered ember ignition wave when all 6 slots lock in */
+	.ck-vault-stage[data-state="ready"] .ck-dial-slot[data-filled="true"] {
+		box-shadow:
+			inset 0 0 0 1.5px #ff8f71,
+			0 0 18px -4px rgb(255 143 113 / 62%);
+		animation: ckSlotWave 0.48s var(--out) var(--slot-delay, 0ms) backwards;
+	}
+
+	.ck-vault-stage[data-state="verified"] .ck-dial-slot {
+		background: color-mix(in srgb, var(--ok) 14%, rgb(255 255 255 / 5%));
+		box-shadow:
+			inset 0 0 0 1.5px var(--ok),
+			0 0 16px -4px color-mix(in srgb, var(--ok) 58%, transparent);
+		color: #f5f6fa;
+	}
+
+	.ck-vault-stage[data-state="invalid"] .ck-dial-slot {
+		box-shadow: inset 0 0 0 1.5px var(--bad);
+	}
+
+	/* Real keyboard/paste input integrated cleanly under the tumbler strip */
+	.ck-dial-entry {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		width: 100%;
+	}
+
+	.ck-dial-input {
+		width: 100%;
+		height: 44px;
+		padding: 0 14px;
+		border: 0;
+		border-radius: 13px;
+		background: rgb(0 0 0 / 36%);
+		box-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%);
+		color: #f5f6fa;
+		font: 550 16px/1 var(--mono);
+		font-variant-numeric: tabular-nums;
+		letter-spacing: 0.16em;
+		text-align: center;
+		outline: none;
+		&:focus {
+			box-shadow: inset 0 0 0 1.5px color-mix(in srgb, #ff8f71 76%, transparent);
+		}
+	}
+
+	.ck-vault-cta {
+		position: relative;
+		z-index: 1;
+		width: 100%;
+		height: 48px;
+		padding: 0 18px;
+		border: 0;
+		border-radius: 999px;
+		background: linear-gradient(180deg, #ffffff, #ebedf3);
+		color: #14161d;
+		font: 650 15px/1 var(--sans);
+		letter-spacing: -0.01em;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		box-shadow: 0 8px 24px -8px rgb(255 143 113 / 52%);
+		transition:
+			transform 0.1s ease-out,
+			opacity 0.2s var(--ease);
+		&:active {
+			transform: scale(0.975);
+		}
+		.ico {
+			width: 17px;
+			height: 17px;
+		}
+	}
+
+	.ck-vault-stage[data-state="ready"] .ck-vault-cta {
+		background: linear-gradient(180deg, #ffa086, #ff8f71);
+		color: #15171e;
+		box-shadow: 0 10px 26px -8px rgb(255 143 113 / 72%);
+	}
 }
+
+@keyframes ckSlotPop {
+	0% {
+		transform: translateY(-4px) scale(0.95);
+	}
+	100% {
+		transform: translateY(0) scale(1);
+	}
+}
+
+@keyframes ckSlotWave {
+	0% {
+		transform: translateY(0);
+		box-shadow: inset 0 0 0 1px rgb(255 255 255 / 14%);
+	}
+	45% {
+		transform: translateY(-2px);
+		box-shadow:
+			inset 0 0 0 1.5px #ff8f71,
+			0 0 22px -2px rgb(255 143 113 / 82%);
+	}
+	100% {
+		transform: translateY(0);
+		box-shadow:
+			inset 0 0 0 1.5px #ff8f71,
+			0 0 18px -4px rgb(255 143 113 / 62%);
+	}
+}
+
+@keyframes ckVaultShake {
+	0%,
+	100% {
+		transform: translateX(0);
+	}
+	22% {
+		transform: translateX(-6px);
+	}
+	52% {
+		transform: translateX(6px);
+	}
+	80% {
+		transform: translateX(-3px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html.tn-phone {
+		.ck-vault-stage,
+		.ck-vault-dial,
+		.ck-dial-slot,
+		.ck-vault-cta {
+			animation: none;
+			transition: none;
+		}
+		.ck-dial-slot {
+			-stencil-text-effect: none;
+		}
+	}
+}
+
