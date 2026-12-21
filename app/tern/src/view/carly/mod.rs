@@ -67,8 +67,10 @@ use std::{borrow::Cow, rc::Rc, time::Duration};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use stencil_effects::follow::{self, DocumentFollow as _};
 use stencil_kit::{Button, Composer, ToastLevel};
 use stencil_markdown_view::{Fence, MarkdownHandle, MarkdownView};
+use stencil_math::Vec2;
 use stencil_thread::Wake;
 use stencil_ui::{
 	Document, EventKind, Key, NodeId, PointerButton, RetainedComponent, Tag, TimerId,
@@ -103,6 +105,9 @@ const SPIN_TICKS: u8 = 12;
 /// How often a `send_input` wait is looked at between output.
 const WAIT_TICK: Duration = Duration::from_millis(150);
 
+/// How long an open, idle Carly rests before curling into her sleeping morph.
+const SLEEP_IDLE_MS: f64 = 45_000.0;
+
 /// Carly in the window (a [`Tern`] field).
 #[derive(Default)]
 pub struct Carly {
@@ -110,6 +115,10 @@ pub struct Carly {
 	root: NodeId,
 	/// She shows.
 	open: bool,
+	/// Idle hibernation: she curled into her sleeping circle until woken.
+	asleep: bool,
+	/// Invalidates delayed idle-sleep timers when woken or closed.
+	sleep_epoch: u64,
 	/// An unsolicited task peek, without keyboard focus.
 	peek: bool,
 	/// Invalidates delayed quiet-peek dismissal after interaction.
@@ -508,6 +517,7 @@ enum PillAction {
 	UseHere,
 	Escape,
 	PeekTimeout(u64),
+	Sleep(u64),
 	Poll(u64),
 }
 
@@ -549,6 +559,8 @@ struct PillProps {
 struct PillState {
 	props:            PillProps,
 	asked_permission: bool,
+	orb:              Option<NodeId>,
+	eyes:             Option<NodeId>,
 	editor:           Option<NodeId>,
 	sphere:           Option<NodeId>,
 	log:              Option<NodeId>,
@@ -569,7 +581,15 @@ impl RetainedComponent for CarlyPill {
 	fn mount(doc: &mut Document, parent: NodeId, props: PillProps) -> (NodeId, PillState) {
 		let root = doc.create(Tag::Div);
 		doc.append(parent, root);
-		(root, PillState { props, asked_permission: false, editor: None, sphere: None, log: None })
+		(root, PillState {
+			props,
+			asked_permission: false,
+			orb: None,
+			eyes: None,
+			editor: None,
+			sphere: None,
+			log: None,
+		})
 	}
 
 	fn patch(doc: &mut Document, root: NodeId, state: &mut PillState, props: PillProps) {
@@ -603,6 +623,8 @@ impl RetainedComponent for CarlyPill {
 	fn render(doc: &mut Document, root: NodeId, state: &mut PillState) {
 		let p = &state.props;
 		let (mut pill, mut close, mut card) = (None, None, None);
+		let orb_ref = &mut state.orb;
+		let eyes_ref = &mut state.eyes;
 		let editor_ref = &mut state.editor;
 		let sphere_ref = &mut state.sphere;
 		let log_ref = &mut state.log;
@@ -623,12 +645,17 @@ impl RetainedComponent for CarlyPill {
 				<div ref={&mut pill} class="cy-pill">
 					<span class="cy-glow" aria-hidden="true"/>
 					<div class="cy-face">
-						<button class="cy-orb" title={p.orb_title.clone()}
+						<button ref={orb_ref} class="cy-orb" title={p.orb_title.clone()}
 							aria-label={stencil_i18n::tr!("files_carly.carly_mod.carly")}
 							on:click={PillAction::Orb}>
 							<span class="cy-blob a" aria-hidden="true"/>
 							<span class="cy-blob b" aria-hidden="true"/>
 							<span class="cy-blob c" aria-hidden="true"/>
+							<span ref={eyes_ref} class="cy-eyes" aria-hidden="true">
+								<span class="cy-eye"/>
+								<span class="cy-eye"/>
+							</span>
+							<span class="cy-zzz" aria-hidden="true">"z"</span>
 						</button>
 						<div class="cy-editor">
 							<Composer ref={editor_ref} props={composer(false)}/>
@@ -730,15 +757,26 @@ pub fn mount(app: &mut Tern) {
 	links(ui, log, None);
 	ui.on(root, EventKind::Dismiss, |doc, _| crate::view::defer(doc, dismissed));
 	// Before whatever in her takes the press: a press on her while she
-	// peeks gives her the keys.
+	// peeks gives her the keys, and any press wakes her from idle sleep.
 	ui.on_capture(root, EventKind::PointerDown, |doc, _| {
 		crate::view::defer(doc, |app| {
+			wake(app);
 			if app.carly.open && app.carly.peek {
 				app.carly.peek = false;
 				app.carly.peek_epoch = app.carly.peek_epoch.wrapping_add(1);
 				open(app);
 			}
 		});
+	});
+	ui.on_capture(root, EventKind::KeyDown, |doc, _| {
+		crate::view::defer(doc, wake);
+	});
+	// Smooth cursor-follow eye tracking while Carly is open and awake.
+	ui.on_event(body, EventKind::PointerMove, move |doc, ev| {
+		track_gaze(doc, root, Some(Vec2::new(ev.x, ev.y)));
+	});
+	ui.on_event(body, EventKind::PointerLeave, move |doc, _| {
+		track_gaze(doc, root, None);
 	});
 	ui.on_action::<PillAction>(root, |doc, action| {
 		let action = action.clone();
@@ -751,6 +789,16 @@ pub fn mount(app: &mut Tern) {
 			PillAction::PeekTimeout(epoch) => {
 				if app.carly.peek && app.carly.peek_epoch == epoch {
 					close(app);
+				}
+			},
+			PillAction::Sleep(epoch) => {
+				if app.carly.open
+					&& app.carly.sleep_epoch == epoch
+					&& !app.carly.voice.on
+					&& !working(app)
+				{
+					app.carly.asleep = true;
+					sync(app);
 				}
 			},
 			PillAction::Poll(epoch) => {
@@ -1044,6 +1092,8 @@ pub fn summon(app: &mut Tern) {
 pub fn open(app: &mut Tern) {
 	app.carly.peek = false;
 	app.carly.peek_epoch = app.carly.peek_epoch.wrapping_add(1);
+	app.carly.asleep = false;
+	app.carly.sleep_epoch = app.carly.sleep_epoch.wrapping_add(1);
 	super::menus::close(app);
 	super::palette::close(app);
 	if !app.carly.open {
@@ -1129,8 +1179,11 @@ pub fn close(app: &mut Tern) {
 	c.open = false;
 	c.peek = false;
 	c.peek_epoch = c.peek_epoch.wrapping_add(1);
+	c.asleep = false;
+	c.sleep_epoch = c.sleep_epoch.wrapping_add(1);
 	reset_recall(&mut app.ui);
 	let root = c.root;
+	track_gaze(&mut app.ui, root, None);
 	let moved = c.target != app.session.focus_id();
 	let restore = c.restore.take();
 	app.ui.hide_top_layer(root);
@@ -2127,7 +2180,7 @@ pub fn sync(app: &mut Tern) {
 	let props = PillProps {
 		open: app.carly.open,
 		live,
-		phase,
+		phase: phase.clone(),
 		placeholder: if busy {
 			stencil_i18n::tr!("files_carly.carly_mod.thinking").into_owned()
 		} else {
@@ -2145,12 +2198,81 @@ pub fn sync(app: &mut Tern) {
 		shows_card,
 	};
 	app.ui.patch_component::<CarlyPill>(root, props);
+	if !app.carly.open || matches!(phase.as_str(), "sleeping" | "muted" | "thinking") {
+		center_gaze(&mut app.ui, root);
+	}
+	if app.carly.open && phase == "idle" {
+		schedule_sleep(app);
+	}
 
 	block::sync(app);
 }
 
+/// Wakes Carly from idle sleep and resets her hibernation countdown.
+fn wake(app: &mut Tern) {
+	if !app.carly.open {
+		return;
+	}
+	let was_asleep = std::mem::replace(&mut app.carly.asleep, false);
+	if was_asleep {
+		sync(app);
+	} else if !app.carly.voice.on && !working(app) {
+		schedule_sleep(app);
+	}
+}
+
+/// Schedules Carly's gentle sleep morph after [`SLEEP_IDLE_MS`] of idle open
+/// time without interaction.
+fn schedule_sleep(app: &mut Tern) {
+	app.carly.sleep_epoch = app.carly.sleep_epoch.wrapping_add(1);
+	let epoch = app.carly.sleep_epoch;
+	let root = app.carly.root;
+	app.ui.after_for(root, SLEEP_IDLE_MS, move |doc| {
+		doc.emit(root, PillAction::Sleep(epoch));
+	});
+}
+
+/// Steers Carly's mascot eyes toward `pointer` via `-stencil-follow-target`,
+/// centering them when asleep, muted, hidden, or under reduced motion.
+fn track_gaze(doc: &mut Document, root: NodeId, pointer: Option<Vec2>) {
+	if doc.attr(root, "hidden").is_some() {
+		return;
+	}
+	let Some(state) = doc.component_state::<CarlyPill>(root) else {
+		return;
+	};
+	let (Some(orb), Some(eyes)) = (state.orb, state.eyes) else {
+		return;
+	};
+	let resting = matches!(
+		state.props.phase.as_str(),
+		"sleeping" | "muted" | "thinking"
+	);
+	let offset = match pointer {
+		Some(pt) if !resting && !doc.reduced_motion => {
+			let r = doc.rect(orb).raw();
+			if r.w > 0.0 && r.h > 0.0 {
+				let origin = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+				follow::gaze_offset(pt, origin, Vec2::new(3.0, 2.2), 140.0)
+			} else {
+				Vec2::ZERO
+			}
+		},
+		_ => Vec2::ZERO,
+	};
+	doc.set_follow_target(eyes, offset);
+}
+
+/// Centers Carly's mascot eyes without inspecting pointer coordinates.
+fn center_gaze(doc: &mut Document, root: NodeId) {
+	let Some(eyes) = doc.component_state::<CarlyPill>(root).and_then(|s| s.eyes) else {
+		return;
+	};
+	doc.set_follow_target(eyes, Vec2::ZERO);
+}
+
 /// The orb's phase: the voice's, else thinking while a turn runs, else
-/// idle.
+/// sleeping when hibernated/offline, else idle.
 fn phase(app: &Tern) -> String {
 	if app.carly.voice.on {
 		return if app.carly.voice.phase.is_empty() {
@@ -2161,6 +2283,9 @@ fn phase(app: &Tern) -> String {
 	}
 	if app.carly.turns.iter().any(|t| !t.done) {
 		return String::from("thinking");
+	}
+	if app.carly.asleep || link(app).is_some() {
+		return String::from("sleeping");
 	}
 	String::from("idle")
 }
