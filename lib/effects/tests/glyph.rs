@@ -17,6 +17,7 @@ mod test_gpu;
 
 test_gpu::batch!(shared_device_regressions:
 	css_reveal_scene_preserves_pixels_without_relayout,
+	css_decode_wave_scrambles_then_resolves_without_relayout,
 	retained_text_paint_follows_its_current_glyph_effect_owner,
 );
 
@@ -117,7 +118,7 @@ fn grammar_parses_serializes_and_rejects() {
 		assert!(parse_value(property, css).is_err(), "{}: {css} parsed", property.name());
 	}
 	for (property, list) in [
-		(glyph::effect_property(), &["none", "reveal", "morph", "numeric"][..]),
+		(glyph::effect_property(), &["none", "reveal", "morph", "numeric", "decode"][..]),
 		(glyph::stagger_property(), &["0.04"]),
 		(glyph::duration_property(), &["200ms"]),
 		(glyph::offset_property(), &["10px 20%"]),
@@ -243,6 +244,80 @@ fn css_reveal_scene_preserves_pixels_without_relayout() {
 	doc.remove_class(node, "reveal");
 	let cleared = frame(&mut doc, &mut renderer);
 	assert_eq!(cleared.pixels, plain.pixels, "class removal restores ordinary glyph paint");
+}
+
+#[test]
+fn css_decode_runs_once_on_class_add_replays_on_set_text_and_respects_reduced_motion() {
+	let mut doc = doc_with(
+		".decode { -stencil-text-effect: decode; -stencil-text-duration: 320ms; }",
+	);
+	let body = doc.body();
+	let host = el(&mut doc, body, Tag::Div, "decode");
+	doc.set_text(host, "OPENCODE RELOADED");
+	doc.update(0.0);
+	assert!(doc.glyph_effects_active(host), "decode starts automatically on mount");
+	doc.update(160.0);
+	assert!(doc.glyph_effects_active(host), "decode stays active mid-wave");
+	doc.update(340.0);
+	assert!(!doc.glyph_effects_active(host), "decode settles once duration elapses");
+	// Settled decode does not loop on subsequent updates.
+	doc.update(500.0);
+	assert!(!doc.glyph_effects_active(host));
+	// Live text update re-triggers decode wave on the mutated range.
+	doc.set_text(host, "OPENCODE UPDATED!");
+	doc.update(500.0);
+	assert!(doc.glyph_effects_active(host), "set_text triggers decode wave");
+	doc.update(860.0);
+	assert!(!doc.glyph_effects_active(host));
+	// Reduced motion commits immediately with zero active decode motion.
+	doc.reduced_motion = true;
+	doc.set_text(host, "OPENCODE FINAL");
+	doc.update(900.0);
+	assert!(!doc.glyph_effects_active(host), "reduced motion suppresses decode wave");
+}
+
+#[cfg_attr(not(target_os = "macos"), test)]
+fn css_decode_wave_scrambles_then_resolves_without_relayout() {
+	let Ok(gpu) = test_gpu::device() else {
+		return;
+	};
+	let mut renderer = gfx::Renderer::new(&gpu);
+	let mut doc = doc_with(
+		"body{margin:0}div{font-family:Geist;font-size:24px;color:black}
+		.decode{-stencil-text-effect:decode;-stencil-text-stagger:0.04;
+		animation:decode-resolve 300ms linear both}
+		@keyframes decode-resolve{from{-stencil-progress:0}to{-stencil-progress:1}}",
+	);
+	doc.set_viewport(300.0, 64.0, 1.0);
+	let node = doc.create(Tag::Div);
+	doc.append(doc.body(), node);
+	doc.set_text(node, "OPENCODE");
+	let frame = |doc: &mut Document, renderer: &mut gfx::Renderer| {
+		doc.update(doc.now);
+		let scene = doc.scene(&gpu, renderer).clone();
+		renderer.render_to_image(&gpu, &scene, &mut doc.fonts, 300, 64, 1.0, Rgba::WHITE)
+	};
+	let plain = frame(&mut doc, &mut renderer);
+	let white = Rgba8([255; 4]);
+	assert!(plain.pixels.iter().any(|pixel| *pixel != white));
+	doc.add_class(node, "decode");
+	let start = frame(&mut doc, &mut renderer);
+	assert!(
+		start.pixels.iter().any(|pixel| *pixel != white),
+		"decode wave renders scramble glyphs at start"
+	);
+	assert_ne!(start.pixels, plain.pixels, "scrambled start differs from final text");
+	let structure = doc.structure_generation();
+	let laid_out = doc.flush_times().laid_out;
+	doc.seek_animations(150.0);
+	let mid = frame(&mut doc, &mut renderer);
+	assert_ne!(mid.pixels, start.pixels, "wave advances mid-duration");
+	assert_ne!(mid.pixels, plain.pixels, "tail still decoding mid-wave");
+	assert_eq!(doc.structure_generation(), structure, "zero DOM mutation");
+	assert_eq!(doc.flush_times().laid_out, laid_out, "zero relayout during decode");
+	doc.seek_animations(300.0);
+	let settled = frame(&mut doc, &mut renderer);
+	assert_eq!(settled.pixels, plain.pixels, "settled decode matches exact static pixels");
 }
 
 #[cfg_attr(not(target_os = "macos"), test)]
