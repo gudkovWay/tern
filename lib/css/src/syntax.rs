@@ -450,7 +450,7 @@ impl Extensions {
 			&["-stencil-snapshot-transition"],
 		);
 		self.add("<length>", &["-stencil-text-blur"]);
-		self.add("none | reveal | morph | numeric", &["-stencil-text-effect"]);
+		self.add("none | reveal | morph | numeric | decode", &["-stencil-text-effect"]);
 		self.add("<length>+", &["-stencil-text-offset"]);
 		self.add("<number>+", &["-stencil-text-scale"]);
 		for name in ["color-field", "flux", "mesh-gradient", "perimeter-gradient"] {

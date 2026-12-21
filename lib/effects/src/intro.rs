@@ -52,6 +52,8 @@ pub enum Pattern {
 	Glyphs,
 	/// Braille dots.
 	Braille,
+	/// Gravitational-lensing orbital particle field.
+	Orbit,
 }
 
 impl Pattern {
@@ -60,6 +62,7 @@ impl Pattern {
 		match self {
 			Self::Glyphs => "glyphs",
 			Self::Braille => "braille",
+			Self::Orbit => "orbit",
 		}
 	}
 
@@ -68,6 +71,7 @@ impl Pattern {
 		match self {
 			Self::Glyphs => 0.0,
 			Self::Braille => 1.0,
+			Self::Orbit => 2.0,
 		}
 	}
 }
@@ -172,6 +176,7 @@ fn parse(input: &mut Parser<'_>) -> PResult<Vec<Value>> {
 	let pattern = match css_grammar::ident_lower(input)?.as_str() {
 		"glyphs" => Pattern::Glyphs,
 		"braille" => Pattern::Braille,
+		"orbit" => Pattern::Orbit,
 		_ => return invalid(stencil_i18n::tr!("css.intro-pattern", function = "omp-intro")),
 	};
 	let layer = match css_grammar::ident_lower(input)?.as_str() {

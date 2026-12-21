@@ -1069,17 +1069,40 @@ pub(super) fn fit_slot(cx: &mut Cx<'_>) {
 	let own = |px: f32| (px / per_px * 2.0).round() / 2.0;
 	let (hx, hy) = (s.x + s.w / 2.0, s.y + s.h / 2.0);
 	let mark = [own(l.x + l.w / 2.0 - hx), own(hy - (l.y + l.h / 2.0)), own(l.w), own(hy - top)];
-	if cx.st.composer.mark == Some(mark) {
-		return;
+	if cx.st.composer.mark != Some(mark) {
+		cx.st.composer.mark = Some(mark);
+		let [x, y, w, sky] = mark;
+		cx.ui
+			.style(slot)
+			.var("--sf-mark-x", Length::Px(x))
+			.var("--sf-mark-y", Length::Px(y))
+			.var("--sf-mark-w", Length::Px(w))
+			.var("--sf-sky", Length::Px(sky));
 	}
-	cx.st.composer.mark = Some(mark);
-	let [x, y, w, sky] = mark;
-	cx.ui
-		.style(slot)
-		.var("--sf-mark-x", Length::Px(x))
-		.var("--sf-mark-y", Length::Px(y))
-		.var("--sf-mark-w", Length::Px(w))
-		.var("--sf-sky", Length::Px(sky));
+	// Publish the floating composer's half-size and gentle focus/typing energy
+	// for `sf-intro-orbit-field` so its lensing SDF wraps the actual bezel.
+	let comp_rect = composer(cx)
+		.map(|el| cx.ui.rect_now(el).raw())
+		.filter(|r| r.w > 16.0 && r.h > 16.0);
+	let comp_hx = comp_rect.map_or(368.0, |r| own(r.w * 0.5).max(80.0));
+	let comp_hy = comp_rect.map_or(66.0, |r| own(r.h * 0.5).max(32.0));
+	let typing = composer_node(cx.st, cx.doc()).is_some_and(|col| !draft(cx.doc(), col).is_empty());
+	let energy = if !cx.env.focused || !cx.env.window_focused || cx.env.reduce_motion {
+		0.0
+	} else if typing {
+		28.0
+	} else {
+		14.0
+	};
+	let orbit = [comp_hx, comp_hy, energy];
+	if cx.st.composer.orbit != Some(orbit) {
+		cx.st.composer.orbit = Some(orbit);
+		cx.ui
+			.style(slot)
+			.var("--sf-composer-hx", Length::Px(comp_hx))
+			.var("--sf-composer-hy", Length::Px(comp_hy))
+			.var("--sf-orbit-energy", Length::Px(energy));
+	}
 }
 
 /// Keeps the directory the program works in ([`Env::place`]) as a

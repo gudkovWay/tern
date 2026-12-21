@@ -22,8 +22,8 @@ use stencil_math::{DVec2, Mat4, Size, Vec2, Vec3};
 use stencil_ui::{
 	ComputedStyle, Document, ElementExtension, ExtensionDesc, ExtensionId, Interest, NodeId,
 	css::{
-		self, Invalidation, Keyword, NativeValue, PResult, Parser, Property, PropertyDesc, Syntax,
-		Value, grammar as css_grammar, invalid,
+		self, Invalidation, Keyword, Length, NativeValue, PResult, Parser, Property, PropertyDesc,
+		Syntax, Value, grammar as css_grammar, invalid,
 		physics::{FollowParams, FollowState},
 	},
 	register_extension,
@@ -490,7 +490,32 @@ impl ElementExtension for Extension {
 	}
 }
 
-/// CSS follow queries on a [`Document`].
+/// Computes a smoothly clamped elliptical gaze offset (CSS px) from `origin`
+/// toward `pointer`, bounded inside `±max` with hyperbolic radial saturation
+/// over `reach` px. Returns [`Vec2::ZERO`] for non-finite inputs or
+/// non-positive radii.
+pub fn gaze_offset(pointer: Vec2, origin: Vec2, max: Vec2, reach: f32) -> Vec2 {
+	if !pointer.is_finite()
+		|| !origin.is_finite()
+		|| !max.is_finite()
+		|| !reach.is_finite()
+		|| max.x <= 0.0
+		|| max.y <= 0.0
+		|| reach <= 0.0
+	{
+		return Vec2::ZERO;
+	}
+	let delta = pointer - origin;
+	let dist = delta.length();
+	if dist <= 1e-4 {
+		return Vec2::ZERO;
+	}
+	let dir = delta / dist;
+	let mag = dist / (dist + reach);
+	Vec2::new(dir.x * max.x * mag, dir.y * max.y * mag)
+}
+
+/// CSS follow queries and helpers on a [`Document`].
 pub trait DocumentFollow {
 	/// Whether this CSS follower is currently moving toward its target.
 	fn follow_active(&self, node: NodeId) -> bool;
@@ -498,6 +523,11 @@ pub trait DocumentFollow {
 	/// Current analytic state of a CSS follower; `None` for ordinary nodes.
 	/// Read after `update`/`flush` when inspecting newly changed CSS.
 	fn follow_sample(&self, node: NodeId) -> Option<FollowState>;
+
+	/// Updates `-stencil-follow-target` on `node` to `offset` (CSS px).
+	/// Snaps to [`Vec2::ZERO`] when reduced motion is active or `offset` is
+	/// non-finite.
+	fn set_follow_target(&mut self, node: NodeId, offset: Vec2);
 }
 
 impl DocumentFollow for Document {
@@ -508,10 +538,70 @@ impl DocumentFollow for Document {
 	fn follow_sample(&self, node: NodeId) -> Option<FollowState> {
 		entry(self, node).map(|entry| entry.state)
 	}
+
+	fn set_follow_target(&mut self, node: NodeId, offset: Vec2) {
+		if !self.contains(node) {
+			return;
+		}
+		let target = if self.reduced_motion || !offset.is_finite() {
+			Vec2::ZERO
+		} else {
+			offset
+		};
+		self.style(node).set(
+			target_property(),
+			Value::LengthPair([Length::Px(target.x), Length::Px(target.y)]),
+		);
+	}
 }
 
 /// `node`'s follower state in `doc`.
 fn entry(doc: &Document, node: NodeId) -> Option<&Entry> {
 	let id = *EXTENSION.get()?;
 	doc.extension::<Extension>(id)?.entries.get(&node)
+}
+
+#[cfg(test)]
+mod tests {
+	use stencil_ui::Tag;
+
+	use super::*;
+
+	#[test]
+	fn gaze_offset_clamps_within_ellipse_and_handles_degenerate_inputs() {
+		let max = Vec2::new(3.0, 2.0);
+		assert_eq!(gaze_offset(Vec2::new(10.0, 10.0), Vec2::new(10.0, 10.0), max, 120.0), Vec2::ZERO);
+		assert_eq!(gaze_offset(Vec2::NAN, Vec2::ZERO, max, 120.0), Vec2::ZERO);
+		assert_eq!(gaze_offset(Vec2::new(10.0, 0.0), Vec2::ZERO, max, 0.0), Vec2::ZERO);
+		let far = gaze_offset(Vec2::new(10_000.0, 0.0), Vec2::ZERO, max, 120.0);
+		assert!(far.x > 2.9 && far.x <= max.x && far.y.abs() < 1e-4);
+		let diag = gaze_offset(Vec2::new(400.0, 400.0), Vec2::ZERO, max, 100.0);
+		let norm = (diag.x / max.x).hypot(diag.y / max.y);
+		assert!(diag.x > 0.0 && diag.y > 0.0 && norm <= 1.0);
+	}
+
+	#[test]
+	fn set_follow_target_respects_reduced_motion() {
+		<crate::Effects as stencil_ui::Plugin>::register();
+		let mut doc = Document::new();
+		assert!(
+			doc.add_sheet(
+				"follow-test.css",
+				".eyes { -stencil-follow: follow(4.5 0.82 0); width: 20px; height: 20px; }"
+			)
+			.is_empty()
+		);
+		let node = doc.create(Tag::Div);
+		doc.add_class(node, "eyes");
+		doc.append(doc.body(), node);
+		doc.update(0.0);
+		doc.set_follow_target(node, Vec2::new(2.5, -1.5));
+		doc.update(16.0);
+		assert!(doc.follow_active(node));
+		doc.reduced_motion = true;
+		doc.set_follow_target(node, Vec2::new(2.5, -1.5));
+		doc.update(32.0);
+		assert!(!doc.follow_active(node));
+		assert_eq!(doc.follow_sample(node).unwrap().position, DVec2::ZERO);
+	}
 }

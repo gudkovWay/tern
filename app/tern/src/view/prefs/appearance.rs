@@ -622,7 +622,7 @@ fn programs(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let intros = std::array::from_fn::<_, { WelcomeIntro::ALL.len() }, _>(|i| {
 		(WelcomeIntro::ALL[i], labels[i].as_ref())
 	});
-	segmented(
+	let ctl = segmented(
 		doc,
 		prefs,
 		model,
@@ -633,6 +633,7 @@ fn programs(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.welcome_intro,
 		|s, v| s.welcome_intro = v,
 	);
+	stack(doc, ctl);
 	let labels = std::array::from_fn::<_, { ProgramSettings::ALL.len() }, _>(|i| {
 		ProgramSettings::ALL[i].localized_label()
 	});

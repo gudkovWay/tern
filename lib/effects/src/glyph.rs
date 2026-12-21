@@ -86,10 +86,12 @@ pub enum TextEffect {
 	Morph,
 	/// Automatic numeric text replacement.
 	Numeric,
+	/// Left-to-right scramble-to-resolve glyph decode wave.
+	Decode,
 }
 
 /// The `-stencil-text-effect` keywords, in [`TextEffect`] order.
-const EFFECTS: &[&str] = &["none", "reveal", "morph", "numeric"];
+const EFFECTS: &[&str] = &["none", "reveal", "morph", "numeric", "decode"];
 
 /// The longhands glyph effects own.
 #[derive(Clone, Copy)]
@@ -156,6 +158,7 @@ pub fn text_effect(style: &ComputedStyle) -> TextEffect {
 		Value::Ident("reveal") => TextEffect::Reveal,
 		Value::Ident("morph") => TextEffect::Morph,
 		Value::Ident("numeric") => TextEffect::Numeric,
+		Value::Ident("decode") => TextEffect::Decode,
 		_ => TextEffect::None,
 	}
 }
@@ -279,10 +282,37 @@ impl Default for GlyphTransition {
 	}
 }
 
+/// A left-to-right scramble-to-resolve glyph decode wave.
+#[derive(Clone, Copy, Debug)]
+pub struct GlyphDecode {
+	/// Duration of the decode sweep per cluster, in document milliseconds.
+	pub duration_ms: f64,
+	/// Delay between visual clusters, in milliseconds.
+	pub stagger_ms:  f64,
+	/// Initial offset, scale, alpha and local-pixel blur as glyphs snap in.
+	pub from:        gfx::GlyphEffect,
+}
+
+impl Default for GlyphDecode {
+	fn default() -> Self {
+		Self {
+			duration_ms: 320.0,
+			stagger_ms:  16.0,
+			from:        gfx::GlyphEffect {
+				offset:  Vec2::new(0.0, 2.0),
+				scale:   Vec2::splat(0.98),
+				opacity: 0.0,
+				blur:    1.25,
+			},
+		}
+	}
+}
+
 /// An explicit effect whose owner has not published its shaped text yet.
 enum PendingCapture {
 	Values(Vec<gfx::GlyphEffect>),
 	Reveal(GlyphReveal),
+	Decode(GlyphDecode),
 	TailReveal {
 		floor:     usize,
 		options:   GlyphReveal,
@@ -316,8 +346,12 @@ struct Glyphs {
 	morphs:             HashMap<NodeId, PendingMorph>,
 	/// Sparse CSS owners registered by style finalization.
 	css_nodes:          HashSet<NodeId>,
-	/// CSS owners selecting reveal, the only effect that can start on flush.
+	/// CSS owners selecting reveal, which starts on flush.
 	css_reveals:        HashSet<NodeId>,
+	/// CSS owners selecting decode, which starts on flush and on text change.
+	css_decodes:        HashSet<NodeId>,
+	/// CSS decode owners whose initial one-shot decode has already started.
+	css_decoded:        HashSet<NodeId>,
 	/// CSS owners dirty since publication; `true` if the latest style cleared
 	/// the effect.
 	css_dirty:          HashMap<NodeId, bool>,
@@ -349,6 +383,8 @@ impl Glyphs {
 			morphs: HashMap::default(),
 			css_nodes: HashSet::default(),
 			css_reveals: HashSet::default(),
+			css_decodes: HashSet::default(),
+			css_decoded: HashSet::default(),
 			css_dirty: HashMap::default(),
 			css_layout: [0; 2],
 			css_reduced: false,
@@ -414,6 +450,8 @@ impl Glyphs {
 		self.left.remove(&node);
 		self.css_nodes.remove(&node);
 		self.css_reveals.remove(&node);
+		self.css_decodes.remove(&node);
+		self.css_decoded.remove(&node);
 		self.css_dirty.remove(&node);
 	}
 
@@ -537,6 +575,7 @@ impl Glyphs {
 			match capture {
 				PendingCapture::Values(values) => self.apply_values(doc, node, &values),
 				PendingCapture::Reveal(options) => self.reveal(doc, node, options),
+				PendingCapture::Decode(options) => self.decode(doc, node, options),
 				PendingCapture::TailReveal { floor, options, prev_born } => {
 					self.reveal_tail(doc, node, floor, options, prev_born);
 				},
@@ -572,6 +611,36 @@ impl Glyphs {
 			stagger:  millis(options.stagger_ms),
 			last:     doc.now,
 			kind:     MotionKind::Reveal(options.from),
+			ghosts:   RefCell::default(),
+			css:      None,
+		};
+		if motion.count(&snapshot) == 0 || motion.end(&snapshot) == 0.0 {
+			return;
+		}
+		self.hold(doc, node, Entry {
+			snapshot,
+			values: Vec::new(),
+			motion: Some(motion),
+			margin_cache: std::cell::Cell::new(None),
+		});
+		invalidate(doc, node);
+	}
+
+	fn decode(&mut self, doc: &mut Document, node: NodeId, options: GlyphDecode) {
+		if doc.reduced_motion {
+			return;
+		}
+		let snapshot = doc.capture_glyphs(node);
+		let motion = Motion {
+			start:    doc.now,
+			duration: millis(options.duration_ms),
+			stagger:  millis(options.stagger_ms),
+			last:     doc.now,
+			kind:     MotionKind::Decode {
+				from:           options.from,
+				settled_prefix: 0,
+				pool:           RefCell::default(),
+			},
 			ghosts:   RefCell::default(),
 			css:      None,
 		};
@@ -698,35 +767,67 @@ impl Glyphs {
 				&& (layout_changed || preference_changed || pending.contains_key(&node))
 		};
 		if !reduced
-			&& self
+			&& (self
 				.css_reveals
 				.iter()
 				.any(|&node| can_start(&entries, node))
+				|| self.css_decodes.iter().any(|&node| {
+					can_start(&entries, node) && !self.css_decoded.contains(&node)
+				}))
 		{
-			// Keep the registration scan's insertion order when starting reveals:
-			// the entry table is also the paint order of retained morph exits.
+			// Keep the registration scan's insertion order when starting reveals
+			// and decodes: the entry table is also the paint order of retained
+			// exits and scramble overlays.
 			for &node in &self.css_nodes {
-				if !self.css_reveals.contains(&node) || !can_start(&entries, node) {
+				let is_reveal = self.css_reveals.contains(&node);
+				let is_decode =
+					self.css_decodes.contains(&node) && !self.css_decoded.contains(&node);
+				if (!is_reveal && !is_decode) || !can_start(&entries, node) {
 					continue;
 				}
 				let mut config = css_config(doc, node, false, 1.0);
 				config.stamp = TextStamp::of(doc, node, layout[0]);
 				config.fingerprint = self.fingerprint(doc, node);
 				let snapshot = doc.capture_glyphs(node);
-				entries.insert(node, Entry {
-					snapshot,
-					values: Vec::new(),
-					margin_cache: std::cell::Cell::new(None),
-					motion: Some(Motion {
-						start:    doc.now,
-						duration: config.duration,
-						stagger:  0.0,
-						last:     doc.now,
-						kind:     MotionKind::Reveal(config.from),
-						ghosts:   RefCell::default(),
-						css:      Some(config),
-					}),
-				});
+				if is_decode {
+					self.css_decoded.insert(node);
+					if config.progress.is_none() && config.duration <= 0.0 {
+						continue;
+					}
+					entries.insert(node, Entry {
+						snapshot,
+						values: Vec::new(),
+						margin_cache: std::cell::Cell::new(None),
+						motion: Some(Motion {
+							start:    doc.now,
+							duration: config.duration,
+							stagger:  0.0,
+							last:     doc.now,
+							kind:     MotionKind::Decode {
+								from:           config.from,
+								settled_prefix: 0,
+								pool:           RefCell::default(),
+							},
+							ghosts:   RefCell::default(),
+							css:      Some(config),
+						}),
+					});
+				} else {
+					entries.insert(node, Entry {
+						snapshot,
+						values: Vec::new(),
+						margin_cache: std::cell::Cell::new(None),
+						motion: Some(Motion {
+							start:    doc.now,
+							duration: config.duration,
+							stagger:  0.0,
+							last:     doc.now,
+							kind:     MotionKind::Reveal(config.from),
+							ghosts:   RefCell::default(),
+							css:      Some(config),
+						}),
+					});
+				}
 				dirty.push(node);
 			}
 		}
@@ -768,7 +869,8 @@ impl Glyphs {
 				*previous
 			};
 			if config.mode != previous.mode
-				|| (config.mode != TextEffect::Reveal && config.progress == Some(1.0))
+				|| (!matches!(config.mode, TextEffect::Reveal | TextEffect::Decode)
+					&& config.progress == Some(1.0))
 			{
 				reach_changed = true;
 				dirty.push(target);
@@ -835,6 +937,12 @@ impl ElementExtension for Glyphs {
 				self.css_reveals.insert(node);
 			} else {
 				self.css_reveals.remove(&node);
+			}
+			if mode == TextEffect::Decode {
+				self.css_decodes.insert(node);
+			} else {
+				self.css_decodes.remove(&node);
+				self.css_decoded.remove(&node);
 			}
 			self.css_dirty.insert(node, mode == TextEffect::None);
 			return Interest::Track;
@@ -1108,98 +1216,132 @@ impl ElementExtension for Glyphs {
 			let Some(motion) = &entry.motion else {
 				continue;
 			};
-			let MotionKind::Morph { old, used, offset, scale, blur, .. } = &motion.kind else {
-				continue;
-			};
-			let mut scratch = motion.ghosts.borrow_mut();
-			let GhostScratch { glyphs, effects, paints } = &mut *scratch;
-			glyphs.clear();
-			effects.clear();
-			let mut paint: Option<&Rc<gfx::Paint>> = None;
-			let mut paint_at = at;
-			let mut run_keys: Option<((u32, u32, text::GlyphMask, text::TextSnap), text::RunGlyphs)> =
-				None;
-			let now = entry.paint_time(cx.doc, target);
-			for (ci, cluster) in old.clusters.iter().enumerate() {
-				if used[ci] {
-					continue;
-				}
-				let t = motion.progress(&entry.snapshot, ci, now);
-				if t >= 1.0 {
-					continue;
-				}
-				for captured in &cluster.glyphs {
-					let next_at = at + captured.paint_offset;
-					if let Some(previous) = paint
-						&& (!Rc::ptr_eq(previous, &captured.paint) || paint_at != next_at)
-					{
-						emit_ghosts(cx.scene, glyphs, effects, previous, paint_at, paints);
-						glyphs.clear();
-						effects.clear();
-					}
-					paint = Some(&captured.paint);
-					paint_at = next_at;
-					let parameters =
-						(captured.font, captured.size.to_bits(), captured.mask, captured.text_snap);
-					let keys = match run_keys {
-						Some((held, keys)) if held == parameters => keys,
-						_ => {
-							let run = text::GlyphRun {
-								font: captured.font,
-								size: captured.size,
-								..Default::default()
-							};
-							let keys = text::Paragraph::default().run_glyphs(
-								cx.fonts,
-								&run,
-								captured.mask,
-								captured.text_snap,
-								cx.scale,
-							);
-							run_keys = Some((parameters, keys));
-							keys
-						},
-					};
-					let effect = exit_effect(captured.effect, *offset, *scale, *blur, t);
-					if captured.sideways {
-						if let Some(previous) = paint.take() {
-							emit_ghosts(cx.scene, glyphs, effects, previous, paint_at, paints);
-							glyphs.clear();
-							effects.clear();
-						}
-						let (key, x) = keys.key(&captured.glyph, 0.0);
-						let p = at + captured.at;
-						let reach =
-							captured.size * effect.scale.x.abs().max(effect.scale.y.abs()).max(1.0) * 2.0
-								+ effect.blur * 3.0
-								+ effect.offset.length();
-						let mut layer =
-							gfx::Layer::new(gfx::Rect::new(-reach, -reach, 2.0 * reach, 2.0 * reach));
-						layer.transform =
-							Mat4::from_cols(Vec4::Y, -Vec4::X, Vec4::Z, p.extend(0.0).extend(1.0));
-						layer.raster_scale = Some(cx.scale);
-						layer.raster_offset = Some(Vec2::ZERO);
-						cx.scene.push_layer(layer);
-						let glyph =
-							gfx::GlyphInstance { key: gfx::GlyphKey(key.0), x: x / cx.scale, y: 0.0 };
-						let paint = captured.paint.clockwise_local(next_at - p);
-						cx.scene
-							.glyphs_effects(&[glyph], &[effect.clockwise_local()], &paint);
-						cx.scene.pop_layer();
+			match &motion.kind {
+				MotionKind::Decode { settled_prefix, pool, .. } => {
+					if !entry.enabled() {
 						continue;
 					}
-					let (key, x) =
-						keys.key(&captured.glyph, (at.x + captured.at.x) * cx.scale + cx.offset[0]);
-					glyphs.push(gfx::GlyphInstance {
-						key: gfx::GlyphKey(key.0),
-						x:   (x - cx.offset[0]) / cx.scale,
-						y:   cx.snap_y(at.y + captured.at.y),
-					});
-					effects.push(effect);
-				}
-			}
-			if let Some(paint) = paint {
-				emit_ghosts(cx.scene, glyphs, effects, paint, paint_at, paints);
+					paint_decode_scramble(
+						cx,
+						entry,
+						motion,
+						target,
+						*settled_prefix,
+						&mut pool.borrow_mut(),
+					);
+				},
+				MotionKind::Morph { old, used, offset, scale, blur, .. } => {
+					let mut scratch = motion.ghosts.borrow_mut();
+					let GhostScratch { glyphs, effects, paints } = &mut *scratch;
+					glyphs.clear();
+					effects.clear();
+					let mut paint: Option<&Rc<gfx::Paint>> = None;
+					let mut paint_at = at;
+					let mut run_keys: Option<(
+						(u32, u32, text::GlyphMask, text::TextSnap),
+						text::RunGlyphs,
+					)> = None;
+					let now = entry.paint_time(cx.doc, target);
+					for (ci, cluster) in old.clusters.iter().enumerate() {
+						if used[ci] {
+							continue;
+						}
+						let t = motion.progress(&entry.snapshot, ci, now);
+						if t >= 1.0 {
+							continue;
+						}
+						for captured in &cluster.glyphs {
+							let next_at = at + captured.paint_offset;
+							if let Some(previous) = paint
+								&& (!Rc::ptr_eq(previous, &captured.paint) || paint_at != next_at)
+							{
+								emit_ghosts(cx.scene, glyphs, effects, previous, paint_at, paints);
+								glyphs.clear();
+								effects.clear();
+							}
+							paint = Some(&captured.paint);
+							paint_at = next_at;
+							let parameters = (
+								captured.font,
+								captured.size.to_bits(),
+								captured.mask,
+								captured.text_snap,
+							);
+							let keys = match run_keys {
+								Some((held, keys)) if held == parameters => keys,
+								_ => {
+									let run = text::GlyphRun {
+										font: captured.font,
+										size: captured.size,
+										..Default::default()
+									};
+									let keys = text::Paragraph::default().run_glyphs(
+										cx.fonts,
+										&run,
+										captured.mask,
+										captured.text_snap,
+										cx.scale,
+									);
+									run_keys = Some((parameters, keys));
+									keys
+								},
+							};
+							let effect = exit_effect(captured.effect, *offset, *scale, *blur, t);
+							if captured.sideways {
+								if let Some(previous) = paint.take() {
+									emit_ghosts(cx.scene, glyphs, effects, previous, paint_at, paints);
+									glyphs.clear();
+									effects.clear();
+								}
+								let (key, x) = keys.key(&captured.glyph, 0.0);
+								let p = at + captured.at;
+								let reach = captured.size
+									* effect.scale.x.abs().max(effect.scale.y.abs()).max(1.0)
+									* 2.0 + effect.blur * 3.0
+									+ effect.offset.length();
+								let mut layer = gfx::Layer::new(gfx::Rect::new(
+									-reach,
+									-reach,
+									2.0 * reach,
+									2.0 * reach,
+								));
+								layer.transform = Mat4::from_cols(
+									Vec4::Y,
+									-Vec4::X,
+									Vec4::Z,
+									p.extend(0.0).extend(1.0),
+								);
+								layer.raster_scale = Some(cx.scale);
+								layer.raster_offset = Some(Vec2::ZERO);
+								cx.scene.push_layer(layer);
+								let glyph = gfx::GlyphInstance {
+									key: gfx::GlyphKey(key.0),
+									x:   x / cx.scale,
+									y:   0.0,
+								};
+								let paint = captured.paint.clockwise_local(next_at - p);
+								cx.scene
+									.glyphs_effects(&[glyph], &[effect.clockwise_local()], &paint);
+								cx.scene.pop_layer();
+								continue;
+							}
+							let (key, x) = keys.key(
+								&captured.glyph,
+								(at.x + captured.at.x) * cx.scale + cx.offset[0],
+							);
+							glyphs.push(gfx::GlyphInstance {
+								key: gfx::GlyphKey(key.0),
+								x:   (x - cx.offset[0]) / cx.scale,
+								y:   cx.snap_y(at.y + captured.at.y),
+							});
+							effects.push(effect);
+						}
+					}
+					if let Some(paint) = paint {
+						emit_ghosts(cx.scene, glyphs, effects, paint, paint_at, paints);
+					}
+				},
+				MotionKind::Reveal(_) | MotionKind::TailReveal { .. } => {},
 			}
 		}
 	}
@@ -1385,7 +1527,7 @@ impl PendingCss {
 	fn of(doc: &Document, node: NodeId) -> Option<Self> {
 		let owner = css_owner(doc, node)?;
 		let mode = text_effect(&doc.node(owner).style().computed);
-		if !matches!(mode, TextEffect::Morph | TextEffect::Numeric) {
+		if !matches!(mode, TextEffect::Morph | TextEffect::Numeric | TextEffect::Decode) {
 			return None;
 		}
 		let controlled = css_controlled(doc, owner, css_progress(doc, owner));
@@ -1500,6 +1642,37 @@ impl PendingMorph {
 		if let Some(config) = &mut css {
 			config.stamp = TextStamp::of(doc, target, doc.layout_revision(doc.root()));
 			config.fingerprint = glyphs.fingerprint(doc, target);
+			if config.mode == TextEffect::Decode {
+				let settled_prefix = self
+					.old
+					.clusters
+					.iter()
+					.zip(&snapshot.clusters)
+					.take_while(|(a, b)| a.text == b.text)
+					.count();
+				if settled_prefix >= snapshot.clusters.len() {
+					return None;
+				}
+				let motion = Motion {
+					start: self.start,
+					duration,
+					stagger,
+					last: doc.now,
+					kind: MotionKind::Decode {
+						from: config.from,
+						settled_prefix,
+						pool: RefCell::default(),
+					},
+					ghosts: RefCell::default(),
+					css,
+				};
+				return Some(Entry {
+					snapshot,
+					values: Vec::new(),
+					motion: Some(motion),
+					margin_cache: std::cell::Cell::new(None),
+				});
+			}
 		}
 		let (matched, used) = match_morph(&self.old, self.live, &snapshot, self.numeric.is_some());
 		if let Some(roll) = self.numeric {
@@ -1562,10 +1735,161 @@ struct Motion {
 	css:      Option<CssMotion>,
 }
 
+/// High-signal technical ASCII glyph pool used during `decode` scramble waves.
+const DECODE_POOL: &str = "#03=:/+";
+
+/// Cached shaped `(font_id, glyph_id)` entries for [`DECODE_POOL`], keyed by
+/// `(source_font, size_bits)`, so scramble frames never re-shape per tick.
+#[derive(Default)]
+struct DecodePool {
+	faces: HashMap<(u32, u32), Vec<(u32, u16)>>,
+}
+
+impl DecodePool {
+	fn glyphs(
+		&mut self,
+		doc: &Document,
+		fonts: &mut text::FontSystem,
+		node: NodeId,
+		source_font: u32,
+		size: f32,
+		fallback_glyph: u16,
+	) -> &[(u32, u16)] {
+		let key = (source_font, size.to_bits());
+		self.faces.entry(key).or_insert_with(|| {
+			let elem = if doc.node(node).is_text() {
+				doc.parent(node).unwrap_or(node)
+			} else {
+				node
+			};
+			let mut style = stencil_ui::style::text_style(&doc.node(elem).style().computed);
+			style.size = size;
+			let para = text::layout(
+				fonts,
+				&[text::InlineItem::Text { text: DECODE_POOL.to_owned(), style, span: 0 }],
+				None,
+				&text::ParagraphStyle::default(),
+			);
+			let mut out = Vec::with_capacity(DECODE_POOL.len());
+			if let Some(line) = para.lines.first() {
+				for run in &line.runs {
+					for g in &run.glyphs {
+						if g.glyph != 0 {
+							out.push((run.font, g.glyph));
+						}
+					}
+				}
+			}
+			if out.is_empty() {
+				out.push((source_font, fallback_glyph));
+			}
+			out
+		})
+	}
+}
+
+/// Paints deterministic technical ASCII scramble glyphs for unresolved
+/// clusters of a [`MotionKind::Decode`] entry at their exact shaped positions.
+fn paint_decode_scramble(
+	cx: &mut InlinePaintCx<'_>,
+	entry: &Entry,
+	motion: &Motion,
+	target: NodeId,
+	settled_prefix: usize,
+	pool: &mut DecodePool,
+) {
+	let at = cx.origin;
+	let now = entry.paint_time(cx.doc, target);
+	let mut scratch = motion.ghosts.borrow_mut();
+	let GhostScratch { glyphs, effects, paints } = &mut *scratch;
+	glyphs.clear();
+	effects.clear();
+	let mut paint: Option<&Rc<gfx::Paint>> = None;
+	let mut paint_at = at;
+	let mut run_keys: Option<((u32, u32, text::GlyphMask, text::TextSnap), text::RunGlyphs)> = None;
+	for (ci, cluster) in entry.snapshot.clusters.iter().enumerate() {
+		if ci < settled_prefix || cluster.text.trim().is_empty() {
+			continue;
+		}
+		let t = motion.progress(&entry.snapshot, ci, now);
+		if t >= 0.85 {
+			continue;
+		}
+		let Some(captured) = cluster.glyphs.first() else {
+			continue;
+		};
+		let candidates = pool.glyphs(
+			cx.doc,
+			cx.fonts,
+			cluster.node,
+			captured.font,
+			captured.size,
+			captured.glyph.glyph,
+		);
+		let step = (t * 7.0).floor() as usize;
+		let pick = (ci.wrapping_mul(31) ^ step.wrapping_mul(17) ^ 13) % candidates.len();
+		let (font, glyph_id) = candidates[pick];
+		let next_at = at + captured.paint_offset;
+		if let Some(previous) = paint
+			&& (!Rc::ptr_eq(previous, &captured.paint) || paint_at != next_at)
+		{
+			emit_ghosts(cx.scene, glyphs, effects, previous, paint_at, paints);
+			glyphs.clear();
+			effects.clear();
+		}
+		paint = Some(&captured.paint);
+		paint_at = next_at;
+		let parameters = (font, captured.size.to_bits(), captured.mask, captured.text_snap);
+		let keys = match run_keys {
+			Some((held, keys)) if held == parameters => keys,
+			_ => {
+				let run = text::GlyphRun { font, size: captured.size, ..Default::default() };
+				let keys = text::Paragraph::default().run_glyphs(
+					cx.fonts,
+					&run,
+					captured.mask,
+					captured.text_snap,
+					cx.scale,
+				);
+				run_keys = Some((parameters, keys));
+				keys
+			},
+		};
+		// Subtle dim matrix look ahead of the frontier, brightening through the
+		// active scramble band and fading crisply as the real glyph resolves.
+		let active_lift = (t / 0.14).clamp(0.0, 1.0);
+		let fade_out = 1.0 - ((t - 0.68) / 0.17).clamp(0.0, 1.0);
+		let opacity = (0.48 + 0.34 * active_lift) * fade_out;
+		let effect = gfx::GlyphEffect {
+			offset: Vec2::new(0.0, (1.0 - t) * 1.25),
+			scale: Vec2::ONE,
+			opacity,
+			blur: 0.0,
+		};
+		let (key, x) = keys.key_for(glyph_id, (at.x + captured.at.x) * cx.scale + cx.offset[0]);
+		glyphs.push(gfx::GlyphInstance {
+			key: gfx::GlyphKey(key.0),
+			x:   (x - cx.offset[0]) / cx.scale,
+			y:   cx.snap_y(at.y + captured.at.y),
+		});
+		effects.push(effect);
+	}
+	if let Some(paint) = paint {
+		emit_ghosts(cx.scene, glyphs, effects, paint, paint_at, paints);
+	}
+}
+
 /// What a [`Motion`] moves.
 enum MotionKind {
 	/// Clusters resolve from this effect.
 	Reveal(gfx::GlyphEffect),
+	/// Clusters scramble through technical ASCII glyphs left-to-right before
+	/// snapping into the final text.
+	Decode {
+		from:           gfx::GlyphEffect,
+		settled_prefix: usize,
+		pool:           RefCell<DecodePool>,
+	},
 	/// Newly appended clusters resolve from `from` using per-cluster birth timestamps.
 	TailReveal {
 		from:   gfx::GlyphEffect,
@@ -1695,7 +2019,9 @@ impl Motion {
 	/// How many clusters move.
 	fn count(&self, snapshot: &GlyphSnapshot) -> usize {
 		match &self.kind {
-			MotionKind::Reveal(_) | MotionKind::TailReveal { .. } => snapshot.clusters.len(),
+			MotionKind::Reveal(_) | MotionKind::Decode { .. } | MotionKind::TailReveal { .. } => {
+				snapshot.clusters.len()
+			},
 			MotionKind::Morph { old, .. } => snapshot.clusters.len().max(old.clusters.len()),
 		}
 	}
@@ -1764,14 +2090,17 @@ impl Entry {
 			.is_some_and(|motion| motion.css.is_none_or(|css| css.progress.is_none()))
 	}
 
-	/// Whether it changes what its glyphs paint: a finished CSS reveal does
-	/// not.
+	/// Whether it changes what its glyphs paint: a finished CSS reveal or
+	/// decode does not.
 	fn enabled(&self) -> bool {
 		!self
 			.motion
 			.as_ref()
 			.and_then(|motion| motion.css)
-			.is_some_and(|css| css.mode == TextEffect::Reveal && css.progress == Some(1.0))
+			.is_some_and(|css| {
+				matches!(css.mode, TextEffect::Reveal | TextEffect::Decode)
+					&& css.progress == Some(1.0)
+			})
 	}
 
 	/// The effect of glyph `glyph` of cluster `cluster`, painted at `at`, at
@@ -1783,6 +2112,21 @@ impl Entry {
 		let t = motion.progress(&self.snapshot, cluster, now);
 		match &motion.kind {
 			MotionKind::Reveal(from) => lerp(*from, gfx::GlyphEffect::default(), t),
+			MotionKind::Decode { from, settled_prefix, .. } => {
+				if cluster < *settled_prefix
+					|| t >= 1.0
+					|| self
+						.snapshot
+						.clusters
+						.get(cluster)
+						.is_some_and(|c| c.text.trim().is_empty())
+				{
+					gfx::GlyphEffect::default()
+				} else {
+					let resolve = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
+					lerp(*from, gfx::GlyphEffect::default(), resolve)
+				}
+			},
 			MotionKind::TailReveal { from, .. } => {
 				if t >= 1.0 {
 					gfx::GlyphEffect::default()
@@ -1842,6 +2186,11 @@ pub trait DocumentGlyphEffects {
 	/// text.
 	fn reveal_glyphs(&mut self, node: NodeId, options: GlyphReveal);
 
+	/// Sweeps a left-to-right technical ASCII scramble-to-resolve wave across
+	/// shaping clusters without per-character DOM nodes or layout shift.
+	/// Reduced motion shows the final text immediately.
+	fn decode_glyphs(&mut self, node: NodeId, options: GlyphDecode);
+
 	/// Resolves only clusters at or after `floor` from `options.from`, while
 	/// preserving in-flight reveal timestamps for earlier clusters so streaming
 	/// appends animate only newly arrived glyphs without flickering settled text.
@@ -1868,7 +2217,11 @@ impl DocumentGlyphEffects for Document {
 		state(self).is_some_and(|glyphs| {
 			if matches!(
 				glyphs.captures.get(&node),
-				Some(PendingCapture::Reveal(_) | PendingCapture::TailReveal { .. })
+				Some(
+					PendingCapture::Reveal(_)
+						| PendingCapture::Decode(_)
+						| PendingCapture::TailReveal { .. }
+				)
 			) {
 				return !self.reduced_motion;
 			}
@@ -1939,6 +2292,23 @@ impl DocumentGlyphEffects for Document {
 				glyphs.queue(doc, node, PendingCapture::Reveal(options));
 			} else {
 				glyphs.reveal(doc, node, options);
+			}
+		});
+	}
+
+	fn decode_glyphs(&mut self, node: NodeId, options: GlyphDecode) {
+		if !self.contains(node) {
+			return;
+		}
+		self.clear_glyph_effects(node);
+		if self.reduced_motion {
+			return;
+		}
+		update(self, |glyphs, doc| {
+			if doc.needs_flush() && !doc.has_retained_glyph_layout(node) {
+				glyphs.queue(doc, node, PendingCapture::Decode(options));
+			} else {
+				glyphs.decode(doc, node, options);
 			}
 		});
 	}
@@ -2169,12 +2539,18 @@ fn css_config(doc: &Document, owner: NodeId, was_controlled: bool, direction: f3
 		Value::NumberPair(values) => *values,
 		_ => Vec2::ONE,
 	};
+	let stagger = style.number(p.stagger).unwrap_or(0.0).max(0.0);
+	let stagger = if mode == TextEffect::Decode && stagger == 0.0 {
+		0.035
+	} else {
+		stagger
+	};
 	let duration = css_duration(style);
 	CssMotion {
 		owner,
 		mode,
 		progress: controlled.then_some(progress),
-		stagger: style.number(p.stagger).unwrap_or(0.0).max(0.0),
+		stagger,
 		from: gfx::GlyphEffect {
 			offset,
 			scale,
@@ -2294,7 +2670,9 @@ fn apply_css(entry: &mut Entry, css: CssMotion) {
 	motion.duration = css.duration;
 	motion.css = Some(css);
 	match &mut motion.kind {
-		MotionKind::Reveal(from) | MotionKind::TailReveal { from, .. } => *from = css.from,
+		MotionKind::Reveal(from)
+		| MotionKind::Decode { from, .. }
+		| MotionKind::TailReveal { from, .. } => *from = css.from,
 		MotionKind::Morph { offset, scale, blur, .. } => {
 			*offset = css.from.offset;
 			if css.mode == TextEffect::Numeric {

@@ -77,6 +77,7 @@ fn complete_authoring_surface_is_typed() {
 		),
 		(P::BackgroundImage, "perimeter-gradient(20px, .25, red 0%, blue 50%, red 100%)"),
 		(P::BackgroundImage, "omp-intro(braille band, rgb(0 0 0 / 20%), red, #9b4dff, cyan, blue)"),
+		(P::BackgroundImage, "omp-intro(orbit band, rgb(220 223 228 / 90%), #ff8f71, #a87ffb, #4bc8d7, #4f8cff)"),
 	] {
 		value(property, css);
 	}
@@ -166,6 +167,7 @@ fn serialization_round_trips() {
 		"omp-intro(glyphs burst, red, #ed4abf, #9b4dff, #5ad8e6, #3b6cff, -46px 128px 52px, 69px \
 		 412px)",
 		"omp-intro(braille mark, rgba(0, 0, 0, 0.2), red, red, red, red)",
+		"omp-intro(orbit band, #dcdfe4, #ff8f71, #a87ffb, #4bc8d7, #4f8cff, 0px 0px 18px, 68px 368px)",
 	] {
 		round_trip(P::BackgroundImage, css);
 	}

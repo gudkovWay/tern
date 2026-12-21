@@ -785,11 +785,14 @@ pub enum Intro {
 	/// A printhead printing braille hills, low hills staying over the
 	/// horizon.
 	DotMatrix,
+	/// A continuous gravitational-lensing orbital particle field curving
+	/// around the floating composer slot.
+	OrbitField,
 }
 
 impl Intro {
 	/// Every intro.
-	pub const ALL: [Self; 2] = [Self::Shockwave, Self::DotMatrix];
+	pub const ALL: [Self; 3] = [Self::Shockwave, Self::DotMatrix, Self::OrbitField];
 
 	/// The class Reader's regions carry for it (`omp-chat-reader.css` maps it
 	/// to `omp-intro()`'s medium).
@@ -797,6 +800,7 @@ impl Intro {
 		match self {
 			Self::Shockwave => "sf-intro-shockwave",
 			Self::DotMatrix => "sf-intro-dot-matrix",
+			Self::OrbitField => "sf-intro-orbit-field",
 		}
 	}
 }
@@ -1949,6 +1953,10 @@ pub(crate) struct Composer {
 	/// Where the welcome card's mark sits for the intro, as last published
 	/// on the slot ([`fit_slot`]): its middle, width and the sky's height.
 	mark:           Option<[f32; 4]>,
+	/// The floating composer's half-extents and focus/typing energy as last
+	/// published on the slot for the orbit field (`--sf-composer-hx`,
+	/// `--sf-composer-hy`, `--sf-orbit-energy`).
+	orbit:          Option<[f32; 3]>,
 	/// The composer bar's chips as last read ([`sync_ask_bar`]), and the
 	/// bar's subtree stamp they were read at.
 	bar_chips:      (Option<EpochId>, BarChips),
