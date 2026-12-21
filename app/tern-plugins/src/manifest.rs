@@ -178,18 +178,27 @@ const fn yes() -> bool {
 	true
 }
 
-/// The `plugins` and `plugins_disabled` settings.
+/// The `plugins`, `plugins_disabled` and live-reload settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Switches {
 	/// Whether plugins run at all.
-	pub enabled:  bool,
+	pub enabled:        bool,
 	/// Ids of plugins turned off.
-	pub disabled: Vec<String>,
+	pub disabled:       Vec<String>,
+	/// Default live-reload mode when a plugin has no override (`auto` by default).
+	pub reload_default: crate::live::ReloadMode,
+	/// Per-plugin live-reload mode overrides (`auto`, `manual`, `disabled`).
+	pub reload:         BTreeMap<String, crate::live::ReloadMode>,
 }
 
 impl Default for Switches {
 	fn default() -> Self {
-		Self { enabled: true, disabled: Vec::new() }
+		Self {
+			enabled:        true,
+			disabled:       Vec::new(),
+			reload_default: crate::live::ReloadMode::Auto,
+			reload:         BTreeMap::new(),
+		}
 	}
 }
 
@@ -198,6 +207,12 @@ impl Switches {
 	#[must_use]
 	pub fn allows(&self, id: &str) -> bool {
 		self.enabled && !self.disabled.iter().any(|d| d == id)
+	}
+
+	/// Effective live-reload mode for plugin `id`.
+	#[must_use]
+	pub fn reload_mode(&self, id: &str) -> crate::live::ReloadMode {
+		self.reload.get(id).copied().unwrap_or(self.reload_default)
 	}
 }
 
