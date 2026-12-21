@@ -1,0 +1,495 @@
+/* KineticSwipeConfirm (`ConfirmGate`, view/phone_swipe.rs):
+   Reusable 3-phase physical confirmation gate for irreversible mobile actions
+   (Shutdown, Reboot, Merge, Deploy, Send).
+
+   Phase 1 (Armed / Drag): dark-glass obsidian track + draggable thumb pill with
+   rising bottom-edge ember -> violet aura & GPU `flux()` fill proportional to
+   drag progress, plus rigid haptic snap at the commit threshold.
+   Phase 2 (In-flight): thumb retracts into a luminous `flux()` execution bar.
+   Phase 3 (Resolved): `perimeter-gradient()` border glow + crisp checkmark pop.
+   Error: crimson perimeter flash + micro-shake, cleanly snapping back to Armed.
+   Reduced motion: accessible press-and-hold / tap fallback with static borders. */
+
+@layer defaults;
+
+@scope (html.tn-phone) {
+	.cg-gate {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 4px 0 6px;
+		--cg-rim-stops:
+			#ff8f71 0%,
+			#7b5cff 34%,
+			#4bc8d7 62%,
+			#93ce70 84%,
+			#ff8f71 100%;
+		&[data-tone="warn"] {
+			--cg-rim-stops:
+				#f2c36a 0%,
+				#ff8f71 38%,
+				#7b5cff 70%,
+				#f2c36a 100%;
+		}
+		&[data-tone="danger"] {
+			--cg-rim-stops:
+				#ff6b6b 0%,
+				#ff8f71 36%,
+				#7b5cff 72%,
+				#ff6b6b 100%;
+		}
+	}
+
+	/* Rising bottom-edge ember -> violet glow proportional to drag progress */
+	.cg-aura {
+		position: absolute;
+		left: 10px;
+		right: 10px;
+		bottom: -2px;
+		height: 30px;
+		border-radius: 999px;
+		pointer-events: none;
+		background: linear-gradient(90deg, #ff8f71 0%, #c068ff 52%, #7b5cff 100%);
+		filter: blur(16px);
+		opacity: 0.16;
+		transform: translateY(5px);
+		transition:
+			opacity 0.28s var(--ease),
+			transform 0.32s var(--out);
+	}
+
+	.cg-gate[data-heat="3"] .cg-aura {
+		opacity: 0.62;
+		transform: translateY(1px);
+	}
+
+	.cg-gate[data-heat="4"] .cg-aura,
+	.cg-gate[data-heat="5"] .cg-aura {
+		opacity: 0.86;
+		transform: translateY(0);
+	}
+
+	.cg-gate[data-tone="warn"] .cg-aura {
+		background: linear-gradient(90deg, #f2c36a 0%, #ff8f71 54%, #7b5cff 100%);
+	}
+
+	.cg-gate[data-tone="danger"] .cg-aura {
+		background: linear-gradient(90deg, #ff6b6b 0%, #ff8f71 50%, #7b5cff 100%);
+	}
+
+	.cg-gate.cg-dragging .cg-aura {
+		transition: none;
+	}
+
+	.cg-gate[data-phase="inflight"] .cg-aura {
+		opacity: 0.78;
+		transform: scaleX(1) translateY(0);
+		animation: cgAuraPulse 1.4s var(--ease) infinite alternate;
+	}
+
+	.cg-gate[data-phase="resolved"] .cg-aura {
+		background: linear-gradient(90deg, #ff8f71 0%, #4bc8d7 50%, #93ce70 100%);
+		opacity: 0.72;
+		transform: scaleX(1) translateY(0);
+	}
+
+	.cg-gate[data-phase="error"] .cg-aura {
+		background: linear-gradient(90deg, #ff6b6b 0%, #ff8a97 100%);
+		opacity: 0.62;
+	}
+
+	/* Full-width obsidian dark-glass track */
+	.cg-track {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		align-items: center;
+		width: 100%;
+		height: 58px;
+		padding: 5px;
+		box-sizing: border-box;
+		border-radius: 999px;
+		overflow: hidden;
+		background: color-mix(in srgb, var(--bg-1) 88%, #07080d);
+		box-shadow:
+			inset 0 0 0 1px var(--l2),
+			0 8px 22px -10px rgba(0, 0, 0, 0.58);
+		touch-action: pan-y;
+		outline: none;
+		user-select: none;
+		&:focus-visible {
+			box-shadow:
+				inset 0 0 0 1.5px var(--accent),
+				0 0 0 3px var(--accent-border);
+		}
+	}
+
+	.cg-gate[data-armed="true"] .cg-track {
+		box-shadow:
+			inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 68%, transparent),
+			0 8px 24px -8px rgba(0, 0, 0, 0.62);
+	}
+
+	.cg-gate[data-phase="error"] .cg-track {
+		box-shadow:
+			inset 0 0 0 1.5px var(--bad),
+			0 8px 22px -10px rgba(0, 0, 0, 0.58);
+		animation: cgShake 0.28s var(--ease);
+	}
+
+	/* GPU flux() energy bar growing behind the thumb and pulsing during in-flight */
+	.cg-fill {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		left: 0;
+		width: var(--cg-fill, 0px);
+		border-radius: 999px;
+		pointer-events: none;
+		opacity: 0.92;
+		background: flux(0, #ff8f71, #7b5cff);
+		-stencil-time: 0s;
+		transition:
+			width 0.36s spring(360ms, 0.18),
+			opacity 0.25s var(--ease);
+	}
+
+	.cg-gate.cg-dragging .cg-fill {
+		transition: none;
+	}
+
+	.cg-gate[data-heat="1"] .cg-fill {
+		background: flux(0.22, #ff8f71, #7b5cff);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	.cg-gate[data-heat="2"] .cg-fill {
+		background: flux(0.42, #ff8f71, #7b5cff);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	.cg-gate[data-heat="3"] .cg-fill {
+		background: flux(0.64, #ff8f71, #7b5cff);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	.cg-gate[data-heat="4"] .cg-fill {
+		background: flux(0.84, #ff8f71, #da8ff0);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	.cg-gate[data-heat="5"] .cg-fill {
+		background: flux(1, #ff8f71, #7b5cff);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	.cg-gate[data-tone="danger"][data-heat="3"] .cg-fill,
+	.cg-gate[data-tone="danger"][data-heat="4"] .cg-fill,
+	.cg-gate[data-tone="danger"][data-heat="5"] .cg-fill {
+		background: flux(0.85, #ff6b6b, #ff8f71);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	.cg-gate[data-tone="warn"][data-heat="3"] .cg-fill,
+	.cg-gate[data-tone="warn"][data-heat="4"] .cg-fill,
+	.cg-gate[data-tone="warn"][data-heat="5"] .cg-fill {
+		background: flux(0.82, #f2c36a, #ff8f71);
+		animation: cgFluxClock 60s linear infinite;
+	}
+
+	/* Phase 2: In-flight luminous rising execution bar (zero spinner) */
+	.cg-gate[data-phase="inflight"] .cg-fill {
+		width: 100%;
+		background: flux(0.88, #ff8f71, #7b5cff);
+		animation:
+			cgFluxClock 60s linear infinite,
+			cgFlightPulse 1.15s var(--ease) infinite alternate;
+	}
+
+	.cg-gate[data-tone="danger"][data-phase="inflight"] .cg-fill {
+		background: flux(0.92, #ff6b6b, #7b5cff);
+	}
+
+	.cg-gate[data-tone="warn"][data-phase="inflight"] .cg-fill {
+		background: flux(0.88, #f2c36a, #ff8f71);
+	}
+
+	/* Phase 3: Settled subtle emerald-ember dark wash */
+	.cg-gate[data-phase="resolved"] .cg-fill {
+		width: 100%;
+		opacity: 1;
+		background: linear-gradient(
+			90deg,
+			color-mix(in srgb, var(--ok) 22%, var(--bg-2)),
+			color-mix(in srgb, var(--accent) 14%, var(--bg-2))
+		);
+		animation: none;
+	}
+
+	/* Phase 3: Full-perimeter luminous border glow (perimeter-gradient) */
+	.cg-rim,
+	.cg-rim-bloom {
+		position: absolute;
+		inset: 0;
+		border-radius: 999px;
+		pointer-events: none;
+		opacity: 0;
+		background-image: perimeter-gradient(29px, 0, var(--cg-rim-stops));
+		-webkit-mask:
+			linear-gradient(#000 0 0) content-box,
+			linear-gradient(#000 0 0);
+		-webkit-mask-composite: xor;
+		mask-composite: exclude;
+		transition: opacity 0.35s var(--out);
+	}
+
+	.cg-rim {
+		z-index: 3;
+		padding: 2px;
+	}
+
+	.cg-rim-bloom {
+		z-index: 2;
+		padding: 5px;
+		filter: blur(7px) saturate(165%);
+	}
+
+	.cg-gate[data-phase="resolved"] .cg-rim {
+		opacity: 1;
+		animation: cgRimSpin 4.2s linear infinite;
+	}
+
+	.cg-gate[data-phase="resolved"] .cg-rim-bloom {
+		opacity: 0.58;
+		animation: cgRimSpin 4.2s linear infinite;
+	}
+
+	/* Draggable thumb pill */
+	.cg-thumb {
+		position: relative;
+		z-index: 2;
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 2px;
+		width: 66px;
+		height: 48px;
+		border-radius: 999px;
+		background: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(235, 238, 246, 0.88));
+		color: #161820;
+		box-shadow:
+			0 2px 10px rgba(0, 0, 0, 0.42),
+			inset 0 1px 0 rgba(255, 255, 255, 0.8);
+		transition:
+			transform 0.36s spring(360ms, 0.18),
+			opacity 0.22s var(--ease),
+			background 0.2s var(--ease);
+		.ico {
+			width: 18px;
+			height: 18px;
+		}
+		.cg-thumb-chev {
+			width: 13px;
+			height: 13px;
+			opacity: 0.55;
+		}
+	}
+
+	.cg-gate[data-tone="danger"][data-armed="true"] .cg-thumb {
+		background: var(--bad);
+		color: #fff;
+		box-shadow: 0 2px 14px color-mix(in srgb, var(--bad) 55%, transparent);
+	}
+
+	.cg-gate[data-tone="warn"][data-armed="true"] .cg-thumb {
+		background: var(--warn);
+		color: #161820;
+		box-shadow: 0 2px 14px color-mix(in srgb, var(--warn) 50%, transparent);
+	}
+
+	.cg-gate[data-tone="ember"][data-armed="true"] .cg-thumb {
+		background: var(--accent-fill);
+		color: #fff;
+		box-shadow: 0 2px 14px color-mix(in srgb, var(--accent) 55%, transparent);
+	}
+
+	.cg-gate.cg-dragging .cg-thumb {
+		transition: none;
+	}
+
+	.cg-gate[data-phase="inflight"] .cg-thumb,
+	.cg-gate[data-phase="resolved"] .cg-thumb {
+		opacity: 0;
+		transform: scale(0.72);
+		pointer-events: none;
+	}
+
+	/* Centered prompt / status copy inside track */
+	.cg-copy {
+		position: absolute;
+		inset: 0;
+		z-index: 1;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		padding: 0 24px 0 74px;
+		pointer-events: none;
+		transition: padding 0.24s var(--out);
+	}
+
+	.cg-gate[data-phase="inflight"] .cg-copy,
+	.cg-gate[data-phase="resolved"] .cg-copy,
+	.cg-gate[data-reduced="true"] .cg-copy {
+		padding: 0 18px;
+	}
+
+	.cg-label {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font: 600 14.5px/1.2 var(--sans);
+		letter-spacing: -0.01em;
+		color: var(--t1);
+		opacity: 0.92;
+	}
+
+	.cg-gate[data-phase="inflight"] .cg-label {
+		color: #fff;
+		opacity: 1;
+	}
+
+	.cg-gate[data-phase="resolved"] .cg-label {
+		color: var(--ok-ink, var(--ok));
+		opacity: 1;
+	}
+
+	.cg-check {
+		display: none;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		width: 24px;
+		height: 24px;
+		border-radius: 999px;
+		background: var(--ok);
+		color: #0e1116;
+		animation: cgCheckPop 0.34s spring(340ms, 0.2);
+		.ico {
+			width: 14px;
+			height: 14px;
+		}
+	}
+
+	.cg-gate[data-phase="resolved"] .cg-check {
+		display: inline-flex;
+	}
+
+	/* Quiet caption hint beneath track (also hosts hold/tap hint under reduced motion) */
+	.cg-hint {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 0 6px;
+		font: 450 11.5px/1.25 var(--mono);
+		font-variant-numeric: tabular-nums;
+		color: var(--t3);
+	}
+
+	/* Reduced motion mode: crisp accessible tap/hold fallback button */
+	.cg-gate[data-reduced="true"] .cg-track {
+		cursor: pointer;
+	}
+
+	.cg-gate[data-reduced="true"] .cg-thumb {
+		display: none;
+	}
+
+	.cg-gate[data-reduced="true"][data-phase="armed"] .cg-track:active {
+		background: color-mix(in srgb, var(--accent) 20%, var(--bg-2));
+	}
+}
+
+@keyframes cgFluxClock {
+	from {
+		-stencil-time: 0s;
+	}
+	to {
+		-stencil-time: 60s;
+	}
+}
+
+@keyframes cgRimSpin {
+	from {
+		background-image: perimeter-gradient(29px, 0, var(--cg-rim-stops));
+	}
+	to {
+		background-image: perimeter-gradient(29px, 1, var(--cg-rim-stops));
+	}
+}
+
+@keyframes cgFlightPulse {
+	from {
+		opacity: 0.82;
+	}
+	to {
+		opacity: 1;
+	}
+}
+
+@keyframes cgAuraPulse {
+	from {
+		opacity: 0.56;
+	}
+	to {
+		opacity: 0.92;
+	}
+}
+
+@keyframes cgCheckPop {
+	from {
+		opacity: 0;
+		transform: scale(0.55);
+	}
+	to {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+@keyframes cgShake {
+	0%,
+	100% {
+		transform: translateX(0);
+	}
+	22% {
+		transform: translateX(-6px);
+	}
+	50% {
+		transform: translateX(6px);
+	}
+	78% {
+		transform: translateX(-4px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html.tn-phone {
+		.cg-fill,
+		.cg-rim,
+		.cg-rim-bloom,
+		.cg-aura,
+		.cg-check,
+		.cg-track {
+			animation: none;
+		}
+		.cg-thumb,
+		.cg-fill,
+		.cg-aura {
+			transition: none;
+		}
+	}
+}
