@@ -281,20 +281,28 @@ pub(super) async fn downstream(
 	// Consume the immediate first tick so the first sweep runs after `IDLE_LANE_SWEEP`.
 	sweep.tick().await;
 	loop {
-		let payload = tokio::select! {
-			_ = sweep.tick() => {
-				let evicted = lanes.lock().evict_idle(Instant::now(), IDLE_LANE_TTL);
-				while writers.jobs.try_join_next().is_some() {}
-				if evicted > 0 {
-					tracing::debug!(evicted, "evicted idle remote reply lanes");
+		// Pin `read_frame` across sweep ticks: `read_frame` is not
+		// cancellation-safe (it reads a 4-byte length prefix before the body),
+		// so dropping it mid-frame would desynchronize the daemon socket.
+		let frame = {
+			let mut reading = std::pin::pin!(read_frame(&mut from_daemon, wire::MAX_FRAME));
+			loop {
+				tokio::select! {
+					_ = sweep.tick() => {
+						let evicted = lanes.lock().evict_idle(Instant::now(), IDLE_LANE_TTL);
+						while writers.jobs.try_join_next().is_some() {}
+						if evicted > 0 {
+							tracing::debug!(evicted, "evicted idle remote reply lanes");
+						}
+					},
+					frame = &mut reading => break frame,
 				}
-				continue;
-			},
-			frame = read_frame(&mut from_daemon, wire::MAX_FRAME) => match frame {
-				Ok(payload) => Bytes::from(payload),
-				Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-				Err(error) => return Err(error),
-			},
+			}
+		};
+		let payload = match frame {
+			Ok(payload) => Bytes::from(payload),
+			Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+			Err(error) => return Err(error),
 		};
 		// A reply this build cannot read goes down control: the client
 		// decides what it is.

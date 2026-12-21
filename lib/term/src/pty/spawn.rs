@@ -778,9 +778,32 @@ fn launch(plan: &mut Plan) -> Result<libc::pid_t, String> {
 		unsafe { libc::_exit(127) }
 	}
 
+	/// Restores `PR_SET_THP_DISABLE` on the parent's shared `mm_struct`
+	/// immediately after a `CLONE_VM | CLONE_VFORK` child clears it for
+	/// `execve`.
+	struct RestoreThp(bool);
+
+	impl Drop for RestoreThp {
+		fn drop(&mut self) {
+			if self.0 {
+				// SAFETY: plain syscall restoring the parent process's THP
+				// setting after the vfork child has exec'd or exited.
+				unsafe {
+					libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+				}
+			}
+		}
+	}
+
+	static CLONE_THP_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 	let failed = |e: io::Error| format!("cannot start a process: {e}");
 	let stack = Stack::new().map_err(failed)?;
 	let pid = {
+		let _thp_guard = CLONE_THP_LOCK.lock();
+		// SAFETY: plain syscall reading the current process's THP disable flag.
+		let restore_thp = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } == 1;
+		let _restore = RestoreThp(restore_thp);
 		let _blocked = Blocked::all();
 		// SAFETY: `entry` runs on `stack` (alive until the child execs or
 		// exits, which `CLONE_VFORK` waits for). The caller does not touch
