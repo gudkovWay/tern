@@ -44,17 +44,29 @@ use stencil_thread::{Builder, Qos, blocking, set};
 pub fn io(qos: Qos) -> &'static tokio::runtime::Handle {
 	use std::sync::LazyLock;
 
-	static INTERACTIVE: LazyLock<tokio::runtime::Handle> =
-		LazyLock::new(|| drive("io", Qos::Interactive));
-	static USER: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| drive("io", Qos::User));
-	static UTILITY: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| drive("io", Qos::Utility));
-	static BACKGROUND: LazyLock<tokio::runtime::Handle> =
-		LazyLock::new(|| drive("io", Qos::Background));
-	match qos {
-		Qos::Interactive => &INTERACTIVE,
-		Qos::User => &USER,
-		Qos::Utility => &UTILITY,
-		Qos::Background => &BACKGROUND,
+	#[cfg(target_os = "macos")]
+	{
+		static INTERACTIVE: LazyLock<tokio::runtime::Handle> =
+			LazyLock::new(|| drive("io", Qos::Interactive));
+		static USER: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| drive("io", Qos::User));
+		static UTILITY: LazyLock<tokio::runtime::Handle> =
+			LazyLock::new(|| drive("io", Qos::Utility));
+		static BACKGROUND: LazyLock<tokio::runtime::Handle> =
+			LazyLock::new(|| drive("io", Qos::Background));
+		match qos {
+			Qos::Interactive => &INTERACTIVE,
+			Qos::User => &USER,
+			Qos::Utility => &UTILITY,
+			Qos::Background => &BACKGROUND,
+		}
+	}
+	// Outside macOS, `Qos` is a no-op; share one async I/O runtime instead of
+	// parking up to four identical driver threads.
+	#[cfg(not(target_os = "macos"))]
+	{
+		let _ = qos;
+		static SHARED: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| drive("io", Qos::User));
+		&SHARED
 	}
 }
 

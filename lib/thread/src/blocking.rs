@@ -33,6 +33,7 @@ use std::{
 	io,
 	panic::{self, AssertUnwindSafe},
 	sync::{Arc, LazyLock},
+	time::Duration,
 };
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -86,6 +87,12 @@ pub fn run_long(name: &str, qos: Qos, job: impl FnOnce() + Send + 'static) -> io
 /// the cores do not bound it: dozens of slow lookups or sync requests at once
 /// still leave threads for the rest.
 const LIMIT: usize = 64;
+/// Warm threads retained indefinitely even when idle; burst threads beyond
+/// this exit after [`IDLE_TIMEOUT`] so stacks and thread-local allocator heaps
+/// return to the OS.
+const IDLE_KEEP: usize = 2;
+/// How long a burst blocking thread waits for work before retiring.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Starts pool thread `index` in `qos`, serving `pool` from then on.
 fn start(pool: Arc<Pool>, index: usize, qos: Qos) -> io::Result<()> {
@@ -103,26 +110,41 @@ type Start = Box<dyn Fn(Arc<Pool>, usize, Qos) -> io::Result<()> + Send + Sync>;
 
 /// Threads that take queued jobs one after another.
 struct Pool {
-	state:  Mutex<State>,
+	state:        Mutex<State>,
 	/// Signalled once per queued job.
-	queued: Condvar,
-	limit:  usize,
-	start:  Start,
+	queued:       Condvar,
+	limit:        usize,
+	idle_keep:    usize,
+	idle_timeout: Duration,
+	start:        Start,
 }
 
 /// What the pool's lock guards.
 #[derive(Default)]
 struct State {
-	jobs:    VecDeque<(Qos, Job)>,
-	/// Threads started; none ends.
-	threads: usize,
+	jobs:       VecDeque<(Qos, Job)>,
+	/// Live pool threads.
+	threads:    usize,
+	/// Monotonic thread index for naming newly spawned threads.
+	next_index: usize,
 	/// Threads waiting for a job.
-	idle:    usize,
+	idle:       usize,
 }
 
 impl Pool {
 	fn new(limit: usize, start: Start) -> Arc<Self> {
-		Arc::new(Self { state: Mutex::default(), queued: Condvar::new(), limit, start })
+		Self::with_idle(limit, IDLE_KEEP, IDLE_TIMEOUT, start)
+	}
+
+	fn with_idle(limit: usize, idle_keep: usize, idle_timeout: Duration, start: Start) -> Arc<Self> {
+		Arc::new(Self {
+			state: Mutex::default(),
+			queued: Condvar::new(),
+			limit,
+			idle_keep,
+			idle_timeout,
+			start,
+		})
 	}
 
 	/// Queues `job`, first starting a thread when each idle one is already
@@ -130,8 +152,12 @@ impl Pool {
 	fn submit(self: &Arc<Self>, qos: Qos, job: Job) -> io::Result<()> {
 		let mut state = self.state.lock();
 		if state.idle <= state.jobs.len() && state.threads < self.limit {
-			match (self.start)(Arc::clone(self), state.threads, qos) {
-				Ok(()) => state.threads += 1,
+			let index = state.next_index;
+			match (self.start)(Arc::clone(self), index, qos) {
+				Ok(()) => {
+					state.threads += 1;
+					state.next_index += 1;
+				},
 				Err(error) if state.threads == 0 => return Err(error),
 				Err(error) => tracing::debug!(
 					%error,
@@ -147,14 +173,24 @@ impl Pool {
 	}
 
 	/// A pool thread's life, started in `class`: each queued job in its own
-	/// class, and a wait whenever none is queued.
+	/// class, and a wait whenever none is queued. Excess threads above
+	/// `idle_keep` retire after `idle_timeout`.
 	fn serve(&self, mut class: Qos) {
 		let mut state = self.state.lock();
 		loop {
 			let Some((qos, job)) = state.jobs.pop_front() else {
 				state.idle += 1;
-				self.queued.wait(&mut state);
-				state.idle -= 1;
+				if state.threads > self.idle_keep {
+					let result = self.queued.wait_for(&mut state, self.idle_timeout);
+					state.idle -= 1;
+					if result.timed_out() && state.jobs.is_empty() && state.threads > self.idle_keep {
+						state.threads -= 1;
+						return;
+					}
+				} else {
+					self.queued.wait(&mut state);
+					state.idle -= 1;
+				}
 				continue;
 			};
 			MutexGuard::unlocked(&mut state, || {
@@ -299,5 +335,34 @@ mod tests {
 			.unwrap();
 		assert_eq!(answer.recv_timeout(WAIT), Ok(7));
 		assert_eq!(threads(&pool), 1);
+	}
+
+	#[test]
+	fn idle_threads_above_keep_retire_and_respawn_on_next_burst() {
+		let pool = Pool::with_idle(8, 1, Duration::from_millis(25), Box::new(start));
+		let ((release, gate), (done, finished)) = (flume::unbounded(), flume::unbounded());
+		for value in 0..4 {
+			gated(&pool, &gate, &done, value);
+		}
+		assert_eq!(threads(&pool), 4);
+		for _ in 0..4 {
+			release.send(()).unwrap();
+		}
+		assert_eq!(answers(&finished, 4), [0, 1, 2, 3]);
+
+		let deadline = Instant::now() + WAIT;
+		while threads(&pool) != 1 {
+			assert!(Instant::now() < deadline, "excess blocking threads never retired");
+			thread::sleep(Duration::from_millis(5));
+		}
+
+		for value in 10..13 {
+			gated(&pool, &gate, &done, value);
+		}
+		assert_eq!(threads(&pool), 3);
+		for _ in 0..3 {
+			release.send(()).unwrap();
+		}
+		assert_eq!(answers(&finished, 3), [10, 11, 12]);
 	}
 }

@@ -441,15 +441,30 @@ pub fn wait_exit<T>(thread: JoinHandle<T>) {
 /// caller.
 #[cfg(native)]
 pub fn pool(qos: Qos) -> &'static rayon::ThreadPool {
-	static INTERACTIVE: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Interactive));
-	static USER: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::User));
-	static UTILITY: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Utility));
-	static BACKGROUND: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Background));
-	match qos {
-		Qos::Interactive => &INTERACTIVE,
-		Qos::User => &USER,
-		Qos::Utility => &UTILITY,
-		Qos::Background => &BACKGROUND,
+	#[cfg(target_os = "macos")]
+	{
+		static INTERACTIVE: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Interactive));
+		static USER: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::User));
+		static UTILITY: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Utility));
+		static BACKGROUND: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Background));
+		match qos {
+			Qos::Interactive => &INTERACTIVE,
+			Qos::User => &USER,
+			Qos::Utility => &UTILITY,
+			Qos::Background => &BACKGROUND,
+		}
+	}
+	// Outside macOS, `set(qos)` is a no-op; keep Interactive isolated for
+	// frame-rate `fan_out` bursts and share one capped pool across
+	// User/Utility/Background so Linux does not spawn 3x cores permanent threads.
+	#[cfg(not(target_os = "macos"))]
+	{
+		static INTERACTIVE: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::Interactive));
+		static SHARED: LazyLock<rayon::ThreadPool> = LazyLock::new(|| start(Qos::User));
+		match qos {
+			Qos::Interactive => &INTERACTIVE,
+			Qos::User | Qos::Utility | Qos::Background => &SHARED,
+		}
 	}
 }
 
@@ -623,16 +638,26 @@ fn start(qos: Qos) -> rayon::ThreadPool {
 	let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
 	// Cap `Qos::Interactive` so short frame-rate `fan_out` bursts do not wake
 	// all cores into rayon's `swtch_pri` yield spin loop at highest priority.
+	// Outside macOS, also cap the shared non-interactive pool to keep idle
+	// thread count, stack reservations and per-thread mimalloc heaps small.
+	#[cfg(target_os = "macos")]
 	let target = if matches!(qos, Qos::Interactive) {
 		(cores / 2).clamp(2, 6).min(cores)
 	} else {
 		cores
 	};
+	#[cfg(not(target_os = "macos"))]
+	let target = if matches!(qos, Qos::Interactive) {
+		(cores / 2).clamp(2, 4).min(cores)
+	} else {
+		cores.clamp(2, 4).min(cores)
+	};
+	let capped = cfg!(not(target_os = "macos")) || matches!(qos, Qos::Interactive);
 	degrade(
 		qos.name(),
 		target,
 		|threads| {
-			let n = if threads == 0 && matches!(qos, Qos::Interactive) {
+			let n = if threads == 0 && capped {
 				target
 			} else {
 				threads
