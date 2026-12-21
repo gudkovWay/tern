@@ -19,7 +19,8 @@
 //! [`Runtime::widgets`] to every window.
 
 use std::{
-	collections::{BTreeMap, HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	path::PathBuf,
 	sync::{
 		Arc,
 		atomic::{AtomicU8, AtomicU64, Ordering},
@@ -43,6 +44,10 @@ use crate::{
 	clock::Clock,
 	effect::Effect,
 	lens::{HostLink, Lenses, Rules},
+	live::{
+		self, ChangesReport, CheckReport, DiagnosticLog, Facet, FacetStatus, HostApplyStatus,
+		PackageFingerprint, Phase, PluginChange, PluginDiagnostic, ReloadMode,
+	},
 	manifest::{self, Paths, Switches},
 	vm::Children,
 	watch::Watcher,
@@ -832,9 +837,16 @@ pub(crate) struct Shared {
 	widgets:              Arc<Mutex<WidgetsByPlugin>>,
 	/// The last generation handed to a worker.
 	generations:          Arc<AtomicU64>,
+	/// Structured host-side diagnostics (load & runtime errors).
+	diagnostics:          Arc<Mutex<DiagnosticLog>>,
 }
 
 impl Shared {
+	/// Records a structured host-side diagnostic.
+	pub(crate) fn record_diagnostic(&self, diag: PluginDiagnostic) {
+		self.diagnostics.lock().record(diag);
+	}
+
 	/// Queues `outs` for the owner and wakes it.
 	pub(crate) fn push(&self, outs: Vec<Out>) {
 		if outs.is_empty() {
@@ -906,28 +918,104 @@ impl Worker {
 	}
 }
 
+/// A materialized working revision snapshot kept so `rollback` can restore it
+/// without clobbering user files on disk.
+#[derive(Clone, Debug)]
+struct WorkingSnapshot {
+	revision:     String,
+	fingerprint:  PackageFingerprint,
+	snapshot_dir: PathBuf,
+	package:      manifest::Package,
+}
+
+/// Active and previous working snapshots for one plugin.
+#[derive(Clone, Debug, Default)]
+struct PluginSnapshots {
+	active:   Option<WorkingSnapshot>,
+	previous: Option<WorkingSnapshot>,
+}
+
+/// Result of processing a disk-watcher notification under per-plugin reload modes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskSync {
+	/// Plugin ids reloaded automatically (`auto` mode).
+	pub reloaded:        Vec<String>,
+	/// Whether the catalog JSON changed.
+	pub catalog_changed: bool,
+}
+
+/// Host-side result of [`Runtime::apply`].
+#[derive(Clone, Debug)]
+pub struct HostApplyResult {
+	/// Whether the candidate was applied cleanly on host.
+	pub ok:                bool,
+	/// Plugin id.
+	pub plugin:            String,
+	/// Target/disk revision SHA-256.
+	pub revision:          Option<String>,
+	/// Expected revision supplied by caller.
+	pub expected_revision: Option<String>,
+	/// Previous working revision preserved for rollback.
+	pub previous_revision: Option<String>,
+	/// Machine-readable error code on failure (`revision_changed`, `check_failed`, `host_load_failed`, `plugin_not_found`).
+	pub error:             Option<String>,
+	/// Host facet status.
+	pub host:              HostApplyStatus,
+	/// Structured diagnostics from check/load.
+	pub diagnostics:       Vec<PluginDiagnostic>,
+	/// Snapshot directory for windows to load the exact applied revision.
+	pub snapshot_dir:      Option<PathBuf>,
+}
+
+/// Host-side result of [`Runtime::rollback`].
+#[derive(Clone, Debug)]
+pub struct HostRollbackResult {
+	/// Whether the rollback succeeded on host.
+	pub ok:                bool,
+	/// Plugin id.
+	pub plugin:            String,
+	/// Restored working revision SHA-256.
+	pub restored_revision: Option<String>,
+	/// Revision active prior to rollback.
+	pub previous_revision: Option<String>,
+	/// Machine-readable error code on failure (`no_rollback_snapshot`, `rollback_load_failed`).
+	pub error:             Option<String>,
+	/// Host facet status.
+	pub host:              HostApplyStatus,
+	/// Structured diagnostics from rollback.
+	pub diagnostics:       Vec<PluginDiagnostic>,
+	/// Snapshot directory containing the restored revision files.
+	pub snapshot_dir:      Option<PathBuf>,
+}
+
 /// The host halves of a machine's plugins.
 pub struct Runtime {
 	/// Where plugins and their data live.
-	paths:    Option<Paths>,
+	paths:               Option<Paths>,
 	/// The `plugins` settings.
-	switches: Switches,
+	switches:            Switches,
 	/// What workers share.
-	shared:   Shared,
+	shared:              Shared,
 	/// The catalog.
-	catalog:  Catalog,
+	catalog:             Catalog,
 	/// The catalog as JSON.
-	json:     String,
+	json:                String,
 	/// The lens claims every pane's lenses read.
-	rules:    Rules,
+	rules:               Rules,
 	/// Current workers, by plugin id.
-	workers:  Vec<Worker>,
+	workers:             Vec<Worker>,
 	/// Workers a reload replaced, finishing their lens captures.
-	retired:  Vec<Worker>,
+	retired:             Vec<Worker>,
 	/// The plugins directory watch.
-	watcher:  Option<Watcher>,
+	watcher:             Option<Watcher>,
 	/// Each plugin's `tern.process.run` children, kept across its workers.
-	children: HashMap<String, Children>,
+	children:            HashMap<String, Children>,
+	/// Content fingerprint of each currently loaded plugin, by id.
+	active_fingerprints: BTreeMap<String, PackageFingerprint>,
+	/// Working snapshots (active + previous) per plugin for safe rollback.
+	snapshots:           BTreeMap<String, PluginSnapshots>,
+	/// Plugins marked modified on disk while in `manual` or `disabled` reload mode.
+	modified:            BTreeMap<String, PluginChange>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -978,6 +1066,7 @@ impl Runtime {
 					>> 12;
 				Arc::new(AtomicU64::new(seed))
 			},
+			diagnostics: Arc::default(),
 		};
 		let mut runtime = Self {
 			paths,
@@ -990,6 +1079,9 @@ impl Runtime {
 			retired: Vec::new(),
 			watcher: None,
 			children: HashMap::new(),
+			active_fingerprints: BTreeMap::new(),
+			snapshots: BTreeMap::new(),
+			modified: BTreeMap::new(),
 		};
 		runtime.start();
 		runtime.rules.set(runtime.catalog.clone());
@@ -999,15 +1091,37 @@ impl Runtime {
 	/// Reads the plugins directory, starts a worker per allowed host half and
 	/// builds the catalog.
 	fn start(&mut self) {
-		let Some(paths) = &self.paths else {
+		let Some(paths) = self.paths.clone() else {
 			self.catalog = Catalog { canvas: true, ..Catalog::default() };
 			self.json = self.catalog.to_json();
 			return;
 		};
 		let installed = manifest::load(&paths.plugins);
+		self.shared.diagnostics.lock().clear_all();
+		for problem in &installed.problems {
+			let dir_path = std::path::Path::new(&problem.dir);
+			let plugin = dir_path
+				.file_stem()
+				.and_then(|s| s.to_str())
+				.unwrap_or("unknown")
+				.to_owned();
+			self.shared.record_diagnostic(live::diagnostic_from_error(
+				&plugin,
+				"",
+				Facet::Manifest,
+				Phase::Parse,
+				problem.error.clone(),
+				Some(dir_path),
+				Some("plugin.toml"),
+			));
+		}
 		let mut entries: Vec<Entry> = Vec::with_capacity(installed.packages.len());
 		let mut starting = Vec::new();
+		let mut fps: Vec<Option<PackageFingerprint>> = Vec::with_capacity(installed.packages.len());
 		for (at, package) in installed.packages.iter().enumerate() {
+			let fp = live::fingerprint_dir(&package.dir).ok();
+			let revision = fp.as_ref().map_or_default(|f| f.revision.clone());
+			fps.push(fp);
 			if !self.switches.allows(package.id()) {
 				entries.push(package.entry(Status::Disabled));
 				continue;
@@ -1018,7 +1132,7 @@ impl Runtime {
 			{
 				continue;
 			}
-			let data = package.data_dir(paths);
+			let data = package.data_dir(&paths);
 			let children = self
 				.children
 				.entry(package.id().to_owned())
@@ -1027,17 +1141,29 @@ impl Runtime {
 			match worker::spawn(
 				package.clone(),
 				entries[at].clone(),
+				revision.clone(),
 				data,
 				self.shared.clone(),
 				children,
 			) {
-				Ok(spawned) => starting.push((at, spawned)),
-				Err(error) => entries[at].status = Status::Failed(error),
+				Ok(spawned) => starting.push((at, spawned, revision)),
+				Err(error) => {
+					self.shared.record_diagnostic(live::diagnostic_from_error(
+						package.id(),
+						&revision,
+						Facet::Host,
+						Phase::Load,
+						error.clone(),
+						Some(&package.dir),
+						package.manifest.host.as_deref(),
+					));
+					entries[at].status = Status::Failed(error);
+				},
 			}
 		}
 		let mut jit = false;
 		let mut routes = HashMap::new();
-		for (at, spawned) in starting {
+		for (at, spawned, revision) in starting {
 			let mut worker = Worker {
 				id:      entries[at].id.clone(),
 				tx:      spawned.tx,
@@ -1052,13 +1178,45 @@ impl Runtime {
 				},
 				Ok(Err(error)) => {
 					tracing::warn!(plugin = worker.id, %error, "plugin failed to load");
+					let pkg = &installed.packages[at];
+					self.shared.record_diagnostic(live::diagnostic_from_error(
+						&worker.id,
+						&revision,
+						Facet::Host,
+						Phase::Load,
+						error.clone(),
+						Some(&pkg.dir),
+						pkg.manifest.host.as_deref(),
+					));
 					entries[at].status = Status::Failed(error);
 					worker.stop();
 				},
 				Err(_) => {
-					entries[at].status = Status::Failed(tr!("host.worker_stopped").into_owned());
+					let error = tr!("host.worker_stopped").into_owned();
+					let pkg = &installed.packages[at];
+					self.shared.record_diagnostic(live::diagnostic_from_error(
+						&worker.id,
+						&revision,
+						Facet::Host,
+						Phase::Load,
+						error.clone(),
+						Some(&pkg.dir),
+						pkg.manifest.host.as_deref(),
+					));
+					entries[at].status = Status::Failed(error);
 					worker.stop();
 				},
+			}
+		}
+		self.active_fingerprints.clear();
+		self.modified.clear();
+		for (at, package) in installed.packages.iter().enumerate() {
+			if let Some(fp) = fps[at].clone() {
+				let id = package.id().to_owned();
+				self.active_fingerprints.insert(id.clone(), fp.clone());
+				if entries[at].status == Status::Ready {
+					self.record_working_snapshot(&paths, package, fp);
+				}
 			}
 		}
 		*self.shared.router.0.workers.write() = routes;
@@ -1145,8 +1303,11 @@ impl Runtime {
 		// (a link target that is back) must not outlive it.
 		self.catalog.problems = std::mem::take(&mut installed.problems);
 		if let Some(package) = installed.packages.iter().find(|p| p.id() == id) {
+			let fp = live::fingerprint_dir(&package.dir).ok();
+			let revision = fp.as_ref().map_or_default(|f| f.revision.clone());
 			let children = self.children.entry(id.to_owned()).or_default().clone();
-			let (entry, worker) = self.launch_one(package, &paths, children);
+			self.shared.diagnostics.lock().clear(id, Some(Facet::Host));
+			let (entry, worker) = self.launch_one(package, &paths, &revision, children);
 			if let Some((worker, jit)) = worker {
 				self.catalog.jit |= jit;
 				self
@@ -1158,14 +1319,684 @@ impl Runtime {
 					.insert(worker.id.clone(), worker.tx.clone());
 				self.workers.push(worker);
 			}
+			if let Some(fp) = fp {
+				self.active_fingerprints.insert(id.to_owned(), fp.clone());
+				if entry.status == Status::Ready {
+					self.record_working_snapshot(&paths, package, fp);
+				}
+			}
+			self.modified.remove(id);
 			self.catalog.plugins.push(entry);
 			self.catalog.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+		} else {
+			self.active_fingerprints.remove(id);
+			self.modified.remove(id);
 		}
 		self.drop_stale_widgets();
 		self.json = self.catalog.to_json();
 		self.rules.set(self.catalog.clone());
 		self.restart_blocks(Some(id));
 		self.json != before
+	}
+
+	/// Updates the active plugin switches (including per-plugin reload modes)
+	/// without forcing an immediate reload.
+	pub fn set_switches(&mut self, switches: Switches) {
+		self.switches = switches;
+	}
+
+	/// Processes a file-watcher notification respecting per-plugin reload modes:
+	///
+	/// - `auto`: reloads only plugins whose content SHA-256 (or enabled state) changed.
+	/// - `manual`: records the plugin as `modified` with changed files & candidate
+	///   revision SHA-256 WITHOUT reloading it.
+	/// - `disabled`: records modified state if changed, never auto-reloads.
+	pub fn handle_disk_change(&mut self, switches: Switches) -> DiskSync {
+		self.switches = switches.clone();
+		let Some(paths) = self.paths.clone() else {
+			return DiskSync::default();
+		};
+		let disk_dirs = live::discover_plugin_dirs(&paths.plugins);
+		let mut ids = BTreeSet::new();
+		ids.extend(disk_dirs.keys().cloned());
+		ids.extend(self.active_fingerprints.keys().cloned());
+		ids.extend(self.catalog.plugins.iter().map(|e| e.id.clone()));
+
+		let mut sync = DiskSync::default();
+		for id in ids {
+			let mode = self.switches.reload_mode(&id);
+			let disk_dir = disk_dirs.get(&id);
+			let disk_fp = disk_dir.and_then(|d| live::fingerprint_dir(d).ok());
+			let active_fp = self.active_fingerprints.get(&id);
+			let content_changed = match (active_fp, disk_fp.as_ref()) {
+				(Some(a), Some(d)) => a.revision != d.revision,
+				(None, Some(_)) | (Some(_), None) => true,
+				(None, None) => false,
+			};
+			let entry_disabled = self
+				.catalog
+				.plugins
+				.iter()
+				.find(|e| e.id == id)
+				.map(|e| e.status == Status::Disabled);
+			let switch_changed = entry_disabled
+				.is_some_and(|was_disabled| was_disabled == self.switches.allows(&id));
+
+			if !content_changed && !switch_changed {
+				self.modified.remove(&id);
+				continue;
+			}
+
+			match mode {
+				ReloadMode::Auto => {
+					self.modified.remove(&id);
+					let changed = self.reload_one(&id, switches.clone());
+					sync.reloaded.push(id);
+					sync.catalog_changed |= changed;
+				},
+				ReloadMode::Manual | ReloadMode::Disabled => {
+					let changed_files = match (active_fp, disk_fp.as_ref()) {
+						(Some(a), Some(d)) => a.diff(d),
+						(None, Some(d)) => d.files.keys().cloned().collect(),
+						(Some(a), None) => a.files.keys().cloned().collect(),
+						(None, None) => Vec::new(),
+					};
+					let has_rollback = self
+						.snapshots
+						.get(&id)
+						.is_some_and(|s| s.previous.is_some());
+					self.modified.insert(id.clone(), PluginChange {
+						plugin: id,
+						reload_mode: mode,
+						modified: true,
+						active_revision: active_fp.map(|f| f.revision.clone()),
+						candidate_revision: disk_fp.map(|f| f.revision),
+						changed_files,
+						dir: disk_dir.map(|d| d.display().to_string()),
+						has_rollback,
+					});
+				},
+			}
+		}
+
+		// Refresh watcher roots in case a new `.path` linked package was added.
+		let installed = manifest::load(&paths.plugins);
+		self.watcher = Some(Watcher::new(&paths.plugins, &installed, self.shared.wake.clone()));
+		sync
+	}
+
+	/// Returns modified plugins (or the specified plugin's live diff status) using
+	/// SHA-256 content fingerprints rather than mtimes.
+	#[must_use]
+	pub fn changes(&self, plugin: Option<&str>) -> ChangesReport {
+		let Some(paths) = &self.paths else {
+			return ChangesReport::default();
+		};
+		let disk_dirs = live::discover_plugin_dirs(&paths.plugins);
+		let mut ids = BTreeSet::new();
+		if let Some(id) = plugin {
+			ids.insert(id.to_owned());
+		} else {
+			ids.extend(disk_dirs.keys().cloned());
+			ids.extend(self.active_fingerprints.keys().cloned());
+			ids.extend(self.modified.keys().cloned());
+		}
+
+		let mut plugins = Vec::new();
+		for id in ids {
+			let disk_dir = disk_dirs.get(&id);
+			let disk_fp = disk_dir.and_then(|d| live::fingerprint_dir(d).ok());
+			let active_fp = self.active_fingerprints.get(&id);
+			if disk_dir.is_none() && active_fp.is_none() && plugin.is_none() {
+				continue;
+			}
+			let changed_files = match (active_fp, disk_fp.as_ref()) {
+				(Some(a), Some(d)) => a.diff(d),
+				(None, Some(d)) => d.files.keys().cloned().collect(),
+				(Some(a), None) => a.files.keys().cloned().collect(),
+				(None, None) => Vec::new(),
+			};
+			let modified = match (active_fp, disk_fp.as_ref()) {
+				(Some(a), Some(d)) => a.revision != d.revision,
+				(None, Some(_)) | (Some(_), None) => true,
+				(None, None) => false,
+			};
+			if plugin.is_none() && !modified {
+				continue;
+			}
+			let has_rollback = self
+				.snapshots
+				.get(&id)
+				.is_some_and(|s| s.previous.is_some());
+			plugins.push(PluginChange {
+				plugin: id.clone(),
+				reload_mode: self.switches.reload_mode(&id),
+				modified,
+				active_revision: active_fp.map(|f| f.revision.clone()),
+				candidate_revision: disk_fp.map(|f| f.revision),
+				changed_files,
+				dir: disk_dir.map(|d| d.display().to_string()),
+				has_rollback,
+			});
+		}
+		ChangesReport { plugins }
+	}
+
+	/// Side-effect-free validation of plugin `id` without unloading the running plugin.
+	#[must_use]
+	pub fn check(&self, id: &str) -> CheckReport {
+		let Some(paths) = &self.paths else {
+			return CheckReport {
+				plugin: id.to_owned(),
+				ok: false,
+				revision: None,
+				active_revision: None,
+				changed_files: Vec::new(),
+				diagnostics: vec![PluginDiagnostic {
+					plugin: id.to_owned(),
+					revision: String::new(),
+					facet: Facet::Manifest,
+					phase: Phase::Check,
+					file: None,
+					line: None,
+					message: String::from("no plugins directory configured"),
+					count: 1,
+				}],
+			};
+		};
+		live::check_plugin(&paths.plugins, id, self.active_fingerprints.get(id))
+	}
+
+	/// Safely applies candidate plugin `id`:
+	///
+	/// 1. Verifies disk SHA-256 matches `expected_revision` when provided (`revision_changed`).
+	/// 2. Runs side-effect-free `check` first; on failure keeps the running plugin alive.
+	/// 3. Loads candidate host worker BEFORE retiring the old one; on load failure keeps the
+	///    existing running plugin alive and untouched.
+	/// 4. Preserves the previous working revision snapshot so [`Runtime::rollback`] can restore it.
+	pub fn apply(
+		&mut self,
+		id: &str,
+		expected_revision: Option<&str>,
+		switches: Switches,
+	) -> HostApplyResult {
+		self.switches = switches;
+		let active_rev = self.active_fingerprints.get(id).map(|f| f.revision.clone());
+		let Some(paths) = self.paths.clone() else {
+			return HostApplyResult {
+				ok: false,
+				plugin: id.to_owned(),
+				revision: None,
+				expected_revision: expected_revision.map(str::to_owned),
+				previous_revision: active_rev,
+				error: Some(String::from("no_plugins_dir")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: None,
+					error: Some(String::from("no plugins directory configured")),
+				},
+				diagnostics: Vec::new(),
+				snapshot_dir: None,
+			};
+		};
+
+		let dir = match live::discover_plugin_dir(&paths.plugins, id) {
+			Ok(dir) => dir,
+			Err(message) => {
+				return HostApplyResult {
+					ok: false,
+					plugin: id.to_owned(),
+					revision: None,
+					expected_revision: expected_revision.map(str::to_owned),
+					previous_revision: active_rev.clone(),
+					error: Some(String::from("plugin_not_found")),
+					host: HostApplyStatus {
+						status: FacetStatus::Failed,
+						revision: active_rev,
+						error: Some(message.clone()),
+					},
+					diagnostics: vec![PluginDiagnostic {
+						plugin: id.to_owned(),
+						revision: String::new(),
+						facet: Facet::Manifest,
+						phase: Phase::Apply,
+						file: None,
+						line: None,
+						message,
+						count: 1,
+					}],
+					snapshot_dir: None,
+				};
+			},
+		};
+
+		let disk_fp = match live::fingerprint_dir(&dir) {
+			Ok(fp) => fp,
+			Err(message) => {
+				return HostApplyResult {
+					ok: false,
+					plugin: id.to_owned(),
+					revision: None,
+					expected_revision: expected_revision.map(str::to_owned),
+					previous_revision: active_rev.clone(),
+					error: Some(String::from("fingerprint_failed")),
+					host: HostApplyStatus {
+						status: FacetStatus::Failed,
+						revision: active_rev,
+						error: Some(message.clone()),
+					},
+					diagnostics: vec![PluginDiagnostic {
+						plugin: id.to_owned(),
+						revision: String::new(),
+						facet: Facet::Manifest,
+						phase: Phase::Apply,
+						file: None,
+						line: None,
+						message,
+						count: 1,
+					}],
+					snapshot_dir: None,
+				};
+			},
+		};
+
+		if let Some(expected) = expected_revision
+			&& disk_fp.revision != expected
+		{
+			let message = format!(
+				"revision changed on disk: expected {expected}, found {}",
+				disk_fp.revision
+			);
+			return HostApplyResult {
+				ok: false,
+				plugin: id.to_owned(),
+				revision: Some(disk_fp.revision.clone()),
+				expected_revision: Some(expected.to_owned()),
+				previous_revision: active_rev.clone(),
+				error: Some(String::from("revision_changed")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: active_rev,
+					error: Some(message.clone()),
+				},
+				diagnostics: vec![PluginDiagnostic {
+					plugin: id.to_owned(),
+					revision: disk_fp.revision,
+					facet: Facet::Manifest,
+					phase: Phase::Apply,
+					file: None,
+					line: None,
+					message,
+					count: 1,
+				}],
+				snapshot_dir: None,
+			};
+		}
+
+		let check = live::check_plugin_dir(id, &dir, self.active_fingerprints.get(id));
+		if !check.ok {
+			return HostApplyResult {
+				ok: false,
+				plugin: id.to_owned(),
+				revision: check.revision.or(Some(disk_fp.revision)),
+				expected_revision: expected_revision.map(str::to_owned),
+				previous_revision: active_rev.clone(),
+				error: Some(String::from("check_failed")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: active_rev,
+					error: Some(String::from("candidate failed check; active plugin kept intact")),
+				},
+				diagnostics: check.diagnostics,
+				snapshot_dir: None,
+			};
+		}
+
+		// Guard against edits racing between check and load.
+		if live::fingerprint_dir(&dir)
+			.ok()
+			.is_none_or(|now| now.revision != disk_fp.revision)
+		{
+			let current = live::fingerprint_dir(&dir).ok().map(|f| f.revision);
+			let message = String::from("files changed on disk during apply");
+			return HostApplyResult {
+				ok: false,
+				plugin: id.to_owned(),
+				revision: current.clone(),
+				expected_revision: expected_revision.map(str::to_owned),
+				previous_revision: active_rev.clone(),
+				error: Some(String::from("revision_changed")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: active_rev,
+					error: Some(message.clone()),
+				},
+				diagnostics: vec![PluginDiagnostic {
+					plugin: id.to_owned(),
+					revision: current.unwrap_or_default(),
+					facet: Facet::Manifest,
+					phase: Phase::Apply,
+					file: None,
+					line: None,
+					message,
+					count: 1,
+				}],
+				snapshot_dir: None,
+			};
+		}
+
+		let package = match manifest::package(&dir) {
+			Ok(pkg) => pkg,
+			Err(message) => {
+				let diag = live::diagnostic_from_error(
+					id,
+					&disk_fp.revision,
+					Facet::Manifest,
+					Phase::Parse,
+					message.clone(),
+					Some(&dir),
+					Some("plugin.toml"),
+				);
+				return HostApplyResult {
+					ok: false,
+					plugin: id.to_owned(),
+					revision: Some(disk_fp.revision),
+					expected_revision: expected_revision.map(str::to_owned),
+					previous_revision: active_rev.clone(),
+					error: Some(String::from("manifest_error")),
+					host: HostApplyStatus {
+						status: FacetStatus::Failed,
+						revision: active_rev,
+						error: Some(message),
+					},
+					diagnostics: vec![diag],
+					snapshot_dir: None,
+				};
+			},
+		};
+
+		let has_host = self.switches.allows(id)
+			&& (package.manifest.host.is_some()
+				|| (!package.ui.is_empty() && !package.manifest.blocks.is_empty()));
+
+		// Prepare candidate worker BEFORE retiring the old one so load failures
+		// never kill the running plugin.
+		let children = self.children.entry(id.to_owned()).or_default().clone();
+		let (entry, launched) = self.launch_one(&package, &paths, &disk_fp.revision, children);
+		if let Status::Failed(err) = &entry.status {
+			let diag = live::diagnostic_from_error(
+				id,
+				&disk_fp.revision,
+				Facet::Host,
+				Phase::Load,
+				err.clone(),
+				Some(&package.dir),
+				package.manifest.host.as_deref(),
+			);
+			self.shared.record_diagnostic(diag.clone());
+			return HostApplyResult {
+				ok: false,
+				plugin: id.to_owned(),
+				revision: Some(disk_fp.revision),
+				expected_revision: expected_revision.map(str::to_owned),
+				previous_revision: active_rev.clone(),
+				error: Some(String::from("host_load_failed")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: active_rev,
+					error: Some(err.clone()),
+				},
+				diagnostics: vec![diag],
+				snapshot_dir: None,
+			};
+		}
+
+		// Candidate succeeded — now safely retire old worker and activate candidate.
+		self.retire_worker(id);
+		self.shared.paused.lock().remove(id);
+		self.shared.diagnostics.lock().clear(id, Some(Facet::Host));
+		if let Some((worker, jit)) = launched {
+			self.catalog.jit |= jit;
+			self
+				.shared
+				.router
+				.0
+				.workers
+				.write()
+				.insert(worker.id.clone(), worker.tx.clone());
+			self.workers.push(worker);
+		}
+		self.catalog.plugins.retain(|e| e.id != id);
+		let installed = manifest::load(&paths.plugins);
+		self.catalog.problems = installed.problems;
+		self.catalog.plugins.push(entry);
+		self.catalog.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+		self.drop_stale_widgets();
+		self.json = self.catalog.to_json();
+		self.rules.set(self.catalog.clone());
+		self.restart_blocks(Some(id));
+
+		let snapshot_dir = self.record_working_snapshot(&paths, &package, disk_fp.clone());
+		let previous_revision = self
+			.snapshots
+			.get(id)
+			.and_then(|s| s.previous.as_ref().map(|p| p.revision.clone()));
+		self.active_fingerprints.insert(id.to_owned(), disk_fp.clone());
+		self.modified.remove(id);
+
+		let host_status = if has_host {
+			FacetStatus::Active
+		} else {
+			FacetStatus::NotApplicable
+		};
+		HostApplyResult {
+			ok: true,
+			plugin: id.to_owned(),
+			revision: Some(disk_fp.revision.clone()),
+			expected_revision: expected_revision.map(str::to_owned),
+			previous_revision,
+			error: None,
+			host: HostApplyStatus {
+				status: host_status,
+				revision: Some(disk_fp.revision),
+				error: None,
+			},
+			diagnostics: Vec::new(),
+			snapshot_dir,
+		}
+	}
+
+	/// Restores the previous working revision snapshot of plugin `id`, if available.
+	pub fn rollback(&mut self, id: &str, switches: Switches) -> HostRollbackResult {
+		self.switches = switches;
+		let current_rev = self.active_fingerprints.get(id).map(|f| f.revision.clone());
+		let Some(paths) = self.paths.clone() else {
+			return HostRollbackResult {
+				ok: false,
+				plugin: id.to_owned(),
+				restored_revision: None,
+				previous_revision: current_rev,
+				error: Some(String::from("no_plugins_dir")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: None,
+					error: Some(String::from("no plugins directory configured")),
+				},
+				diagnostics: Vec::new(),
+				snapshot_dir: None,
+			};
+		};
+		let Some(prev) = self.snapshots.get(id).and_then(|s| s.previous.clone()) else {
+			let message = format!("no previous working revision snapshot available for plugin {id:?}");
+			return HostRollbackResult {
+				ok: false,
+				plugin: id.to_owned(),
+				restored_revision: None,
+				previous_revision: current_rev.clone(),
+				error: Some(String::from("no_rollback_snapshot")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: current_rev,
+					error: Some(message.clone()),
+				},
+				diagnostics: vec![PluginDiagnostic {
+					plugin: id.to_owned(),
+					revision: String::new(),
+					facet: Facet::Manifest,
+					phase: Phase::Rollback,
+					file: None,
+					line: None,
+					message,
+					count: 1,
+				}],
+				snapshot_dir: None,
+			};
+		};
+
+		let package = manifest::package(&prev.snapshot_dir).unwrap_or_else(|_| prev.package.clone());
+		let has_host = self.switches.allows(id)
+			&& (package.manifest.host.is_some()
+				|| (!package.ui.is_empty() && !package.manifest.blocks.is_empty()));
+		let children = self.children.entry(id.to_owned()).or_default().clone();
+		let (entry, launched) = self.launch_one(&package, &paths, &prev.revision, children);
+		if let Status::Failed(err) = &entry.status {
+			let diag = live::diagnostic_from_error(
+				id,
+				&prev.revision,
+				Facet::Host,
+				Phase::Rollback,
+				err.clone(),
+				Some(&package.dir),
+				package.manifest.host.as_deref(),
+			);
+			self.shared.record_diagnostic(diag.clone());
+			return HostRollbackResult {
+				ok: false,
+				plugin: id.to_owned(),
+				restored_revision: None,
+				previous_revision: current_rev.clone(),
+				error: Some(String::from("rollback_load_failed")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: current_rev,
+					error: Some(err.clone()),
+				},
+				diagnostics: vec![diag],
+				snapshot_dir: None,
+			};
+		}
+
+		self.retire_worker(id);
+		self.shared.paused.lock().remove(id);
+		self.shared.diagnostics.lock().clear(id, Some(Facet::Host));
+		if let Some((worker, jit)) = launched {
+			self.catalog.jit |= jit;
+			self
+				.shared
+				.router
+				.0
+				.workers
+				.write()
+				.insert(worker.id.clone(), worker.tx.clone());
+			self.workers.push(worker);
+		}
+		self.catalog.plugins.retain(|e| e.id != id);
+		self.catalog.plugins.push(entry);
+		self.catalog.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+		self.drop_stale_widgets();
+		self.json = self.catalog.to_json();
+		self.rules.set(self.catalog.clone());
+		self.restart_blocks(Some(id));
+
+		let slot = self.snapshots.entry(id.to_owned()).or_default();
+		let old_active = slot.active.take();
+		slot.active = Some(prev.clone());
+		slot.previous = old_active;
+		self.active_fingerprints.insert(id.to_owned(), prev.fingerprint.clone());
+		self.modified.remove(id);
+
+		let host_status = if has_host {
+			FacetStatus::Active
+		} else {
+			FacetStatus::NotApplicable
+		};
+		HostRollbackResult {
+			ok: true,
+			plugin: id.to_owned(),
+			restored_revision: Some(prev.revision.clone()),
+			previous_revision: current_rev,
+			error: None,
+			host: HostApplyStatus {
+				status: host_status,
+				revision: Some(prev.revision),
+				error: None,
+			},
+			diagnostics: Vec::new(),
+			snapshot_dir: Some(prev.snapshot_dir),
+		}
+	}
+
+	/// Structured host-side diagnostics, optionally filtered by `plugin` and/or `revision`.
+	#[must_use]
+	pub fn diagnostics(&self, plugin: Option<&str>, revision: Option<&str>) -> Vec<PluginDiagnostic> {
+		self.shared.diagnostics.lock().query(plugin, revision)
+	}
+
+	/// Active content revision SHA-256 of plugin `id`, when loaded.
+	#[must_use]
+	pub fn active_revision(&self, id: &str) -> Option<&str> {
+		self.active_fingerprints.get(id).map(|f| f.revision.as_str())
+	}
+
+	fn retire_worker(&mut self, id: &str) {
+		if let Some(at) = self.workers.iter().position(|w| w.id == id) {
+			let worker = self.workers.remove(at);
+			let (ack, done) = flume::bounded(1);
+			let _ = worker.tx.send(Msg::Retire(ack));
+			if done.recv_timeout(RETIRE_WAIT).is_err() {
+				tracing::warn!(plugin = worker.id, "plugin worker didn't retire in time");
+			}
+			self.retired.push(worker);
+		}
+		self
+			.retired
+			.retain(|w| w.thread.as_ref().is_some_and(|t| !t.is_finished()));
+		self.shared.router.0.workers.write().remove(id);
+	}
+
+	fn record_working_snapshot(
+		&mut self,
+		paths: &Paths,
+		package: &manifest::Package,
+		fingerprint: PackageFingerprint,
+	) -> Option<PathBuf> {
+		let id = package.id();
+		let snapshot_dir =
+			live::materialize_snapshot(&paths.data, id, &fingerprint.revision, &package.dir)
+				.unwrap_or_else(|_| package.dir.clone());
+		let snapshot_pkg = manifest::package(&snapshot_dir).unwrap_or_else(|_| package.clone());
+		let next = WorkingSnapshot {
+			revision: fingerprint.revision.clone(),
+			fingerprint,
+			snapshot_dir: snapshot_dir.clone(),
+			package: snapshot_pkg,
+		};
+		let slot = self.snapshots.entry(id.to_owned()).or_default();
+		if let Some(old) = slot.active.take()
+			&& old.revision != next.revision
+		{
+			slot.previous = Some(old);
+		}
+		slot.active = Some(next);
+		let mut keep = Vec::new();
+		if let Some(a) = &slot.active {
+			keep.push(a.revision.as_str());
+		}
+		if let Some(p) = &slot.previous {
+			keep.push(p.revision.as_str());
+		}
+		live::prune_snapshots(&paths.data, id, &keep);
+		Some(snapshot_dir)
 	}
 
 	/// Forgets the widgets of plugins no worker runs now (turned off,
@@ -1184,6 +2015,7 @@ impl Runtime {
 		&self,
 		package: &manifest::Package,
 		paths: &Paths,
+		revision: &str,
 		children: Children,
 	) -> (Entry, Option<(Worker, bool)>) {
 		if !self.switches.allows(package.id()) {
@@ -1196,14 +2028,20 @@ impl Runtime {
 			return (entry, None);
 		}
 		let data = package.data_dir(paths);
-		let spawned =
-			match worker::spawn(package.clone(), entry.clone(), data, self.shared.clone(), children) {
-				Ok(spawned) => spawned,
-				Err(error) => {
-					entry.status = Status::Failed(error);
-					return (entry, None);
-				},
-			};
+		let spawned = match worker::spawn(
+			package.clone(),
+			entry.clone(),
+			revision.to_owned(),
+			data,
+			self.shared.clone(),
+			children,
+		) {
+			Ok(spawned) => spawned,
+			Err(error) => {
+				entry.status = Status::Failed(error);
+				return (entry, None);
+			},
+		};
 		let mut worker = Worker {
 			id:      entry.id.clone(),
 			tx:      spawned.tx,

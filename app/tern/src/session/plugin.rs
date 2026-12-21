@@ -332,6 +332,14 @@ impl Session {
 		self.set_catalog(host, catalog);
 	}
 
+	/// Updates the local host's mirrored plugin catalog from a coordinated
+	/// [`WindowCall`](tern_plugins::live::WindowCall) without triggering a
+	/// duplicate `window_reload`.
+	#[cfg(native)]
+	pub(crate) fn hear_local_host_catalog(&mut self, json: &str) {
+		self.hear_catalog(hosts::LOCAL, Some(json));
+	}
+
 	/// Host `host`'s daemon reloaded plugin `plugin` (empty: all of them)
 	/// and broadcast the catalog (`tern plugin reload`, a change on disk):
 	/// this machine's reload reaches the window's plugins too.
@@ -670,6 +678,31 @@ impl Session {
 		#[cfg(not(desktop))]
 		let _ = (plugin, ticket, data);
 		Err(String::from("the host isn't connected"))
+	}
+
+	/// Updates local host runtime plugin switches (such as per-plugin reload modes)
+	/// without forcing an immediate reload.
+	pub fn sync_plugin_switches(&mut self) {
+		#[cfg(desktop)]
+		{
+			let switches = crate::plugins::switches_for(self);
+			if let Some(local) = &mut self.plugin.local {
+				local.runtime.set_switches(switches);
+			}
+		}
+	}
+
+	/// Answers a daemon [`Reply::PluginWindowCall`] on the local host connection
+	/// when `conn` still matches the active connection.
+	#[cfg(native)]
+	pub fn answer_plugin_window(&self, conn: u64, call: u64, reply: String) {
+		if let Some(client) = self
+			.host(hosts::LOCAL)
+			.and_then(|h| h.link.client.as_ref())
+			.filter(|c| c.conn_id() == conn)
+		{
+			client.answer_plugin_window(call, reply);
+		}
 	}
 
 	/// Has every host reload its plugins: daemons reload theirs (the new
@@ -1022,8 +1055,11 @@ impl Session {
 				return false;
 			};
 			let reloaded = switches
-				.is_some_and(|switches| local.runtime.reload(switches))
-				.then(|| local.runtime.catalog().clone());
+				.and_then(|switches| {
+					let sync = local.runtime.handle_disk_change(switches);
+					(!sync.reloaded.is_empty() || sync.catalog_changed)
+						.then(|| local.runtime.catalog().clone())
+				});
 			let panes = &self.panes;
 			let here = |id: &u64| panes.iter().any(|p| p.id == *id);
 			local.inboxes.retain(|id, _| here(id));

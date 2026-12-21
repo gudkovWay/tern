@@ -759,6 +759,23 @@ pub enum Request {
 		/// The message (JSON).
 		data:   String,
 	},
+	/// A live-plugin lifecycle or diagnostics operation (`changes`, `check`,
+	/// `apply`, `errors`, `rollback`), answered by [`Reply::PluginOp`] with
+	/// `id` ([`PLUGIN_LIVE_LEVEL`]).
+	PluginOp {
+		/// The client's id for the answer.
+		id: u64,
+		/// JSON-encoded `tern_plugins::live::PluginOpRequest`.
+		op: String,
+	},
+	/// A connected local window's answer to [`Reply::PluginWindowCall`] `call`
+	/// ([`PLUGIN_LIVE_LEVEL`]).
+	PluginWindowAnswer {
+		/// The call id.
+		call:  u64,
+		/// JSON-encoded `tern_plugins::live::WindowReply`.
+		reply: String,
+	},
 	/// Pane `pane`'s screen and whole scrollback as the daemon keeps them,
 	/// answered by [`Reply::PaneSaved`] ([`SAVE_LEVEL`]): what `tern
 	/// record` starts from.

@@ -379,6 +379,14 @@ fn every_message_round_trips_through_a_frame() {
 			plugin: String::from("fleet"),
 			data:   String::from("{\"run\":[\"uptime\"],\"note\":\"ü\"}"),
 		},
+		Request::PluginOp {
+			id: 11,
+			op: String::from("{\"op\":\"changes\",\"plugin\":\"hello\"}"),
+		},
+		Request::PluginWindowAnswer {
+			call:  12,
+			reply: String::from("{\"op\":\"errors\",\"errors\":[]}"),
+		},
 		Request::PaneSave { id: 4, pane: u64::MAX },
 		Request::PaneCredit { pane: 4, bytes: 1 << 20 },
 		Request::Record { pane: 4, action: RecordAction::Start { title: String::from("cargo ü") } },
@@ -512,6 +520,14 @@ fn every_message_round_trips_through_a_frame() {
 			ticket: 6,
 			ok:     false,
 			value:  String::from("plugin fleet has no `message` handler on this host"),
+		},
+		Reply::PluginOp {
+			id:     11,
+			result: String::from("{\"plugins\":[]}"),
+		},
+		Reply::PluginWindowCall {
+			call:    12,
+			request: String::from("{\"op\":\"errors\"}"),
 		},
 		Reply::PushGrant { id: 9, error: None },
 		Reply::PushGrant { id: 9, error: Some(String::from("only a paired phone may")) },

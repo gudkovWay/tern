@@ -72,7 +72,11 @@ pub struct Outbox {
 	/// This machine's daemon broadcast its plugin catalog: the window's
 	/// plugins reload too, the one named or all when empty
 	/// ([`Self::take_window_reload`]).
-	pub(super) window_reload:  Option<String>,
+	pub(super) window_reload:       Option<String>,
+	/// Daemon live-plugin calls targeting this local window
+	/// (`(call, request_json, conn)`, [`Self::take_plugin_window_calls`]).
+	#[cfg(native)]
+	pub(super) plugin_window_calls: Vec<(u64, String, u64)>,
 	/// Files `media` nodes named since the last [`Self::take_named_media`],
 	/// with their pane, oldest first.
 	pub(super) named_media:    Vec<(u64, stencil_term::NamedMedia)>,
@@ -228,6 +232,13 @@ impl Outbox {
 	/// all of them; `None`: none): the window's plugins reload the same.
 	pub const fn take_window_reload(&mut self) -> Option<String> {
 		self.window_reload.take()
+	}
+
+	/// Daemon live-plugin calls waiting for this local window to run and answer
+	/// (`(call, request_json, conn)`).
+	#[cfg(native)]
+	pub fn take_plugin_window_calls(&mut self) -> Vec<(u64, String, u64)> {
+		std::mem::take(&mut self.plugin_window_calls)
 	}
 
 	/// What host plugins asked of the window since the last call, with the

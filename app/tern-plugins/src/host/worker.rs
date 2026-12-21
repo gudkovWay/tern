@@ -109,6 +109,7 @@ pub(super) struct Spawned {
 pub(super) fn spawn(
 	package: Package,
 	entry: Entry,
+	revision: String,
 	data: PathBuf,
 	shared: Shared,
 	children: Children,
@@ -125,7 +126,7 @@ pub(super) fn spawn(
 			});
 			let locale = shared.locale.read().clone();
 			let loaded = with_locale(locale, || {
-				Worker::load(&package, entry, data, shared, wake, flag, &children)
+				Worker::load(&package, entry, revision, data, shared, wake, flag, &children)
 			});
 			match loaded {
 				Ok(mut worker) => {
@@ -865,9 +866,15 @@ struct LensState {
 /// One plugin's worker.
 struct Worker {
 	/// The plugin id.
-	plugin:  String,
+	plugin:     String,
+	/// Active content revision SHA-256 of this worker.
+	revision:   String,
+	/// Package directory (for normalizing diagnostic paths).
+	dir:        PathBuf,
+	/// Default host entry filename for diagnostics without a line location.
+	host_entry: Option<String>,
 	/// The plugin's catalog, for claiming rehydrated captures.
-	claims:  Catalog,
+	claims:     Catalog,
 	/// What the owner shares.
 	shared:  Shared,
 	/// The host API's state.
@@ -912,6 +919,7 @@ impl Worker {
 	fn load(
 		package: &Package,
 		entry: Entry,
+		revision: String,
 		data: PathBuf,
 		shared: Shared,
 		wake: Wake,
@@ -948,6 +956,9 @@ impl Worker {
 		let serial = shared.generation();
 		let worker = Self {
 			plugin: package.id().to_owned(),
+			revision,
+			dir: package.dir.clone(),
+			host_entry: package.manifest.host.clone(),
 			claims: Catalog { plugins: vec![entry], ..Catalog::default() },
 			shared,
 			host,
@@ -1220,6 +1231,15 @@ impl Worker {
 			error = failure.message,
 			"plugin handler failed"
 		);
+		self.shared.record_diagnostic(crate::live::diagnostic_from_error(
+			&self.plugin,
+			&self.revision,
+			crate::live::Facet::Host,
+			crate::live::Phase::Runtime,
+			format!("{}: {}", failure.hook, failure.message),
+			Some(&self.dir),
+			self.host_entry.as_deref(),
+		));
 		let (text, sub) = failure.toast(self.claims.plugins[0].localized_name());
 		self.host.push(Cmd::Effect(target, Effect::Toast {
 			level: "error".into(),

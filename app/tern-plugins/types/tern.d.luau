@@ -316,9 +316,9 @@ export type PluginInfo = {
 
 --- The machine and VM the plugin runs in.
 export type RuntimeInfo = {
-	--- Operating system: `"macos"`, `"linux"`, `"windows"` or `"ios"`.
+	--- Operating system: `"macos"`, `"linux"`, `"windows"`, `"ios"` or `"android"`.
 	os: string,
-	--- True when Luau native codegen is active (false on iOS, in development builds and where unsupported).
+	--- True when Luau native codegen is active (false on iOS/Android, in development builds and where unsupported).
 	jit: boolean,
 }
 
@@ -1089,8 +1089,8 @@ export type NoteRange = { node: string, from: number, to: number, of: RangeOf? }
 export type NoteSpec = {
 	--- 1–64 characters; a note of the same id replaces it.
 	id: string,
-	--- 1–16 ranges; one whose node isn't drawn shows nothing until it is.
-	ranges: { NoteRange },
+	--- 1–16 ranges (`SourceRange` from `cx.session:selection()` passes through directly); one whose node isn't drawn shows nothing until it is.
+	ranges: { NoteRange } | { SourceRange },
 	--- Only on the surface of this id (default: any of the pane's holding the node).
 	surface: string?,
 	--- `"highlight"` (default): a wash behind the text; `"underline"`: a line under it.
@@ -1102,6 +1102,18 @@ export type NoteSpec = {
 	--- A small label (1–32 characters) beside the range; a click on it delivers `annotation`.
 	badge: string?,
 	--- The badge's accessible description (≤ 200 characters).
+	title: string?,
+}
+
+--- A note returned by `cx.session:annotations`: every default and range `of` is filled in.
+export type StoredNote = {
+	id: string,
+	ranges: { { node: string, from: number, to: number, of: RangeOf } },
+	surface: string?,
+	look: "highlight" | "underline",
+	tone: ("neutral" | "accent" | "info" | "success" | "warning" | "error" | "pending" | "muted" | "user")?,
+	muted: boolean,
+	badge: string?,
 	title: string?,
 }
 
@@ -1903,8 +1915,8 @@ export type OpenRequest = {
 export type LinkRequest = {
 	--- The URL.
 	url: string,
-	--- Pane the link is in.
-	pane: number,
+	--- Pane the link is in (nil when clicked outside a pane).
+	pane: number?,
 	--- Modifiers held: `cmd`, `alt`, `shift`, `ctrl`.
 	mods: { cmd: boolean, alt: boolean, shift: boolean, ctrl: boolean },
 }
@@ -2499,7 +2511,7 @@ declare extern type SessionCx with
 	--- Plugins only: removes this plugin's note `id` from the pane, or all of them; true when any went.
 	function unannotate(self, pane: number | string, id: string?): boolean
 	--- Plugins only: this plugin's notes on the pane, in the order set.
-	function annotations(self, pane: number | string): { NoteSpec }
+	function annotations(self, pane: number | string): { StoredNote }
 	--- Native and Ready plugin block types on this window's current host.
 	function block_types(self): { BlockTypeInfo }
 	--- Desktop: waits for the pane's shell command to finish (OSC 133), or the deadline; returns its output text.
@@ -3136,8 +3148,39 @@ declare tern: {
 	--- request is queued.
 	on: ((name: "locale", fn: (ev: LocaleEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "locale", fn: (ev: LocaleEvent) -> ()) -> ())
-		& ((name: "editor_hover", fn: (ev: EditorHover, cx: WindowCx) -> ()) -> ())
+		& ((name: "window_start", fn: (cx: WindowCx) -> ()) -> ())
+		& ((name: "unload", fn: (cx: WindowCx) -> ()) -> ())
+		& ((name: "unload", fn: () -> ()) -> ())
+		& ((name: "focus", fn: (ev: FocusEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "pane_created", fn: (ev: PaneLifecycleEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "pane_closed", fn: (ev: PaneLifecycleEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "tab_created", fn: (ev: TabEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "tab_closed", fn: (ev: TabEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "command_started", fn: (ev: CommandStartedEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "command_started", fn: (ev: CommandStartedEvent, cx: EffectCx) -> ()) -> ())
+		& ((name: "command_finished", fn: (ev: CommandFinishedEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "command_finished", fn: (ev: CommandFinishedEvent, cx: EffectCx) -> ()) -> ())
+		& ((name: "cwd", fn: (ev: CwdEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "cwd", fn: (ev: CwdEvent, cx: EffectCx) -> ()) -> ())
+		& ((name: "title", fn: (ev: TitleEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "title", fn: (ev: TitleEvent, cx: EffectCx) -> ()) -> ())
+		& ((name: "pane_exited", fn: (ev: PaneExitedEvent, cx: EffectCx) -> ()) -> ())
+		& ((name: "agent_finished", fn: (ev: AgentFinishedEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "agent_state", fn: (ev: AgentStateEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "float_moved", fn: (ev: FloatMovedEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "session_ended", fn: (ev: SessionEndedEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "budget", fn: (ev: BudgetEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "canvas_action", fn: (ev: CanvasAction, cx: WindowCx) -> boolean?) -> ())
+		& ((name: "canvas_resized", fn: (ev: CanvasResized, cx: WindowCx) -> ()) -> ())
+		& ((name: "widget_action", fn: (ev: WidgetActionEvent, cx: WindowCx) -> boolean?) -> ())
+		& ((name: "widget_action", fn: (ev: WidgetActionEvent, cx: EffectCx) -> ()) -> ())
 		& ((name: "annotation", fn: (ev: AnnotationEvent, cx: WindowCx) -> boolean?) -> ())
+		& ((name: "notification_action", fn: (ev: NotificationActionEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "editor_hover", fn: (ev: EditorHover, cx: WindowCx) -> ()) -> ())
+		& ((name: "process_exit", fn: (ev: ProcessExitEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "process_exit", fn: (ev: ProcessExitEvent, cx: EffectCx) -> ()) -> ())
+		& ((name: "spawn", fn: (spec: SpawnSpec) -> SpawnSpec?) -> ())
+		& ((name: "reopen", fn: (ev: ReopenEvent) -> string?) -> ())
 		& ((name: "message", fn: (ev: HostMessage, cx: EffectCx) -> any) -> ())
 		& ((name: string, fn: (...any) -> ...any) -> ()),
 

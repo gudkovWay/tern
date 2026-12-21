@@ -17,7 +17,7 @@
 
 use std::{
 	cell::RefCell,
-	collections::{HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	hash::Hash,
 	path::PathBuf,
 	rc::{Rc, Weak},
@@ -31,6 +31,10 @@ use stencil_ui::Document;
 use tern_plugins::{
 	catalog::{Entry, Problem, Status},
 	clock::Clock,
+	live::{
+		self, DiagnosticLog, Facet, FacetStatus, PackageFingerprint, Phase, ReloadMode, WindowCall,
+		WindowReply,
+	},
 	manifest::{self, Package, Paths},
 	vm::{self, Children, Context, Failure, Setup, Vm},
 	watch::Watcher,
@@ -133,6 +137,10 @@ struct Registry {
 	/// A reload was asked while the runtime was out: [`with`] or [`poll`]
 	/// runs it.
 	reload_asked: bool,
+	/// Content SHA-256 fingerprint of each loaded plugin, by id.
+	fingerprints: BTreeMap<String, PackageFingerprint>,
+	/// Structured window-facet diagnostics (load, CSS, runtime errors).
+	diagnostics:  Rc<RefCell<DiagnosticLog>>,
 }
 
 impl Registry {
@@ -232,11 +240,17 @@ struct WindowPlugin {
 	/// Its VM.
 	vm:       Vm,
 	/// Its package directory (its sheets' `url()`s resolve there).
-	dir:      PathBuf,
+	dir:          PathBuf,
+	/// Content revision SHA-256 of this loaded window plugin.
+	revision:     String,
+	/// Manifest window entry relative path (fallback file for diagnostics).
+	window_entry: Option<String>,
+	/// Shared diagnostic log for recording runtime failures during calls.
+	diagnostics:  Rc<RefCell<DiagnosticLog>>,
 	/// What its entry registered.
-	handlers: Rc<RefCell<Handlers>>,
+	handlers:     Rc<RefCell<Handlers>>,
 	/// Its `[ui.<name>]` entries, which `tern.ui.mount` mounts by name.
-	ui:       Vec<Rc<tern_plugins::catalog::UiBundle>>,
+	ui:           Vec<Rc<tern_plugins::catalog::UiBundle>>,
 }
 
 /// What a plugin's window entry registered.
@@ -591,6 +605,7 @@ impl Window {
 		match result {
 			Ok(out) => Some(out),
 			Err(failure) => {
+				record_runtime_failure(plugin, &failure);
 				if let Some(toast) = toast(plugin, &failure) {
 					self.chrome.failures.borrow_mut().push(toast);
 				}
@@ -679,9 +694,35 @@ impl WindowPlugin {
 	/// with key `key` (`TERN_WINDOW_KEY` for its processes; each call with
 	/// a `cx` sets it again, [`cx::scoped`]), its processes joining
 	/// `children`.
+	#[cfg(test)]
 	fn start(
 		package: &Package,
 		entry: &str,
+		paths: &Paths,
+		key: &str,
+		wake: stencil_thread::Wake,
+		clock: Clock,
+		children: &Children,
+	) -> Result<Self, String> {
+		Self::start_with_meta(
+			package,
+			entry,
+			String::new(),
+			Rc::default(),
+			paths,
+			key,
+			wake,
+			clock,
+			children,
+		)
+	}
+
+	#[expect(clippy::too_many_arguments, reason = "internal plugin VM setup helper")]
+	fn start_with_meta(
+		package: &Package,
+		entry: &str,
+		revision: String,
+		diagnostics: Rc<RefCell<DiagnosticLog>>,
 		paths: &Paths,
 		key: &str,
 		wake: stencil_thread::Wake,
@@ -718,6 +759,9 @@ impl WindowPlugin {
 			skip: 0,
 			vm,
 			dir: package.dir.clone(),
+			revision,
+			window_entry: Some(entry.to_owned()),
+			diagnostics,
 			handlers,
 			ui: package.ui.iter().cloned().map(Rc::new).collect(),
 		})
@@ -1423,16 +1467,37 @@ fn settle(app: &mut Tern) {
 	mounts::sync(app);
 }
 
+/// Records a runtime failure from a window plugin into its structured diagnostics log.
+fn record_runtime_failure(plugin: &WindowPlugin, failure: &Failure) {
+	if failure.disabled {
+		return;
+	}
+	plugin
+		.diagnostics
+		.borrow_mut()
+		.record(live::diagnostic_from_error(
+			plugin.vm.id(),
+			&plugin.revision,
+			Facet::Window,
+			Phase::Runtime,
+			format!("{}: {}", failure.hook, failure.message),
+			Some(&plugin.dir),
+			plugin.window_entry.as_deref(),
+		));
+}
+
 /// Puts sheet `name` (`src`) in place, last in the cascade the first time,
-/// and remembers it in `names`.
-fn install_sheet(ui: &mut Document, names: &mut Vec<String>, name: &str, src: &str) {
+/// and remembers it in `names`. Returns any CSS parse error messages.
+fn install_sheet(ui: &mut Document, names: &mut Vec<String>, name: &str, src: &str) -> Vec<String> {
 	let errors = ui.replace_sheet(name, src);
+	let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
 	if !errors.is_empty() {
 		tracing::warn!(sheet = name, errors = ?errors, "plugin style sheet has errors");
 	}
 	if !names.iter().any(|n| n == name) {
 		names.push(name.to_owned());
 	}
+	messages
 }
 
 /// Calls plugin `plugin`'s handler `func` (hook `hook`, under `budget`)
@@ -1457,6 +1522,7 @@ fn invoke<R>(
 	match result {
 		Ok(out) => Some(out),
 		Err(failure) => {
+			record_runtime_failure(plugin, &failure);
 			if let Some(toast) = toast(plugin, &failure) {
 				app.session.out.toast(toast);
 			}
@@ -1576,7 +1642,12 @@ fn start_package(
 	toasts: &mut Vec<Toast>,
 ) {
 	let id = package.id();
+	let fp = live::fingerprint_dir(&package.dir).ok();
+	let revision = fp.as_ref().map_or_default(|f| f.revision.clone());
 	if !switches.allows(id) {
+		if let Some(fp) = fp {
+			window.registry.fingerprints.insert(id.to_owned(), fp);
+		}
 		window
 			.registry
 			.entries
@@ -1591,12 +1662,27 @@ fn start_package(
 		for bundle in &package.ui {
 			sheet.push_str(&bundle.styles);
 		}
-		install_sheet(
+		let css_errors = install_sheet(
 			&mut app.ui,
 			&mut window.registry.sheets,
 			&format!("plugin:local:{id}:styles"),
 			&super::css::resolve_urls(&sheet, id, Some(&package.dir)),
 		);
+		for err in css_errors {
+			window
+				.registry
+				.diagnostics
+				.borrow_mut()
+				.record(live::diagnostic_from_error(
+					id,
+					&revision,
+					Facet::Style,
+					Phase::Load,
+					err,
+					Some(&package.dir),
+					package.manifest.styles.first().map(String::as_str),
+				));
+		}
 	}
 	let mut catalog = package.entry(Status::Ready);
 	catalog.status = match package.manifest.window.as_deref() {
@@ -1605,13 +1691,36 @@ fn start_package(
 			let children = window.host.children.entry(id.to_owned()).or_default();
 			let key = app.session.window_key();
 			let clock = app.session.plugin_time();
-			match WindowPlugin::start(package, entry, paths, key, vm_wake.clone(), clock, children) {
+			match WindowPlugin::start_with_meta(
+				package,
+				entry,
+				revision.clone(),
+				Rc::clone(&window.registry.diagnostics),
+				paths,
+				key,
+				vm_wake.clone(),
+				clock,
+				children,
+			) {
 				Ok(plugin) => {
 					window.registry.plugins.push(plugin);
 					Status::Ready
 				},
 				Err(error) => {
 					tracing::warn!(plugin = id, %error, "plugin window entry failed to load");
+					window
+						.registry
+						.diagnostics
+						.borrow_mut()
+						.record(live::diagnostic_from_error(
+							id,
+							&revision,
+							Facet::Window,
+							Phase::Load,
+							error.clone(),
+							Some(&package.dir),
+							Some(entry),
+						));
 					let sub = error.lines().next().unwrap_or_default().to_owned();
 					toasts.push(Toast {
 						level: ToastLevel::Error,
@@ -1628,6 +1737,9 @@ fn start_package(
 			}
 		},
 	};
+	if let Some(fp) = fp {
+		window.registry.fingerprints.insert(id.to_owned(), fp);
+	}
 	window.registry.entries.push(catalog);
 }
 
@@ -1672,6 +1784,8 @@ pub fn reload_one(app: &mut Tern, id: &str) {
 		.find(|(f, _)| f == id)
 		.cloned();
 	window.registry.failed.retain(|(f, _)| f != id);
+	window.registry.diagnostics.borrow_mut().clear(id, Some(Facet::Window));
+	window.registry.diagnostics.borrow_mut().clear(id, Some(Facet::Style));
 	let mut toasts = Vec::new();
 	if let Some(paths) = super::paths() {
 		let switches = super::switches_for(&app.session);
@@ -1679,6 +1793,8 @@ pub fn reload_one(app: &mut Tern, id: &str) {
 		if let Some(package) = installed.packages.iter().find(|p| p.id() == id) {
 			let vm_wake = stencil_thread::Wake::Later(window.host.wake.clone());
 			start_package(app, &mut window, package, &paths, &switches, &vm_wake, &mut toasts);
+		} else {
+			window.registry.fingerprints.remove(id);
 		}
 		crate::syntaxes::plugins(crate::syntaxes::enabled(&installed, &switches));
 	}
@@ -2531,8 +2647,10 @@ pub fn poll(app: &mut Tern) -> Option<Instant> {
 		.watcher
 		.as_ref()
 		.is_some_and(Watcher::dirty);
-	if app.plugins.registry.live && (dirty || app.plugins.registry.reload_asked) {
+	if app.plugins.registry.live && app.plugins.registry.reload_asked {
 		reload(app);
+	} else if app.plugins.registry.live && dirty {
+		handle_watcher_dirty(app);
 	}
 	mounts::deliver(app);
 	mounts::refresh(app);
@@ -2628,6 +2746,285 @@ pub fn load_entry(app: &mut Tern, dir: &std::path::Path, id: &str, entry: &str) 
 		..Window::default()
 	};
 	app.plugins.rebuild();
+}
+
+/// Handles a file-watcher dirty notification in the window respecting each
+/// plugin's configured reload mode (`auto` | `manual` | `disabled`).
+fn handle_watcher_dirty(app: &mut Tern) {
+	let Some(paths) = super::paths() else {
+		return;
+	};
+	let switches = super::switches_for(&app.session);
+	let disk_dirs = live::discover_plugin_dirs(&paths.plugins);
+	let mut ids = BTreeSet::new();
+	ids.extend(disk_dirs.keys().cloned());
+	ids.extend(app.plugins.registry.fingerprints.keys().cloned());
+	ids.extend(app.plugins.registry.entries.iter().map(|e| e.id.clone()));
+
+	let mut to_reload = Vec::new();
+	for id in ids {
+		if switches.reload_mode(&id) != ReloadMode::Auto {
+			continue;
+		}
+		let disk_fp = disk_dirs.get(&id).and_then(|d| live::fingerprint_dir(d).ok());
+		let active_fp = app.plugins.registry.fingerprints.get(&id);
+		let changed = match (active_fp, disk_fp.as_ref()) {
+			(Some(a), Some(d)) => a.revision != d.revision,
+			(None, Some(_)) | (Some(_), None) => true,
+			(None, None) => false,
+		};
+		if changed {
+			to_reload.push(id);
+		}
+	}
+	for id in to_reload {
+		reload_one(app, &id);
+	}
+	if !app.session.ephemeral() {
+		let installed = manifest::load(&paths.plugins);
+		let vm_wake = stencil_thread::Wake::Later(app.plugins.host.wake.clone());
+		app.plugins.host.watcher = Some(Watcher::new(&paths.plugins, &installed, vm_wake));
+	}
+}
+
+/// Handles a daemon [`WindowCall`] JSON request (apply, rollback or errors) on
+/// this local window and returns the JSON-encoded [`WindowReply`].
+pub fn handle_window_call(app: &mut Tern, request_json: &str) -> String {
+	let reply = match serde_json::from_str::<WindowCall>(request_json) {
+		Ok(WindowCall::Apply { plugin, revision, dir, catalog }) => {
+			if let Some(json) = catalog.as_deref() {
+				app.session.hear_local_host_catalog(json);
+			}
+			apply_one_safe(app, &plugin, &revision, dir.as_deref(), Phase::Apply)
+		},
+		Ok(WindowCall::Rollback { plugin, revision, dir, catalog }) => {
+			if let Some(json) = catalog.as_deref() {
+				app.session.hear_local_host_catalog(json);
+			}
+			apply_one_safe(app, &plugin, &revision, Some(&dir), Phase::Rollback)
+		},
+		Ok(WindowCall::Errors { plugin, revision }) => WindowReply::Errors {
+			errors: app
+				.plugins
+				.registry
+				.diagnostics
+				.borrow()
+				.query(plugin.as_deref(), revision.as_deref()),
+		},
+		Err(err) => WindowReply::Apply {
+			status:      FacetStatus::Failed,
+			revision:    None,
+			error:       Some(format!("invalid window call: {err}")),
+			diagnostics: Vec::new(),
+		},
+	};
+	serde_json::to_string(&reply).unwrap_or_else(|_| {
+		String::from(r#"{"op":"apply","status":"failed","error":"encode error"}"#)
+	})
+}
+
+/// Safely applies (or rolls back) plugin `id`'s window half:
+/// prepares and starts the candidate VM BEFORE unloading the existing one so
+/// a failing candidate keeps the currently running window plugin intact.
+fn apply_one_safe(
+	app: &mut Tern,
+	id: &str,
+	revision: &str,
+	dir_override: Option<&str>,
+	phase: Phase,
+) -> WindowReply {
+	let current_rev = app
+		.plugins
+		.registry
+		.fingerprints
+		.get(id)
+		.map(|f| f.revision.clone());
+	if !app.plugins.registry.live {
+		return WindowReply::Apply {
+			status:      FacetStatus::Failed,
+			revision:    current_rev,
+			error:       Some(String::from("window plugin runtime is busy")),
+			diagnostics: Vec::new(),
+		};
+	}
+	let Some(paths) = super::paths() else {
+		return WindowReply::Apply {
+			status:      FacetStatus::NotApplicable,
+			revision:    current_rev,
+			error:       None,
+			diagnostics: Vec::new(),
+		};
+	};
+	let switches = super::switches_for(&app.session);
+	let pkg_dir = match dir_override {
+		Some(d) => PathBuf::from(d),
+		None => match live::discover_plugin_dir(&paths.plugins, id) {
+			Ok(d) => d,
+			Err(err) => {
+				return WindowReply::Apply {
+					status:      FacetStatus::Failed,
+					revision:    current_rev,
+					error:       Some(err),
+					diagnostics: Vec::new(),
+				};
+			},
+		},
+	};
+	let package = match manifest::package(&pkg_dir) {
+		Ok(pkg) => pkg,
+		Err(err) => {
+			let diag = live::diagnostic_from_error(
+				id,
+				revision,
+				Facet::Manifest,
+				phase,
+				err.clone(),
+				Some(&pkg_dir),
+				Some("plugin.toml"),
+			);
+			app.plugins.registry.diagnostics.borrow_mut().record(diag.clone());
+			return WindowReply::Apply {
+				status:      FacetStatus::Failed,
+				revision:    current_rev,
+				error:       Some(err),
+				diagnostics: vec![diag],
+			};
+		},
+	};
+
+	let fp = live::fingerprint_dir(&pkg_dir).unwrap_or_else(|_| PackageFingerprint {
+		revision: revision.to_owned(),
+		files:    BTreeMap::new(),
+	});
+
+	let has_window = switches.allows(id) && package.manifest.window.is_some();
+	// Prepare candidate VM BEFORE retiring the existing window plugin.
+	let prepared = if let Some(entry) = package.manifest.window.as_deref().filter(|_| switches.allows(id)) {
+		let children = app.plugins.host.children.entry(id.to_owned()).or_default().clone();
+		let key = app.session.window_key().to_owned();
+		let clock = app.session.plugin_time();
+		let vm_wake = stencil_thread::Wake::Later(app.plugins.host.wake.clone());
+		match WindowPlugin::start_with_meta(
+			&package,
+			entry,
+			revision.to_owned(),
+			Rc::clone(&app.plugins.registry.diagnostics),
+			&paths,
+			&key,
+			vm_wake,
+			clock,
+			&children,
+		) {
+			Ok(plugin) => Some(plugin),
+			Err(error) => {
+				tracing::warn!(plugin = id, %error, "candidate window plugin failed to load; keeping active plugin");
+				let diag = live::diagnostic_from_error(
+					id,
+					revision,
+					Facet::Window,
+					phase,
+					error.clone(),
+					Some(&package.dir),
+					Some(entry),
+				);
+				app.plugins.registry.diagnostics.borrow_mut().record(diag.clone());
+				return WindowReply::Apply {
+					status:      FacetStatus::Failed,
+					revision:    current_rev,
+					error:       Some(error),
+					diagnostics: vec![diag],
+				};
+			},
+		}
+	} else {
+		None
+	};
+
+	// Candidate succeeded — now swap out the old plugin cleanly.
+	let mut window = std::mem::take(&mut app.plugins);
+	window.mounts.retire_plugin(app, id);
+	if let Some(at) = window.registry.plugins.iter().position(|p| p.vm.id() == id) {
+		let old = window.registry.plugins.remove(at);
+		unload(&old, app);
+		carly::reload(&Window {
+			registry: Registry { plugins: vec![old], ..Registry::default() },
+			..Window::default()
+		});
+	}
+	let prefix = format!("plugin:local:{id}:");
+	for name in window
+		.registry
+		.sheets
+		.iter()
+		.filter(|s| s.starts_with(&prefix))
+	{
+		app.ui.remove_sheet(name);
+	}
+	window.registry.sheets.retain(|s| !s.starts_with(&prefix));
+	window.registry.entries.retain(|e| e.id != id);
+	window.registry.failed.retain(|(f, _)| f != id);
+	window.registry.diagnostics.borrow_mut().clear(id, Some(Facet::Window));
+	window.registry.diagnostics.borrow_mut().clear(id, Some(Facet::Style));
+
+	let mut diags = Vec::new();
+	if switches.allows(id) && (!package.css.is_empty() || package.ui.iter().any(|b| !b.styles.is_empty())) {
+		let mut sheet = package.css.clone();
+		for bundle in &package.ui {
+			sheet.push_str(&bundle.styles);
+		}
+		let css_errors = install_sheet(
+			&mut app.ui,
+			&mut window.registry.sheets,
+			&format!("plugin:local:{id}:styles"),
+			&super::css::resolve_urls(&sheet, id, Some(&package.dir)),
+		);
+		for err in css_errors {
+			let diag = live::diagnostic_from_error(
+				id,
+				revision,
+				Facet::Style,
+				phase,
+				err,
+				Some(&package.dir),
+				package.manifest.styles.first().map(String::as_str),
+			);
+			window.registry.diagnostics.borrow_mut().record(diag.clone());
+			diags.push(diag);
+		}
+	}
+
+	let entry_status = if switches.allows(id) {
+		Status::Ready
+	} else {
+		Status::Disabled
+	};
+	window.registry.entries.push(package.entry(entry_status));
+	if let Some(plugin) = prepared {
+		window.registry.plugins.push(plugin);
+	}
+	window.registry.fingerprints.insert(id.to_owned(), fp);
+	window.registry.entries.sort_by(|a, b| a.id.cmp(&b.id));
+	window
+		.registry
+		.plugins
+		.sort_by(|a, b| a.vm.id().cmp(b.vm.id()));
+	window.after_reload(Some(id), app.session.plugin.events.len());
+	window.rebuild();
+	app.plugins = window;
+	settle(app);
+	crate::view::keys::apply(app);
+	app.render();
+
+	WindowReply::Apply {
+		status:      if has_window {
+			FacetStatus::Active
+		} else {
+			FacetStatus::NotApplicable
+		},
+		revision:    Some(revision.to_owned()),
+		error:       None,
+		diagnostics: diags,
+	}
 }
 
 #[cfg(test)]

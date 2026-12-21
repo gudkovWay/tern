@@ -70,6 +70,7 @@ pub mod glob;
 #[cfg(native)]
 mod i18n;
 pub mod lens;
+pub mod live;
 pub mod replica;
 pub mod widget;
 
@@ -122,6 +123,28 @@ mod tests {
 			if let Some(first) = seen.insert(name.to_owned(), line + 1) {
 				panic!("type {name} is declared at lines {first} and {}", line + 1);
 			}
+		}
+	}
+
+	/// `tern.d.luau` stays aligned with core runtime declarations such as
+	/// `cx.session:annotate`, `StoredNote`, `LinkRequest.pane?`, and typed `tern.on`
+	/// overloads.
+	#[test]
+	fn types_cover_core_runtime_declarations() {
+		for needle in [
+			"function annotate(self, pane: number | string, note: NoteSpec): boolean",
+			"function unannotate(self, pane: number | string, id: string?): boolean",
+			"function annotations(self, pane: number | string): { StoredNote }",
+			"ranges: { NoteRange } | { SourceRange },",
+			"pane: number?,",
+			"export type StoredNote = {",
+			"(name: \"window_start\", fn: (cx: WindowCx) -> ())",
+			"(name: \"annotation\", fn: (ev: AnnotationEvent, cx: WindowCx) -> boolean?)",
+		] {
+			assert!(
+				super::TYPES.contains(needle),
+				"tern.d.luau is missing expected declaration: {needle}"
+			);
 		}
 	}
 }

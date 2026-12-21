@@ -655,7 +655,7 @@ fn undefined_declarations_fail_the_plugin() {
 	plugin(&plugins, "off", "", "");
 	let rt = Runtime::load(
 		Paths { plugins, data: tmp.path().join("data") },
-		Switches { enabled: true, disabled: vec!["off".into()] },
+		Switches { enabled: true, disabled: vec!["off".into()], ..Switches::default() },
 		Wake::Noop,
 		Clock::default(),
 	);
@@ -1516,4 +1516,163 @@ end)
 			.is_err_and(|why| why.contains("no `message` handler")),
 		"{got:?}"
 	);
+}
+
+#[test]
+fn manual_mode_marks_modified_without_reloading_and_safe_apply_rollback_work() {
+	use crate::live::{Facet, FacetStatus, Phase, ReloadMode};
+
+	let tmp = tempfile::tempdir().unwrap();
+	let plugins = tmp.path().join("plugins");
+	let data = tmp.path().join("data");
+	let v1 = r#"local tern = require("tern")
+tern.on("message", function() return { ver = "v1" } end)
+"#;
+	plugin(&plugins, "live", "", v1);
+	let switches = Switches {
+		enabled: true,
+		reload_default: ReloadMode::Manual,
+		..Switches::default()
+	};
+	let mut rt = Runtime::load(
+		Paths { plugins: plugins.clone(), data },
+		switches.clone(),
+		Wake::Noop,
+		Clock::default(),
+	);
+	ready(&rt, "live");
+	let rev1 = rt.active_revision("live").expect("active v1 revision").to_owned();
+	assert!(rt.changes(None).plugins.is_empty(), "clean after initial load");
+
+	let call_ver = |rt: &Runtime, ticket: u64| -> String {
+		assert!(rt.message("live", ticket, String::from("{}"), None));
+		let outs = collect(rt, Duration::from_secs(10), |outs| {
+			outs.iter().any(|o| matches!(o, Out::Answer { ticket: t, .. } if *t == ticket))
+		});
+		let json = outs
+			.iter()
+			.find_map(|o| match o {
+				Out::Answer { ticket: t, result, .. } if *t == ticket => {
+					Some(result.clone().expect("ok answer"))
+				},
+				_ => None,
+			})
+			.expect("answer");
+		let v: Value = serde_json::from_str(&json).unwrap();
+		v["ver"].as_str().unwrap().to_owned()
+	};
+	assert_eq!(call_ver(&rt, 1), "v1");
+
+	// Rewriting identical content (mtime bump only) does not mark modified.
+	let host_path = plugins.join("live/host.luau");
+	std::fs::write(&host_path, v1).unwrap();
+	let sync_same = rt.handle_disk_change(switches.clone());
+	assert!(sync_same.reloaded.is_empty());
+	assert!(rt.changes(Some("live")).plugins.iter().all(|p| !p.modified));
+
+	// Writing a syntax error in manual mode marks modified WITHOUT reloading.
+	std::fs::write(&host_path, "local tern = require('tern')\nfunction broken(\n").unwrap();
+	let sync_broken = rt.handle_disk_change(switches.clone());
+	assert!(sync_broken.reloaded.is_empty(), "manual mode must not auto-reload");
+	let changes = rt.changes(Some("live"));
+	assert_eq!(changes.plugins.len(), 1);
+	assert_eq!(changes.plugins[0].plugin, "live");
+	assert!(changes.plugins[0].modified);
+	assert_eq!(changes.plugins[0].active_revision.as_deref(), Some(rev1.as_str()));
+	assert!(changes.plugins[0].changed_files.contains(&String::from("host.luau")));
+	let broken_rev = changes.plugins[0].candidate_revision.clone().unwrap();
+	assert_ne!(broken_rev, rev1);
+	// Running plugin is still v1 and untouched.
+	assert_eq!(call_ver(&rt, 2), "v1");
+
+	// `check` catches the syntax error while leaving the active plugin running.
+	let bad_check = rt.check("live");
+	assert!(!bad_check.ok);
+	assert_eq!(bad_check.revision.as_deref(), Some(broken_rev.as_str()));
+	assert!(
+		bad_check.diagnostics.iter().any(|d| {
+			d.facet == Facet::Host
+				&& matches!(d.phase, Phase::Parse | Phase::Check)
+				&& d.file.as_deref() == Some("host.luau")
+				&& d.line.is_some()
+		}),
+		"{:?}",
+		bad_check.diagnostics
+	);
+	assert_eq!(call_ver(&rt, 3), "v1");
+
+	// `apply` with stale `--expected-revision` rejects with `revision_changed`.
+	let stale = rt.apply("live", Some("0000000000000000"), switches.clone());
+	assert!(!stale.ok);
+	assert_eq!(stale.host.status, FacetStatus::Failed);
+	assert_eq!(stale.error.as_deref(), Some("revision_changed"));
+	assert_eq!(call_ver(&rt, 4), "v1");
+
+	// `apply` on the broken candidate fails check and keeps v1 alive.
+	let failed_apply = rt.apply("live", Some(&broken_rev), switches.clone());
+	assert!(!failed_apply.ok);
+	assert_eq!(failed_apply.host.status, FacetStatus::Failed);
+	assert_eq!(failed_apply.error.as_deref(), Some("check_failed"));
+	assert_eq!(call_ver(&rt, 5), "v1");
+
+	// Fix candidate to v2, check passes, apply succeeds and preserves v1 snapshot.
+	let v2 = r#"local tern = require("tern")
+tern.on("message", function() return { ver = "v2" } end)
+"#;
+	std::fs::write(&host_path, v2).unwrap();
+	let ok_check = rt.check("live");
+	assert!(ok_check.ok, "{:?}", ok_check.diagnostics);
+	let rev2 = ok_check.revision.clone().unwrap();
+	let applied = rt.apply("live", Some(&rev2), switches.clone());
+	assert!(applied.ok, "{applied:?}");
+	assert_eq!(applied.host.status, FacetStatus::Active);
+	assert_eq!(applied.revision.as_deref(), Some(rev2.as_str()));
+	assert_eq!(applied.previous_revision.as_deref(), Some(rev1.as_str()));
+	assert!(rt.changes(None).plugins.is_empty());
+	assert!(rt.changes(Some("live")).plugins[0].has_rollback);
+	assert_eq!(call_ver(&rt, 6), "v2");
+
+	// Rollback restores v1 runtime without clobbering v2 on disk.
+	let rolled = rt.rollback("live", switches);
+	assert!(rolled.ok, "{rolled:?}");
+	assert_eq!(rolled.restored_revision.as_deref(), Some(rev1.as_str()));
+	assert!(rolled.snapshot_dir.is_some());
+	assert_eq!(call_ver(&rt, 7), "v1");
+	assert_eq!(std::fs::read_to_string(&host_path).unwrap(), v2);
+}
+
+#[test]
+fn structured_host_diagnostics_deduplicate_and_filter_by_revision() {
+	use crate::live::{Facet, Phase};
+
+	let tmp = tempfile::tempdir().unwrap();
+	let plugins = tmp.path().join("plugins");
+	let noisy = r#"local tern = require("tern")
+tern.on("message", function()
+	error("kaboom-runtime")
+end)
+"#;
+	plugin(&plugins, "noisy", "", noisy);
+	let rt = runtime(&plugins, &tmp.path().join("data"));
+	ready(&rt, "noisy");
+	let rev = rt.active_revision("noisy").unwrap().to_owned();
+
+	for ticket in [1, 2] {
+		assert!(rt.message("noisy", ticket, String::from("{}"), None));
+		let _ = collect(&rt, Duration::from_secs(10), |outs| {
+			outs.iter().any(|o| matches!(o, Out::Answer { ticket: t, .. } if *t == ticket))
+		});
+	}
+
+	let diags = rt.diagnostics(Some("noisy"), Some(&rev));
+	assert!(
+		diags.iter().any(|d| d.plugin == "noisy"
+			&& d.revision == rev
+			&& d.facet == Facet::Host
+			&& d.phase == Phase::Runtime
+			&& d.message.contains("kaboom-runtime")
+			&& d.count >= 2),
+		"{diags:?}"
+	);
+	assert!(rt.diagnostics(Some("noisy"), Some("other-rev")).is_empty());
 }

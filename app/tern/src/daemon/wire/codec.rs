@@ -300,6 +300,15 @@ impl From<&Request> for pb::Request {
 					data:   data.clone(),
 				})
 			},
+			Request::PluginOp { id, op } => {
+				Kind::PluginOp(request::PluginOp { id: *id, op: op.clone() })
+			},
+			Request::PluginWindowAnswer { call, reply } => {
+				Kind::PluginWindowAnswer(request::PluginWindowAnswer {
+					call:  *call,
+					reply: reply.clone(),
+				})
+			},
 			&Request::PaneSave { id, pane } => Kind::PaneSave(request::PaneSave { id, pane }),
 			&Request::PaneCredit { pane, bytes } => {
 				Kind::PaneCredit(request::PaneCredit { pane, bytes })
@@ -572,6 +581,10 @@ impl TryFrom<pb::Request> for Request {
 			},
 			Kind::PluginMessage(m) => {
 				Self::PluginMessage { ticket: m.ticket, plugin: m.plugin, data: m.data }
+			},
+			Kind::PluginOp(m) => Self::PluginOp { id: m.id, op: m.op },
+			Kind::PluginWindowAnswer(m) => {
+				Self::PluginWindowAnswer { call: m.call, reply: m.reply }
 			},
 			Kind::PaneSave(m) => Self::PaneSave { id: m.id, pane: m.pane },
 			Kind::PaneCredit(m) => Self::PaneCredit { pane: m.pane, bytes: m.bytes },
@@ -892,6 +905,15 @@ impl From<&Reply> for pb::Reply {
 				ok:     *ok,
 				value:  value.clone(),
 			}),
+			Reply::PluginOp { id, result } => {
+				Kind::PluginOp(reply::PluginOp { id: *id, result: result.clone() })
+			},
+			Reply::PluginWindowCall { call, request } => {
+				Kind::PluginWindowCall(reply::PluginWindowCall {
+					call:    *call,
+					request: request.clone(),
+				})
+			},
 			Reply::TmuxCc { pane, view } => {
 				Kind::TmuxCc(reply::TmuxCc { pane: *pane, view: view.clone() })
 			},
@@ -1119,6 +1141,10 @@ impl TryFrom<pb::Reply> for Reply {
 			Kind::CapAnswer(m) => Self::CapAnswer { ticket: m.ticket, ok: m.ok, value: m.value },
 			Kind::PluginAnswer(m) => {
 				Self::PluginAnswer { ticket: m.ticket, ok: m.ok, value: m.value }
+			},
+			Kind::PluginOp(m) => Self::PluginOp { id: m.id, result: m.result },
+			Kind::PluginWindowCall(m) => {
+				Self::PluginWindowCall { call: m.call, request: m.request }
 			},
 			Kind::TmuxCc(m) => Self::TmuxCc { pane: m.pane, view: m.view },
 			Kind::Hibernated(m) => Self::Hibernated {

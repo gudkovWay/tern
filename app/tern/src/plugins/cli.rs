@@ -22,6 +22,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tern_plugins::{
 	catalog::{Catalog, Entry, Status},
+	live::{
+		self, ApplyReport, ApplyStatus, ChangesReport, CheckReport, ErrorsReport, PluginChange,
+		PluginOpRequest, RollbackReport,
+	},
 	manifest::{self, Manifest},
 };
 
@@ -130,6 +134,266 @@ pub fn reload(window: &str, plugin: &str) -> io::Result<Catalog> {
 	})?;
 	let json = script.reload_plugins(plugin)?;
 	Catalog::from_json(&json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Shows modified plugins (or plugin `id`'s change status) with changed files
+/// and SHA-256 content revision fingerprints. Queries the running daemon when
+/// available, else computes local disk fingerprints.
+///
+/// # Errors
+/// When the daemon answer cannot be decoded or the plugins directory cannot be found.
+pub fn changes(window: &str, id: Option<&str>) -> io::Result<ChangesReport> {
+	if let Ok(script) = Script::connect(window) {
+		let req = PluginOpRequest::Changes { plugin: id.map(str::to_owned) };
+		let json = script.plugin_op(&req)?;
+		return serde_json::from_str(&json)
+			.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+	}
+	let dir = plugins_dir()?;
+	let switches = super::switches(&Settings::load());
+	let disk_dirs = live::discover_plugin_dirs(&dir);
+	let mut plugins = Vec::new();
+	for (plugin, pdir) in disk_dirs {
+		if id.is_some_and(|want| want != plugin) {
+			continue;
+		}
+		let fp = live::fingerprint_dir(&pdir).ok();
+		let changed_files = fp
+			.as_ref()
+			.map(|f| f.files.keys().cloned().collect())
+			.unwrap_or_default();
+		plugins.push(PluginChange {
+			reload_mode: switches.reload_mode(&plugin),
+			plugin,
+			modified: true,
+			active_revision: None,
+			candidate_revision: fp.map(|f| f.revision),
+			changed_files,
+			dir: Some(pdir.display().to_string()),
+			has_rollback: false,
+		});
+	}
+	Ok(ChangesReport { plugins })
+}
+
+/// Side-effect-free validation of plugin `id` without unloading the running plugin.
+/// Queries the daemon when running (so `active_revision` and `changed_files` are
+/// included), else validates directly against the local plugins directory.
+///
+/// # Errors
+/// When no plugins directory exists or the daemon answer cannot be decoded.
+pub fn check(window: &str, id: &str) -> io::Result<CheckReport> {
+	if let Ok(script) = Script::connect(window) {
+		let req = PluginOpRequest::Check { plugin: id.to_owned() };
+		let json = script.plugin_op(&req)?;
+		return serde_json::from_str(&json)
+			.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+	}
+	let dir = plugins_dir()?;
+	Ok(live::check_plugin(&dir, id, None))
+}
+
+/// Safely applies plugin `id` on the running daemon and its connected windows,
+/// verifying `--expected-revision` when provided.
+///
+/// # Errors
+/// When no daemon runs or its answer cannot be decoded.
+pub fn apply_plugin(
+	window: &str,
+	id: &str,
+	expected_revision: Option<&str>,
+) -> io::Result<ApplyReport> {
+	let script = Script::connect(window).map_err(|_| {
+		io::Error::new(
+			io::ErrorKind::NotConnected,
+			stencil_i18n::tr!("cli.plugins_cli.no_daemon_running").into_owned(),
+		)
+	})?;
+	let req = PluginOpRequest::Apply {
+		plugin:            id.to_owned(),
+		expected_revision: expected_revision.map(str::to_owned),
+	};
+	let json = script.plugin_op(&req)?;
+	serde_json::from_str(&json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Queries structured host and window diagnostics from the running daemon.
+///
+/// # Errors
+/// When no daemon runs or its answer cannot be decoded.
+pub fn errors(window: &str, id: Option<&str>, revision: Option<&str>) -> io::Result<ErrorsReport> {
+	let script = Script::connect(window).map_err(|_| {
+		io::Error::new(
+			io::ErrorKind::NotConnected,
+			stencil_i18n::tr!("cli.plugins_cli.no_daemon_running").into_owned(),
+		)
+	})?;
+	let req = PluginOpRequest::Errors {
+		plugin:   id.map(str::to_owned),
+		revision: revision.map(str::to_owned),
+	};
+	let json = script.plugin_op(&req)?;
+	serde_json::from_str(&json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Rolls back plugin `id` on the running daemon and connected windows to its
+/// previous working revision snapshot.
+///
+/// # Errors
+/// When no daemon runs or its answer cannot be decoded.
+pub fn rollback(window: &str, id: &str) -> io::Result<RollbackReport> {
+	let script = Script::connect(window).map_err(|_| {
+		io::Error::new(
+			io::ErrorKind::NotConnected,
+			stencil_i18n::tr!("cli.plugins_cli.no_daemon_running").into_owned(),
+		)
+	})?;
+	let req = PluginOpRequest::Rollback { plugin: id.to_owned() };
+	let json = script.plugin_op(&req)?;
+	serde_json::from_str(&json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Formats [`ChangesReport`] as human-readable text.
+#[must_use]
+pub fn changes_text(report: &ChangesReport) -> String {
+	if report.plugins.is_empty() {
+		return String::from("no modified plugins");
+	}
+	report
+		.plugins
+		.iter()
+		.map(|p| {
+			let state = if p.modified { "modified" } else { "clean" };
+			let rev = p
+				.candidate_revision
+				.as_deref()
+				.map_or("-", |r| &r[..r.len().min(12)]);
+			let files = if p.changed_files.is_empty() {
+				String::new()
+			} else {
+				format!(" [{}]", p.changed_files.join(", "))
+			};
+			format!("{}  {}  mode={}  rev={rev}{files}", p.plugin, state, p.reload_mode.name())
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+/// Formats [`CheckReport`] as human-readable text.
+#[must_use]
+pub fn check_text(report: &CheckReport) -> String {
+	let rev = report
+		.revision
+		.as_deref()
+		.map_or("-", |r| &r[..r.len().min(12)]);
+	if report.ok {
+		return format!("{}  ok  rev={rev}", report.plugin);
+	}
+	let mut lines = vec![format!("{}  failed  rev={rev}", report.plugin)];
+	for d in &report.diagnostics {
+		lines.push(format_diagnostic(d));
+	}
+	lines.join("\n")
+}
+
+/// Formats [`ApplyReport`] as human-readable text.
+#[must_use]
+pub fn apply_text(report: &ApplyReport) -> String {
+	let rev = report
+		.revision
+		.as_deref()
+		.map_or("-", |r| &r[..r.len().min(12)]);
+	let mut lines = vec![format!(
+		"{}  {}  rev={rev}  host={}",
+		report.plugin,
+		report.status.name(),
+		report.host.status.name()
+	)];
+	if let Some(err) = &report.error {
+		lines[0].push_str(&format!("  error={err}"));
+	}
+	for w in &report.windows {
+		let key = if w.window.is_empty() { "default" } else { w.window.as_str() };
+		let mut row = format!("  window {} (conn {}): {}", key, w.conn, w.status.name());
+		if let Some(err) = &w.error {
+			row.push_str(&format!(" — {}", first_line(err)));
+		}
+		lines.push(row);
+	}
+	for d in &report.diagnostics {
+		lines.push(format!("  {}", format_diagnostic(d)));
+	}
+	lines.join("\n")
+}
+
+/// Formats [`RollbackReport`] as human-readable text.
+#[must_use]
+pub fn rollback_text(report: &RollbackReport) -> String {
+	let rev = report
+		.restored_revision
+		.as_deref()
+		.map_or("-", |r| &r[..r.len().min(12)]);
+	let mut lines = vec![format!(
+		"{}  {}  restored={rev}  host={}",
+		report.plugin,
+		report.status.name(),
+		report.host.status.name()
+	)];
+	if let Some(err) = &report.error {
+		lines[0].push_str(&format!("  error={err}"));
+	}
+	for w in &report.windows {
+		let key = if w.window.is_empty() { "default" } else { w.window.as_str() };
+		let mut row = format!("  window {} (conn {}): {}", key, w.conn, w.status.name());
+		if let Some(err) = &w.error {
+			row.push_str(&format!(" — {}", first_line(err)));
+		}
+		lines.push(row);
+	}
+	for d in &report.diagnostics {
+		lines.push(format!("  {}", format_diagnostic(d)));
+	}
+	lines.join("\n")
+}
+
+/// Formats [`ErrorsReport`] as human-readable text.
+#[must_use]
+pub fn errors_text(report: &ErrorsReport) -> String {
+	if report.errors.is_empty() {
+		return String::from("no plugin errors");
+	}
+	report
+		.errors
+		.iter()
+		.map(format_diagnostic)
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+fn format_diagnostic(d: &live::PluginDiagnostic) -> String {
+	let loc = match (&d.file, d.line) {
+		(Some(f), Some(l)) => format!("{f}:{l}: "),
+		(Some(f), None) => format!("{f}: "),
+		_ => String::new(),
+	};
+	let count = if d.count > 1 {
+		format!(" (x{})", d.count)
+	} else {
+		String::new()
+	};
+	format!(
+		"{} [{}/{}] {loc}{}{count}",
+		d.plugin,
+		d.facet.name(),
+		d.phase.name(),
+		first_line(&d.message)
+	)
+}
+
+/// Whether an [`ApplyStatus`] represents full success.
+#[must_use]
+pub const fn apply_succeeded(status: ApplyStatus) -> bool {
+	matches!(status, ApplyStatus::Active)
 }
 
 /// Reloads the daemon serving window `window` after a change to the

@@ -6742,3 +6742,166 @@ fn an_older_window_hears_a_large_ui_entry_failed() {
 		assert_eq!(old.plugins[1].ui.len(), 1);
 	}
 }
+
+/// `Request::PluginOp(Apply)` coordinates host + connected windows and
+/// distinguishes `Active` vs `Partial` when one window fails; `Errors` merges
+/// host and window diagnostics with structured facets.
+#[cfg(hosts)]
+#[test]
+fn plugin_live_apply_distinguishes_active_vs_partial_and_merges_host_window_errors() {
+	use tern_plugins::{
+		clock::Clock,
+		host::Runtime,
+		live::{
+			ApplyReport, ApplyStatus, ErrorsReport, Facet, FacetStatus, Phase, PluginDiagnostic,
+			PluginOpRequest, ReloadMode, WindowCall, WindowReply,
+		},
+		manifest::{Paths, Switches},
+	};
+
+	let tmp = tempfile::tempdir().expect("tmp");
+	let plugins_dir = tmp.path().join("plugins");
+	let pkg_dir = plugins_dir.join("demo");
+	std::fs::create_dir_all(&pkg_dir).expect("mkdir");
+	std::fs::write(
+		pkg_dir.join("plugin.toml"),
+		"schema = 1\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nhost = \"host.luau\"\nwindow = \"window.luau\"\n",
+	)
+	.expect("manifest");
+	std::fs::write(pkg_dir.join("host.luau"), "local tern = require(\"tern\")\n").expect("host");
+	std::fs::write(pkg_dir.join("window.luau"), "local tern = require(\"tern\")\n").expect("win");
+
+	let (_, notes) = channel().unwrap();
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	daemon.hubs.plugins = Some(Runtime::load(
+		Paths { plugins: plugins_dir.clone(), data: tmp.path().join("data") },
+		Switches {
+			enabled: true,
+			reload_default: ReloadMode::Manual,
+			..Switches::default()
+		},
+		stencil_thread::Wake::Noop,
+		Clock::default(),
+	));
+
+	let mut connect = |id: u64, kind| {
+		let frames = join(&mut daemon, id);
+		daemon.request(id, Request::Hello {
+			version: wire::VERSION,
+			identity: None,
+			kind,
+			window: format!("win-{id}"),
+			fresh: false,
+			every: false,
+		});
+		let _ = heard(&frames);
+		frames
+	};
+	let cli = connect(1, ClientKind::Cli);
+	let win_a = connect(2, ClientKind::Window);
+	let win_b = connect(3, ClientKind::Window);
+
+	// Edit host.luau to v2 and apply with expected revision.
+	std::fs::write(
+		pkg_dir.join("host.luau"),
+		"local tern = require(\"tern\")\n-- v2\n",
+	)
+	.expect("host v2");
+	let rev2 = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
+	let req = serde_json::to_string(&PluginOpRequest::Apply {
+		plugin:            String::from("demo"),
+		expected_revision: Some(rev2.clone()),
+	})
+	.unwrap();
+	daemon.request(1, Request::PluginOp { id: 10, op: req });
+
+	// Both local windows receive PluginWindowCall::Apply.
+	let extract_call = |frames: &Frames| -> (u64, WindowCall) {
+		heard(frames)
+			.into_iter()
+			.find_map(|r| match r {
+				Reply::PluginWindowCall { call, request } => {
+					Some((call, serde_json::from_str(&request).unwrap()))
+				},
+				_ => None,
+			})
+			.expect("window call")
+	};
+	let (call_a, req_a) = extract_call(&win_a);
+	let (call_b, req_b) = extract_call(&win_b);
+	assert!(matches!(req_a, WindowCall::Apply { ref plugin, .. } if plugin == "demo"));
+	assert!(matches!(req_b, WindowCall::Apply { ref plugin, .. } if plugin == "demo"));
+
+	// Window A succeeds; Window B fails with a Window-facet diagnostic.
+	let ok_reply = serde_json::to_string(&WindowReply::Apply {
+		status:      FacetStatus::Active,
+		revision:    Some(rev2.clone()),
+		error:       None,
+		diagnostics: Vec::new(),
+	})
+	.unwrap();
+	let fail_diag = PluginDiagnostic {
+		plugin:   String::from("demo"),
+		revision: rev2.clone(),
+		facet:    Facet::Window,
+		phase:    Phase::Load,
+		file:     Some(String::from("window.luau")),
+		line:     Some(2),
+		message:  String::from("window init failed"),
+		count:    1,
+	};
+	let fail_reply = serde_json::to_string(&WindowReply::Apply {
+		status:      FacetStatus::Failed,
+		revision:    Some(rev2.clone()),
+		error:       Some(String::from("window init failed")),
+		diagnostics: vec![fail_diag.clone()],
+	})
+	.unwrap();
+	daemon.request(2, Request::PluginWindowAnswer { call: call_a, reply: ok_reply });
+	daemon.request(3, Request::PluginWindowAnswer { call: call_b, reply: fail_reply });
+
+	// CLI receives Partial ApplyReport (host Active, 1 window Active, 1 Failed).
+	let apply_json = heard(&cli)
+		.into_iter()
+		.find_map(|r| match r {
+			Reply::PluginOp { id: 10, result } => Some(result),
+			_ => None,
+		})
+		.expect("apply reply");
+	let report: ApplyReport = serde_json::from_str(&apply_json).unwrap();
+	assert_eq!(report.status, ApplyStatus::Partial);
+	assert_eq!(report.host.status, FacetStatus::Active);
+	assert_eq!(report.windows.len(), 2);
+	assert!(report.windows.iter().any(|w| w.status == FacetStatus::Active));
+	assert!(report.windows.iter().any(|w| w.status == FacetStatus::Failed));
+	assert!(report.diagnostics.iter().any(|d| d.facet == Facet::Window && d.message.contains("window init failed")));
+
+	// `Errors` merges window diagnostics with host diagnostics.
+	let err_req = serde_json::to_string(&PluginOpRequest::Errors {
+		plugin:   Some(String::from("demo")),
+		revision: Some(rev2.clone()),
+	})
+	.unwrap();
+	daemon.request(1, Request::PluginOp { id: 11, op: err_req });
+	let (ea, _) = extract_call(&win_a);
+	let (eb, _) = extract_call(&win_b);
+	daemon.request(2, Request::PluginWindowAnswer {
+		call:  ea,
+		reply: serde_json::to_string(&WindowReply::Errors { errors: Vec::new() }).unwrap(),
+	});
+	daemon.request(3, Request::PluginWindowAnswer {
+		call:  eb,
+		reply: serde_json::to_string(&WindowReply::Errors { errors: vec![fail_diag] }).unwrap(),
+	});
+	let errs_json = heard(&cli)
+		.into_iter()
+		.find_map(|r| match r {
+			Reply::PluginOp { id: 11, result } => Some(result),
+			_ => None,
+		})
+		.expect("errors reply");
+	let errs: ErrorsReport = serde_json::from_str(&errs_json).unwrap();
+	assert_eq!(errs.errors.len(), 1);
+	assert_eq!(errs.errors[0].facet, Facet::Window);
+	assert_eq!(errs.errors[0].line, Some(2));
+}

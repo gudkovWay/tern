@@ -82,10 +82,15 @@ pub fn paths() -> Option<Paths> {
 	Some(Paths { plugins: dir()?, data: crate::daemon::state_dir()?.join("plugin-data") })
 }
 
-/// Which plugins `settings` lets load.
+/// Which plugins `settings` lets load, and their live-reload modes.
 #[cfg(native)]
 pub fn switches(settings: &Settings) -> Switches {
-	Switches { enabled: settings.plugins, disabled: settings.plugins_disabled.clone() }
+	Switches {
+		enabled:        settings.plugins,
+		disabled:       settings.plugins_disabled.clone(),
+		reload_default: settings.plugins_reload,
+		reload:         settings.plugin_reload.clone(),
+	}
 }
 
 /// Which plugins load in `session`'s window and in its host runtime here.
@@ -139,9 +144,9 @@ pub(crate) use window::carly::install_tasks as install_carly_tasks;
 pub(crate) use window::load_entry;
 #[cfg(native)]
 pub use window::{
-	Window, editor_hover, files_button, load, locale_changed, notification_action, override_command,
-	palette_commands, poll, reload, reload_one, route_link, route_open, run_action, set_wake,
-	window_start,
+	Window, editor_hover, files_button, handle_window_call, load, locale_changed,
+	notification_action, override_command, palette_commands, poll, reload, reload_one, route_link,
+	route_open, run_action, set_wake, window_start,
 };
 
 /// Cancels pending exports from one cancelled Carly Lua tool.

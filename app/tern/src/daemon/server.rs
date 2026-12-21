@@ -606,6 +606,8 @@ struct Hubs {
 	/// The last locale accepted from a window, also used if plugins load later.
 	#[cfg(hosts)]
 	plugin_locale: Option<stencil_i18n::Locale>,
+	/// In-flight live-plugin CLI ops waiting on connected local windows.
+	plugin_ops:    plugins::PluginOps,
 	/// Each window connection's board blocks, from its window structure:
 	/// what a browser plugin UI's `board` lease may bind
 	/// ([`Daemon::refresh_board_targets`]).
@@ -1145,6 +1147,7 @@ impl Daemon {
 				plugins: None,
 				#[cfg(hosts)]
 				plugin_locale: None,
+				plugin_ops: plugins::PluginOps::default(),
 				#[cfg(hosts)]
 				boards: Default::default(),
 				#[cfg(hosts)]
@@ -1510,6 +1513,9 @@ impl Daemon {
 			let timeout = self
 				.push_wait(Instant::now())
 				.map_or(timeout, |ms| timeout.min(ms));
+			let timeout = self
+				.plugin_ops_wait(Instant::now())
+				.map_or(timeout, |ms| timeout.min(ms));
 			// A daemon nobody watches does not poll the panes' terminals.
 			#[cfg(unix)]
 			let timeout = if self.watched() {
@@ -1527,6 +1533,7 @@ impl Daemon {
 			}
 			// Before the stop it may ask for.
 			self.restart_due(Instant::now());
+			self.plugin_ops_due(Instant::now());
 			if self.life.stopping {
 				return End::Stopped(None);
 			}
@@ -2379,6 +2386,7 @@ impl Daemon {
 					self.windows.focused = None;
 				}
 				self.live_left(id);
+				self.plugin_ops_left(id);
 				self.sizes_left(id);
 				for (to, reply) in self.hubs.relay.left(id) {
 					self.send(to, &reply);
@@ -2484,7 +2492,9 @@ impl Daemon {
 				| Request::Open { request: json, .. }
 				| Request::OpenAnswer { reply: json, .. }
 				| Request::Control { line: json, .. }
-				| Request::ControlAnswer { reply: json, .. } => json.len(),
+				| Request::ControlAnswer { reply: json, .. }
+				| Request::PluginOp { op: json, .. }
+				| Request::PluginWindowAnswer { reply: json, .. } => json.len(),
 				Request::Paste { text, flavors, .. } => {
 					text.len() + flavors.iter().map(|(_, data)| data.len()).sum::<usize>()
 				},
@@ -2728,6 +2738,10 @@ impl Daemon {
 				}
 			},
 			Request::PluginReload { id, plugin } => self.reload_plugins(from, id, &plugin),
+			Request::PluginOp { id, op } => self.plugin_op(from, id, &op),
+			Request::PluginWindowAnswer { call, reply } => {
+				self.plugin_window_answer(from, call, &reply);
+			},
 			Request::PluginLocale(locale) => self.set_plugin_locale(from, locale),
 			Request::PluginUiInput { pane, input } => self.ui_input(from, pane, input),
 			Request::PluginUiSync { pane, headless } => self.ui_sync(from, pane, headless),
@@ -4281,6 +4295,8 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::Stop => "stop",
 		Request::Upgrade { .. } => "upgrade",
 		Request::PluginReload { .. } => "plugin_reload",
+		Request::PluginOp { .. } => "plugin_op",
+		Request::PluginWindowAnswer { .. } => "plugin_window_answer",
 		Request::PluginLocale(_) => "plugin_locale",
 		Request::PluginUiInput { .. } => "plugin_ui_input",
 		Request::PluginUiSync { .. } => "plugin_ui_sync",
