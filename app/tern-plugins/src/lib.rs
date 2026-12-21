@@ -125,4 +125,26 @@ mod tests {
 			}
 		}
 	}
+
+	/// `tern.d.luau` stays aligned with core runtime declarations such as
+	/// `cx.session:annotate`, `StoredNote`, `LinkRequest.pane?`, and typed `tern.on`
+	/// overloads.
+	#[test]
+	fn types_cover_core_runtime_declarations() {
+		for needle in [
+			"function annotate(self, pane: number | string, note: NoteSpec): boolean",
+			"function unannotate(self, pane: number | string, id: string?): boolean",
+			"function annotations(self, pane: number | string): { StoredNote }",
+			"ranges: { NoteRange } | { SourceRange },",
+			"pane: number?,",
+			"export type StoredNote = {",
+			"(name: \"window_start\", fn: (cx: WindowCx) -> ())",
+			"(name: \"annotation\", fn: (ev: AnnotationEvent, cx: WindowCx) -> boolean?)",
+		] {
+			assert!(
+				super::TYPES.contains(needle),
+				"tern.d.luau is missing expected declaration: {needle}"
+			);
+		}
+	}
 }
