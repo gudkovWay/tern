@@ -1,11 +1,14 @@
 /* Native inline GigaAM voice dictation pill (#tn-ph-voice, view/phone_voice.rs).
-   Matches Tern's phone floating bar material (--pop-fill, --pop-filter, --ph-bar-shadow)
-   and sits over the composer while recording or transcribing. */
+   Dark-glass capsule elevated with Tern's bottom-edge ChromaticRimAurora
+   (ember #ff8f71 -> violet #a87ffb -> cyan #4bc8d7) reactive to live audio. */
 
 @layer defaults;
 
 @scope (html.tn-phone) {
 	#tn-ph-voice {
+		--pv-ember: #ff8f71;
+		--pv-violet: #a87ffb;
+		--pv-cyan: #4bc8d7;
 		position: fixed;
 		z-index: 48;
 		left: 10px;
@@ -15,11 +18,14 @@
 		padding: 0;
 		display: flex;
 		align-items: stretch;
+		overflow: hidden;
 		border-radius: 27px;
-		background: var(--ph-rise, var(--bg-5));
+		background: color-mix(in srgb, #14171f 92%, var(--ph-rise, var(--bg-5)));
+		backdrop-filter: var(--pop-filter);
 		box-shadow:
-			0 0 0 1px var(--l2),
-			0 12px 32px rgba(0, 0, 0, 0.45);
+			inset 0 1px 0 rgba(255, 255, 255, 0.14),
+			0 0 0 1px rgba(255, 255, 255, 0.14),
+			0 12px 32px rgba(0, 0, 0, 0.48);
 		color: var(--t1);
 		touch-action: none;
 		&[hidden] {
@@ -41,17 +47,164 @@
 		bottom: calc(var(--tn-home, 0px) + 92px);
 		border-radius: 18px;
 		padding: 3px 4px;
-		background: color-mix(in srgb, var(--ph-rise, var(--bg-5)) 92%, transparent);
+		background: color-mix(in srgb, #161922 92%, var(--ph-rise, var(--bg-5)));
 		box-shadow:
+			inset 0 1px 0 rgba(255, 255, 255, 0.12),
 			0 0 0 1px var(--l2),
-			0 8px 20px rgba(0, 0, 0, 0.35);
+			0 8px 20px rgba(0, 0, 0, 0.38);
 	}
 
 	#tn-ph-win:has(#panel.ph-typing) #tn-ph-voice.pv-smart {
 		bottom: 84px;
 	}
 
+	/* ── Bottom-Edge ChromaticRimAurora ────────────────────────────────── */
+
+	.pv-aurora {
+		position: absolute;
+		inset: 0;
+		z-index: 0;
+		pointer-events: none;
+		overflow: hidden;
+		border-radius: inherit;
+		opacity: 0.45;
+		transition: opacity 160ms ease;
+	}
+
+	#tn-ph-voice.pv-live .pv-aurora {
+		opacity: 0.85;
+	}
+
+	#tn-ph-voice.pv-paused .pv-aurora {
+		opacity: 0.24;
+	}
+
+	#tn-ph-voice.pv-starting .pv-aurora {
+		opacity: 0.56;
+	}
+
+	#tn-ph-voice.pv-transcribing .pv-aurora {
+		opacity: 0.78;
+	}
+
+	#tn-ph-voice.pv-smart .pv-aurora {
+		opacity: 0.34;
+	}
+
+	#tn-ph-voice.pv-error .pv-aurora {
+		opacity: 0.46;
+	}
+
+	.pv-lobe {
+		position: absolute;
+		bottom: -16px;
+		height: 44px;
+		border-radius: 50%;
+		transform-origin: 50% 100%;
+		pointer-events: none;
+		filter: blur(11px);
+		transition: transform 90ms ease-out;
+	}
+
+	.pv-lobe-ember {
+		left: 8%;
+		width: 44%;
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(255, 143, 113, 0.85) 0%,
+			rgba(255, 143, 113, 0.38) 46%,
+			transparent 76%
+		);
+	}
+
+	.pv-lobe-violet {
+		left: 28%;
+		width: 46%;
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(168, 127, 251, 0.88) 0%,
+			rgba(168, 127, 251, 0.40) 48%,
+			transparent 78%
+		);
+	}
+
+	.pv-lobe-cyan {
+		left: 50%;
+		width: 44%;
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(75, 200, 215, 0.84) 0%,
+			rgba(75, 200, 215, 0.36) 46%,
+			transparent 76%
+		);
+	}
+
+	#tn-ph-voice.pv-live .pv-lobe-ember {
+		animation: pvLobeDriftA 3.4s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-live .pv-lobe-violet {
+		animation: pvLobeDriftB 4.1s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-live .pv-lobe-cyan {
+		animation: pvLobeDriftC 3.7s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-transcribing .pv-lobe-ember,
+	#tn-ph-voice.pv-transcribing .pv-lobe-violet,
+	#tn-ph-voice.pv-transcribing .pv-lobe-cyan {
+		animation: pvAuroraSweep 2.1s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-error .pv-lobe-ember,
+	#tn-ph-voice.pv-error .pv-lobe-violet,
+	#tn-ph-voice.pv-error .pv-lobe-cyan {
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(255, 118, 115, 0.72) 0%,
+			rgba(255, 143, 113, 0.28) 52%,
+			transparent 78%
+		);
+	}
+
+	/* Crisp bottom-edge chromatic rim hairline hugging the lower curve */
+	.pv-rim {
+		position: absolute;
+		left: 10px;
+		right: 10px;
+		bottom: 0;
+		height: 2px;
+		border-radius: 999px;
+		pointer-events: none;
+		background: linear-gradient(
+			90deg,
+			transparent 0%,
+			rgba(255, 143, 113, 0.92) 22%,
+			rgba(168, 127, 251, 0.96) 50%,
+			rgba(75, 200, 215, 0.92) 78%,
+			transparent 100%
+		);
+		opacity: 0.78;
+		transition: opacity 110ms ease-out;
+	}
+
+	#tn-ph-voice.pv-paused .pv-rim {
+		opacity: 0.32;
+	}
+
+	#tn-ph-voice.pv-error .pv-rim {
+		background: linear-gradient(
+			90deg,
+			transparent 0%,
+			rgba(255, 118, 115, 0.88) 50%,
+			transparent 100%
+		);
+	}
+
 	.pv-inner {
+		position: relative;
+		z-index: 1;
 		flex: 1 1 auto;
 		min-width: 0;
 		padding: 0 8px 0 6px;
@@ -102,11 +255,18 @@
 		width: 8px;
 		height: 8px;
 		border-radius: 50%;
-		background: var(--bad-ink, #e55353);
+		background: var(--pv-ember);
+		box-shadow: 0 0 8px rgba(255, 143, 113, 0.65);
+	}
+
+	#tn-ph-voice.pv-live .pv-dot {
+		animation: pvDotPulse 1.4s ease-in-out infinite;
 	}
 
 	.pv-dot.paused {
 		background: var(--t3);
+		box-shadow: none;
+		animation: none;
 	}
 
 	.pv-time {
@@ -115,25 +275,43 @@
 		color: var(--t1);
 	}
 
+	/* Delicate chromatic harmonic ticks floating above the bottom aurora */
 	.pv-wave {
 		flex: 1 1 auto;
 		min-width: 0;
-		height: 30px;
+		height: 24px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		gap: 3px;
+		gap: 4px;
 		overflow: hidden;
 	}
 
 	.pv-bar {
 		flex: none;
-		width: 3px;
+		width: 2.5px;
 		min-height: 4px;
-		max-height: 28px;
+		max-height: 20px;
 		border-radius: 999px;
-		background: var(--accent-fill);
-		opacity: 0.9;
+		background: rgba(255, 255, 255, 0.72);
+		opacity: 0.72;
+		transition: height 75ms ease-out, opacity 90ms ease-out;
+	}
+
+	.pv-bar-ember {
+		background: color-mix(in srgb, var(--pv-ember) 72%, #ffffff);
+	}
+
+	.pv-bar-violet {
+		background: color-mix(in srgb, var(--pv-violet) 72%, #ffffff);
+	}
+
+	.pv-bar-cyan {
+		background: color-mix(in srgb, var(--pv-cyan) 72%, #ffffff);
+	}
+
+	#tn-ph-voice.pv-paused .pv-bar {
+		opacity: 0.32;
 	}
 
 	.pv-status {
@@ -189,6 +367,8 @@
 	}
 
 	.pv-smart-box {
+		position: relative;
+		z-index: 1;
 		flex: 1 1 auto;
 		min-width: 0;
 		padding: 6px 10px;
@@ -210,5 +390,74 @@
 		align-items: center;
 		justify-content: flex-end;
 		gap: 8px;
+	}
+
+	@keyframes pvLobeDriftA {
+		0%,
+		100% {
+			left: 6%;
+		}
+		50% {
+			left: 16%;
+		}
+	}
+
+	@keyframes pvLobeDriftB {
+		0%,
+		100% {
+			left: 30%;
+		}
+		50% {
+			left: 22%;
+		}
+	}
+
+	@keyframes pvLobeDriftC {
+		0%,
+		100% {
+			left: 52%;
+		}
+		50% {
+			left: 44%;
+		}
+	}
+
+	@keyframes pvAuroraSweep {
+		0%,
+		100% {
+			opacity: 0.45;
+		}
+		50% {
+			opacity: 0.95;
+		}
+	}
+
+	@keyframes pvDotPulse {
+		0%,
+		100% {
+			opacity: 1;
+		}
+		50% {
+			opacity: 0.45;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		#tn-ph-voice.pv-live .pv-lobe-ember,
+		#tn-ph-voice.pv-live .pv-lobe-violet,
+		#tn-ph-voice.pv-live .pv-lobe-cyan,
+		#tn-ph-voice.pv-transcribing .pv-lobe-ember,
+		#tn-ph-voice.pv-transcribing .pv-lobe-violet,
+		#tn-ph-voice.pv-transcribing .pv-lobe-cyan,
+		#tn-ph-voice.pv-live .pv-dot {
+			animation: none;
+		}
+
+		.pv-lobe,
+		.pv-aurora,
+		.pv-rim,
+		.pv-bar {
+			transition: none;
+		}
 	}
 }
