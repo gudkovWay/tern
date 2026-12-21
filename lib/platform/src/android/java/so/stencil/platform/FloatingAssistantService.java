@@ -1093,13 +1093,19 @@ public final class FloatingAssistantService extends Service {
 
         rebuildDockContent(false);
 
+        // Pre-measure exact capsule width before mounting so frame 0 never clips or jumps.
+        int margin = dp(10);
+        int maxAllowedW = Math.max(dp(180), dm.widthPixels - margin * 2);
+        outer.measure(
+                View.MeasureSpec.makeMeasureSpec(maxAllowedW, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST));
+        int initW = Math.min(maxAllowedW, Math.max(dp(160), outer.getMeasuredWidth()));
+        lp.x = dotOnRight ? Math.max(margin, dm.widthPixels - initW - margin) : margin;
+
         try {
             wm.addView(outer, lp);
             syncDotVisibility();
-            outer.post(() -> {
-                updateDockWindowAnchor();
-                animateDockEntrance();
-            });
+            outer.post(this::animateDockEntrance);
             MAIN.removeCallbacks(blinkLoop);
             MAIN.postDelayed(blinkLoop, 2400L);
             resetDockIdleSleep();
@@ -1244,9 +1250,9 @@ public final class FloatingAssistantService extends Service {
         resetDockIdleSleep();
         dockExpandedGroup = (dockExpandedGroup == group) ? DOCK_GROUP_NONE : group;
         rebuildDockContent(true);
-        if (dockRoot != null) {
-            dockRoot.post(this::updateDockWindowAnchor);
-        }
+        // Reposition immediately before the next draw frame so expanded sub-capsules
+        // never clip off the right screen edge and jump back a frame later.
+        updateDockWindowAnchor();
     }
 
     private void updateDockWindowAnchor() {
@@ -1259,8 +1265,8 @@ public final class FloatingAssistantService extends Service {
         dockRoot.measure(
                 View.MeasureSpec.makeMeasureSpec(maxAllowedW, View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST));
-        int w = Math.min(maxAllowedW, Math.max(dockRoot.getMeasuredWidth(), dockRoot.getWidth()));
-        int h = Math.max(dockRoot.getMeasuredHeight(), dockRoot.getHeight());
+        int w = Math.min(maxAllowedW, dockRoot.getMeasuredWidth());
+        int h = dockRoot.getMeasuredHeight();
         if (w <= 0) {
             return;
         }
