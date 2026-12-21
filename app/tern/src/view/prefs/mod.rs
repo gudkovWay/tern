@@ -866,6 +866,8 @@ impl PrefsModel for TernPrefsModel {
 			let plugins = old.plugins != next.plugins
 				|| old.plugins_disabled != next.plugins_disabled
 				|| old.plugin_grants != next.plugin_grants;
+			let plugin_reload =
+				old.plugins_reload != next.plugins_reload || old.plugin_reload != next.plugin_reload;
 			let delay =
 				|s: &Settings| matches!(s.files.auto_save, crate::settings::AutoSave::AfterDelay(_));
 			#[cfg(desktop)]
@@ -875,6 +877,7 @@ impl PrefsModel for TernPrefsModel {
 			let cloud = false;
 			let rebuild = keys
 				|| plugins
+				|| plugin_reload
 				|| cloud
 				|| delay(old) != delay(&next)
 				|| old.lsp.enabled != next.lsp.enabled
@@ -888,6 +891,8 @@ impl PrefsModel for TernPrefsModel {
 			if plugins {
 				app.session.reload_plugins();
 				crate::plugins::reload(app);
+			} else if plugin_reload {
+				app.session.sync_plugin_switches();
 			}
 			// Keyboard rows read the live keymap, not just the edited preset.
 			if rebuild {

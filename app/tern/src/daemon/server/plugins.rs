@@ -13,9 +13,12 @@
 //! state file keeps it like any pane. iOS hosts no plugins: its daemon's
 //! panes run the built-in lenses and no block starts there.
 
-#[cfg(hosts)]
-use std::time::Instant;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+	collections::HashMap,
+	path::PathBuf,
+	sync::Arc,
+	time::{Duration, Instant},
+};
 
 #[cfg(hosts)]
 use serde_json::Value;
@@ -26,6 +29,11 @@ use tern_plugins::clock::Clock;
 #[cfg(hosts)]
 use tern_plugins::host::{
 	BlockLaunch, HostEvent, Origin, Out, PaneInfo, Reopening, Runtime, SpawnSpec, Target,
+};
+use tern_plugins::live::{
+	ApplyReport, ApplyStatus, ChangesReport, CheckReport, DiagnosticLog, ErrorsReport, Facet,
+	FacetStatus, HostApplyStatus, Phase, PluginDiagnostic, PluginOpRequest, RollbackReport,
+	WindowApplyStatus, WindowCall, WindowReply,
 };
 
 #[cfg(hosts)]
@@ -92,6 +100,48 @@ pub(super) fn catalog_for(json: String, version: u32) -> String {
 fn catalog_reading(version: u32) -> usize {
 	usize::from(version >= super::wire::NAMED_UI_LEVEL)
 		+ usize::from(version >= super::wire::LARGE_UI_LEVEL)
+}
+
+/// How long the daemon waits for connected windows to answer an `apply` or
+/// `rollback` call before marking them `timeout` (`partial`).
+const WINDOW_APPLY_WAIT: Duration = Duration::from_secs(5);
+/// How long the daemon waits for connected windows to report diagnostics.
+const WINDOW_ERRORS_WAIT: Duration = Duration::from_secs(2);
+
+/// In-flight live-plugin CLI operations waiting on connected local windows.
+#[derive(Default)]
+pub(super) struct PluginOps {
+	next_call:    u64,
+	pending:      Vec<PendingPluginOp>,
+	window_diags: HashMap<u64, Vec<PluginDiagnostic>>,
+}
+
+struct PendingPluginOp {
+	from:     u64,
+	id:       u64,
+	deadline: Instant,
+	kind:     PendingOpKind,
+	calls:    Vec<PendingWindowCall>,
+}
+
+struct PendingWindowCall {
+	call:     u64,
+	conn:     u64,
+	window:   String,
+	answered: bool,
+}
+
+enum PendingOpKind {
+	Apply(ApplyReport),
+	Rollback(RollbackReport),
+	Errors { log: DiagnosticLog },
+}
+
+impl PluginOps {
+	fn next_call(&mut self) -> u64 {
+		self.next_call = self.next_call.wrapping_add(1).max(1);
+		self.next_call
+	}
 }
 
 /// Why a block pane of kind `kind` cannot start.
@@ -542,9 +592,19 @@ impl Daemon {
 	/// Sends every welcomed window the catalog (broadcast id 0) as its
 	/// level reads it ([`catalog_for`]).
 	pub(super) fn tell_windows_catalog(&self, catalog: String, plugin: &str) {
+		self.tell_windows_catalog_where(catalog, plugin, |_| true);
+	}
+
+	/// Sends welcomed windows matching `keep` the catalog broadcast.
+	fn tell_windows_catalog_where(
+		&self,
+		catalog: String,
+		plugin: &str,
+		keep: impl Fn(&super::Client) -> bool,
+	) {
 		let mut frames: [Option<Option<bytes::Bytes>>; 3] = [None, None, None];
 		for client in self.clients.values() {
-			if !(client.conn.ready && client.conn.kind.is_window()) {
+			if !(client.conn.ready && client.conn.kind.is_window() && keep(client)) {
 				continue;
 			}
 			let frame = frames[catalog_reading(client.conn.version)].get_or_insert_with(|| {
@@ -556,6 +616,650 @@ impl Daemon {
 			}
 		}
 	}
+
+	/// Handles client `from`'s live-plugin lifecycle or diagnostics operation
+	/// ([`Request::PluginOp`]).
+	pub(super) fn plugin_op(&mut self, from: u64, id: u64, op_json: &str) {
+		let req = match serde_json::from_str::<PluginOpRequest>(op_json) {
+			Ok(req) => req,
+			Err(err) => {
+				self.send(from, &Reply::Error { id, error: format!("invalid plugin op: {err}") });
+				return;
+			},
+		};
+		match req {
+			PluginOpRequest::Changes { plugin } => self.plugin_op_changes(from, id, plugin.as_deref()),
+			PluginOpRequest::Check { plugin } => self.plugin_op_check(from, id, &plugin),
+			PluginOpRequest::Apply { plugin, expected_revision } => {
+				self.plugin_op_apply(from, id, &plugin, expected_revision.as_deref());
+			},
+			PluginOpRequest::Errors { plugin, revision } => {
+				self.plugin_op_errors(from, id, plugin, revision);
+			},
+			PluginOpRequest::Rollback { plugin } => self.plugin_op_rollback(from, id, &plugin),
+		}
+	}
+
+	fn send_plugin_op<T: serde::Serialize>(&mut self, to: u64, id: u64, payload: &T) {
+		let result = serde_json::to_string(payload).unwrap_or_else(|_| String::from("{}"));
+		self.send(to, &Reply::PluginOp { id, result });
+	}
+
+	/// Connected local windows (windows on this machine that run local window
+	/// entries): `(conn, window_key, version)`.
+	fn live_local_windows(&self) -> Vec<(u64, String, u32)> {
+		let mut out: Vec<_> = self
+			.clients
+			.iter()
+			.filter(|(_, c)| {
+				c.conn.ready && c.conn.kind == super::wire::ClientKind::Window && !c.key.closed
+			})
+			.map(|(&conn, c)| (conn, c.key.window.clone(), c.conn.version))
+			.collect();
+		out.sort_by_key(|(conn, _, _)| *conn);
+		out
+	}
+
+	fn plugin_op_changes(&mut self, from: u64, id: u64, plugin: Option<&str>) {
+		#[cfg(hosts)]
+		let report = {
+			let settings = Settings::load();
+			if let Some(rt) = &mut self.hubs.plugins {
+				rt.set_switches(plugins::switches(&settings));
+				rt.changes(plugin)
+			} else {
+				ChangesReport::default()
+			}
+		};
+		#[cfg(not(hosts))]
+		let report = {
+			let _ = plugin;
+			ChangesReport::default()
+		};
+		self.send_plugin_op(from, id, &report);
+	}
+
+	fn plugin_op_check(&mut self, from: u64, id: u64, plugin: &str) {
+		#[cfg(hosts)]
+		let report = if let Some(rt) = &self.hubs.plugins {
+			rt.check(plugin)
+		} else if let Some(dir) = plugins::dir() {
+			tern_plugins::live::check_plugin(&dir, plugin, None)
+		} else {
+			CheckReport {
+				plugin: plugin.to_owned(),
+				ok: false,
+				revision: None,
+				active_revision: None,
+				changed_files: Vec::new(),
+				diagnostics: vec![PluginDiagnostic {
+					plugin: plugin.to_owned(),
+					revision: String::new(),
+					facet: Facet::Manifest,
+					phase: Phase::Check,
+					file: None,
+					line: None,
+					message: String::from("no plugins directory configured"),
+					count: 1,
+				}],
+			}
+		};
+		#[cfg(not(hosts))]
+		let report = CheckReport {
+			plugin: plugin.to_owned(),
+			ok: false,
+			revision: None,
+			active_revision: None,
+			changed_files: Vec::new(),
+			diagnostics: vec![PluginDiagnostic {
+				plugin: plugin.to_owned(),
+				revision: String::new(),
+				facet: Facet::Manifest,
+				phase: Phase::Check,
+				file: None,
+				line: None,
+				message: String::from("no plugins run on this host"),
+				count: 1,
+			}],
+		};
+		self.send_plugin_op(from, id, &report);
+	}
+
+	fn plugin_op_apply(
+		&mut self,
+		from: u64,
+		id: u64,
+		plugin: &str,
+		expected_revision: Option<&str>,
+	) {
+		#[cfg(hosts)]
+		{
+			let settings = Settings::load();
+			if self.hubs.plugins.is_none() {
+				self.load_plugins(&settings);
+			}
+			let Some(rt) = &mut self.hubs.plugins else {
+				let report = ApplyReport {
+					plugin: plugin.to_owned(),
+					status: ApplyStatus::Failed,
+					revision: None,
+					expected_revision: expected_revision.map(str::to_owned),
+					previous_revision: None,
+					error: Some(String::from("no_plugins_dir")),
+					host: HostApplyStatus {
+						status: FacetStatus::Failed,
+						revision: None,
+						error: Some(String::from("no plugins directory configured")),
+					},
+					windows: Vec::new(),
+					diagnostics: Vec::new(),
+				};
+				self.send_plugin_op(from, id, &report);
+				return;
+			};
+			rt.set_approvals(settings.plugin_grants.clone());
+			let res = rt.apply(plugin, expected_revision, plugins::switches(&settings));
+			if !res.ok {
+				let report = ApplyReport {
+					plugin: res.plugin,
+					status: ApplyStatus::Failed,
+					revision: res.revision,
+					expected_revision: res.expected_revision,
+					previous_revision: res.previous_revision,
+					error: res.error,
+					host: res.host,
+					windows: Vec::new(),
+					diagnostics: res.diagnostics,
+				};
+				self.send_plugin_op(from, id, &report);
+				return;
+			}
+			let catalog = rt.catalog_json();
+			let revision = res.revision.clone().unwrap_or_default();
+			let snapshot_dir = res
+				.snapshot_dir
+				.as_ref()
+				.map(|p| p.display().to_string());
+			// Remote windows and older local windows get the standard catalog broadcast.
+			self.tell_windows_catalog_where(catalog.clone(), plugin, |c| {
+				c.conn.kind != super::wire::ClientKind::Window
+					|| c.conn.version < super::wire::PLUGIN_LIVE_LEVEL
+			});
+
+			let mut report = ApplyReport {
+				plugin: res.plugin,
+				status: ApplyStatus::Active,
+				revision: res.revision,
+				expected_revision: res.expected_revision,
+				previous_revision: res.previous_revision,
+				error: None,
+				host: res.host,
+				windows: Vec::new(),
+				diagnostics: res.diagnostics,
+			};
+
+			let mut pending_calls = Vec::new();
+			let mut to_send = Vec::new();
+			for (conn, win_key, version) in self.live_local_windows() {
+				if version < super::wire::PLUGIN_LIVE_LEVEL {
+					report.windows.push(WindowApplyStatus {
+						conn,
+						window: win_key,
+						status: FacetStatus::Unsupported,
+						revision: None,
+						error: Some(String::from(
+							"connected window predates live plugin apply reporting",
+						)),
+					});
+					continue;
+				}
+				let call = self.hubs.plugin_ops.next_call();
+				let req = WindowCall::Apply {
+					plugin:   plugin.to_owned(),
+					revision: revision.clone(),
+					dir:      snapshot_dir.clone(),
+					catalog:  Some(catalog.clone()),
+				};
+				let json = serde_json::to_string(&req).unwrap_or_default();
+				pending_calls.push(PendingWindowCall {
+					call,
+					conn,
+					window: win_key,
+					answered: false,
+				});
+				to_send.push((conn, call, json));
+			}
+			for (conn, call, request) in to_send {
+				self.send(conn, &Reply::PluginWindowCall { call, request });
+			}
+			if pending_calls.is_empty() {
+				finalize_apply_status(&mut report);
+				self.send_plugin_op(from, id, &report);
+			} else {
+				self.hubs.plugin_ops.pending.push(PendingPluginOp {
+					from,
+					id,
+					deadline: Instant::now() + WINDOW_APPLY_WAIT,
+					kind: PendingOpKind::Apply(report),
+					calls: pending_calls,
+				});
+			}
+		}
+		#[cfg(not(hosts))]
+		{
+			let report = ApplyReport {
+				plugin: plugin.to_owned(),
+				status: ApplyStatus::Failed,
+				revision: None,
+				expected_revision: expected_revision.map(str::to_owned),
+				previous_revision: None,
+				error: Some(String::from("unsupported_host")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: None,
+					error: Some(String::from("no plugins run on this host")),
+				},
+				windows: Vec::new(),
+				diagnostics: Vec::new(),
+			};
+			self.send_plugin_op(from, id, &report);
+		}
+	}
+
+	fn plugin_op_rollback(&mut self, from: u64, id: u64, plugin: &str) {
+		#[cfg(hosts)]
+		{
+			let settings = Settings::load();
+			let Some(rt) = &mut self.hubs.plugins else {
+				let report = RollbackReport {
+					plugin: plugin.to_owned(),
+					status: ApplyStatus::Failed,
+					restored_revision: None,
+					previous_revision: None,
+					error: Some(String::from("no_plugins_dir")),
+					host: HostApplyStatus {
+						status: FacetStatus::Failed,
+						revision: None,
+						error: Some(String::from("no plugins directory configured")),
+					},
+					windows: Vec::new(),
+					diagnostics: Vec::new(),
+				};
+				self.send_plugin_op(from, id, &report);
+				return;
+			};
+			let res = rt.rollback(plugin, plugins::switches(&settings));
+			if !res.ok {
+				let report = RollbackReport {
+					plugin: res.plugin,
+					status: ApplyStatus::Failed,
+					restored_revision: res.restored_revision,
+					previous_revision: res.previous_revision,
+					error: res.error,
+					host: res.host,
+					windows: Vec::new(),
+					diagnostics: res.diagnostics,
+				};
+				self.send_plugin_op(from, id, &report);
+				return;
+			}
+			let catalog = rt.catalog_json();
+			let revision = res.restored_revision.clone().unwrap_or_default();
+			let snapshot_dir = res
+				.snapshot_dir
+				.as_ref()
+				.map(|p| p.display().to_string())
+				.unwrap_or_default();
+			self.tell_windows_catalog_where(catalog.clone(), plugin, |c| {
+				c.conn.kind != super::wire::ClientKind::Window
+					|| c.conn.version < super::wire::PLUGIN_LIVE_LEVEL
+			});
+
+			let mut report = RollbackReport {
+				plugin: res.plugin,
+				status: ApplyStatus::Active,
+				restored_revision: res.restored_revision,
+				previous_revision: res.previous_revision,
+				error: None,
+				host: res.host,
+				windows: Vec::new(),
+				diagnostics: res.diagnostics,
+			};
+
+			let mut pending_calls = Vec::new();
+			let mut to_send = Vec::new();
+			for (conn, win_key, version) in self.live_local_windows() {
+				if version < super::wire::PLUGIN_LIVE_LEVEL {
+					report.windows.push(WindowApplyStatus {
+						conn,
+						window: win_key,
+						status: FacetStatus::Unsupported,
+						revision: None,
+						error: Some(String::from(
+							"connected window predates live plugin rollback",
+						)),
+					});
+					continue;
+				}
+				let call = self.hubs.plugin_ops.next_call();
+				let req = WindowCall::Rollback {
+					plugin:   plugin.to_owned(),
+					revision: revision.clone(),
+					dir:      snapshot_dir.clone(),
+					catalog:  Some(catalog.clone()),
+				};
+				let json = serde_json::to_string(&req).unwrap_or_default();
+				pending_calls.push(PendingWindowCall {
+					call,
+					conn,
+					window: win_key,
+					answered: false,
+				});
+				to_send.push((conn, call, json));
+			}
+			for (conn, call, request) in to_send {
+				self.send(conn, &Reply::PluginWindowCall { call, request });
+			}
+			if pending_calls.is_empty() {
+				finalize_rollback_status(&mut report);
+				self.send_plugin_op(from, id, &report);
+			} else {
+				self.hubs.plugin_ops.pending.push(PendingPluginOp {
+					from,
+					id,
+					deadline: Instant::now() + WINDOW_APPLY_WAIT,
+					kind: PendingOpKind::Rollback(report),
+					calls: pending_calls,
+				});
+			}
+		}
+		#[cfg(not(hosts))]
+		{
+			let report = RollbackReport {
+				plugin: plugin.to_owned(),
+				status: ApplyStatus::Failed,
+				restored_revision: None,
+				previous_revision: None,
+				error: Some(String::from("unsupported_host")),
+				host: HostApplyStatus {
+					status: FacetStatus::Failed,
+					revision: None,
+					error: Some(String::from("no plugins run on this host")),
+				},
+				windows: Vec::new(),
+				diagnostics: Vec::new(),
+			};
+			self.send_plugin_op(from, id, &report);
+		}
+	}
+
+	fn plugin_op_errors(
+		&mut self,
+		from: u64,
+		id: u64,
+		plugin: Option<String>,
+		revision: Option<String>,
+	) {
+		let mut log = DiagnosticLog::default();
+		#[cfg(hosts)]
+		if let Some(rt) = &self.hubs.plugins {
+			log.merge(rt.diagnostics(plugin.as_deref(), revision.as_deref()));
+		}
+
+		let mut pending_calls = Vec::new();
+		let mut to_send = Vec::new();
+		for (conn, win_key, version) in self.live_local_windows() {
+			if version < super::wire::PLUGIN_LIVE_LEVEL {
+				continue;
+			}
+			let call = self.hubs.plugin_ops.next_call();
+			let req = WindowCall::Errors {
+				plugin:   plugin.clone(),
+				revision: revision.clone(),
+			};
+			let json = serde_json::to_string(&req).unwrap_or_default();
+			pending_calls.push(PendingWindowCall {
+				call,
+				conn,
+				window: win_key,
+				answered: false,
+			});
+			to_send.push((conn, call, json));
+		}
+		for (conn, call, request) in to_send {
+			self.send(conn, &Reply::PluginWindowCall { call, request });
+		}
+		if pending_calls.is_empty() {
+			for diags in self.hubs.plugin_ops.window_diags.values() {
+				for d in diags {
+					if plugin.as_deref().is_none_or(|p| d.plugin == p)
+						&& revision
+							.as_deref()
+							.is_none_or(|r| d.revision == r || d.revision.starts_with(r))
+					{
+						log.record(d.clone());
+					}
+				}
+			}
+			let report = ErrorsReport { errors: log.query(None, None) };
+			self.send_plugin_op(from, id, &report);
+		} else {
+			self.hubs.plugin_ops.pending.push(PendingPluginOp {
+				from,
+				id,
+				deadline: Instant::now() + WINDOW_ERRORS_WAIT,
+				kind: PendingOpKind::Errors { log },
+				calls: pending_calls,
+			});
+		}
+	}
+
+	/// Receives a connected local window's answer to [`Reply::PluginWindowCall`].
+	pub(super) fn plugin_window_answer(&mut self, from: u64, call: u64, reply_json: &str) {
+		let parsed = serde_json::from_str::<WindowReply>(reply_json);
+		let mut finished = Vec::new();
+		let mut idx = 0;
+		while idx < self.hubs.plugin_ops.pending.len() {
+			let op = &mut self.hubs.plugin_ops.pending[idx];
+			if let Some(wc) = op
+				.calls
+				.iter_mut()
+				.find(|c| c.call == call && c.conn == from && !c.answered)
+			{
+				wc.answered = true;
+				let win_key = wc.window.clone();
+				match (&mut op.kind, &parsed) {
+					(
+						PendingOpKind::Apply(report),
+						Ok(WindowReply::Apply { status, revision, error, diagnostics }),
+					) => {
+						report.windows.push(WindowApplyStatus {
+							conn: from,
+							window: win_key,
+							status: *status,
+							revision: revision.clone(),
+							error: error.clone(),
+						});
+						report.diagnostics.extend(diagnostics.iter().cloned());
+						self.hubs.plugin_ops.window_diags.insert(from, diagnostics.clone());
+					},
+					(
+						PendingOpKind::Rollback(report),
+						Ok(WindowReply::Apply { status, revision, error, diagnostics }),
+					) => {
+						report.windows.push(WindowApplyStatus {
+							conn: from,
+							window: win_key,
+							status: *status,
+							revision: revision.clone(),
+							error: error.clone(),
+						});
+						report.diagnostics.extend(diagnostics.iter().cloned());
+						self.hubs.plugin_ops.window_diags.insert(from, diagnostics.clone());
+					},
+					(PendingOpKind::Errors { log }, Ok(WindowReply::Errors { errors })) => {
+						log.merge(errors.iter().cloned());
+						self.hubs.plugin_ops.window_diags.insert(from, errors.clone());
+					},
+					(PendingOpKind::Apply(report), _) => {
+						report.windows.push(WindowApplyStatus {
+							conn: from,
+							window: win_key,
+							status: FacetStatus::Failed,
+							revision: None,
+							error: Some(String::from("malformed window apply reply")),
+						});
+					},
+					(PendingOpKind::Rollback(report), _) => {
+						report.windows.push(WindowApplyStatus {
+							conn: from,
+							window: win_key,
+							status: FacetStatus::Failed,
+							revision: None,
+							error: Some(String::from("malformed window rollback reply")),
+						});
+					},
+					(PendingOpKind::Errors { .. }, _) => {},
+				}
+				if op.calls.iter().all(|c| c.answered) {
+					finished.push(self.hubs.plugin_ops.pending.remove(idx));
+					continue;
+				}
+			}
+			idx += 1;
+		}
+		for op in finished {
+			self.complete_plugin_op(op);
+		}
+	}
+
+	/// Completes any pending live-plugin ops whose window wait deadline elapsed.
+	pub(super) fn plugin_ops_due(&mut self, now: Instant) {
+		let mut finished = Vec::new();
+		let mut idx = 0;
+		while idx < self.hubs.plugin_ops.pending.len() {
+			if now >= self.hubs.plugin_ops.pending[idx].deadline {
+				let mut op = self.hubs.plugin_ops.pending.remove(idx);
+				for wc in op.calls.iter_mut().filter(|c| !c.answered) {
+					wc.answered = true;
+					let timeout_row = WindowApplyStatus {
+						conn: wc.conn,
+						window: wc.window.clone(),
+						status: FacetStatus::Timeout,
+						revision: None,
+						error: Some(String::from("window did not answer in time")),
+					};
+					match &mut op.kind {
+						PendingOpKind::Apply(report) => report.windows.push(timeout_row),
+						PendingOpKind::Rollback(report) => report.windows.push(timeout_row),
+						PendingOpKind::Errors { .. } => {},
+					}
+				}
+				finished.push(op);
+			} else {
+				idx += 1;
+			}
+		}
+		for op in finished {
+			self.complete_plugin_op(op);
+		}
+	}
+
+	/// Cleans up pending window calls when connection `conn` disconnects.
+	pub(super) fn plugin_ops_left(&mut self, conn: u64) {
+		self.hubs.plugin_ops.window_diags.remove(&conn);
+		let mut finished = Vec::new();
+		let mut idx = 0;
+		while idx < self.hubs.plugin_ops.pending.len() {
+			if self.hubs.plugin_ops.pending[idx].from == conn {
+				self.hubs.plugin_ops.pending.remove(idx);
+				continue;
+			}
+			let op = &mut self.hubs.plugin_ops.pending[idx];
+			for wc in op.calls.iter_mut().filter(|c| c.conn == conn && !c.answered) {
+				wc.answered = true;
+				let left_row = WindowApplyStatus {
+					conn,
+					window: wc.window.clone(),
+					status: FacetStatus::Failed,
+					revision: None,
+					error: Some(String::from("window disconnected during operation")),
+				};
+				match &mut op.kind {
+					PendingOpKind::Apply(report) => report.windows.push(left_row),
+					PendingOpKind::Rollback(report) => report.windows.push(left_row),
+					PendingOpKind::Errors { .. } => {},
+				}
+			}
+			if op.calls.iter().all(|c| c.answered) {
+				finished.push(self.hubs.plugin_ops.pending.remove(idx));
+			} else {
+				idx += 1;
+			}
+		}
+		for op in finished {
+			self.complete_plugin_op(op);
+		}
+	}
+
+	/// Milliseconds until the earliest pending live-plugin window call deadline.
+	pub(super) fn plugin_ops_wait(&self, now: Instant) -> Option<i32> {
+		let soonest = self
+			.hubs
+			.plugin_ops
+			.pending
+			.iter()
+			.map(|op| op.deadline)
+			.min()?;
+		let ms = soonest.saturating_duration_since(now).as_millis();
+		Some(i32::try_from(ms).unwrap_or(i32::MAX))
+	}
+
+	fn complete_plugin_op(&mut self, op: PendingPluginOp) {
+		match op.kind {
+			PendingOpKind::Apply(mut report) => {
+				report.windows.sort_by_key(|w| w.conn);
+				finalize_apply_status(&mut report);
+				self.send_plugin_op(op.from, op.id, &report);
+			},
+			PendingOpKind::Rollback(mut report) => {
+				report.windows.sort_by_key(|w| w.conn);
+				finalize_rollback_status(&mut report);
+				self.send_plugin_op(op.from, op.id, &report);
+			},
+			PendingOpKind::Errors { log } => {
+				let report = ErrorsReport { errors: log.query(None, None) };
+				self.send_plugin_op(op.from, op.id, &report);
+			},
+		}
+	}
+}
+
+/// Computes the honest overall status (`active` vs `partial` vs `failed`) of an
+/// [`ApplyReport`] across `host` and all connected `windows`.
+fn finalize_apply_status(report: &mut ApplyReport) {
+	if !report.host.status.is_ok() {
+		report.status = ApplyStatus::Failed;
+	} else if report.windows.iter().all(|w| w.status.is_ok()) {
+		report.status = ApplyStatus::Active;
+	} else {
+		report.status = ApplyStatus::Partial;
+	}
+}
+
+/// Computes the honest overall status (`active` vs `partial` vs `failed`) of a
+/// [`RollbackReport`] across `host` and all connected `windows`.
+fn finalize_rollback_status(report: &mut RollbackReport) {
+	if !report.host.status.is_ok() {
+		report.status = ApplyStatus::Failed;
+	} else if report.windows.iter().all(|w| w.status.is_ok()) {
+		report.status = ApplyStatus::Active;
+	} else {
+		report.status = ApplyStatus::Partial;
+	}
+}
+
+impl Daemon {
 
 	/// The plugin switches changed on disk (a window edited this machine's
 	/// host preferences): every plugin reloads under them, and every window
@@ -918,10 +1622,15 @@ impl Daemon {
 			let Some(plugins) = &mut self.hubs.plugins else {
 				return;
 			};
-			if plugins.stale() && plugins.reload(plugins::switches(&Settings::load())) {
-				let catalog = plugins.catalog_json();
-				tracing::info!("plugins changed on disk; reloaded");
-				self.tell_windows_catalog(catalog, "");
+			if plugins.stale() {
+				let sync = plugins.handle_disk_change(plugins::switches(&Settings::load()));
+				if !sync.reloaded.is_empty() || sync.catalog_changed {
+					let catalog = plugins.catalog_json();
+					tracing::info!(plugins = ?sync.reloaded, "plugins changed on disk; auto-reloaded");
+					for id in &sync.reloaded {
+						self.tell_windows_catalog(catalog.clone(), id);
+					}
+				}
 			}
 			let outs = self.hubs.plugins.as_ref().map_or_default(Runtime::drain);
 			let mut widgets = false;

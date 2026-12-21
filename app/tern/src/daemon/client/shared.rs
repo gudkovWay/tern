@@ -1164,7 +1164,8 @@ impl Shared {
 			| Reply::Shutdown { id, .. }
 			| Reply::Shown { id, .. }
 			| Reply::PushGrant { id, .. }
-			| Reply::Plugins { id, .. } => {
+			| Reply::Plugins { id, .. }
+			| Reply::PluginOp { id, .. } => {
 				let answer = self.subsystems().answers.remove(id);
 				if let Some(answer) = answer {
 					let _ = answer.send(reply);
@@ -1319,6 +1320,10 @@ impl Shared {
 			Reply::ControlCall { call, line } => {
 				let conn = self.meta.conn.load(Ordering::Relaxed);
 				self.push(Update::ControlCall { call, line, conn });
+			},
+			Reply::PluginWindowCall { call, request } => {
+				let conn = self.meta.conn.load(Ordering::Relaxed);
+				self.push(Update::PluginWindowCall { call, request, conn });
 			},
 			Reply::LiveCall { pane, call, ask } => {
 				let conn = self.meta.conn.load(Ordering::Relaxed);

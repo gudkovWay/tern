@@ -559,6 +559,17 @@ pub enum Update {
 		/// The connection it came over ([`Client::conn_id`]).
 		conn: u64,
 	},
+	/// A daemon live-plugin call for this local window
+	/// ([`wire::Reply::PluginWindowCall`]): answer with
+	/// [`Client::answer_plugin_window`] while [`Client::conn_id`] is still `conn`.
+	PluginWindowCall {
+		/// The daemon's call id.
+		call:    u64,
+		/// JSON-encoded `tern_plugins::live::WindowCall`.
+		request: String,
+		/// The connection it came over ([`Client::conn_id`]).
+		conn:    u64,
+	},
 	/// Tern restarts ([`wire::Reply::Relaunch`]; for a window that said it
 	/// starts again when asked, [`Client::offer_relaunch`]).
 	Relaunch,
@@ -2620,6 +2631,33 @@ impl Client {
 			Reply::Plugins { catalog, .. } => Ok(catalog),
 			_ => Err(unexpected()),
 		}
+	}
+
+	/// Runs a live-plugin lifecycle or diagnostics operation
+	/// ([`Request::PluginOp`]) on the daemon and waits at most `timeout` for
+	/// its JSON answer.
+	///
+	/// # Errors
+	/// When the daemon predates [`wire::PLUGIN_LIVE_LEVEL`], the timeout
+	/// elapses, or the connection drops.
+	pub fn plugin_op_and_wait(&self, op: String, timeout: Duration) -> io::Result<String> {
+		if self.level() < wire::PLUGIN_LIVE_LEVEL {
+			return Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"the running daemon is too old for live plugin commands; restart the daemon",
+			));
+		}
+		match self.ask(|id| Request::PluginOp { id, op }, Some(timeout))? {
+			Reply::PluginOp { result, .. } => Ok(result),
+			Reply::Error { error, .. } => Err(io::Error::other(error)),
+			_ => Err(unexpected()),
+		}
+	}
+
+	/// Answers a daemon live-plugin call ([`Update::PluginWindowCall`]) with
+	/// `reply` (`tern_plugins::live::WindowReply` JSON).
+	pub fn answer_plugin_window(&self, call: u64, reply: String) {
+		self.shared.send(&Request::PluginWindowAnswer { call, reply });
 	}
 
 	/// Tells the daemon this window takes relayed opens ([`Request::Opens`]):

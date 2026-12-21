@@ -542,6 +542,11 @@ fn window_requests(app: &mut Tern) {
 		Some(_) => crate::plugins::reload(app),
 		None => {},
 	}
+	#[cfg(native)]
+	for (call, request, conn) in app.session.out.take_plugin_window_calls() {
+		let reply = crate::plugins::handle_window_call(app, &request);
+		app.session.answer_plugin_window(conn, call, reply);
+	}
 	let auto_updates = app.session.out.take_auto_updates();
 	#[cfg(desktop)]
 	for host in auto_updates {

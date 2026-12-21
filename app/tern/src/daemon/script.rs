@@ -595,6 +595,16 @@ impl Script {
 		self.client.reload_plugins_and_wait(plugin, PLUGIN_RELOAD)
 	}
 
+	/// Runs a live-plugin lifecycle or diagnostics op on the daemon (`changes`,
+	/// `check`, `apply`, `errors`, `rollback`) and returns its JSON report.
+	///
+	/// # Errors
+	/// When the daemon does not support live plugin ops, times out, or drops.
+	pub fn plugin_op(&self, op: &tern_plugins::live::PluginOpRequest) -> io::Result<String> {
+		let json = serde_json::to_string(op).map_err(io::Error::other)?;
+		self.client.plugin_op_and_wait(json, PLUGIN_RELOAD)
+	}
+
 	/// Loads what runs again (windows may have changed it since).
 	///
 	/// # Errors

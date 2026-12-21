@@ -507,6 +507,8 @@ pub fn set_many(app: &mut Tern, changes: &Map<String, Value>) -> Result<(), Stri
 	let plugins = old.plugins != next.plugins
 		|| old.plugins_disabled != next.plugins_disabled
 		|| old.plugin_grants != next.plugin_grants;
+	let reload_modes =
+		old.plugins_reload != next.plugins_reload || old.plugin_reload != next.plugin_reload;
 	app.session.apply_settings(next);
 	if keys {
 		crate::view::keys::apply(app);
@@ -514,6 +516,8 @@ pub fn set_many(app: &mut Tern, changes: &Map<String, Value>) -> Result<(), Stri
 	if plugins {
 		app.session.reload_plugins();
 		crate::plugins::reload(app);
+	} else if reload_modes {
+		app.session.sync_plugin_switches();
 	}
 	Ok(())
 }

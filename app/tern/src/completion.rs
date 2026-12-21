@@ -427,6 +427,33 @@ const COMMANDS: &[Cmd] = &[
 		verbs: &[
 			cmd("list", "plugins, how they loaded, problems"),
 			Cmd { args: &[Arg::Plugin], ..cmd("reload", "load every plugin again, or one") },
+			Cmd {
+				args: &[Arg::Plugin],
+				..cmd("changes", "modified plugins and candidate SHA-256 revisions")
+			},
+			Cmd { args: &[Arg::Plugin], ..cmd("check", "validate a plugin without unloading it") },
+			Cmd {
+				flags: &[valued(
+					"--expected-revision",
+					"require disk SHA-256 to match before applying",
+					Arg::Text,
+				)],
+				args:  &[Arg::Plugin],
+				..cmd("apply", "safely apply a validated plugin revision")
+			},
+			Cmd {
+				flags: &[valued(
+					"--revision",
+					"filter diagnostics by revision SHA-256",
+					Arg::Text,
+				)],
+				args:  &[Arg::Plugin],
+				..cmd("errors", "structured host and window plugin diagnostics")
+			},
+			Cmd {
+				args: &[Arg::Plugin],
+				..cmd("rollback", "restore the previous working plugin snapshot")
+			},
 			cmd("dir", "where plugins are installed"),
 			Cmd {
 				flags: &[flag("--force", "replace an installed copy")],

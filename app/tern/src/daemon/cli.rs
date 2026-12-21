@@ -68,7 +68,7 @@ pub(crate) const COMMANDS: [&str; 32] = [
 /// Every command's syntax, a line each (some take two), as `tern <command>
 /// --help` and a wrong call show them (`crate::completion` completes every
 /// flag they name).
-pub(crate) const SYNTAX: [(&str, &str); 46] = [
+pub(crate) const SYNTAX: [(&str, &str); 51] = [
 	("ls", "tern ls [--json]                          "),
 	("inspect", "tern inspect [--json]                     "),
 	("new", "tern new session NAME [LAUNCH]            "),
@@ -105,6 +105,11 @@ pub(crate) const SYNTAX: [(&str, &str); 46] = [
 	("browser", "tern browser extension list | remove ID   "),
 	("plugin", "tern plugin list                          "),
 	("plugin", "tern plugin reload [ID]                   "),
+	("plugin", "tern plugin changes [ID]                  "),
+	("plugin", "tern plugin check ID                      "),
+	("plugin", "tern plugin apply ID [--expected-revision REV]"),
+	("plugin", "tern plugin errors [ID] [--revision REV]  "),
+	("plugin", "tern plugin rollback ID                   "),
 	("plugin", "tern plugin dir                           "),
 	("plugin", "tern plugin install SRC [--force]         "),
 	("plugin", "tern plugin remove ID"),
@@ -155,6 +160,11 @@ const SYNTAX_DESCRIPTIONS: [Option<&str>; SYNTAX.len()] = [
 	Some("daemon.cli.browser_extension_list_summary"),
 	Some("daemon.cli.plugin_summary"),
 	Some("daemon.cli.plugin_summary_2"),
+	None,
+	None,
+	None,
+	None,
+	None,
 	Some("daemon.cli.plugin_summary_3"),
 	Some("daemon.cli.plugin_summary_4"),
 	None,
@@ -262,7 +272,7 @@ fn usage(name: &str) -> String {
 }
 
 /// Flags that take a value.
-const VALUED: [&str; 14] = [
+const VALUED: [&str; 16] = [
 	"--window",
 	"--cwd",
 	"--until",
@@ -277,6 +287,8 @@ const VALUED: [&str; 14] = [
 	"--table",
 	"--import-csv",
 	"--project",
+	"--expected-revision",
+	"--revision",
 ];
 /// The flags of a block's launch.
 const LAUNCH: [&str; 3] = ["--cwd", "--keep-open", "--end-on-success"];
@@ -1181,6 +1193,72 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 				out(&plugin::text(&catalog));
 			}
 			Ok(if plugin::healthy(&catalog) {
+				ExitCode::SUCCESS
+			} else {
+				ExitCode::FAILURE
+			})
+		},
+		("plugin", ["changes", rest @ ..]) if rest.len() <= 1 => {
+			args.allow(&[])?;
+			let id = rest.first().copied();
+			let report = plugin::changes(&args.window(), id)?;
+			if json {
+				print_json(&report)?;
+			} else {
+				out(&plugin::changes_text(&report));
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("plugin", ["check", id]) => {
+			args.allow(&[])?;
+			let report = plugin::check(&args.window(), id)?;
+			if json {
+				print_json(&report)?;
+			} else {
+				out(&plugin::check_text(&report));
+			}
+			Ok(if report.ok {
+				ExitCode::SUCCESS
+			} else {
+				ExitCode::FAILURE
+			})
+		},
+		("plugin", ["apply", id]) => {
+			args.allow(&["--expected-revision"])?;
+			let expected = args.value("--expected-revision");
+			let report = plugin::apply_plugin(&args.window(), id, expected)?;
+			if json {
+				print_json(&report)?;
+			} else {
+				out(&plugin::apply_text(&report));
+			}
+			Ok(if plugin::apply_succeeded(report.status) {
+				ExitCode::SUCCESS
+			} else {
+				ExitCode::FAILURE
+			})
+		},
+		("plugin", ["errors", rest @ ..]) if rest.len() <= 1 => {
+			args.allow(&["--revision"])?;
+			let id = rest.first().copied();
+			let revision = args.value("--revision");
+			let report = plugin::errors(&args.window(), id, revision)?;
+			if json {
+				print_json(&report)?;
+			} else {
+				out(&plugin::errors_text(&report));
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("plugin", ["rollback", id]) => {
+			args.allow(&[])?;
+			let report = plugin::rollback(&args.window(), id)?;
+			if json {
+				print_json(&report)?;
+			} else {
+				out(&plugin::rollback_text(&report));
+			}
+			Ok(if plugin::apply_succeeded(report.status) {
 				ExitCode::SUCCESS
 			} else {
 				ExitCode::FAILURE

@@ -901,6 +901,19 @@ message Request {
     string plugin = 2;
     string data = 3;
   }
+  // A live-plugin lifecycle or diagnostics operation (`changes`, `check`,
+  // `apply`, `errors`, `rollback`), JSON payload; answered by `Reply.PluginOp`
+  // with `id` (level 88).
+  message PluginOp {
+    uint64 id = 1;
+    string op = 2;
+  }
+  // A connected local window's answer to `Reply.PluginWindowCall` `call`
+  // (level 88): JSON-encoded `tern_plugins::live::WindowReply`.
+  message PluginWindowAnswer {
+    uint64 call = 1;
+    string reply = 2;
+  }
   // Pane `pane`'s screen and whole scrollback as the daemon keeps them
   // (level 60), answered by `Reply.PaneSaved` (`tern record` starts from
   // them). A window sends it only to daemons at level 60 or later.
@@ -1108,6 +1121,9 @@ message Request {
     RestartPane restart_pane = 92;
     // Level 85.
     PluginMessage plugin_message = 93;
+    // Level 88: live plugin lifecycle & diagnostics.
+    PluginOp plugin_op = 94;
+    PluginWindowAnswer plugin_window_answer = 95;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 23, 29, 71;
@@ -1639,6 +1655,18 @@ message Reply {
     bool ok = 2;
     string value = 3;
   }
+  // The answer to `Request.PluginOp` (level 88): JSON-encoded report.
+  message PluginOp {
+    uint64 id = 1;
+    string result = 2;
+  }
+  // The daemon asks a connected local window to apply/rollback a plugin's
+  // window half or report window diagnostics, answered by
+  // `Request.PluginWindowAnswer` carrying `call` (level 88).
+  message PluginWindowCall {
+    uint64 call = 1;
+    string request = 2;
+  }
   // A lens block's native view after a block event (unset: none).
   message LensView {
     uint64 pane = 1;
@@ -2101,6 +2129,9 @@ message Reply {
     SleepState sleep_state = 74;
     // Level 85.
     PluginAnswer plugin_answer = 75;
+    // Level 88: live plugin lifecycle & diagnostics.
+    PluginOp plugin_op = 76;
+    PluginWindowCall plugin_window_call = 77;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;

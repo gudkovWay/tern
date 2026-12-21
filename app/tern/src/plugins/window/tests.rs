@@ -859,3 +859,103 @@ fn ui_entry_styles_install_with_the_package_sheet() {
 	assert!(sheet.source.contains("rgb(0, 200, 0)"), "{}", sheet.source);
 	assert!(sheet.rules > 0, "the scoped rule parses");
 }
+
+/// Safe window apply loads a candidate before unloading the running plugin:
+/// a broken candidate leaves the existing plugin intact and records a
+/// structured `Facet::Window` diagnostic; a valid candidate replaces it.
+#[test]
+fn safe_window_apply_keeps_running_plugin_on_broken_candidate_and_records_window_error() {
+	use tern_plugins::live::{Facet, FacetStatus, WindowCall, WindowReply};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let plugins_dir = dir.path().join("plugins");
+	let pkg_dir = plugins_dir.join("safe");
+	std::fs::create_dir_all(&pkg_dir).expect("mkdir");
+	std::fs::write(
+		pkg_dir.join("plugin.toml"),
+		"schema = 1\nid = \"safe\"\nname = \"Safe\"\nversion = \"0.1.0\"\nwindow = \"window.luau\"\n",
+	)
+	.expect("manifest");
+	std::fs::write(
+		pkg_dir.join("window.luau"),
+		"local tern = require(\"tern\")\ntern.chrome.window_title(function() return \"V1\" end)\n",
+	)
+	.expect("v1");
+
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	let paths = Paths { plugins: plugins_dir.clone(), data: dir.path().join("data") };
+	app.plugins.registry.paths = Some(paths);
+	app.plugins.registry.live = true;
+
+	let rev1 = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
+	let first = handle_window_call(&mut app, &WindowCall::Apply {
+		plugin:   String::from("safe"),
+		revision: rev1.clone(),
+		dir:      None,
+		catalog:  None,
+	});
+	assert!(matches!(first, WindowReply::Apply { status: FacetStatus::Active, .. }), "{first:?}");
+	let win = WinInput::of(&app.session);
+	assert_eq!(app.plugins.window_title(&win).as_deref(), Some("V1"));
+
+	// Break window.luau: apply fails, diagnostic is recorded under Facet::Window,
+	// and the running V1 plugin remains active and serving titles.
+	std::fs::write(
+		pkg_dir.join("window.luau"),
+		"local tern = require(\"tern\")\nerror(\"window boom\")\n",
+	)
+	.expect("broken");
+	let rev_bad = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
+	let bad = handle_window_call(&mut app, &WindowCall::Apply {
+		plugin:   String::from("safe"),
+		revision: rev_bad.clone(),
+		dir:      None,
+		catalog:  None,
+	});
+	match bad {
+		WindowReply::Apply { status, diagnostics, .. } => {
+			assert_eq!(status, FacetStatus::Failed);
+			assert!(
+				diagnostics.iter().any(|d| d.facet == Facet::Window
+					&& d.plugin == "safe"
+					&& d.revision == rev_bad
+					&& d.message.contains("window boom")),
+				"{diagnostics:?}"
+			);
+		},
+		other => panic!("expected Apply failure, got {other:?}"),
+	}
+	assert_eq!(
+		app.plugins.window_title(&win).as_deref(),
+		Some("V1"),
+		"broken apply must leave previous working window plugin intact"
+	);
+
+	// Errors query returns the recorded window diagnostic for that revision.
+	let errs = handle_window_call(&mut app, &WindowCall::Errors {
+		plugin:   Some(String::from("safe")),
+		revision: Some(rev_bad.clone()),
+	});
+	match errs {
+		WindowReply::Errors { errors } => {
+			assert!(errors.iter().any(|d| d.facet == Facet::Window && d.revision == rev_bad));
+		},
+		other => panic!("expected Errors reply, got {other:?}"),
+	}
+
+	// Fix window.luau to V2: apply swaps cleanly.
+	std::fs::write(
+		pkg_dir.join("window.luau"),
+		"local tern = require(\"tern\")\ntern.chrome.window_title(function() return \"V2\" end)\n",
+	)
+	.expect("v2");
+	let rev2 = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
+	let good = handle_window_call(&mut app, &WindowCall::Apply {
+		plugin:   String::from("safe"),
+		revision: rev2,
+		dir:      None,
+		catalog:  None,
+	});
+	assert!(matches!(good, WindowReply::Apply { status: FacetStatus::Active, .. }), "{good:?}");
+	assert_eq!(app.plugins.window_title(&win).as_deref(), Some("V2"));
+}

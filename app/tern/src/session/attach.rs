@@ -2848,6 +2848,7 @@ impl Session {
 					Update::BrowserCall { .. } => "browser_call",
 					Update::LiveCall { .. } => "live_call",
 					Update::ControlCall { .. } => "control_call",
+					Update::PluginWindowCall { .. } => "plugin_window_call",
 					Update::Relaunch => "relaunch",
 					Update::RestartFailed(_) => "restart_failed",
 					Update::Quit => "quit",
@@ -3069,6 +3070,14 @@ impl Session {
 				Update::PluginAnswer { ticket, result } => {
 					super::keep_answer(&mut self.plugin.message_answers, host, ticket, result);
 				},
+				#[cfg(native)]
+				Update::PluginWindowCall { call, request, conn } => {
+					if host == hosts::LOCAL {
+						self.out.plugin_window_calls.push((call, request, conn));
+					}
+				},
+				#[cfg(not(native))]
+				Update::PluginWindowCall { .. } => {},
 				Update::UiFrame { pane, packet } => {
 					match tern_plugins::replica::Frame::decode(&packet) {
 						Ok(frame) => {

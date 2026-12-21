@@ -25,11 +25,17 @@ impl Daemon {
 			Some(_) if !edits => String::from("Only windows change this machine's settings"),
 			Some(patch) => {
 				let before = (settings.plugins, settings.plugins_disabled.clone());
+				let before_reload = (settings.plugins_reload, settings.plugin_reload.clone());
 				match save(&mut settings, patch) {
 					Ok(()) => {
 						tracing::info!(client = from, "host settings saved");
 						if before != (settings.plugins, settings.plugins_disabled.clone()) {
 							self.reload_plugins_everywhere();
+						} else if before_reload != (settings.plugins_reload, settings.plugin_reload.clone()) {
+							#[cfg(hosts)]
+							if let Some(plugins) = &mut self.hubs.plugins {
+								plugins.set_switches(crate::plugins::switches(&settings));
+							}
 						}
 						// A changed approval re-leases every browser VM at once.
 						#[cfg(hosts)]

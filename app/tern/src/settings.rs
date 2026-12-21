@@ -805,6 +805,15 @@ pub struct Settings {
 	/// Plugin ids that stay unloaded while [`Self::plugins`] is on.
 	#[side(host | viewer)]
 	pub plugins_disabled:        Vec<String>,
+	/// Default live-reload mode for plugins (`auto`, `manual`, or `disabled`).
+	/// In `manual` mode, file edits mark a plugin as modified without reloading
+	/// until `tern plugin apply`.
+	#[side(host | viewer)]
+	pub plugins_reload:          tern_plugins::live::ReloadMode = tern_plugins::live::ReloadMode::Auto,
+	/// Per-plugin live-reload mode overrides (`auto`, `manual`, or `disabled`),
+	/// keyed by plugin id.
+	#[side(host | viewer)]
+	pub plugin_reload:           std::collections::BTreeMap<String, tern_plugins::live::ReloadMode>,
 	/// The capabilities the user let each plugin UI entry reach, by
 	/// `<plugin>/<entry>` (`window` for a window entry): only the names its
 	/// manifest declares and this list approves are granted.

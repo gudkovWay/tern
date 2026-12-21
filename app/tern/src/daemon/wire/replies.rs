@@ -417,6 +417,22 @@ pub enum Reply {
 		/// Its answer (JSON), or why there is none.
 		value:  String,
 	},
+	/// The answer to [`Request::PluginOp`] ([`PLUGIN_LIVE_LEVEL`]).
+	PluginOp {
+		/// The request id.
+		id:     u64,
+		/// JSON-encoded report.
+		result: String,
+	},
+	/// The daemon asks a connected local window to apply/rollback a plugin's
+	/// window half or report window diagnostics, answered by
+	/// [`Request::PluginWindowAnswer`] carrying `call` ([`PLUGIN_LIVE_LEVEL`]).
+	PluginWindowCall {
+		/// The call id.
+		call:    u64,
+		/// JSON-encoded `tern_plugins::live::WindowCall`.
+		request: String,
+	},
 	/// Pane `pane` went to sleep: what a window needs to show it without its
 	/// program ([`HIBERNATE_LEVEL`]).
 	Hibernated {

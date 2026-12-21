@@ -710,6 +710,8 @@ impl Session {
 				canvas_actions: Vec::new(),
 				plugin_effects: Vec::new(),
 				window_reload: None,
+				#[cfg(native)]
+				plugin_window_calls: Vec::new(),
 				named_media: Vec::new(),
 				reattached: Vec::new(),
 			},
