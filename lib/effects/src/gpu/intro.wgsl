@@ -400,8 +400,176 @@ fn oi_band_braille(f: OiFrame, q: vec2f) -> vec4f {
 	return vec4f(col, 1.0) * a * sky * on * oi_cover(length(q - pq) - 1.0, f.px);
 }
 
+// Rounded-box signed distance (px) centered at origin: half-size `b`, radius `r`.
+fn oi_round_box_sd(p: vec2f, b: vec2f, r: f32) -> f32 {
+	let rr = min(r, min(b.x, b.y));
+	let q = abs(p) - b + vec2f(rr);
+	return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - rr;
+}
+
+// Analytic outward unit normal for the rounded box around `p`.
+fn oi_round_box_normal(p: vec2f, b: vec2f, r: f32) -> vec2f {
+	let rr = min(r, min(b.x, b.y));
+	let s = vec2f(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
+	let q = abs(p) - b + vec2f(rr);
+	if q.x > 0.0 && q.y > 0.0 {
+		return normalize(q) * s;
+	}
+	if q.x > q.y {
+		return vec2f(s.x, 0.0);
+	}
+	return vec2f(0.0, s.y);
+}
+
+// 2D hash returning independent (x, y) in [0, 1).
+fn oi_hash2(p: vec2f) -> vec2f {
+	let h1 = fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+	let h2 = fract(sin(dot(p, vec2f(269.5, 183.3))) * 43758.5453);
+	return vec2f(h1, h2);
+}
+
+// Palette blend across ember (c0) -> violet (c1) -> cyan (c2) -> blue (c3)
+// around the composer perimeter.
+fn oi_orbit_hue(f: OiFrame, q: vec2f, t: f32) -> vec3f {
+	let ang = atan2(q.y, q.x) / 6.2831853 + 0.5;
+	let phase = fract(ang + t * 0.035 + 0.12);
+	if phase < 0.36 {
+		return mix(f.c0, f.c1, phase / 0.36);
+	}
+	if phase < 0.68 {
+		return mix(f.c1, f.c2, (phase - 0.36) / 0.32);
+	}
+	if phase < 0.86 {
+		return mix(f.c2, f.c3, (phase - 0.68) / 0.18);
+	}
+	return mix(f.c3, f.c0, (phase - 0.86) / 0.14);
+}
+
+// Single parallax layer of gravitationally lensed particles curving smoothly
+// around the rounded box `box_half` with corner radius `box_r`.
+fn oi_orbit_layer(
+	f: OiFrame,
+	q: vec2f,
+	box_half: vec2f,
+	box_r: f32,
+	d: f32,
+	n: vec2f,
+	cell: f32,
+	speed: f32,
+	seed: f32,
+	size_scale: f32,
+	energy: f32,
+) -> vec4f {
+	let tang = vec2f(-n.y, n.x);
+	let falloff = 96.0 + 36.0 * seed;
+	let lens = exp(-max(d, 0.0) / falloff);
+	// Radial lensing pushes stream trajectories smoothly around corners while
+	// tangential drift gives calm orbital motion.
+	let drift = f.t * speed * (1.0 + 0.35 * energy);
+	let swirl = lens * (26.0 + 18.0 * energy);
+	let warped = q - n * (lens * 28.0) + tang * (swirl + drift) + vec2f(drift * 0.32, -drift * 0.18);
+	let base_cell = floor(warped / cell - vec2f(0.5));
+	var acc = vec4f(0.0);
+	for (var dy = 0; dy <= 1; dy++) {
+		for (var dx = 0; dx <= 1; dx++) {
+			let ci = base_cell + vec2f(f32(dx), f32(dy));
+			let rnd = oi_hash2(ci + vec2f(seed * 19.3, seed * 37.7));
+			let h3 = oi_hash(ci * 1.37 + vec2f(seed * 7.1, 13.7));
+			// Sparse organic density so particles feel like crisp cosmic dust.
+			if h3 < 0.34 {
+				continue;
+			}
+			let jitter = (rnd - vec2f(0.5)) * 0.72 + vec2f(0.5);
+			let center = (ci + jitter) * cell;
+			let dist = length(warped - center);
+			let rad = (0.55 + 0.95 * fract(h3 * 7.13)) * size_scale;
+			let core = oi_cover(dist - rad, f.px * 1.15);
+			let halo = exp(-dist * dist / max(rad * rad * 8.5, 2.5)) * 0.24;
+			let twinkle = 0.68 + 0.32 * sin(f.t * (1.1 + 1.4 * rnd.x) + h3 * 6.2831853);
+			let near_rim = exp(-max(d, 0.0) / 115.0);
+			let hue = oi_orbit_hue(f, q, f.t);
+			let col = mix(f.ink, hue, oi_sat(near_rim * 0.85 + 0.18 * rnd.y));
+			let alpha = (core * 0.88 + halo) * twinkle * (0.48 + 0.52 * near_rim);
+			acc += vec4f(col * alpha, alpha);
+		}
+	}
+	return acc;
+}
+
+// Continuous gravitational-lensing orbital field around the floating composer.
+// `f.sky` carries composer half-width (fallback 368px), `f.clear` half-height
+// (fallback 66px), and `f.ms` (logo width slot) gentle reactivity energy 0..1.
+fn oi_band_orbit(f: OiFrame, q: vec2f, size: vec2f) -> vec4f {
+	let hx = select(368.0, f.sky, f.sky > 16.0);
+	let hy = select(66.0, f.clear, f.clear > 16.0);
+	let box_half = vec2f(hx, hy);
+	let box_r = min(26.0, hy * 0.55);
+	let energy = oi_sat(f.ms / 32.0);
+	let d = oi_round_box_sd(q, box_half, box_r);
+	// Keep the composer interior quiet so input text stays 100% crisp.
+	let outside = oi_step(-2.0, 16.0, d);
+	if outside <= 0.001 {
+		return vec4f(0.0);
+	}
+	// Smooth outer elliptical vignette so edges never clip starkly.
+	let extent = max(vec2f(hx + 340.0, hy + 260.0), vec2f(size.x * 0.48, size.y * 0.48));
+	let radial = length(q / extent);
+	let vig = 1.0 - oi_step(0.45, 0.98, radial);
+	if vig <= 0.001 {
+		return vec4f(0.0);
+	}
+	let n = oi_round_box_normal(q, box_half, box_r);
+	let breathe = 0.88 + 0.12 * sin(f.t * 0.85);
+	let p0 = oi_orbit_layer(f, q, box_half, box_r, d, n, 46.0, 11.0, 1.0, 1.15, energy);
+	let p1 = oi_orbit_layer(f, q, box_half, box_r, d, n, 30.0, -7.5, 2.0, 0.82, energy);
+	let p2 = oi_orbit_layer(f, q, box_half, box_r, d, n, 20.0, 4.5, 3.0, 0.58, energy);
+	var stars = p0 * 0.72 + p1 * 0.46 + p2 * 0.28;
+	// Subtle luminous ember -> violet -> cyan horizon hugging the outer bezel.
+	let rim_glow = exp(-max(d, 0.0) / (44.0 + 14.0 * energy)) * (0.11 + 0.06 * energy) * breathe;
+	let thin_arc = exp(-abs(d - 14.0) / 10.0) * (0.07 + 0.05 * energy) * breathe;
+	let hue = oi_orbit_hue(f, q, f.t);
+	let halo = vec4f(hue * (rim_glow + thin_arc), rim_glow + thin_arc);
+	let combined = (stars * (0.72 + 0.22 * energy) + halo) * outside * vig;
+	return clamp(combined, vec4f(0.0), vec4f(1.0));
+}
+
+// Launch burst for OrbitField: an expanding aperture wave awakens the lensed
+// particle field around the composer while the mark gathers and lands into the
+// lockup.
+fn oi_burst_orbit(f: OiFrame, q: vec2f) -> vec4f {
+	let t = f.t;
+	let hy = max(f.clear, 64.0);
+	let box_half = vec2f(368.0, hy);
+	let box_r = min(26.0, hy * 0.55);
+	let d = oi_round_box_sd(q, box_half, box_r);
+	let outside = oi_step(-2.0, 14.0, d);
+	let wave_r = 780.0 * pow(t, 1.15);
+	let front_z = (d - wave_r) / 28.0;
+	let front = exp(-front_z * front_z) * (1.0 - oi_step(0.45, 0.92, t)) * outside;
+	let n = oi_round_box_normal(q, box_half, box_r);
+	let inside_wave = oi_step(wave_r + 16.0, wave_r - 48.0, d) * outside;
+	let life = 1.0 - oi_step(0.75, 1.55, t);
+	let p0 = oi_orbit_layer(f, q, box_half, box_r, d, n, 36.0, 26.0, 1.0, 1.25, 1.0);
+	let hue = oi_orbit_hue(f, q, t * 2.4);
+	let ring = vec4f(hue * (front * 0.42), front * 0.42);
+	let field = p0 * (inside_wave * life * 0.85) + ring;
+	if f.fade >= 1.0 {
+		return field;
+	}
+	let sd = oi_mark_sd(f, q);
+	if sd >= 8.0 {
+		return field;
+	}
+	let reveal = oi_cover(length(q - f.mc) * 0.55 - wave_r, 14.0);
+	let mark_in = oi_mark_in(f, q);
+	let cov = oi_cover(sd, f.px) * mark_in * (1.0 - f.fade) * reveal;
+	let sparkle = 0.78 + 0.22 * oi_noise(q * 0.18 + vec2f(t * 4.0, -t * 2.5));
+	let mark = vec4f(oi_mark_color(f, q) * sparkle, 1.0) * cov;
+	return field * (1.0 - cov) + mark;
+}
+
 // The lockup mark filled with the medium, `p` px from the logo's middle (y
-// down): scanning glyph rows, flickering braille dots.
+// down): scanning glyph rows, flickering braille dots, or orbital starlight.
 fn oi_mark(f: OiFrame, p: vec2f, pattern: u32) -> vec4f {
 	let q = vec2f(p.x, -p.y);
 	let u = oi_unit(f, q);
@@ -418,11 +586,17 @@ fn oi_mark(f: OiFrame, p: vec2f, pattern: u32) -> vec4f {
 			let scan = step(0.42, oi_noise(vec2f(p.x / 3.0 - t * 5.0 + row * 7.0, row * 1.3)));
 			m = 0.35 + 0.65 * step(fract(p.y / 3.0), 0.55) * scan;
 		}
-		default: {
+		case 1u: {
 			let c = floor(p / 2.4);
 			let o = p - (c + 0.5) * 2.4;
 			let lit = step(0.45, oi_noise(c * 0.6 + vec2f(t * 3.0, 0.0)));
 			m = 0.3 + 0.7 * lit * oi_cover(length(o) - 0.75, f.px);
+		}
+		default: {
+			let ang = atan2(p.y, p.x);
+			let sweep = 0.68 + 0.32 * sin(ang * 2.0 - t * 2.2 + length(p) * 0.14);
+			let speck = oi_noise(p * 0.35 + vec2f(t * 1.2, -t * 0.9));
+			m = clamp(sweep * (0.72 + 0.35 * speck), 0.45, 1.0);
 		}
 	}
 	return vec4f(oi_mark_color(f, q), 1.0) * m * cov;
@@ -463,20 +637,31 @@ fn paint_main(pr: Prim, p: vec2f, fp: vec2f) -> vec4f {
 				case 0u: {
 					c = oi_burst_glyphs(f, q);
 				}
-				default: {
+				case 1u: {
 					c = oi_burst_braille(f, q);
+				}
+				default: {
+					c = oi_burst_orbit(f, q);
 				}
 			}
 		}
 		case 1u: {
-			// The horizon at the tile's foot.
-			let q = vec2f(local.x - 0.5 * size.x, size.y - local.y);
 			switch pattern {
 				case 0u: {
+					// The horizon at the tile's foot.
+					let q = vec2f(local.x - 0.5 * size.x, size.y - local.y);
 					c = oi_band_glyphs(f, q);
 				}
-				default: {
+				case 1u: {
+					let q = vec2f(local.x - 0.5 * size.x, size.y - local.y);
 					c = oi_band_braille(f, q);
+				}
+				default: {
+					// Centered around the floating composer slot; m.z carries
+					// focus/typing energy (0..32px).
+					let q = vec2f(local.x - 0.5 * size.x, 0.5 * size.y - local.y);
+					f.ms = max(m.z, 0.0);
+					c = oi_band_orbit(f, q, size);
 				}
 			}
 		}

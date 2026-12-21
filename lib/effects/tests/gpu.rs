@@ -11,6 +11,7 @@ mod test_gpu;
 
 test_gpu::batch!(shared_device_regressions:
 	glyph_burst_blends_the_mark_across_a_partial_cell,
+	orbit_field_keeps_composer_center_quiet_and_lights_perimeter,
 	transformed_shared_shape_clips_content_and_backdrop,
 	variable_blur_samples_mask_and_invalidates_on_mask_update,
 	variable_blur_uses_rgba_alpha_not_luminance,
@@ -79,6 +80,45 @@ fn glyph_burst_blends_the_mark_across_a_partial_cell() {
 	};
 	let [left, middle, right] = [2.0, 7.0, 12.0].map(light);
 	assert!(left < middle && middle < right, "{left} {middle} {right}");
+}
+
+#[cfg_attr(not(target_os = "macos"), test)]
+fn orbit_field_keeps_composer_center_quiet_and_lights_perimeter() {
+	let gpu = test_gpu::device().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	let bounds = Rect::new(0.0, 0.0, 96.0, 64.0);
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	let paint = gpu::omp_intro(&gpu::IntroPaint {
+		size:    Size::new(bounds.w, bounds.h),
+		pattern: intro::Pattern::Orbit,
+		layer:   intro::Layer::Band,
+		time:    4.0,
+		mark:    Vec2::ZERO,
+		logo:    18.0,
+		clear:   18.0,
+		sky:     26.0,
+		ink:     Rgba::WHITE,
+		colors:  [
+			Rgba::new(1.0, 0.56, 0.44, 1.0),
+			Rgba::new(0.66, 0.50, 0.98, 1.0),
+			Rgba::new(0.29, 0.78, 0.84, 1.0),
+			Rgba::new(0.31, 0.55, 1.0, 1.0),
+		],
+	});
+	scene.fill(bounds, Radii::ZERO, &paint);
+	let image = draw(&gpu, &mut renderer, &scene);
+	// Center inside the composer rounded box stays completely quiet (transparent).
+	assert_eq!(image.pixel(48, 32).0[3], 0);
+	// Outside the composer box perimeter, lensed particles and horizon halo light up.
+	let mut outer_alpha = 0u32;
+	for y in 0..64 {
+		for x in 0..96 {
+			if (x as i32 - 48).abs() > 28 || (y as i32 - 32).abs() > 20 {
+				outer_alpha += u32::from(image.pixel(x, y).0[3]);
+			}
+		}
+	}
+	assert!(outer_alpha > 100, "expected luminous orbital field around perimeter, got {outer_alpha}");
 }
 
 #[cfg_attr(not(target_os = "macos"), test)]
