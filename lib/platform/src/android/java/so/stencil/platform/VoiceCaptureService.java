@@ -269,7 +269,15 @@ public final class VoiceCaptureService extends Service {
         }
     }
 
+    static boolean isActive() {
+        VoiceCaptureService svc = instance;
+        return svc != null && (svc.recording || svc.deliveryStatus != STATUS_CLEAR);
+    }
+
     static void setHostForeground(boolean foreground) {
+        if (hostForeground == foreground) {
+            return;
+        }
         hostForeground = foreground;
         VoiceCaptureService svc = instance;
         if (svc != null) {
@@ -708,13 +716,13 @@ public final class VoiceCaptureService extends Service {
         FrameLayout windowRoot = new FrameLayout(this);
         windowRoot.setClipChildren(false);
         windowRoot.setClipToPadding(false);
-        int vPad = runMorphLaunch ? dp(22) : dp(4);
-        windowRoot.setPadding(dp(4), vPad, dp(4), vPad);
+        int pad = dp(6);
+        windowRoot.setPadding(pad, pad, pad, pad);
 
         ChromaticAuroraPillLayout root = new ChromaticAuroraPillLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setGravity(Gravity.CENTER_VERTICAL);
-        root.setPadding(dp(8), dp(6), dp(8), dp(8));
+        root.setPadding(dp(8), dp(6), dp(8), dp(7));
 
         // Mascot avatar (tap returns to Tern chat; drag repositions pill)
         mascotView = new FloatingAssistantService.MascotView(this, false);
@@ -726,6 +734,7 @@ public final class VoiceCaptureService extends Service {
         LinearLayout meta = new LinearLayout(this);
         meta.setOrientation(LinearLayout.VERTICAL);
         meta.setGravity(Gravity.CENTER_VERTICAL);
+        meta.setMinimumWidth(dp(44));
 
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -736,7 +745,7 @@ public final class VoiceCaptureService extends Service {
         dotBg.setShape(GradientDrawable.OVAL);
         dotBg.setColor(COL_REC_DOT);
         recDotView.setBackground(dotBg);
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6.5f), dp(6.5f));
         dotLp.rightMargin = dp(4);
         topRow.addView(recDotView, dotLp);
 
@@ -745,10 +754,12 @@ public final class VoiceCaptureService extends Service {
         badgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         badgeView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         badgeView.setIncludeFontPadding(false);
-        badgeView.setMaxLines(1);
-        badgeView.setEllipsize(TextUtils.TruncateAt.END);
-        topRow.addView(badgeView);
-        meta.addView(topRow);
+        badgeView.setSingleLine(true);
+        badgeView.setText(targetLabel);
+        topRow.addView(badgeView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        meta.addView(topRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         timerOrStatusView = new TextView(this);
         timerOrStatusView.setTextColor(COL_TEXT_PRIMARY);
@@ -756,8 +767,8 @@ public final class VoiceCaptureService extends Service {
         timerOrStatusView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         timerOrStatusView.setFontFeatureSettings("tnum");
         timerOrStatusView.setIncludeFontPadding(false);
-        timerOrStatusView.setMaxLines(1);
-        timerOrStatusView.setEllipsize(TextUtils.TruncateAt.END);
+        timerOrStatusView.setSingleLine(true);
+        timerOrStatusView.setText("0:00");
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tLp.topMargin = dp(1);
@@ -828,41 +839,49 @@ public final class VoiceCaptureService extends Service {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         pillParams.gravity = Gravity.TOP | Gravity.START;
+        // Measure exact pill width before attaching to WM so frame 0 lands at the
+        // exact horizontal edge without a post-layout jump.
+        windowRoot.measure(
+                View.MeasureSpec.makeMeasureSpec(dm.widthPixels - dp(12), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST));
+        int measuredW = Math.max(dp(160), windowRoot.getMeasuredWidth());
+        int margin = dp(6);
+        final int targetX = pillOnRight ? Math.max(margin, dm.widthPixels - measuredW - margin) : margin;
         final int targetY = Math.max(dp(56), Math.min(dm.heightPixels - dp(140), Math.round(dm.heightPixels * yRatio)));
+        // Launch upward from the lower voice-composer zone toward the saved top-corner anchor.
         final int startY = runMorphLaunch
-                ? Math.min(dm.heightPixels - dp(128), targetY + dp(148))
+                ? Math.max(targetY + dp(180), dm.heightPixels - dp(164))
                 : targetY;
-        pillParams.x = pillOnRight ? Math.max(dp(6), dm.widthPixels - dp(244)) : dp(6);
+        pillParams.x = targetX;
         pillParams.y = startY;
 
         if (runMorphLaunch) {
             root.setAlpha(0f);
-            root.setScaleX(0.74f);
-            root.setScaleY(1.44f);
-            root.setRimBloom(1f);
-            setPillControlsAlpha(0f);
+            root.setScaleX(0.86f);
+            root.setScaleY(0.92f);
+            root.setRimBloom(0.9f);
         }
 
         try {
             wm.addView(windowRoot, pillParams);
             pillWindowRoot = windowRoot;
             pillRoot = root;
-            windowRoot.post(() -> {
-                snapPillToEdgeImmediate();
-                if (runMorphLaunch) {
-                    runDirectionalMorphLaunch(startY, targetY);
-                }
-            });
+            if (runMorphLaunch) {
+                runDirectionalMorphLaunch(startY, targetY);
+            } else {
+                windowRoot.post(this::snapPillToEdgeImmediate);
+            }
         } catch (Exception e) {
             Log.w(TAG, "failed to mount voice pill overlay", e);
         }
     }
 
     /**
-     * Directional vertical capsule stretch-morph entrance (inspired by Lookaway Orb):
-     * launches upward from lower Y while elastically stretching height→normal with
-     * specular rim bloom, overshooting slightly above the saved {@code PREF_Y_RATIO}
-     * corner anchor before spring-settling into place.
+     * Smooth bottom-to-top upward flight entrance (Lookaway Orb inspired):
+     * rises cleanly from the lower voice-composer zone into the saved top-corner
+     * anchor with subtle spring overshoot, upward mascot gaze, and specular rim
+     * bloom — without warping the capsule aspect ratio or hiding controls behind
+     * an empty bar.
      */
     private void runDirectionalMorphLaunch(final int fromY, final int toY) {
         if (pillRoot == null || pillWindowRoot == null || pillParams == null || wm == null) {
@@ -870,13 +889,13 @@ public final class VoiceCaptureService extends Service {
         }
         cancelLaunchAnim();
         launchAnimRunning = true;
-        final int overshootY = Math.max(dp(36), toY - dp(11));
-
-        pillRoot.setPivotX(pillOnRight ? pillRoot.getWidth() : 0f);
-        pillRoot.setPivotY(pillRoot.getHeight() * 0.5f);
+        final int overshootY = Math.max(dp(42), toY - dp(7));
+        if (mascotView != null) {
+            mascotView.setEyeLook(0f, -2.6f);
+        }
 
         launchAnim = ValueAnimator.ofFloat(0f, 1f);
-        launchAnim.setDuration(440L);
+        launchAnim.setDuration(350L);
         launchAnim.setInterpolator(new LinearInterpolator());
         launchAnim.addUpdateListener(anim -> {
             if (pillRoot == null || pillWindowRoot == null || pillParams == null || wm == null) {
@@ -887,34 +906,29 @@ public final class VoiceCaptureService extends Service {
             float sx;
             float sy;
             float bloom;
-            if (t < 0.56f) {
-                // Phase 1: fast upward acceleration + vertical stretch releasing into arrival compression
-                float p = t / 0.56f;
-                float easeOutCubic = 1f - (1f - p) * (1f - p) * (1f - p);
-                curY = fromY + (overshootY - fromY) * easeOutCubic;
-                // Peak stretch early in flight, then compress slightly on arrival
-                float stretchBell = (float) Math.sin(p * Math.PI);
-                sy = 1.44f - 0.50f * easeOutCubic + 0.10f * stretchBell;
-                sx = 0.74f + 0.29f * easeOutCubic;
-                bloom = 1f - 0.55f * p;
+            if (t < 0.72f) {
+                float p = t / 0.72f;
+                float inv = 1f - p;
+                float easeOutQuart = 1f - inv * inv * inv * inv;
+                curY = fromY + (overshootY - fromY) * easeOutQuart;
+                float liftBell = (float) Math.sin(p * Math.PI);
+                sx = 0.86f + 0.14f * easeOutQuart;
+                sy = 0.92f + 0.08f * easeOutQuart + 0.04f * liftBell;
+                bloom = 0.90f * (1f - 0.55f * p);
             } else {
-                // Phase 2: damped spring settle into saved corner anchor
-                float p = (t - 0.56f) / 0.44f;
+                float p = (t - 0.72f) / 0.28f;
                 float easeOutQuad = 1f - (1f - p) * (1f - p);
                 curY = overshootY + (toY - overshootY) * easeOutQuad;
-                sy = 0.94f + 0.06f * easeOutQuad;
-                sx = 1.03f - 0.03f * easeOutQuad;
-                bloom = 0.45f * (1f - easeOutQuad);
+                sx = 1f;
+                sy = 1f;
+                bloom = 0.40f * (1f - easeOutQuad);
             }
 
             pillParams.y = Math.round(curY);
-            pillRoot.setAlpha(Math.min(1f, t * 3.4f));
+            pillRoot.setAlpha(Math.min(1f, t / 0.24f));
             pillRoot.setScaleX(sx);
             pillRoot.setScaleY(sy);
             pillRoot.setRimBloom(Math.max(0f, bloom));
-
-            float ctrlAlpha = Math.max(0f, Math.min(1f, (t - 0.30f) / 0.50f));
-            setPillControlsAlpha(ctrlAlpha);
 
             try {
                 wm.updateViewLayout(pillWindowRoot, pillParams);
@@ -948,39 +962,16 @@ public final class VoiceCaptureService extends Service {
             pillRoot.setScaleY(1f);
             pillRoot.setRimBloom(0f);
         }
-        setPillControlsAlpha(1f);
+        if (mascotView != null) {
+            mascotView.resetEyeLook();
+        }
         if (pillWindowRoot != null && pillParams != null && wm != null) {
-            // Tighten vertical padding once morph settles so resting hitbox stays exact.
-            int prevTop = pillWindowRoot.getPaddingTop();
-            int compactPad = dp(4);
-            if (prevTop != compactPad) {
-                pillWindowRoot.setPadding(dp(4), compactPad, dp(4), compactPad);
-                pillParams.y = Math.max(dp(40), finalY + (prevTop - compactPad));
-            } else {
-                pillParams.y = finalY;
-            }
+            pillParams.y = finalY;
             try {
                 wm.updateViewLayout(pillWindowRoot, pillParams);
             } catch (Exception ignored) {
             }
-        }
-    }
-
-    private void setPillControlsAlpha(float alpha) {
-        if (pauseBtn != null) {
-            pauseBtn.setAlpha(alpha);
-        }
-        if (cancelBtn != null) {
-            cancelBtn.setAlpha(alpha);
-        }
-        if (doneBtn != null) {
-            doneBtn.setAlpha(alpha);
-        }
-        if (timerOrStatusView != null) {
-            timerOrStatusView.setAlpha(alpha);
-        }
-        if (badgeView != null) {
-            badgeView.setAlpha(alpha);
+            snapPillToEdgeImmediate();
         }
     }
 

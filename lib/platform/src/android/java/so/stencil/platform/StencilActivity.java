@@ -2044,13 +2044,36 @@ public final class StencilActivity extends NativeActivity {
             editor.cancelConnection();
         }
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && appLocked) {
+        if (!hasFocus) {
+            // HyperOS / Android 14–16 gesture navigation delays onPause() by ~0.8–1.2s
+            // until the launcher transition finishes; promote the floating voice pill
+            // immediately when our window loses focus during an active dictation.
+            if (!appLocked && !isFinishing()
+                    && (lockDialog == null || !lockDialog.isShowing())
+                    && VoiceCaptureService.isActive()) {
+                VoiceCaptureService.setHostForeground(false);
+            }
+            return;
+        }
+        if (appLocked) {
             scheduleAutoPromptUnlock();
             return;
         }
-        if (hasFocus && editor != null && inputEnabled) {
+        if (resumed) {
+            FloatingAssistantService.setHostForeground(true);
+            VoiceCaptureService.setHostForeground(true);
+        }
+        if (editor != null && inputEnabled) {
             applyTextInput(true);
         }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        // Fires immediately when the user switches apps or swipes home, well before onPause().
+        FloatingAssistantService.setHostForeground(false);
+        VoiceCaptureService.setHostForeground(false);
     }
 
     @Override
