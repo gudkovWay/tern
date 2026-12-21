@@ -3573,6 +3573,66 @@ fn a_network_window_leaves_the_looks_to_this_machines_window() {
 
 #[cfg(unix)]
 #[test]
+fn a_remote_spawn_receives_the_hosts_authoritative_prompt_config() {
+	use stencil_term::PromptConfig;
+
+	let run = tempfile::tempdir().expect("run dir");
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(&run.path().join("daemon.sock"), Store::new(None), notes);
+	let chain = Identity::chain(
+		Vec::new(),
+		Hop::new("SHA256:k", Method::SshKey, "100.64.0.2", "phone", "me"),
+	);
+	let hello = |identity| Request::Hello {
+		version: wire::VERSION,
+		identity,
+		kind: ClientKind::Window,
+		window: String::new(),
+		fresh: false,
+		every: false,
+	};
+	let (_local, phone) = (join(&mut daemon, 1), join(&mut daemon, 2));
+	daemon.note(Note::Request(1, hello(None)));
+	daemon.note(Note::Request(2, hello(Some(chain))));
+
+	let host_prompt = PromptConfig { style: PromptStyle::Tern, ..PromptConfig::default() };
+	daemon.note(Note::Request(1, Request::PromptConfig(host_prompt.clone())));
+	// Phone sends default Imported; daemon keeps host's Tern.
+	daemon.note(Note::Request(2, Request::PromptConfig(PromptConfig::default())));
+	let _ = heard(&phone);
+
+	let pane = 42;
+	let spawn = Spawn {
+		pane,
+		cwd: run.path().to_string_lossy().into_owned(),
+		program: String::from("/bin/sh"),
+		args: ["-c", "sleep 30"].map(String::from).to_vec(),
+		cols: 52,
+		rows: 36,
+		theme: None,
+		keep_open: false,
+		prompt: Some(PromptStyle::Imported),
+		plugin: None,
+		limits: None,
+		reopens: None,
+	};
+	daemon.note(Note::Request(2, Request::Spawn(spawn)));
+
+	assert_eq!(daemon.panes[&pane].prompt, Some(PromptStyle::Tern));
+	assert_eq!(daemon.panes[&pane].term.screen().prompt_config(), &host_prompt);
+	let replies = heard(&phone);
+	assert!(
+		replies.iter().any(|r| matches!(
+			r,
+			Reply::PromptConfig { pane: p, config } if *p == pane && *config == host_prompt
+		)),
+		"spawning remote pull-client must receive host PromptConfig after announce: {replies:?}"
+	);
+	daemon.note(Note::Request(1, Request::Kill { pane }));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_pane_two_windows_show_takes_one_windows_size_and_its_surface_hears_only_that() {
 	let run = tempfile::tempdir().expect("run dir");
 	let (wakeup, notes) = channel().expect("channel");

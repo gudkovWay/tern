@@ -18,11 +18,18 @@ impl Session {
 		client.surfaces(self.looks.surfaces);
 		client.scrollback(self.looks.scrollback);
 		client.lenses(self.settings.lenses_disabled.clone());
+		// A phone connects to remote hosts whose shells belong to those hosts;
+		// pushing Android's default Imported prompt style on join/reconnect
+		// would reset a host without a local window attached.
+		#[cfg(not(target_os = "android"))]
 		client.native_prompt(self.looks.native_prompt);
 		client.viewer_settings(crate::settings::viewer_projection(&self.settings).to_string());
-		client.prompt_config(self.looks.prompt.clone());
-		if self.looks.preview.is_some() {
-			client.prompt_preview(self.looks.preview.clone());
+		#[cfg(not(target_os = "android"))]
+		{
+			client.prompt_config(self.looks.prompt.clone());
+			if self.looks.preview.is_some() {
+				client.prompt_preview(self.looks.preview.clone());
+			}
 		}
 	}
 

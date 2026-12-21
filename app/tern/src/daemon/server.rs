@@ -3629,6 +3629,20 @@ impl Daemon {
 		}
 		self.tell_sight();
 		self.announce_with(pane, skip, |_| true, restart_id);
+		// A spawning client builds its own blank mirror before the daemon
+		// replies and does not receive a Snapshot; when its own prompt config
+		// differs from this host's (e.g. a phone inheriting the desktop's
+		// prompt style), push the authoritative config now that `announce_with`
+		// has marked the pane synced for pull clients.
+		if skip.is_some()
+			&& let Some(config) = self
+				.panes
+				.get(&pane)
+				.filter(|p| p.prompt.is_some())
+				.map(|p| p.term.screen().prompt_config().clone())
+		{
+			self.tell_pane(pane, &Reply::PromptConfig { pane, config });
+		}
 		self.emit(&Event::PaneSpawned { pane, by });
 	}
 
@@ -4034,7 +4048,7 @@ impl Daemon {
 			pixels: (0, 0),
 			args,
 			keep_open: spawn.keep_open,
-			prompt: spawn.prompt,
+			prompt: spawn.prompt.map(|_| self.defaults.looks.prompt.style),
 			wrote_at: now,
 			last_input_at: now,
 			window,
@@ -4167,9 +4181,9 @@ impl Daemon {
 				self.defaults.looks.scrollback,
 				self.lenses_for(spawn.pane),
 			),
-			shell_integration: spawn
-				.prompt
-				.map_or(ShellIntegration::Enabled, ShellIntegration::NativePrompt),
+			shell_integration: spawn.prompt.map_or(ShellIntegration::Enabled, |_| {
+				ShellIntegration::NativePrompt(self.shown_prompt().style)
+			}),
 			base_env:          base_env.as_deref(),
 			env:               &env,
 			resume:            !stencil_sys::user::is_elevated(),
