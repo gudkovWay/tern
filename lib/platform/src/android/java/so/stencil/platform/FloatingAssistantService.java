@@ -36,8 +36,17 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StrikethroughSpan;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
+import android.text.style.UnderlineSpan;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -107,6 +116,11 @@ public final class FloatingAssistantService extends Service {
     private static final int COL_HAIRLINE_CARD = 0x24FFFFFF;
     private static final int COL_HAIRLINE_COMP = 0x1FFFFFFF;
     private static final int COL_ACCENT = 0xFFFF967A;
+    private static final int COL_DONE_BLUE = 0xFF4DA3FF;
+    private static final int COL_DONE_BLUE_BORDER = 0xCC4DA3FF;
+    private static final int COL_BUSY_BLUE_BORDER = 0x9960A5FA;
+    private static final int COL_MD_LINK = 0xFF6CB4FF;
+    private static final int COL_MD_CODE_BG = 0x26FFFFFF;
     private static final int COL_AURORA_EMBER = 0xFFFF8F71;
     private static final int COL_AURORA_VIOLET = 0xFFA87FFB;
     private static final int COL_AURORA_CYAN = 0xFF4BC8D7;
@@ -728,9 +742,9 @@ public final class FloatingAssistantService extends Service {
         if (cornerMascotBg == null) {
             return;
         }
-        int strokeCol = lastBusy
-                ? 0x99FF967A
-                : (lastUnread ? 0xCCFF967A : COL_HAIRLINE_CARD);
+        int strokeCol = lastUnread
+                ? COL_DONE_BLUE_BORDER
+                : (lastBusy ? COL_BUSY_BLUE_BORDER : COL_HAIRLINE_CARD);
         cornerMascotBg.setStroke(Math.max(1, dp(1)), strokeCol);
     }
 
@@ -1308,11 +1322,18 @@ public final class FloatingAssistantService extends Service {
             LinearLayout recess = buildInlineSubCapsule(
                     GlyphView.KIND_SCREEN,
                     animateInline,
-                    new DockSubOption(GlyphView.KIND_SCREEN, "Экран", () -> captureScreenFromDock(null)),
+                    new DockSubOption(GlyphView.KIND_TRANSLATE, "Перевод",
+                            () -> captureScreenFromDock(
+                                    "Переведи весь видимый текст и ключевую информацию на этом экране на естественный русский язык. Сохрани структуру, цифры, цены и названия. Без вступлений.")),
+                    new DockSubOption(GlyphView.KIND_SUMMARY, "Суть",
+                            () -> captureScreenFromDock(
+                                    "Кратко объясни что сейчас на экране и что важно. Если на экране товар или факт с неочевидными характеристиками — проверь через web_search.")),
+                    new DockSubOption(GlyphView.KIND_AGENT, "Цены",
+                            () -> captureScreenFromDock(
+                                    "Определи точную модель товара на экране и найди актуальные цены на российских площадках (Ozon, Wildberries, Яндекс Маркет, DNS, М.Видео, Avito) через web_search. Дай краткое сравнение разброса цен и отличий версий.")),
                     new DockSubOption(GlyphView.KIND_OCR, "Текст",
                             () -> captureScreenFromDock("Выпиши текст с экрана точно и без лишнего.")),
-                    new DockSubOption(GlyphView.KIND_SUMMARY, "Суть",
-                            () -> captureScreenFromDock("Кратко объясни что сейчас на экране и что важно.")));
+                    new DockSubOption(GlyphView.KIND_SCREEN, "Экран", () -> captureScreenFromDock(null)));
             dockRow.addView(recess, makeRecessLayoutParams());
             return;
         }
@@ -1917,6 +1938,7 @@ public final class FloatingAssistantService extends Service {
     private void dismissCardImmediate() {
         MAIN.removeCallbacks(voiceTick);
         MAIN.removeCallbacks(cardImeSyncRunnable);
+        setCardKeepScreenOn(false);
         if (cardDialog != null) {
             try {
                 Window w = cardDialog.getWindow();
@@ -2517,7 +2539,7 @@ public final class FloatingAssistantService extends Service {
         }
         if (replyScroll != null && replyView != null) {
             boolean showReply = !TextUtils.isEmpty(lastReply);
-            replyView.setText(lastReply);
+            replyView.setText(showReply ? renderMarkdown(lastReply) : "");
             replyScroll.setVisibility(showReply ? View.VISIBLE : View.GONE);
             if (showReply) {
                 replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
@@ -2591,7 +2613,155 @@ public final class FloatingAssistantService extends Service {
         }
     }
 
+    // ── Lightweight Native Markdown Renderer for Carly Overlay Replies ──────
+
+    private static CharSequence renderMarkdown(String raw) {
+        if (TextUtils.isEmpty(raw)) {
+            return "";
+        }
+        SpannableStringBuilder out = new SpannableStringBuilder();
+        String[] lines = raw.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        boolean inFence = false;
+        for (int li = 0; li < lines.length; li++) {
+            String line = lines[li];
+            String trimmed = line.trim();
+            if (trimmed.startsWith("```")) {
+                inFence = !inFence;
+                continue;
+            }
+            if (out.length() > 0) {
+                out.append('\n');
+            }
+            if (inFence) {
+                int start = out.length();
+                out.append(line);
+                out.setSpan(new TypefaceSpan("monospace"), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new RelativeSizeSpan(0.92f), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new BackgroundColorSpan(COL_MD_CODE_BG), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                continue;
+            }
+            // Headings (# .. ####)
+            int hashCount = 0;
+            while (hashCount < trimmed.length() && hashCount < 4 && trimmed.charAt(hashCount) == '#') {
+                hashCount++;
+            }
+            if (hashCount > 0 && hashCount < trimmed.length() && trimmed.charAt(hashCount) == ' ') {
+                int start = out.length();
+                appendInlineMarkdown(out, trimmed.substring(hashCount + 1).trim());
+                out.setSpan(new StyleSpan(Typeface.BOLD), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new RelativeSizeSpan(hashCount <= 2 ? 1.08f : 1.03f), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                continue;
+            }
+            // Blockquotes
+            if (trimmed.startsWith("> ")) {
+                int start = out.length();
+                out.append("│ ");
+                appendInlineMarkdown(out, trimmed.substring(2));
+                out.setSpan(new ForegroundColorSpan(COL_TEXT_SECONDARY), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                continue;
+            }
+            // Unordered list bullets
+            if ((trimmed.startsWith("- ") || trimmed.startsWith("* ")) && trimmed.length() > 2) {
+                out.append("• ");
+                appendInlineMarkdown(out, trimmed.substring(2));
+                continue;
+            }
+            appendInlineMarkdown(out, line);
+        }
+        return out;
+    }
+
+    private static void appendInlineMarkdown(SpannableStringBuilder out, String text) {
+        int n = text.length();
+        int i = 0;
+        while (i < n) {
+            char c = text.charAt(i);
+            // Inline code: `...`
+            if (c == '`') {
+                int end = text.indexOf('`', i + 1);
+                if (end > i + 1) {
+                    int start = out.length();
+                    out.append(text, i + 1, end);
+                    out.setSpan(new TypefaceSpan("monospace"), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    out.setSpan(new RelativeSizeSpan(0.92f), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    out.setSpan(new BackgroundColorSpan(COL_MD_CODE_BG), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            // Markdown link: [label](url)
+            if (c == '[') {
+                int closeBracket = text.indexOf(']', i + 1);
+                if (closeBracket > i + 1 && closeBracket + 1 < n && text.charAt(closeBracket + 1) == '(') {
+                    int closeParen = text.indexOf(')', closeBracket + 2);
+                    if (closeParen > closeBracket + 2) {
+                        int start = out.length();
+                        appendInlineMarkdown(out, text.substring(i + 1, closeBracket));
+                        out.setSpan(new ForegroundColorSpan(COL_MD_LINK), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        out.setSpan(new UnderlineSpan(), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        i = closeParen + 1;
+                        continue;
+                    }
+                }
+            }
+            // Bold: **...** or __...__
+            if ((c == '*' || c == '_') && i + 1 < n && text.charAt(i + 1) == c) {
+                String delim = c == '*' ? "**" : "__";
+                int end = text.indexOf(delim, i + 2);
+                if (end > i + 2) {
+                    int start = out.length();
+                    appendInlineMarkdown(out, text.substring(i + 2, end));
+                    out.setSpan(new StyleSpan(Typeface.BOLD), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 2;
+                    continue;
+                }
+            }
+            // Strikethrough: ~~...~~
+            if (c == '~' && i + 1 < n && text.charAt(i + 1) == '~') {
+                int end = text.indexOf("~~", i + 2);
+                if (end > i + 2) {
+                    int start = out.length();
+                    appendInlineMarkdown(out, text.substring(i + 2, end));
+                    out.setSpan(new StrikethroughSpan(), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 2;
+                    continue;
+                }
+            }
+            // Italic: *...* (avoid matching spaces right after opening '*')
+            if (c == '*' && i + 1 < n && !Character.isWhitespace(text.charAt(i + 1))) {
+                int end = text.indexOf('*', i + 1);
+                if (end > i + 1 && !Character.isWhitespace(text.charAt(end - 1))) {
+                    int start = out.length();
+                    appendInlineMarkdown(out, text.substring(i + 1, end));
+                    out.setSpan(new StyleSpan(Typeface.ITALIC), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            out.append(c);
+            i++;
+        }
+    }
+
     // ── Voice Capture Inside Capsule ─────────────────────────────────────────
+
+    private void setCardKeepScreenOn(boolean keepOn) {
+        if (cardDialog == null) {
+            return;
+        }
+        Window w = cardDialog.getWindow();
+        if (w == null) {
+            return;
+        }
+        try {
+            if (keepOn) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     private void startVoiceCapture() {
         if (appLocked || voiceRecording) {
@@ -2613,6 +2783,7 @@ public final class FloatingAssistantService extends Service {
         }
         voiceRecording = true;
         voicePaused = false;
+        setCardKeepScreenOn(true);
         voiceElapsedMs = 0L;
         voiceStartedAtMs = System.currentTimeMillis();
         if (voiceTimerView != null) {
@@ -2636,6 +2807,7 @@ public final class FloatingAssistantService extends Service {
         if (voicePaused) {
             VoiceRecorder.resumeOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
             voicePaused = false;
+            setCardKeepScreenOn(true);
             voiceStartedAtMs = System.currentTimeMillis();
             if (voicePauseGlyph != null) {
                 voicePauseGlyph.setKind(GlyphView.KIND_PAUSE);
@@ -2647,6 +2819,7 @@ public final class FloatingAssistantService extends Service {
             VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
             voiceElapsedMs += Math.max(0L, System.currentTimeMillis() - voiceStartedAtMs);
             voicePaused = true;
+            setCardKeepScreenOn(false);
             if (voicePauseGlyph != null) {
                 voicePauseGlyph.setKind(GlyphView.KIND_PLAY);
             }
@@ -2661,6 +2834,7 @@ public final class FloatingAssistantService extends Service {
         MAIN.removeCallbacks(voiceTick);
         voiceRecording = false;
         voicePaused = false;
+        setCardKeepScreenOn(false);
         VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
@@ -2676,6 +2850,7 @@ public final class FloatingAssistantService extends Service {
         MAIN.removeCallbacks(voiceTick);
         voiceRecording = false;
         voicePaused = false;
+        setCardKeepScreenOn(false);
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
             headerMascot.setSleeping(false);
@@ -2788,7 +2963,7 @@ public final class FloatingAssistantService extends Service {
             barPaint.setStyle(Paint.Style.FILL);
             borderPaint.setStyle(Paint.Style.STROKE);
             dotPaint.setStyle(Paint.Style.FILL);
-            dotPaint.setColor(COL_ACCENT);
+            dotPaint.setColor(COL_DONE_BLUE);
         }
 
         void setSide(boolean onRight) {
@@ -2824,9 +2999,9 @@ public final class FloatingAssistantService extends Service {
 
             int fillCol;
             if (unread) {
-                fillCol = 0xE6FF967A;
+                fillCol = 0xE64DA3FF;
             } else if (busy) {
-                fillCol = 0xCCFFB39E;
+                fillCol = 0xCC74B9FF;
             } else if (pressed) {
                 fillCol = 0xD8F5F6FA;
             } else {
@@ -3464,7 +3639,7 @@ public final class FloatingAssistantService extends Service {
                 float br = avail * 0.115f;
                 float bx = ox + 40f * scale;
                 float by = oy + 9f * scale;
-                badgePaint.setColor(unread ? COL_ACCENT : 0xFF9EA6BA);
+                badgePaint.setColor(unread ? COL_DONE_BLUE : 0xFF74B9FF);
                 badgeRing.setStrokeWidth(Math.max(2f, avail * 0.045f));
                 canvas.drawCircle(bx, by, br, badgePaint);
                 canvas.drawCircle(bx, by, br, badgeRing);
