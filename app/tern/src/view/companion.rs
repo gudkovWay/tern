@@ -212,6 +212,9 @@ pub enum RewriteMode {
 	Fix,
 	/// Compact technical rephrasing of a prompt draft.
 	Rephrase,
+	/// LLM-backed prompt enhancement (turns raw dictated speech into a clear,
+	/// structured agent prompt while preserving paths, URLs and constraints).
+	Enhance,
 }
 
 impl RewriteMode {
@@ -220,6 +223,7 @@ impl RewriteMode {
 		match self {
 			Self::Fix => "fix",
 			Self::Rephrase => "rephrase",
+			Self::Enhance => "enhance",
 		}
 	}
 }
@@ -717,7 +721,7 @@ pub fn transcribe_pcm16(
 	serde_json::from_slice(&body).map_err(|e| format!("invalid stt JSON: {e}"))
 }
 
-/// Sends a prompt draft to `POST /v1/rewrite` (`mode: "fix" | "rephrase"`).
+/// Sends a prompt draft to `POST /v1/rewrite` (`mode: "fix" | "rephrase" | "enhance"`).
 ///
 /// # Errors
 /// Returns an error if the request fails, is rejected, or returns invalid JSON.

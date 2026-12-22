@@ -380,10 +380,10 @@
 	.pv-chip {
 		flex: 1 1 auto;
 		height: 34px;
-		padding: 0 12px;
+		padding: 0 14px;
 		border: 0;
 		border-radius: 17px;
-		background: var(--fill-2);
+		background-color: var(--fill-2);
 		color: var(--t1);
 		font: 500 13px/1 var(--sans);
 		display: inline-flex;
@@ -391,7 +391,16 @@
 		justify-content: center;
 		white-space: nowrap;
 		&:active {
-			background: var(--fill-3);
+			background-color: var(--fill-3);
+		}
+	}
+
+	.pv-chip.pv-enhance {
+		background-color: rgba(255, 143, 113, 0.16);
+		box-shadow: inset 0 0 0 1px rgba(255, 143, 113, 0.34);
+		font-weight: 600;
+		&:active {
+			background-color: rgba(255, 143, 113, 0.28);
 		}
 	}
 
@@ -407,9 +416,9 @@
 	}
 
 	.pv-smart-preview {
-		font: 400 13.5px/1.35 var(--sans);
+		font: 400 13.5px/1.38 var(--sans);
 		color: var(--t1);
-		max-height: 84px;
+		max-height: 148px;
 		overflow-y: auto;
 		white-space: pre-wrap;
 	}

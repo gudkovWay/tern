@@ -1109,7 +1109,7 @@ fn render(app: &mut Tern) {
 						<button class="pv-cancel tp-press" type="button" aria-label="Закрыть"
 							on:pointerdown={|_, ev| ev.keep_focus()}
 							on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
-						<span class="pv-status">"✨ Улучшаю черновик…"</span>
+						<span class="pv-status">"✨ Улучшаю промпт…"</span>
 					</div>
 				);
 			} else if let Some(preview) = suggestion {
@@ -1137,12 +1137,9 @@ fn render(app: &mut Tern) {
 						if has_err {
 							<span class="pv-status err">{err_msg}</span>
 						}
-						<button class="pv-chip tp-press" type="button"
+						<button class="pv-chip pv-enhance tp-press" type="button"
 							on:pointerdown={|_, ev| ev.keep_focus()}
-							on:click={|doc, _| super::defer(doc, |app| request_rewrite(app, RewriteMode::Fix))}>"✨ Поправить"</button>
-						<button class="pv-chip tp-press" type="button"
-							on:pointerdown={|_, ev| ev.keep_focus()}
-							on:click={|doc, _| super::defer(doc, |app| request_rewrite(app, RewriteMode::Rephrase))}>"Короче"</button>
+							on:click={|doc, _| super::defer(doc, |app| request_rewrite(app, RewriteMode::Enhance))}>"✨ Улучшить промпт"</button>
 					</div>
 				);
 			}
