@@ -53,6 +53,7 @@ import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
+import android.view.RoundedCorner;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -135,6 +136,10 @@ public final class StencilActivity extends NativeActivity {
     private boolean keyboardVisible;
     private int backGestureLeft;
     private int backGestureRight;
+    private int insetStatusTop;
+    private int insetNavBottom;
+    private int insetCornerTop;
+    private int insetCornerBottom;
     // The first native frame presented: the launch screen may go (UI thread only).
     private boolean presented;
     private EditorView editor;
@@ -188,7 +193,13 @@ public final class StencilActivity extends NativeActivity {
             long generation, long seq, int kind, String text, int start, int end);
 
     private static native void nativeInsets(
-            boolean keyboardVisible, int backGestureLeft, int backGestureRight);
+            boolean keyboardVisible,
+            int backGestureLeft,
+            int backGestureRight,
+            int statusTop,
+            int navBottom,
+            int cornerTop,
+            int cornerBottom);
 
     private static native void nativeOpenUrl(String url);
 
@@ -903,29 +914,12 @@ public final class StencilActivity extends NativeActivity {
         addContentView(editor, new ViewGroup.LayoutParams(1, 1));
         installLockOverlay();
         registerScreenLockReceiver();
+        decor.setOnApplyWindowInsetsListener((v, insets) -> {
+            pushWindowInsets(insets);
+            return v.onApplyWindowInsets(insets);
+        });
         editor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-            WindowInsets insets = editor.getRootWindowInsets();
-            boolean keyboard = insets != null && (Build.VERSION.SDK_INT >= 30
-                    ? insets.isVisible(WindowInsets.Type.ime())
-                    : insets.getSystemWindowInsetBottom() > insets.getStableInsetBottom());
-            int left = 0;
-            int right = 0;
-            if (insets != null && Build.VERSION.SDK_INT >= 29) {
-                Insets gestures = insets.getSystemGestureInsets();
-                left = gestures.left;
-                right = gestures.right;
-            }
-            // Native input reads its own copy on every touch down and Back press:
-            // push only changes rather than have it call into Java per event.
-            if (insetsPushed && keyboard == keyboardVisible
-                    && left == backGestureLeft && right == backGestureRight) {
-                return;
-            }
-            insetsPushed = true;
-            keyboardVisible = keyboard;
-            backGestureLeft = left;
-            backGestureRight = right;
-            nativeInsets(keyboard, left, right);
+            pushWindowInsets(editor.getRootWindowInsets());
         });
         applyTextInput(true);
         // A recreated activity or a launch from Recents carries the link it
@@ -1591,6 +1585,72 @@ public final class StencilActivity extends NativeActivity {
             nativeReceived(paths);
         }
         pendingReceived.clear();
+        if (editor != null) {
+            insetsPushed = false;
+            pushWindowInsets(editor.getRootWindowInsets());
+        }
+    }
+
+    /**
+     * Pushes keyboard visibility, system Back gesture edge insets, system bar
+     * safe insets and physical display RoundedCorner radii to native code.
+     */
+    private void pushWindowInsets(WindowInsets insets) {
+        if (!nativeReady || insets == null) {
+            return;
+        }
+        boolean keyboard = Build.VERSION.SDK_INT >= 30
+                ? insets.isVisible(WindowInsets.Type.ime())
+                : insets.getSystemWindowInsetBottom() > insets.getStableInsetBottom();
+        int left = 0;
+        int right = 0;
+        if (Build.VERSION.SDK_INT >= 29) {
+            Insets gestures = insets.getSystemGestureInsets();
+            left = gestures.left;
+            right = gestures.right;
+        }
+        int statusTop;
+        int navBottom;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets topBars = insets.getInsets(
+                    WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
+            Insets bottomVis = insets.getInsets(
+                    WindowInsets.Type.navigationBars() | WindowInsets.Type.displayCutout());
+            Insets bottomStable = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.navigationBars());
+            statusTop = topBars.top;
+            navBottom = Math.max(bottomVis.bottom, bottomStable.bottom);
+        } else {
+            statusTop = insets.getStableInsetTop();
+            navBottom = insets.getStableInsetBottom();
+        }
+        int cornerTop = 0;
+        int cornerBottom = 0;
+        if (Build.VERSION.SDK_INT >= 31) {
+            RoundedCorner tl = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT);
+            RoundedCorner tr = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT);
+            RoundedCorner bl = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT);
+            RoundedCorner br = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT);
+            if (tl != null) cornerTop = Math.max(cornerTop, tl.getRadius());
+            if (tr != null) cornerTop = Math.max(cornerTop, tr.getRadius());
+            if (bl != null) cornerBottom = Math.max(cornerBottom, bl.getRadius());
+            if (br != null) cornerBottom = Math.max(cornerBottom, br.getRadius());
+        }
+        if (insetsPushed && keyboard == keyboardVisible
+                && left == backGestureLeft && right == backGestureRight
+                && statusTop == insetStatusTop && navBottom == insetNavBottom
+                && cornerTop == insetCornerTop && cornerBottom == insetCornerBottom) {
+            return;
+        }
+        insetsPushed = true;
+        keyboardVisible = keyboard;
+        backGestureLeft = left;
+        backGestureRight = right;
+        insetStatusTop = statusTop;
+        insetNavBottom = navBottom;
+        insetCornerTop = cornerTop;
+        insetCornerBottom = cornerBottom;
+        nativeInsets(keyboard, left, right, statusTop, navBottom, cornerTop, cornerBottom);
     }
 
     /**

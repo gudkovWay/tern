@@ -100,6 +100,15 @@ static MEMORY_SHORT: AtomicBool = AtomicBool::new(false);
 /// activity last pushed them (zero with button navigation).
 static BACK_INSETS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 
+/// System bar and hardware rounded-corner insets in device pixels:
+/// `[status_top, nav_bottom, corner_top, corner_bottom]`.
+static SYSTEM_INSETS: [AtomicI32; 4] = [
+	AtomicI32::new(0),
+	AtomicI32::new(0),
+	AtomicI32::new(0),
+	AtomicI32::new(0),
+];
+
 /// Actual software keyboard visibility, not a stale show request after the
 /// system hid it.
 pub(super) fn keyboard_visible() -> bool {
@@ -109,6 +118,13 @@ pub(super) fn keyboard_visible() -> bool {
 /// The system Back gesture's `[left, right]` insets in device pixels.
 pub(super) fn back_insets() -> [i32; 2] {
 	BACK_INSETS
+		.each_ref()
+		.map(|inset| inset.load(Ordering::Relaxed))
+}
+
+/// `[status_top, nav_bottom, corner_top, corner_bottom]` in device pixels.
+pub(super) fn system_insets() -> [i32; 4] {
+	SYSTEM_INSETS
 		.each_ref()
 		.map(|inset| inset.load(Ordering::Relaxed))
 }
@@ -189,7 +205,7 @@ impl Ime {
 					),
 					NativeMethod::from_raw_parts(
 						jni_str!("nativeInsets"),
-						jni_str!("(ZII)V"),
+						jni_str!("(ZIIIIII)V"),
 						native_insets as *mut c_void,
 					),
 					NativeMethod::from_raw_parts(
@@ -509,15 +525,28 @@ extern "system" fn native_memory_short<'local>(_env: EnvUnowned<'local>, _class:
 }
 
 /// Called only by StencilActivity.nativeInsets on its UI thread, whenever
-/// keyboard visibility or the Back gesture insets change.
+/// keyboard visibility, Back gesture insets, system bar insets, or hardware
+/// rounded-corner radii change.
 extern "system" fn native_insets<'local>(
 	_env: EnvUnowned<'local>,
 	_class: JClass<'local>,
 	keyboard: jboolean,
 	left: jint,
 	right: jint,
+	status_top: jint,
+	nav_bottom: jint,
+	corner_top: jint,
+	corner_bottom: jint,
 ) {
-	KEYBOARD_VISIBLE.store(keyboard, Ordering::Relaxed);
+	let kb_changed = KEYBOARD_VISIBLE.swap(keyboard, Ordering::Relaxed) != keyboard;
 	BACK_INSETS[0].store(left, Ordering::Relaxed);
 	BACK_INSETS[1].store(right, Ordering::Relaxed);
+	let changed = kb_changed
+		|| SYSTEM_INSETS[0].swap(status_top, Ordering::Relaxed) != status_top
+		|| SYSTEM_INSETS[1].swap(nav_bottom, Ordering::Relaxed) != nav_bottom
+		|| SYSTEM_INSETS[2].swap(corner_top, Ordering::Relaxed) != corner_top
+		|| SYSTEM_INSETS[3].swap(corner_bottom, Ordering::Relaxed) != corner_bottom;
+	if changed && let Some(bridge) = BRIDGE.get() {
+		bridge.wake.wake();
+	}
 }

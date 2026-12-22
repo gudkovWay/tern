@@ -35,7 +35,7 @@
 		display: flex;
 		align-items: center;
 		gap: 4px;
-		padding: var(--tn-top, 0px) 4px 0 6px;
+		padding: var(--tn-top, 0px) 8px 0 10px;
 		/* the pane's own surface (never darker than it), with iOS's
 		   scroll-edge effect: a soft band under the bar fades in as content
 		   scrolls under it (the scroller names --ph-edge below) */

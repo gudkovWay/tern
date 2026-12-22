@@ -132,7 +132,7 @@
 		align-self: stretch;
 		width: auto;
 		max-width: none;
-		margin: 0 8px calc(var(--tn-home) * 0.4 + 6px);
+		margin: 0 12px calc(var(--tn-home) + 8px);
 		padding: 12px 12px 8px 16px;
 		/* unfolding, the pill springs open (snappy); the rows' height glides
 		   beside it (surface view.rs `fold_row`) */
@@ -154,7 +154,7 @@
 	}
 	.sf-chat-reader.sf-folded .sf-col[data-role^='omp.editor'] {
 		min-height: 48px;
-		margin: 0 var(--ph-island) var(--ph-island);
+		margin: 0 max(14px, calc(var(--ph-island) * 0.48)) calc(var(--tn-home) + 8px);
 		/* the folded bar is 24px: 12px each side centers it in the pill */
 		padding: 12px 12px 12px 18px;
 		border-radius: 24px;

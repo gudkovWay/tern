@@ -360,20 +360,45 @@ impl Host {
 		});
 	}
 
-	/// No-op: the window stops above the navigation bar.
+	/// No-op: Android manages edge-to-edge system bar placement via WindowInsets.
 	pub const fn set_under_home_indicator(&mut self, _under: bool) {}
 
-	/// Always 0: see [`Self::set_under_home_indicator`].
-	pub const fn home_indicator(&self) -> f64 {
-		0.0
+	/// Logical dp of uncovered bottom navigation bar / gesture pill and
+	/// hardware bottom rounded-corner clearance inside the content rect
+	/// (0 while the software keyboard is visible).
+	pub fn home_indicator(&self) -> f64 {
+		if super::ime::keyboard_visible() {
+			return 0.0;
+		}
+		let [_, nav_bottom, _, corner_bottom] = super::ime::system_insets();
+		let surface = self.state.surface_size.get();
+		let content = self.state.content.get();
+		let scale = self.state.scale.get().max(0.5);
+		let already_bottom =
+			surface[1].saturating_sub(content[1].saturating_add(content[3])) as i32;
+		// Keep bottom chrome clear of both the gesture navigation bar and the
+		// display's physical curved bottom bezel without double-counting any
+		// inset NativeActivity's content_rect already excluded.
+		let corner_clear = (f64::from(corner_bottom) * 0.62).round() as i32;
+		let needed = nav_bottom.max(corner_clear);
+		let remaining = (needed - already_bottom).max(0);
+		f64::from(remaining) / scale
 	}
 
-	/// No-op: the window starts below the status bar.
+	/// No-op: Android manages status bar placement via WindowInsets.
 	pub const fn set_under_status_bar(&mut self, _under: bool) {}
 
-	/// Always 0: see [`Self::set_under_status_bar`].
-	pub const fn status_bar(&self) -> f64 {
-		0.0
+	/// Logical dp of uncovered top status bar / display cutout and hardware top
+	/// rounded-corner clearance inside the content rect.
+	pub fn status_bar(&self) -> f64 {
+		let [status_top, _, corner_top, _] = super::ime::system_insets();
+		let content = self.state.content.get();
+		let scale = self.state.scale.get().max(0.5);
+		let already_top = content[1] as i32;
+		let corner_clear = (f64::from(corner_top) * 0.50).round() as i32;
+		let needed = status_top.max(corner_clear);
+		let remaining = (needed - already_top).max(0);
+		f64::from(remaining) / scale
 	}
 
 	/// The first Android clipboard item's coerced text. An empty string is
