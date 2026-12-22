@@ -109,7 +109,7 @@ public final class VoiceCaptureService extends Service {
     private static final int COL_AURORA_CYAN = 0xFF4BC8D7;
     private static final int COL_DONE_BG = 0xFFE07A5F;
     private static final int COL_DONE_INK = 0xFF191C22;
-    private static final int COL_OK = 0xFF7BD88F;
+    private static final int COL_OK = 0xFF4DA3FF;
     private static final int COL_ERROR = 0xFFFF918E;
 
     private static final int AURORA_MODE_LIVE = 1;
@@ -359,8 +359,11 @@ public final class VoiceCaptureService extends Service {
             long id = activeCaptureId;
             recording = false;
             paused = false;
+            StencilActivity.setVoiceKeepScreenOn(false);
             VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_DICTATION, id);
             StencilActivity.deliverDictationEvent(id, EV_CANCELLED, "", new byte[0]);
+        } else {
+            StencilActivity.setVoiceKeepScreenOn(false);
         }
         FloatingAssistantService.setDictationOverlayActive(false);
         removePill();
@@ -439,6 +442,7 @@ public final class VoiceCaptureService extends Service {
 
         recording = true;
         paused = false;
+        StencilActivity.setVoiceKeepScreenOn(true);
         FloatingAssistantService.setDictationOverlayActive(true);
         StencilActivity.deliverDictationEvent(captureId, EV_STARTED, "", new byte[0]);
         updateNotification();
@@ -455,6 +459,7 @@ public final class VoiceCaptureService extends Service {
             return;
         }
         paused = true;
+        StencilActivity.setVoiceKeepScreenOn(false);
         updateNotification();
         refreshPillState();
         StencilActivity.deliverDictationEvent(captureId, EV_PAUSED, "", new byte[0]);
@@ -468,6 +473,7 @@ public final class VoiceCaptureService extends Service {
             return;
         }
         paused = false;
+        StencilActivity.setVoiceKeepScreenOn(true);
         updateNotification();
         refreshPillState();
         StencilActivity.deliverDictationEvent(captureId, EV_RESUMED, "", new byte[0]);
@@ -480,6 +486,7 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(tickLoop);
         recording = false;
         paused = false;
+        StencilActivity.setVoiceKeepScreenOn(false);
         byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_DICTATION, captureId);
         demoteForeground();
         StencilActivity.deliverDictationEvent(captureId, EV_FINISHED, "", pcm);
@@ -493,6 +500,7 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(tickLoop);
         recording = false;
         paused = false;
+        StencilActivity.setVoiceKeepScreenOn(false);
         demoteForeground();
         StencilActivity.deliverDictationEvent(captureId, EV_FINISHED, "limit", pcm);
         onRecordingEndedForPcm(pcm);
@@ -505,6 +513,7 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(tickLoop);
         recording = false;
         paused = false;
+        StencilActivity.setVoiceKeepScreenOn(false);
         demoteForeground();
         StencilActivity.deliverDictationEvent(captureId, EV_FAILED, error, new byte[0]);
         clearAndStop();
@@ -565,6 +574,7 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(autoHideStatus);
         recording = false;
         paused = false;
+        StencilActivity.setVoiceKeepScreenOn(false);
         deliveryStatus = STATUS_CLEAR;
         deliveryMessage = "";
         demoteForeground();
@@ -830,13 +840,17 @@ public final class VoiceCaptureService extends Service {
         int overlayType = Build.VERSION.SDK_INT >= 26
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 : WindowManager.LayoutParams.TYPE_PHONE;
+        int overlayFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        if (recording && !paused) {
+            overlayFlags |= WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        }
         pillParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayType,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                overlayFlags,
                 PixelFormat.TRANSLUCENT);
         pillParams.gravity = Gravity.TOP | Gravity.START;
         // Measure exact pill width before attaching to WM so frame 0 lands at the
@@ -992,10 +1006,28 @@ public final class VoiceCaptureService extends Service {
         return btn;
     }
 
+    private void syncPillKeepScreenOn() {
+        if (pillWindowRoot == null || pillParams == null || wm == null) {
+            return;
+        }
+        boolean wantKeepOn = recording && !paused;
+        int nextFlags = wantKeepOn
+                ? (pillParams.flags | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                : (pillParams.flags & ~WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (nextFlags != pillParams.flags) {
+            pillParams.flags = nextFlags;
+            try {
+                wm.updateViewLayout(pillWindowRoot, pillParams);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private void refreshPillState() {
         if (pillRoot == null) {
             return;
         }
+        syncPillKeepScreenOn();
         badgeView.setText(targetLabel);
         if (recording) {
             recDotView.setVisibility(View.VISIBLE);

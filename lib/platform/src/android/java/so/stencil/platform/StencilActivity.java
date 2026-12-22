@@ -157,6 +157,8 @@ public final class StencilActivity extends NativeActivity {
     // The activity is resumed: the user is in the app. Set on the UI thread, read
     // on the messaging service's.
     private static volatile boolean resumed;
+    private static volatile StencilActivity activeInstance;
+    private static volatile boolean voiceKeepScreenOn;
     // The messaging service's class: in the APK only when it was built with push.
     private static final String PUSH_SERVICE = "so.stencil.platform.StencilMessagingService";
     // Native code asked for the push token, so nativePushToken is registered and
@@ -280,6 +282,28 @@ public final class StencilActivity extends NativeActivity {
         } catch (UnsatisfiedLinkError e) {
             Log.w(TAG, "nativeDictationEvent not bound", e);
         }
+    }
+
+    static void setVoiceKeepScreenOn(boolean keepOn) {
+        voiceKeepScreenOn = keepOn;
+        StencilActivity act = activeInstance;
+        if (act == null) {
+            return;
+        }
+        act.runOnUiThread(() -> {
+            Window w = act.getWindow();
+            if (w == null || act.isDestroyed()) {
+                return;
+            }
+            try {
+                if (voiceKeepScreenOn) {
+                    w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     static boolean isAppLockEnabledStatic(Context context) {
@@ -2079,7 +2103,9 @@ public final class StencilActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        activeInstance = this;
         resumed = true;
+        setVoiceKeepScreenOn(voiceKeepScreenOn);
         FloatingAssistantService.setHostForeground(true);
         VoiceCaptureService.setHostForeground(true);
         if (appLocked) {
@@ -2117,6 +2143,9 @@ public final class StencilActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         lockHandler.removeCallbacks(autoUnlockRunnable);
         if (unlockCancel != null) {
             unlockCancel.cancel();
