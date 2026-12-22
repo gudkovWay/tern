@@ -132,6 +132,35 @@ pub struct Cockpit {
 	poll_timer:             Option<TimerId>,
 }
 
+impl Cockpit {
+	pub(super) fn repo_id_for_path(&self, path: &std::path::Path) -> Option<String> {
+		let norm = path.to_string_lossy();
+		let norm = norm.trim_end_matches('/');
+		self.projects.iter().find_map(|p| {
+			let root = p.path.trim_end_matches('/');
+			let hit = (!root.is_empty() && (norm == root || norm.starts_with(&format!("{root}/"))))
+				|| p.worktrees.iter().any(|w| {
+					let wp = w.path.trim_end_matches('/');
+					!wp.is_empty() && (norm == wp || norm.starts_with(&format!("{wp}/")))
+				});
+			hit.then(|| p.id.clone())
+		})
+	}
+
+	pub(super) fn voice_context(&self, node: NodeId) -> Option<companion::RewriteContext> {
+		if self.prompt_node != Some(node) {
+			return None;
+		}
+		Some(companion::RewriteContext {
+			repo:       self.selected_repo_id.clone(),
+			cwd:        self.selected_worktree_path.clone(),
+			branch:     None,
+			harness:    Some(self.agent.label().to_lowercase()),
+			pane_title: None,
+		})
+	}
+}
+
 /// Handles `tern://cockpit`, `tern://voice`, and `tern://cockpit-pair?code=…`
 /// deep links (including Android Quick Settings Tile launches).
 pub fn open_url(app: &mut Tern, url: &str) -> bool {
@@ -1251,6 +1280,14 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 						}
 					})}>
 					<i:mic/><span>"Диктовать (GigaAM)"</span>
+				</button>
+				<button class="ck-btn tp-press" type="button"
+					on:click={|doc, _| super::defer(doc, |app| {
+						if let Some(node) = app.phone_ui.cockpit.prompt_node {
+							phone_voice::enhance_input(app, node);
+						}
+					})}>
+					<i:sparkle/><span>"Улучшить"</span>
 				</button>
 			</div>
 		</div>

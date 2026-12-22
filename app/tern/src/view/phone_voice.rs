@@ -415,9 +415,16 @@ pub fn toggle_enhance_for_pane(app: &mut Tern, pane: u64) {
 	};
 	let wake = app.session.waker();
 	let bearer = creds.bearer;
+	let context = context_for_pane(app, pane);
 	let _ = stencil_thread::Builder::new("tern-inline-enhance", stencil_thread::Qos::User).spawn(
 		move || {
-			let res = companion::rewrite_prompt(&endpoint, &bearer, &source_text, RewriteMode::Enhance);
+			let res = companion::rewrite_prompt(
+				&endpoint,
+				&bearer,
+				&source_text,
+				RewriteMode::Enhance,
+				context.as_ref(),
+			);
 			let _ = tx.send(VoiceReply::InlineEnhance { request_id, pane, instance, res });
 			wake.wake();
 		},
@@ -428,6 +435,130 @@ pub fn toggle_enhance_for_pane(app: &mut Tern, pane: u64) {
 pub fn toggle_for_input(app: &mut Tern, node: NodeId) {
 	let host = app.session.current_host();
 	toggle(app, VoiceTarget::Input { host, node });
+}
+
+/// Opens the SmartDraft sheet in `Enhance` mode for the current text of a
+/// `<textarea>` / `<input>` node (such as the New Agent sheet prompt box).
+pub fn enhance_input(app: &mut Tern, node: NodeId) {
+	if !matches!(app.phone_ui.voice.phase, Phase::Idle | Phase::SmartDraft { .. } | Phase::Error(_)) {
+		touch::haptic(app, Haptic::Error);
+		toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			"Идёт диктовка",
+			"Сначала заверши или отмени запись",
+		);
+		return;
+	}
+	let source_text = app.ui.input_value(node).trim().to_owned();
+	if source_text.is_empty() {
+		touch::haptic(app, Haptic::Error);
+		toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			"Нечего улучшать",
+			"Введи или надиктуй текст задачи",
+		);
+		return;
+	}
+	let host = app.session.current_host();
+	app.phone_ui.voice.target = Some(VoiceTarget::Input { host, node });
+	app.phone_ui.voice.phase = Phase::SmartDraft {
+		raw:           source_text.clone(),
+		baseline_full: Some(source_text),
+		shown_at:      Instant::now(),
+		busy:          false,
+		suggestion:    None,
+		error:         None,
+	};
+	request_rewrite(app, RewriteMode::Enhance);
+}
+
+fn harness_for_command(cmd: Option<&str>) -> Option<String> {
+	let cmd = cmd?.trim();
+	if cmd.is_empty() {
+		return None;
+	}
+	let lower = cmd.to_ascii_lowercase();
+	for known in ["agy", "omp", "claude", "carly"] {
+		if lower.contains(known) {
+			return Some(known.to_owned());
+		}
+	}
+	let first = cmd.split_whitespace().next()?;
+	std::path::Path::new(first)
+		.file_name()
+		.and_then(|s| s.to_str())
+		.filter(|s| !s.is_empty())
+		.map(|s| s.to_ascii_lowercase())
+}
+
+fn repo_from_path(app: &Tern, path: &std::path::Path) -> Option<String> {
+	if let Some(id) = app.phone_ui.cockpit.repo_id_for_path(path) {
+		return Some(id);
+	}
+	let raw = path.to_str()?;
+	if let Some((parent, _)) = raw.split_once("/.worktrees/") {
+		return std::path::Path::new(parent)
+			.file_name()
+			.and_then(|s| s.to_str())
+			.filter(|s| !s.is_empty())
+			.map(str::to_owned);
+	}
+	path.file_name()
+		.and_then(|s| s.to_str())
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned)
+}
+
+fn context_for_pane(app: &Tern, pane_id: u64) -> Option<companion::RewriteContext> {
+	let pane = app.session.pane(pane_id)?;
+	let cwd = pane
+		.dir
+		.path
+		.to_str()
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned);
+	let pane_title = (!pane.title.is_empty()).then(|| pane.title.clone());
+	let harness = if pane.is_carly() {
+		Some(String::from("carly"))
+	} else {
+		harness_for_command(pane.agent.command.as_deref())
+	};
+	let repo = (!pane.dir.path.as_os_str().is_empty())
+		.then(|| repo_from_path(app, &pane.dir.path))
+		.flatten();
+	Some(companion::RewriteContext { repo, cwd, branch: None, harness, pane_title })
+}
+
+fn context_for_target(app: &Tern, target: VoiceTarget) -> Option<companion::RewriteContext> {
+	match target {
+		VoiceTarget::Pane { pane, .. } => context_for_pane(app, pane),
+		VoiceTarget::Input { node, .. } => {
+			if let Some(ctx) = app.phone_ui.cockpit.voice_context(node) {
+				return Some(ctx);
+			}
+			if super::carly::is_input(app, node) {
+				let cwd = app
+					.session
+					.focus_id()
+					.and_then(|id| app.session.pane(id))
+					.and_then(|p| p.dir.path.to_str())
+					.filter(|s| !s.is_empty())
+					.map(str::to_owned);
+				return Some(companion::RewriteContext {
+					repo:       None,
+					cwd,
+					branch:     None,
+					harness:    Some(String::from("carly")),
+					pane_title: None,
+				});
+			}
+			app.session
+				.focus_id()
+				.and_then(|id| context_for_pane(app, id))
+		},
+	}
 }
 
 /// Called when the Android activity moves to the background. Recording
@@ -818,9 +949,16 @@ fn request_rewrite(app: &mut Tern, mode: RewriteMode) {
 	};
 	let wake = app.session.waker();
 	let bearer = creds.bearer;
+	let context = context_for_target(app, target);
 	let _ = stencil_thread::Builder::new("tern-voice-rewrite", stencil_thread::Qos::User).spawn(
 		move || {
-			let res = companion::rewrite_prompt(&endpoint, &bearer, &source_text, mode);
+			let res = companion::rewrite_prompt(
+				&endpoint,
+				&bearer,
+				&source_text,
+				mode,
+				context.as_ref(),
+			);
 			let _ = tx.send(VoiceReply::Rewrite { request_id, target, res });
 			wake.wake();
 		},
@@ -1109,7 +1247,7 @@ fn tick(app: &mut Tern) {
 		let pane_switched = matches!(target, VoiceTarget::Pane { pane, instance, .. }
 			if app.session.focus_id() != Some(pane) || !pane_matches(app, pane, instance));
 		let draft_cleared = current_target_text(app, target).is_some_and(|t| t.trim().is_empty());
-		let expired = !busy && suggestion.is_none() && shown_at.elapsed().as_secs() >= 7;
+		let expired = !busy && suggestion.is_none() && shown_at.elapsed().as_secs() >= 20;
 		if pane_switched || draft_cleared || expired {
 			dismiss_silent(app);
 			return;

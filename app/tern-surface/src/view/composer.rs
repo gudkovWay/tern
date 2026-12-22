@@ -883,9 +883,9 @@ pub(super) fn sync_voice(cx: &mut Cx<'_>) -> bool {
 
 /// Keeps an inline prompt-enhancer sparkle button (`button.sf-deco.sf-enhance`)
 /// directly before `.sf-voice` inside the dock's composer bar while
-/// [`Env::voice`] is enabled: works for both dictated and typed drafts.
+/// [`Env::enhance`] is enabled: works for both dictated and typed drafts.
 pub(super) fn sync_enhance(cx: &mut Cx<'_>) -> bool {
-	let host = bar_el(cx).filter(|_| cx.env.voice);
+	let host = bar_el(cx).filter(|_| cx.env.enhance);
 	let old = cx
 		.st
 		.composer

@@ -80,9 +80,22 @@ impl Credentials {
 		};
 		let scoped_bearer = Self::scoped_key(SECRET_BEARER, host_key);
 		let scoped_device = Self::scoped_key(SECRET_DEVICE_ID, host_key);
-		let bearer = read_str(&scoped_bearer)
+		#[allow(unused_mut)]
+		let mut bearer = read_str(&scoped_bearer)
 			.or_else(|| read_str(SECRET_BEARER))
 			.unwrap_or_default();
+		#[cfg(desktop)]
+		if bearer.is_empty()
+			&& let Some(home) = std::env::var_os("HOME")
+		{
+			let path = std::path::PathBuf::from(home).join(".config/tern-companion/token");
+			if let Ok(raw) = std::fs::read_to_string(path) {
+				let trimmed = raw.trim();
+				if !trimmed.is_empty() {
+					bearer = trimmed.to_owned();
+				}
+			}
+		}
 		let device_id = read_str(&scoped_device)
 			.or_else(|| read_str(SECRET_DEVICE_ID))
 			.unwrap_or_else(|| String::from("poco"));
@@ -721,6 +734,28 @@ pub fn transcribe_pcm16(
 	serde_json::from_slice(&body).map_err(|e| format!("invalid stt JSON: {e}"))
 }
 
+/// Active session context passed to `POST /v1/rewrite` so the prompt enhancer
+/// resolves repo-scoped STT aliases accurately.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteContext {
+	/// Matched repository ID (e.g. `p2p-frontend`, `ru-market`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub repo:       Option<String>,
+	/// Working directory path on the host.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub cwd:        Option<String>,
+	/// Active git branch, when known without spawning git.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub branch:     Option<String>,
+	/// Target harness (`omp`, `agy`, `carly`, ...).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub harness:    Option<String>,
+	/// Focused pane title, when non-empty.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub pane_title: Option<String>,
+}
+
 /// Sends a prompt draft to `POST /v1/rewrite` (`mode: "fix" | "rephrase" | "enhance"`).
 ///
 /// # Errors
@@ -730,13 +765,16 @@ pub fn rewrite_prompt(
 	bearer: &str,
 	text: &str,
 	mode: RewriteMode,
+	context: Option<&RewriteContext>,
 ) -> Result<RewriteResp, String> {
 	#[derive(Serialize)]
 	struct Body<'a> {
-		text: &'a str,
-		mode: &'a str,
+		text:    &'a str,
+		mode:    &'a str,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		context: Option<&'a RewriteContext>,
 	}
-	let raw = serde_json::to_vec(&Body { text, mode: mode.as_str() })
+	let raw = serde_json::to_vec(&Body { text, mode: mode.as_str(), context })
 		.map_err(|e| format!("encode rewrite body: {e}"))?;
 	let body = request(
 		endpoint,

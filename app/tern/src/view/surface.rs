@@ -1030,6 +1030,7 @@ fn env<'a>(
 		images_version: window.images.revision(),
 		attach: cx.touch_client && pane.attach,
 		voice: cx.phone && cfg!(native),
+		enhance: cfg!(native),
 		// The draft editor stands over the tab as a glimpse does: the
 		// phone, which has no glimpses, keeps the composer's own.
 		draft_editor: !cx.phone,

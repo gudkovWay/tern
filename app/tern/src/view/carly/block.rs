@@ -422,7 +422,7 @@ impl CarlyView {
 			.expect("mounted Carly pane")
 	}
 
-	fn input(&self, doc: &Document) -> NodeId {
+	pub(super) fn input(&self, doc: &Document) -> NodeId {
 		super::composer_input(doc, self.pane(doc).editor.expect("block composer"))
 	}
 
@@ -552,7 +552,7 @@ fn around(app: &Tern) -> Around {
 	Around {
 		working: working(app),
 		link:    super::link(app).map(|n| (n.text(), n.offers_take())),
-		talks:   super::thinks_here(app),
+		talks:   super::thinks_here(app) || cfg!(target_os = "android"),
 	}
 }
 

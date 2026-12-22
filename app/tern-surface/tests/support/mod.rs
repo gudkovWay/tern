@@ -353,6 +353,7 @@ impl Pane {
 			images_version:    self.images_version,
 			attach:            self.attach,
 			voice:             false,
+			enhance:           false,
 			draft_editor:      self.draft_editor,
 			web:               None,
 		};

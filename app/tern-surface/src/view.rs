@@ -536,6 +536,10 @@ pub struct Env<'a> {
 	/// composer bar shows a mic button beside Send ([`sync_voice`],
 	/// [`Output::Voice`]).
 	pub voice:             bool,
+	/// The host offers inline prompt enhancement: the dock's composer bar
+	/// shows a sparkle button beside Send ([`sync_enhance`],
+	/// [`Output::Enhance`]).
+	pub enhance:           bool,
 	/// The host edits the composer's draft in an editor of its own
 	/// ([`View::draft`]; Tern's, ⌃G): once the draft runs past a line, the
 	/// composer's top right shows an expand button ([`sync_expand`],

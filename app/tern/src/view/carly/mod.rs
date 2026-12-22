@@ -1956,32 +1956,56 @@ fn stop(app: &mut Tern) {
 	poll(app);
 }
 
-/// The microphone: starts or stops the realtime voice (in-process only: a
-/// hosted Carly's would listen on her host, so she has none).
+/// Whether `node` belongs to Carly's pill input or any mounted Carly block input.
+pub(in crate::view) fn is_input(app: &Tern, node: NodeId) -> bool {
+	if app.carly.input(&app.ui) == node {
+		return true;
+	}
+	app.stage
+		.registered_views::<block::CarlyView>()
+		.any(|v| v.input(&app.ui) == node)
+}
+
+/// The microphone: starts or stops the realtime voice (in-process on desktop;
+/// GigaAM dictation into the focused Carly input on Android).
 fn toggle_voice(app: &mut Tern) {
-	if app.carly.brain.is_some() && !thinks_here(app) {
+	#[cfg(target_os = "android")]
+	{
+		let input = app
+			.session
+			.focus_id()
+			.and_then(|id| app.stage.registered::<block::CarlyView>(id))
+			.map_or_else(|| app.carly.input(&app.ui), |v| v.input(&app.ui));
+		super::phone_voice::toggle_for_input(app, input);
 		return;
 	}
-	#[cfg(desktop)]
+	#[cfg(not(target_os = "android"))]
 	{
-		let voice = app.session.settings.carly.voice.clone();
-		if let Some(agent) = app.carly.brain.as_mut().and_then(Brain::local) {
-			if app.carly.voice.on {
-				agent.voice_stop();
-			} else {
-				app.carly.notice = None;
-				app.carly.voice =
-					VoiceView { on: true, phase: String::from("connecting"), level: 0.0 };
-				agent.voice_start(&voice);
-			}
-			poll(app);
+		if app.carly.brain.is_some() && !thinks_here(app) {
 			return;
 		}
+		#[cfg(desktop)]
+		{
+			let voice = app.session.settings.carly.voice.clone();
+			if let Some(agent) = app.carly.brain.as_mut().and_then(Brain::local) {
+				if app.carly.voice.on {
+					agent.voice_stop();
+				} else {
+					app.carly.notice = None;
+					app.carly.voice =
+						VoiceView { on: true, phase: String::from("connecting"), level: 0.0 };
+					agent.voice_start(&voice);
+				}
+				poll(app);
+				return;
+			}
+		}
+		app.carly.notice = Some(
+			stencil_i18n::tr!("files_carly.carly_mod.carly_s_voice_needs_a_desktop_window")
+				.into_owned(),
+		);
+		sync(app);
 	}
-	app.carly.notice = Some(
-		stencil_i18n::tr!("files_carly.carly_mod.carly_s_voice_needs_a_desktop_window").into_owned(),
-	);
-	sync(app);
 }
 
 /// The pill and conversation blocks share the window's questions. Keep
@@ -2161,7 +2185,7 @@ pub fn sync(app: &mut Tern) {
 		stencil_i18n::tr!("files_carly.carly_mod.talk_to_carly")
 	};
 	let notice = app.carly.notice.clone();
-	let mic_hidden = !thinks_here(app);
+	let mic_hidden = !thinks_here(app) && !cfg!(target_os = "android");
 	let dictation_phase = app.carly.dictation.phase(input).map(str::to_owned);
 	let last_turn = app.carly.turns.last().filter(|t| !t.past);
 	let answers = last_turn.is_some_and(Turn::shows);
