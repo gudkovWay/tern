@@ -69,12 +69,20 @@ enum AgentKind {
 	Carly,
 }
 
+/// The command a mobile chat block runs for ACP agent `id`.
+///
+/// The desktop catalog (`crate::agents`) is `cfg(desktop)`, while phones and
+/// the web build this view: keep the same `tern acp <id>` command here.
+pub(super) fn acp_command(id: &str) -> String {
+	stencil_i18n::tr!("cli.agents.tern_acp", id = stencil_i18n::Arg::display(&id))
+}
+
 impl AgentKind {
-	const fn command(self) -> &'static str {
+	fn command(self) -> String {
 		match self {
-			Self::Omp => "omp",
-			Self::Agy => "agy",
-			Self::Carly => "carly",
+			Self::Omp => String::from("omp"),
+			Self::Agy => acp_command("agy"),
+			Self::Carly => String::from("carly"),
 		}
 	}
 
@@ -1432,7 +1440,7 @@ fn launch_agent_session(app: &mut Tern) {
 		app.session.start_dir()
 	};
 
-	let cmd = agent.command().to_owned();
+	let cmd = agent.command();
 	phone_sheet::close(app);
 	touch::haptic(app, Haptic::Success);
 
@@ -2101,6 +2109,19 @@ pub(super) fn platform_sign_blocking(
 	_payload: &str,
 ) -> Result<String, String> {
 	Err(String::from("Подпись отпечатком доступна только на Android"))
+}
+
+#[cfg(test)]
+mod agent_command_tests {
+	use super::*;
+
+	#[test]
+	fn agy_launches_tern_acp_chat() {
+		assert_eq!(AgentKind::Agy.command(), acp_command("agy"));
+		assert!(AgentKind::Agy.command().starts_with("tern acp "));
+		assert_ne!(AgentKind::Agy.command(), "agy");
+		assert_eq!(AgentKind::Omp.command(), "omp");
+	}
 }
 
 #[cfg(test)]

@@ -226,6 +226,12 @@ fn spawn_agent_tab(
 ) {
 	use stencil_platform::android::device_bridge;
 
+	let command = if cmd == "agy" {
+		super::phone_cockpit::acp_command(cmd)
+	} else {
+		cmd.to_owned()
+	};
+
 	let mut full_prompt = String::new();
 	if !prompt.trim().is_empty() {
 		full_prompt.push_str(prompt.trim());
@@ -271,7 +277,7 @@ fn spawn_agent_tab(
 	match crate::plugins::ops::agents::start(
 		app,
 		cwd,
-		Some(cmd.to_owned()),
+		Some(command),
 		full_prompt,
 		Some(AgentPlacement::NewTab),
 		false,
