@@ -569,6 +569,20 @@ pub enum Ask {
 		/// The pane.
 		pane: u64,
 	},
+	/// Inline voice-dictation action fired from the composer bar.
+	#[cfg(native)]
+	VoiceAction {
+		/// The pane.
+		pane:   u64,
+		/// Requested action (`Cancel`, `TogglePause`, `Finish`, `Retry`).
+		action: tern_surface::VoiceAction,
+	},
+	/// Submit/steer the prompt draft on mobile while the agent is busy without
+	/// tapping Stop (preserving AGY `/swarm` workers and OMP background tasks).
+	SendWhileBusy {
+		/// The pane.
+		pane: u64,
+	},
 	/// Edit pane `pane`'s composer draft in the draft editor (its expand
 	/// button, [`super::draft`]).
 	EditDraft {
@@ -1467,6 +1481,11 @@ impl Views {
 					Output::Enhance { .. } => asks.push(Ask::Enhance { pane }),
 					#[cfg(not(native))]
 					Output::Enhance { .. } => {},
+					#[cfg(native)]
+					Output::VoiceAction(action) => asks.push(Ask::VoiceAction { pane, action }),
+					#[cfg(not(native))]
+					Output::VoiceAction(_) => {},
+					Output::SendWhileBusy => asks.push(Ask::SendWhileBusy { pane }),
 					Output::EditDraft => asks.push(Ask::EditDraft { pane }),
 					Output::Pasted { text, card } => {
 						let card = card.and_then(|id| {
@@ -3354,6 +3373,15 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 			Ask::Voice { pane } => super::phone_voice::toggle_for_pane(app, pane),
 			#[cfg(native)]
 			Ask::Enhance { pane } => super::phone_voice::toggle_enhance_for_pane(app, pane),
+			#[cfg(native)]
+			Ask::VoiceAction { pane, action } => {
+				super::phone_voice::handle_inline_voice_action(app, pane, action);
+			},
+			Ask::SendWhileBusy { pane } => {
+				#[cfg(native)]
+				super::phone_voice::on_submit(app);
+				let _ = super::composer::send_submit_enter(app, pane);
+			},
 			Ask::EditDraft { pane } => {
 				super::draft::open(app, pane);
 			},

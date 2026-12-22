@@ -560,6 +560,7 @@ impl View {
 		decos |= sync_attach(&mut cx);
 		decos |= sync_voice(&mut cx);
 		decos |= sync_enhance(&mut cx);
+		decos |= sync_busy_send(&mut cx);
 		changed |= sync_expand(&mut cx);
 		changed |= sync_slot(&mut cx);
 		decos |= sync_place(&mut cx);

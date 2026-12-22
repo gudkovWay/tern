@@ -996,6 +996,13 @@ pub enum Output {
 		/// The sparkle button.
 		anchor: NodeId,
 	},
+	/// User tapped an inline voice-dictation control mounted inside the composer
+	/// bar (`×`, `||`/`▶`, `✓ Готово`, `Повторить`).
+	VoiceAction(VoiceAction),
+	/// User tapped the mobile Send button while the agent is `Working`
+	/// (`omp.composer.stop` visible) to steer/queue the prompt without stopping
+	/// the running turn or background swarm.
+	SendWhileBusy,
 	/// Edit the composer's draft in the host's editor: the expand button at
 	/// the composer's top right ([`Env::draft_editor`]). The host reads it with
 	/// [`View::draft`] and hands it back with [`View::redraft`].
@@ -1940,12 +1947,60 @@ pub enum EnhanceFx<'a> {
 	UndoReady,
 }
 
+/// Actions triggered by inline voice dictation controls mounted inside the
+/// composer bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceAction {
+	/// Cancel recording / dismiss error.
+	Cancel,
+	/// Pause or resume active recording.
+	TogglePause,
+	/// Finish recording and run transcription.
+	Finish,
+	/// Retry failed transcription.
+	Retry,
+}
+
+/// Live visual state of inline voice dictation rendered directly inside a chat
+/// composer card (replacing the composer bar row in place, with bottom-edge
+/// VoiceGlow aurora inside the card itself).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VoiceFx<'a> {
+	/// Voice dictation inactive inside this composer: restore normal bar.
+	Idle,
+	/// Initializing microphone capture.
+	Starting,
+	/// Actively recording (or paused): updates timer, 16-bar waveform, and
+	/// bottom-edge aurora live in place.
+	Recording {
+		/// Whether recording is currently paused.
+		paused:  bool,
+		/// Formatted `MM:SS` timer text.
+		timer:   &'a str,
+		/// Smoothed normalized RMS amplitude (`0.0..=1.0`).
+		level:   f32,
+		/// Recent normalized RMS samples for the waveform bars.
+		samples: &'a [f32],
+	},
+	/// Sending recorded PCM to GigaAM STT.
+	Transcribing,
+	/// Inline error with retry affordance.
+	Error(&'a str),
+}
+
 impl View {
 	/// Updates the inline prompt-enhancer chrome and in-place OpenCode-Reloaded
 	/// rewrite sweep directly on this view's composer card.
 	pub fn set_enhance_fx(&self, ui: &mut stencil_ui::Document, fx: EnhanceFx<'_>) {
 		let mut st = self.st.borrow_mut();
 		apply_enhance_fx(ui, &mut st, fx);
+	}
+
+	/// Updates inline voice dictation chrome directly inside this view's
+	/// composer card (reusing the card's bottom-edge VoiceGlow aurora and
+	/// swapping the composer bar row in place).
+	pub fn set_voice_fx(&self, ui: &mut stencil_ui::Document, fx: VoiceFx<'_>) {
+		apply_voice_fx(ui, &self.st, fx);
 	}
 }
 
@@ -1968,8 +2023,11 @@ pub(crate) struct Composer {
 	/// The composer bar's inline prompt-enhancer sparkle button
 	/// ([`sync_enhance`]), while drawn.
 	enhance:        Option<NodeId>,
+	/// Mobile Send-while-working button (`[➤]` beside `[■]` Stop when the
+	/// agent is busy and the draft is non-empty, [`sync_busy_send`]).
+	busy_send:      Option<NodeId>,
 	/// Bottom-edge VoiceGlow aurora mounted inside the composer card while
-	/// enhancing or decoding a prompt rewrite.
+	/// enhancing, decoding, or recording voice.
 	enh_aurora:     Option<NodeId>,
 	/// Orbiting GPU `perimeter-gradient()` ring mounted inside the composer
 	/// card while enhancing or decoding a prompt rewrite.
@@ -1977,6 +2035,9 @@ pub(crate) struct Composer {
 	/// In-place OpenCode-Reloaded decode overlay (`overlay`, `done`, `wave`,
 	/// `raw`) mounted over the composer editor during a rewrite sweep.
 	enh_decode:     Option<[NodeId; 4]>,
+	/// Inline voice-recording bar mounted inside `[data-role='omp.composer.bar']`
+	/// while voice dictation targets this pane's composer.
+	voice_inline:   Option<InlineVoiceDom>,
 	/// The expand button at the composer's top right ([`sync_expand`]), while
 	/// drawn.
 	expand:         Option<NodeId>,

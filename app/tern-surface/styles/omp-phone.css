@@ -593,7 +593,8 @@
 		   share and window, which run along the composer's foot under it */
 		.sf-chat-reader .sf-attach,
 		.sf-chat-reader .sf-enhance,
-		.sf-chat-reader .sf-voice {
+		.sf-chat-reader .sf-voice,
+		.sf-chat-reader .sf-busy-send {
 			--sf-attach: var(--tp-ctl);
 			width: var(--sf-attach);
 			height: var(--sf-attach);
@@ -623,6 +624,17 @@
 				position: relative;
 				width: 18px;
 				height: 18px;
+			}
+		}
+		.sf-chat-reader .sf-busy-send {
+			margin-left: 4px;
+			margin-right: 0;
+			color: #ffffff;
+			&::before {
+				background: var(--accent-fill, #e07a5f);
+			}
+			&:active::before {
+				background: var(--accent-fill-press, #c8684e);
 			}
 		}
 		.sf-chat-reader .sf-enhance {

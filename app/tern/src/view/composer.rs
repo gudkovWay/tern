@@ -422,6 +422,29 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 	}
 }
 
+/// Sends a bare Return directly to pane `id` to submit/steer the current draft
+/// while the agent is busy (bypassing mobile `phone_newline` without invoking
+/// Stop/`session/cancel`, so AGY `/swarm` workers stay alive).
+pub fn send_submit_enter(app: &mut Tern, id: u64) -> bool {
+	let Some(handle) = app.stage.grid_handle(id) else {
+		return false;
+	};
+	let term = app.session.term_or_mirror_mut(id);
+	let mut sent_ok = false;
+	handle.with_term(&mut app.ui, term, |grid, doc, term| {
+		let Some(term) = term else {
+			return;
+		};
+		grid.type_key(doc, term, TermKey::Enter, Mods::EMPTY, None);
+		sent_ok = true;
+	});
+	if sent_ok {
+		sending(app, id, Sending::Key(TermKey::Enter, Mods::EMPTY, None));
+		app.render();
+	}
+	sent_ok
+}
+
 /// Sends a newline key (`Shift+Enter` when Kitty/modifyOtherKeys is active,
 /// otherwise `Ctrl+J` LF) to pane `id` so a phone soft keyboard's Enter key
 /// breaks the line inside a live prompt composer instead of submitting.

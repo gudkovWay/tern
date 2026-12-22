@@ -946,6 +946,119 @@ pub(super) fn sync_enhance(cx: &mut Cx<'_>) -> bool {
 	!already
 }
 
+/// Keeps a mobile Send-while-working button (`button.sf-deco.sf-busy-send`)
+/// directly before `[data-role='omp.composer.stop']` while the agent is busy
+/// (`stop` shown, no `send` button) and the draft is non-empty: tapping it
+/// submits/steers the new prompt without pressing Stop (preserving AGY `/swarm`
+/// workers and OMP background tasks).
+pub(super) fn sync_busy_send(cx: &mut Cx<'_>) -> bool {
+	let host = bar_el(cx).filter(|_| cx.env.phone);
+	let stop_btn = host.and_then(|h| {
+		cx.ui.children(h).iter().copied().find(|&c| {
+			cx.ui.attr(c, "data-role").and_then(|v| v.text()).as_deref()
+				== Some("omp.composer.stop")
+		})
+	});
+	let has_send = host.is_some_and(|h| {
+		cx.ui.children(h).iter().any(|&c| {
+			cx.ui.attr(c, "data-role").and_then(|v| v.text()).as_deref()
+				== Some("omp.composer.send")
+		})
+	});
+	let has_draft = composer_editor(cx.ui, cx.st)
+		.is_some_and(|(_, m)| kinds::editor::has_content(cx.ui, m));
+	let show = host.is_some() && stop_btn.is_some() && !has_send && has_draft;
+	let old = cx
+		.st
+		.composer
+		.busy_send
+		.take()
+		.filter(|&el| cx.ui.contains(el));
+	let (Some(host), Some(stop_el)) = (host.filter(|_| show), stop_btn.filter(|_| show)) else {
+		let Some(el) = old else {
+			return false;
+		};
+		cx.ui.remove(el);
+		return true;
+	};
+	let el = old.unwrap_or_else(|| {
+		let el = cx.ui.create(Tag::Button);
+		cx.ui.add_class(el, "sf-deco");
+		cx.ui.add_class(el, "sf-busy-send");
+		cx.ui.set_attr(el, "aria-label", "Отправить без остановки");
+		cx.ui.set_attr(el, "title", "Отправить без остановки");
+		chips::append_icon(cx.ui, el, Icon::Send);
+		cx.on(el, EventKind::PointerDown, |_, _, ev| ev.keep_focus());
+		cx.on(el, EventKind::Click, |st, _, ev| {
+			ev.stop();
+			st.out.push(Output::SendWhileBusy);
+		});
+		el
+	});
+	let kids = cx.ui.children(host);
+	let si = kids.iter().position(|&k| k == stop_el);
+	let ei = kids.iter().position(|&k| k == el);
+	let already = si.is_some() && ei == si.and_then(|i| i.checked_sub(1));
+	if !already {
+		cx.ui.insert_before(host, el, Some(stop_el));
+	}
+	cx.st.composer.busy_send = Some(el);
+	!already
+}
+
+/// Live DOM handles for the inline voice bar mounted inside
+/// `[data-role='omp.composer.bar']`.
+pub(super) struct InlineVoiceDom {
+	root:      NodeId,
+	mode:      InlineVoiceMode,
+	timer:     Option<NodeId>,
+	dot:       Option<NodeId>,
+	pause_btn: Option<NodeId>,
+	bars:      Vec<NodeId>,
+	paused:    bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineVoiceMode {
+	Starting,
+	Recording,
+	Transcribing,
+	Error,
+}
+
+const INLINE_VOICE_BARS: usize = 16;
+
+fn ensure_composer_aurora(
+	ui: &mut stencil_ui::Document,
+	st: &mut State,
+	col: NodeId,
+) -> NodeId {
+	let aurora = st
+		.composer
+		.enh_aurora
+		.filter(|&el| ui.contains(el))
+		.unwrap_or_else(|| {
+			let wrap = ui.create(Tag::Div);
+			ui.add_class(wrap, "sf-enh-aurora");
+			ui.set_attr(wrap, "aria-hidden", "true");
+			for cls in ["sf-enh-lobe-ember", "sf-enh-lobe-violet", "sf-enh-lobe-cyan"] {
+				let lobe = ui.create(Tag::Span);
+				ui.add_class(lobe, "sf-enh-lobe");
+				ui.add_class(lobe, cls);
+				ui.append(wrap, lobe);
+			}
+			let first = ui.children(col).first().copied();
+			ui.insert_before(col, wrap, first);
+			wrap
+		});
+	if ui.parent(aurora) != Some(col) {
+		let first = ui.children(col).first().copied();
+		ui.insert_before(col, aurora, first);
+	}
+	st.composer.enh_aurora = Some(aurora);
+	aurora
+}
+
 /// Applies [`EnhanceFx`] directly onto the composer card and editor row:
 /// VoiceGlow bottom aurora + GPU `perimeter-gradient()` while thinking,
 /// in-place OpenCode-Reloaded character-sweep overlay while decoding, and a
@@ -997,29 +1110,8 @@ pub(super) fn apply_enhance_fx(
 
 	if active_glow {
 		if let Some(col) = composer_el {
-			let aurora = st
-				.composer
-				.enh_aurora
-				.filter(|&el| ui.contains(el))
-				.unwrap_or_else(|| {
-					let wrap = ui.create(Tag::Div);
-					ui.add_class(wrap, "sf-enh-aurora");
-					ui.set_attr(wrap, "aria-hidden", "true");
-					for cls in ["sf-enh-lobe-ember", "sf-enh-lobe-violet", "sf-enh-lobe-cyan"] {
-						let lobe = ui.create(Tag::Span);
-						ui.add_class(lobe, "sf-enh-lobe");
-						ui.add_class(lobe, cls);
-						ui.append(wrap, lobe);
-					}
-					let first = ui.children(col).first().copied();
-					ui.insert_before(col, wrap, first);
-					wrap
-				});
-			if ui.parent(aurora) != Some(col) {
-				let first = ui.children(col).first().copied();
-				ui.insert_before(col, aurora, first);
-			}
-			st.composer.enh_aurora = Some(aurora);
+			let aurora = ensure_composer_aurora(ui, st, col);
+			ui.style(aurora).clear(Property::Opacity);
 
 			let peri = st
 				.composer
@@ -1038,7 +1130,8 @@ pub(super) fn apply_enhance_fx(
 			st.composer.enh_peri = Some(peri);
 		}
 	} else {
-		if let Some(el) = st.composer.enh_aurora.take()
+		if st.composer.voice_inline.is_none()
+			&& let Some(el) = st.composer.enh_aurora.take()
 			&& ui.contains(el)
 		{
 			ui.remove(el);
@@ -1090,6 +1183,274 @@ pub(super) fn apply_enhance_fx(
 				ui.remove(ov);
 			}
 		},
+	}
+}
+
+/// Applies inline voice dictation UI directly inside the composer card and
+/// `[data-role='omp.composer.bar']` (unified VoiceGlow + live RMS bars +
+/// controls inside the prompt box, eliminating the separate bottom pill).
+pub(super) fn apply_voice_fx(
+	ui: &mut stencil_ui::Document,
+	rc: &std::rc::Rc<std::cell::RefCell<State>>,
+	fx: super::VoiceFx<'_>,
+) {
+	use super::{VoiceAction, VoiceFx};
+
+	let mut st = rc.borrow_mut();
+	let ids = st.composer.ids.borrow();
+	let composer_el = ids
+		.col
+		.as_deref()
+		.and_then(|id| st.nodes.get(id))
+		.map(|m| m.el)
+		.filter(|&el| ui.contains(el));
+	let bar_el = ids
+		.bar
+		.as_deref()
+		.and_then(|id| st.nodes.get(id))
+		.map(|m| m.el)
+		.filter(|&el| ui.contains(el));
+	drop(ids);
+
+	if matches!(fx, VoiceFx::Idle) {
+		if let Some(col) = composer_el {
+			ui.remove_class(col, "sf-voice-rec");
+			ui.remove_class(col, "sf-voice-paused");
+			ui.remove_class(col, "sf-voice-busy");
+		}
+		if let Some(bar) = bar_el {
+			ui.remove_class(bar, "sf-voice-active");
+		}
+		if let Some(dom) = st.composer.voice_inline.take()
+			&& ui.contains(dom.root)
+		{
+			ui.remove(dom.root);
+		}
+		let enhancing = composer_el.is_some_and(|c| {
+			ui.has_class(c, "sf-enhancing") || ui.has_class(c, "sf-decoding")
+		});
+		if !enhancing
+			&& let Some(el) = st.composer.enh_aurora.take()
+			&& ui.contains(el)
+		{
+			ui.remove(el);
+		}
+		return;
+	}
+
+	let (Some(col), Some(bar)) = (composer_el, bar_el) else {
+		return;
+	};
+
+	let is_rec = matches!(fx, VoiceFx::Recording { .. });
+	let is_paused = matches!(fx, VoiceFx::Recording { paused: true, .. });
+	let is_busy = matches!(fx, VoiceFx::Starting | VoiceFx::Transcribing);
+	ui.toggle_class(col, "sf-voice-rec", is_rec);
+	ui.toggle_class(col, "sf-voice-paused", is_paused);
+	ui.toggle_class(col, "sf-voice-busy", is_busy);
+	ui.add_class(bar, "sf-voice-active");
+
+	let aurora = ensure_composer_aurora(ui, &mut st, col);
+	if let VoiceFx::Recording { paused, level, .. } = fx {
+		let op = if paused { 0.28 } else { (0.42 + level.clamp(0.0, 1.0) * 0.58).min(1.0) };
+		ui.style(aurora).set(Property::Opacity, op);
+	} else {
+		ui.style(aurora).clear(Property::Opacity);
+	}
+
+	let want_mode = match fx {
+		VoiceFx::Starting => InlineVoiceMode::Starting,
+		VoiceFx::Recording { .. } => InlineVoiceMode::Recording,
+		VoiceFx::Transcribing => InlineVoiceMode::Transcribing,
+		VoiceFx::Error(_) => InlineVoiceMode::Error,
+		VoiceFx::Idle => unreachable!(),
+	};
+
+	// Fast in-place update while recording so buttons never rebuild mid-tap.
+	if let VoiceFx::Recording { paused, timer, samples, .. } = fx
+		&& let Some(dom) = st.composer.voice_inline.as_mut()
+		&& dom.mode == InlineVoiceMode::Recording
+		&& ui.contains(dom.root)
+	{
+		if ui.parent(dom.root) != Some(bar) {
+			ui.append(bar, dom.root);
+		}
+		if let Some(t) = dom.timer
+			&& ui.contains(t)
+		{
+			ui.set_text(t, timer);
+		}
+		if let Some(d) = dom.dot
+			&& ui.contains(d)
+		{
+			ui.toggle_class(d, "paused", paused);
+		}
+		if dom.paused != paused
+			&& let Some(pb) = dom.pause_btn
+			&& ui.contains(pb)
+		{
+			dom.paused = paused;
+			let kids: Vec<NodeId> = ui.children(pb).to_vec();
+			for k in kids {
+				ui.remove(k);
+			}
+			chips::append_icon(ui, pb, if paused { Icon::Play } else { Icon::Pause });
+			ui.set_attr(pb, "aria-label", if paused { "Продолжить" } else { "Пауза" });
+		}
+		update_inline_voice_bars(ui, &dom.bars, samples, paused);
+		return;
+	}
+
+	// Rebuild inline voice bar on mode transition.
+	if let Some(old) = st.composer.voice_inline.take()
+		&& ui.contains(old.root)
+	{
+		ui.remove(old.root);
+	}
+
+	let hook_action = |ui: &mut stencil_ui::Document, btn: NodeId, act: VoiceAction| {
+		super::cx::on_doc(ui, rc, btn, EventKind::PointerDown, |_, _, ev| ev.keep_focus());
+		super::cx::on_doc(ui, rc, btn, EventKind::Click, move |st, _, ev| {
+			ev.stop();
+			st.out.push(Output::VoiceAction(act));
+		});
+	};
+
+	let root = ui.create(Tag::Div);
+	ui.add_class(root, "sf-voice-bar");
+
+	let cancel = ui.create(Tag::Button);
+	ui.add_class(cancel, "sf-vb-cancel");
+	ui.set_attr(cancel, "aria-label", "Отменить");
+	chips::append_icon(ui, cancel, Icon::X);
+	hook_action(ui, cancel, VoiceAction::Cancel);
+	ui.append(root, cancel);
+
+	let mut timer_el = None;
+	let mut dot_el = None;
+	let mut pause_el = None;
+	let mut bars = Vec::new();
+	let mut paused_state = false;
+
+	match fx {
+		VoiceFx::Starting | VoiceFx::Transcribing => {
+			let st_span = ui.create(Tag::Span);
+			ui.add_class(st_span, "sf-vb-status");
+			let msg = if matches!(fx, VoiceFx::Starting) {
+				"Включаю микрофон…"
+			} else {
+				"Распознаю (GigaAM)…"
+			};
+			ui.set_text(st_span, msg);
+			ui.append(root, st_span);
+		},
+		VoiceFx::Recording { paused, timer, samples, .. } => {
+			paused_state = paused;
+			let meta = ui.create(Tag::Span);
+			ui.add_class(meta, "sf-vb-meta");
+			let dot = ui.create(Tag::Span);
+			ui.add_class(dot, "sf-vb-dot");
+			ui.toggle_class(dot, "paused", paused);
+			let t = ui.create(Tag::Span);
+			ui.add_class(t, "sf-vb-time");
+			ui.set_text(t, timer);
+			ui.append(meta, dot);
+			ui.append(meta, t);
+			ui.append(root, meta);
+			dot_el = Some(dot);
+			timer_el = Some(t);
+
+			let wave = ui.create(Tag::Div);
+			ui.add_class(wave, "sf-vb-wave");
+			bars.reserve(INLINE_VOICE_BARS);
+			for idx in 0..INLINE_VOICE_BARS {
+				let bar_node = ui.create(Tag::Span);
+				ui.add_class(bar_node, "sf-vb-bar");
+				let band = if idx < INLINE_VOICE_BARS / 3 {
+					"sf-vb-bar-ember"
+				} else if idx < (INLINE_VOICE_BARS * 2) / 3 {
+					"sf-vb-bar-violet"
+				} else {
+					"sf-vb-bar-cyan"
+				};
+				ui.add_class(bar_node, band);
+				ui.append(wave, bar_node);
+				bars.push(bar_node);
+			}
+			update_inline_voice_bars(ui, &bars, samples, paused);
+			ui.append(root, wave);
+
+			let pause = ui.create(Tag::Button);
+			ui.add_class(pause, "sf-vb-pause");
+			ui.set_attr(pause, "aria-label", if paused { "Продолжить" } else { "Пауза" });
+			chips::append_icon(ui, pause, if paused { Icon::Play } else { Icon::Pause });
+			hook_action(ui, pause, VoiceAction::TogglePause);
+			ui.append(root, pause);
+			pause_el = Some(pause);
+
+			let done = ui.create(Tag::Button);
+			ui.add_class(done, "sf-vb-done");
+			ui.set_attr(done, "aria-label", "Готово");
+			chips::append_icon(ui, done, Icon::Check);
+			let lbl = ui.create(Tag::Span);
+			ui.set_text(lbl, "Готово");
+			ui.append(done, lbl);
+			hook_action(ui, done, VoiceAction::Finish);
+			ui.append(root, done);
+		},
+		VoiceFx::Error(err) => {
+			let st_span = ui.create(Tag::Span);
+			ui.add_class(st_span, "sf-vb-status");
+			ui.add_class(st_span, "err");
+			ui.set_text(st_span, err);
+			ui.append(root, st_span);
+
+			let retry = ui.create(Tag::Button);
+			ui.add_class(retry, "sf-vb-done");
+			ui.set_text(retry, "Повторить");
+			hook_action(ui, retry, VoiceAction::Retry);
+			ui.append(root, retry);
+		},
+		VoiceFx::Idle => unreachable!(),
+	}
+
+	ui.append(bar, root);
+	st.composer.voice_inline = Some(InlineVoiceDom {
+		root,
+		mode: want_mode,
+		timer: timer_el,
+		dot: dot_el,
+		pause_btn: pause_el,
+		bars,
+		paused: paused_state,
+	});
+}
+
+fn update_inline_voice_bars(
+	ui: &mut stencil_ui::Document,
+	bars: &[NodeId],
+	samples: &[f32],
+	paused: bool,
+) {
+	let n = bars.len().max(1);
+	let s_len = samples.len();
+	for (idx, &bar) in bars.iter().enumerate() {
+		if !ui.contains(bar) {
+			continue;
+		}
+		let sample = if s_len == 0 {
+			0.08
+		} else {
+			let si = (idx * s_len) / n;
+			samples[si.min(s_len - 1)]
+		};
+		let norm = (idx as f32 + 0.5) / n as f32;
+		let envelope = 0.46 + 0.54 * (norm * std::f32::consts::PI).sin();
+		let boosted = if paused { 0.08 } else { sample.clamp(0.0, 1.0).powf(0.55) };
+		let h = (4.0 + boosted * 18.0 * envelope).round();
+		ui.style(bar).set(Property::Height, Length::Px(h));
+		ui.style(bar)
+			.set(Property::Opacity, if paused { 0.35 } else { (0.48 + boosted * 0.52).min(1.0) });
 	}
 }
 

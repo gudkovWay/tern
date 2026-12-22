@@ -157,6 +157,7 @@ pub struct DictationController {
 	aurora_rim:       Option<NodeId>,
 	phase:            Phase,
 	enhance:          EnhanceState,
+	inline_voice_pane: Option<u64>,
 	target:           Option<VoiceTarget>,
 	capture_id:       u64,
 	request_id:       u64,
@@ -184,6 +185,7 @@ impl Default for DictationController {
 			aurora_rim:       None,
 			phase:            Phase::Idle,
 			enhance:          EnhanceState::Idle,
+			inline_voice_pane: None,
 			target:           None,
 			capture_id:       0,
 			request_id:       0,
@@ -222,6 +224,30 @@ pub fn toggle_for_pane(app: &mut Tern, pane: u64) {
 	let host = hosts::host_of(pane);
 	let instance = app.session.pane(pane).map_or(0, |p| p.instance);
 	toggle(app, VoiceTarget::Pane { host, pane, instance });
+}
+
+/// Clears transient inline enhance state when the user submits a prompt.
+pub fn on_submit(app: &mut Tern) {
+	clear_inline_enhance(app);
+}
+
+/// Handles an inline voice control tap emitted from `[data-role='omp.composer.bar']`.
+pub fn handle_inline_voice_action(
+	app: &mut Tern,
+	pane: u64,
+	action: tern_surface::VoiceAction,
+) {
+	if app.phone_ui.voice.inline_voice_pane != Some(pane)
+		&& !matches!(app.phone_ui.voice.target, Some(VoiceTarget::Pane { pane: p, .. }) if p == pane)
+	{
+		return;
+	}
+	match action {
+		tern_surface::VoiceAction::Cancel => cancel(app),
+		tern_surface::VoiceAction::TogglePause => toggle_pause(app),
+		tern_surface::VoiceAction::Finish => finish_and_transcribe(app),
+		tern_surface::VoiceAction::Retry => retry_transcribe(app),
+	}
 }
 
 /// Toggles inline LLM prompt enhancement directly inside pane `pane`'s composer:
@@ -863,6 +889,16 @@ fn push_composer_enhance_fx(app: &mut Tern, pane: u64, fx: tern_surface::Enhance
 	}
 }
 
+fn push_composer_voice_fx(app: &mut Tern, pane: u64, fx: tern_surface::VoiceFx<'_>) {
+	let Tern { ui, session, stage, .. } = app;
+	let Some(term) = session.pane(pane).and_then(|p| p.term.as_ref()) else {
+		return;
+	};
+	if let Some(view) = stage.surfaces_only_mut(pane).and_then(|v| v.live_mut(term)) {
+		view.set_voice_fx(ui, fx);
+	}
+}
+
 fn clear_inline_enhance(app: &mut Tern) {
 	let prev = std::mem::take(&mut app.phone_ui.voice.enhance);
 	let pane = match prev {
@@ -1032,6 +1068,23 @@ fn tick(app: &mut Tern) {
 /// fine harmonic ticks in place so buttons (`×`, `||`, `Готово`) are never
 /// torn down mid-tap.
 fn update_live_recording(app: &mut Tern) {
+	if let Some(pane) = app.phone_ui.voice.inline_voice_pane {
+		let secs = total_elapsed_secs(&app.phone_ui.voice);
+		let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
+		let level = app.phone_ui.voice.smooth_level.clamp(0.0, 1.0);
+		let samples = app.phone_ui.voice.wave;
+		push_composer_voice_fx(
+			app,
+			pane,
+			tern_surface::VoiceFx::Recording {
+				paused:  false,
+				timer:   &timer,
+				level,
+				samples: &samples,
+			},
+		);
+		return;
+	}
 	if let Some(t_node) = app.phone_ui.voice.timer_node
 		&& app.ui.contains(t_node)
 	{
@@ -1363,6 +1416,68 @@ fn render(app: &mut Tern) {
 		return;
 	}
 	let phase = app.phone_ui.voice.phase.clone();
+	let target_pane = match app.phone_ui.voice.target {
+		Some(VoiceTarget::Pane { pane, .. }) if !matches!(phase, Phase::Idle) => Some(pane),
+		_ => None,
+	};
+
+	if let Some(old_pane) = app.phone_ui.voice.inline_voice_pane
+		&& Some(old_pane) != target_pane
+	{
+		push_composer_voice_fx(app, old_pane, tern_surface::VoiceFx::Idle);
+		app.phone_ui.voice.inline_voice_pane = None;
+	}
+
+	// Unified in-composer voice bar for chat panes: hide the detached #tn-ph-voice
+	// pill completely and render directly inside `.sf-col[data-role^='omp.editor']`.
+	if let Some(pane) = target_pane {
+		app.ui.set_attr(root, "hidden", true);
+		let kids: Vec<NodeId> = app.ui.children(root).to_vec();
+		for kid in kids {
+			app.ui.remove(kid);
+		}
+		app.phone_ui.voice.timer_node = None;
+		app.phone_ui.voice.bar_nodes.clear();
+		app.phone_ui.voice.aurora_node = None;
+		app.phone_ui.voice.aurora_lobes = [None; 3];
+		app.phone_ui.voice.aurora_rim = None;
+		app.phone_ui.voice.inline_voice_pane = Some(pane);
+
+		let secs = total_elapsed_secs(&app.phone_ui.voice);
+		let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
+		let level = app.phone_ui.voice.smooth_level.clamp(0.0, 1.0);
+		let samples = app.phone_ui.voice.wave;
+		match &phase {
+			Phase::Starting => {
+				push_composer_voice_fx(app, pane, tern_surface::VoiceFx::Starting);
+			},
+			Phase::Recording { paused } => {
+				push_composer_voice_fx(
+					app,
+					pane,
+					tern_surface::VoiceFx::Recording {
+						paused:  *paused,
+						timer:   &timer,
+						level,
+						samples: &samples,
+					},
+				);
+			},
+			Phase::Transcribing => {
+				push_composer_voice_fx(app, pane, tern_surface::VoiceFx::Transcribing);
+			},
+			Phase::Error(err) => {
+				push_composer_voice_fx(app, pane, tern_surface::VoiceFx::Error(err));
+			},
+			Phase::Idle | Phase::SmartDraft { .. } => {
+				push_composer_voice_fx(app, pane, tern_surface::VoiceFx::Idle);
+				app.phone_ui.voice.inline_voice_pane = None;
+			},
+		}
+		app.render();
+		return;
+	}
+
 	let is_idle = matches!(phase, Phase::Idle);
 	let is_smart = matches!(phase, Phase::SmartDraft { .. });
 	let is_enhancing = matches!(phase, Phase::SmartDraft { busy: true, .. });
