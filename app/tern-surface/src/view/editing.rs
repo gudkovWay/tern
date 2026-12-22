@@ -28,6 +28,21 @@ impl View {
 		Accepting::new(ui, &st).accepts(op)
 	}
 
+	/// Whether a bare Return on a phone soft keyboard should insert a newline
+	/// instead of submitting: focus is in a multi-line `Kind::Editor` composer
+	/// (not a single-line `Kind::Input`), and no modal picker or caret
+	/// completion list is open (where Return accepts the highlighted row).
+	pub fn wants_phone_newline(&self, ui: &stencil_ui::Document) -> bool {
+		let st = self.st.borrow();
+		if !replayable(ui, &st) {
+			return false;
+		}
+		if open_picker(ui, &st).is_some() || list_at_caret(ui, &st) {
+			return false;
+		}
+		focused_editor(&st).is_some_and(|m| m.kind == Kind::Editor)
+	}
+
 	/// The commands of `commands` the focused editor takes now
 	/// ([`View::accepts`]), finding the open picker and the focused editor
 	/// once for all of them.

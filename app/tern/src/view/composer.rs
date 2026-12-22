@@ -322,7 +322,8 @@ impl Keys {
 		if inserts || pastes {
 			takes.push(E::Paste);
 		}
-		let phone_newline = inserts && super::phone::on(app);
+		let phone_newline =
+			super::phone::on(app) && view.is_some_and(|v| v.wants_phone_newline(&app.ui));
 		Self {
 			keyboard,
 			takes,
@@ -342,7 +343,7 @@ impl Keys {
 			|| (apple_paste(self.keyboard, press) && self.pastes))
 			&& !super::keys::unbound(press))
 			|| (self.sleeps && is_return(press))
-			|| (self.phone_newline && matches!(press.key, Key::Enter))
+			|| (self.phone_newline && is_return(press))
 	}
 
 	/// Whether typed text goes over its selection ([`insert`]).
@@ -400,8 +401,16 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 	if super::keys::unbound(press) {
 		return false;
 	}
-	if super::phone::on(app) && matches!(press.key, Key::Enter) && accepts(app, EditOp::Insert("\n")) {
-		return apply(app, EditOp::Insert("\n"));
+	if super::phone::on(app)
+		&& is_return(press)
+		&& focused_view(app).is_some_and(|v| v.wants_phone_newline(&app.ui))
+	{
+		if accepts(app, EditOp::Insert("\n")) {
+			return apply(app, EditOp::Insert("\n"));
+		}
+		if let Some(id) = focused_grid(app) {
+			return send_phone_newline(app, id);
+		}
 	}
 	if let Some(taken) = sleeping_return(app, press) {
 		return taken;
@@ -411,6 +420,34 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 		Some(command) => run(app, command),
 		None => apple_paste(keyboard, press) && reads_pastes(app) && run(app, EditCommand::Paste),
 	}
+}
+
+/// Sends a newline key (`Shift+Enter` when Kitty/modifyOtherKeys is active,
+/// otherwise `Ctrl+J` LF) to pane `id` so a phone soft keyboard's Enter key
+/// breaks the line inside a live prompt composer instead of submitting.
+fn send_phone_newline(app: &mut Tern, id: u64) -> bool {
+	let Some(handle) = app.stage.grid_handle(id) else {
+		return false;
+	};
+	let term = app.session.term_or_mirror_mut(id);
+	let mut sent_ok = false;
+	handle.with_term(&mut app.ui, term, |grid, doc, term| {
+		let Some(term) = term else {
+			return;
+		};
+		let screen = term.screen();
+		if screen.key_flags() != 0 || screen.modify_other_keys() != 0 {
+			grid.type_key(doc, term, TermKey::Enter, Mods::SHIFT, None);
+		} else {
+			grid.type_key(doc, term, TermKey::Char('j'), Mods::CTRL, None);
+		}
+		sent_ok = true;
+	});
+	if sent_ok {
+		sent(app, id, EditSent::Text("\n"));
+		app.render();
+	}
+	sent_ok
 }
 
 /// Runs text-editing command `command` in the focused composer (a key or
@@ -1165,5 +1202,26 @@ mod tests {
 		assert!(!launching(&app), "the launch is over");
 		set(&mut app, false);
 		assert_eq!(hold(&mut app, id), Hold::Nothing, "a launched agent's Returns go as typed");
+	}
+
+	#[test]
+	fn phone_enter_in_awake_composer_takes_return_without_selection() {
+		let enter = KeyPress::new(Key::Enter, Modifiers::default());
+		let ctrl_enter = KeyPress::new(Key::Enter, Modifiers { primary: true, ..Modifiers::default() });
+		let keys_phone = Keys {
+			keyboard:      Keyboard::Windows,
+			takes:         Vec::new(),
+			pastes:        false,
+			inserts:       false,
+			sleeps:        false,
+			phone_newline: true,
+		};
+		assert!(keys_phone.takes(&enter), "bare Enter is claimed on phone when phone_newline is active");
+		assert!(
+			!keys_phone.takes(&ctrl_enter),
+			"Ctrl+Enter stays unbound to phone_newline so external keyboards can still use chords"
+		);
+		let keys_desktop = Keys { phone_newline: false, ..keys_phone };
+		assert!(!keys_desktop.takes(&enter), "desktop Enter still submits normally");
 	}
 }
