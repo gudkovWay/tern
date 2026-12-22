@@ -212,6 +212,68 @@ pub fn mount(app: &mut Tern, parent: NodeId) {
 	app.phone_ui.voice.root = root;
 }
 
+/// Whether `pane`'s inline composer is currently visible on screen (focused and
+/// not covered by a pushed file page, lightbox, or image annotator).
+fn inline_host_visible(app: &Tern, pane: u64) -> bool {
+	app.session.focus_id() == Some(pane)
+		&& !super::lightbox::is_open(app)
+		&& !super::annotate::is_open(app)
+}
+
+/// Keeps inline-composer vs floating `#tn-ph-voice` presentation in sync
+/// whenever focus, pushed file pages, lightbox, or annotator visibility changes.
+pub fn sync_visibility(app: &mut Tern) {
+	let Some(VoiceTarget::Pane { pane, .. }) = app.phone_ui.voice.target else {
+		return;
+	};
+	if matches!(app.phone_ui.voice.phase, Phase::Idle | Phase::SmartDraft { .. }) {
+		return;
+	}
+	let want_inline = inline_host_visible(app, pane);
+	let is_inline = app.phone_ui.voice.inline_voice_pane == Some(pane);
+	if want_inline != is_inline {
+		render(app);
+	}
+}
+
+/// Returns to the chat pane currently owning the active voice recording (closing
+/// any covering file pages, lightbox, or annotator over it).
+fn jump_to_target_pane(app: &mut Tern) {
+	let Some(VoiceTarget::Pane { pane, .. }) = app.phone_ui.voice.target else {
+		return;
+	};
+	if super::annotate::is_open(app) {
+		super::annotate::close(app);
+	}
+	if super::lightbox::is_open(app) {
+		super::lightbox::close(app);
+	}
+	// If the currently focused pane is a pushed file page covering `pane`, pop
+	// back down to `pane` cleanly; otherwise focus `pane` directly.
+	if let Some(cur) = app.session.focus_id()
+		&& cur != pane
+	{
+		let mut depth = 0usize;
+		let mut at = cur;
+		let mut found = false;
+		while let Some(under) = app.session.covered(at) {
+			depth += 1;
+			if under == pane {
+				found = true;
+				break;
+			}
+			at = under;
+		}
+		if found {
+			super::file::phone::phone_pop(app, cur, depth);
+		} else {
+			app.session.focus(pane);
+		}
+	}
+	touch::haptic(app, Haptic::Selection);
+	render(app);
+}
+
 /// Whether the voice or inline prompt-enhancer controller needs periodic ticks.
 pub fn active(app: &Tern) -> bool {
 	!matches!(app.phone_ui.voice.phase, Phase::Idle)
@@ -1037,6 +1099,7 @@ fn tick_inline_enhance(app: &mut Tern) {
 
 fn tick(app: &mut Tern) {
 	poll(app);
+	sync_visibility(app);
 	tick_inline_enhance(app);
 	if let Phase::SmartDraft { shown_at, busy, suggestion, .. } = &app.phone_ui.voice.phase {
 		let Some(target) = app.phone_ui.voice.target else {
@@ -1417,12 +1480,21 @@ fn render(app: &mut Tern) {
 	}
 	let phase = app.phone_ui.voice.phase.clone();
 	let target_pane = match app.phone_ui.voice.target {
-		Some(VoiceTarget::Pane { pane, .. }) if !matches!(phase, Phase::Idle) => Some(pane),
+		Some(VoiceTarget::Pane { pane, .. })
+			if !matches!(phase, Phase::Idle | Phase::SmartDraft { .. }) =>
+		{
+			Some(pane)
+		},
 		_ => None,
 	};
+	// Only hide #tn-ph-voice and draw inside the chat composer when that chat
+	// pane is actually foreground/visible. When the user opens a file/image
+	// page, lightbox, or another tab while recording, fall back to the floating
+	// #tn-ph-voice pill so live recording remains clearly visible & controllable.
+	let inline_pane = target_pane.filter(|&pane| inline_host_visible(app, pane));
 
 	if let Some(old_pane) = app.phone_ui.voice.inline_voice_pane
-		&& Some(old_pane) != target_pane
+		&& Some(old_pane) != inline_pane
 	{
 		push_composer_voice_fx(app, old_pane, tern_surface::VoiceFx::Idle);
 		app.phone_ui.voice.inline_voice_pane = None;
@@ -1430,7 +1502,7 @@ fn render(app: &mut Tern) {
 
 	// Unified in-composer voice bar for chat panes: hide the detached #tn-ph-voice
 	// pill completely and render directly inside `.sf-col[data-role^='omp.editor']`.
-	if let Some(pane) = target_pane {
+	if let Some(pane) = inline_pane {
 		app.ui.set_attr(root, "hidden", true);
 		let kids: Vec<NodeId> = app.ui.children(root).to_vec();
 		for kid in kids {
@@ -1553,15 +1625,26 @@ fn render(app: &mut Tern) {
 			let mut wave_box = NodeId::default();
 			let mut timer_el = NodeId::default();
 			let pause_icon = if paused { Icon::Play } else { Icon::Pause };
+			let can_jump = target_pane.is_some();
 			ui!(retain &mut app.ui, root =>
 				<div class="pv-inner">
 					<button class="pv-cancel tp-press" type="button" aria-label="Отменить запись"
 						on:pointerdown={|_, ev| ev.keep_focus()}
 						on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
-					<span class="pv-meta">
-						<span class="pv-dot" class:paused={paused}/>
-						<span ref={&mut timer_el} class="pv-time">{timer}</span>
-					</span>
+					if can_jump {
+						<button class="pv-meta pv-jump tp-press" type="button"
+							aria-label="Вернуться в чат" title="Вернуться в чат"
+							on:pointerdown={|_, ev| ev.keep_focus()}
+							on:click={|doc, _| super::defer(doc, jump_to_target_pane)}>
+							<span class="pv-dot" class:paused={paused}/>
+							<span ref={&mut timer_el} class="pv-time">{timer}</span>
+						</button>
+					} else {
+						<span class="pv-meta">
+							<span class="pv-dot" class:paused={paused}/>
+							<span ref={&mut timer_el} class="pv-time">{timer}</span>
+						</span>
+					}
 					<div ref={&mut wave_box} class="pv-wave"/>
 					<button class="pv-pause tp-press" type="button" aria-label={if paused { "Продолжить" } else { "Пауза" }}
 						on:pointerdown={|_, ev| ev.keep_focus()}

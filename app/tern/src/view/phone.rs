@@ -159,6 +159,8 @@ impl Reaction for Phone {
 		super::phone_hosts::sync(app);
 		#[cfg(native)]
 		super::phone_plugins::sync_live(app);
+		#[cfg(native)]
+		super::phone_voice::sync_visibility(app);
 		if app.phone_ui.bar.open
 			&& (palette::is_open(app) || prefs::is_open(app) || inbox::is_open(app))
 		{

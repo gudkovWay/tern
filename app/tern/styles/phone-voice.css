@@ -354,6 +354,19 @@
 		min-width: 54px;
 	}
 
+	button.pv-meta.pv-jump {
+		height: 32px;
+		padding: 0 10px 0 8px;
+		border: 0;
+		border-radius: 999px;
+		background: rgba(255, 255, 255, 0.08);
+		color: var(--t1);
+		&:active {
+			background: rgba(255, 255, 255, 0.16);
+			transform: scale(0.96);
+		}
+	}
+
 	.pv-dot {
 		flex: none;
 		width: 8px;
