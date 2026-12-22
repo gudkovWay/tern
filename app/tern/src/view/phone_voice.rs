@@ -35,7 +35,8 @@ use crate::{
 };
 
 /// Stylesheet attached to the phone shell (`phone.rs`).
-pub(super) const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-voice.css");
+pub(super) const SHEET: stencil_ui::Sheet =
+	stencil_ui::sheet!("../../styles/phone-voice.css", effects);
 
 const WAVE_BARS: usize = 20;
 const TICK_MS: f64 = 60.0;
@@ -981,6 +982,11 @@ fn render(app: &mut Tern) {
 	let phase = app.phone_ui.voice.phase.clone();
 	let is_idle = matches!(phase, Phase::Idle);
 	let is_smart = matches!(phase, Phase::SmartDraft { .. });
+	let is_enhancing = matches!(phase, Phase::SmartDraft { busy: true, .. });
+	let is_smart_preview =
+		matches!(phase, Phase::SmartDraft { busy: false, suggestion: Some(_), .. });
+	let is_smart_ready =
+		matches!(phase, Phase::SmartDraft { busy: false, suggestion: None, .. });
 	let is_live = matches!(phase, Phase::Recording { paused: false });
 	let is_paused = matches!(phase, Phase::Recording { paused: true });
 	let is_transcribing = matches!(phase, Phase::Transcribing);
@@ -988,6 +994,9 @@ fn render(app: &mut Tern) {
 	let is_error = matches!(phase, Phase::Error(_));
 	app.ui.set_attr(root, "hidden", is_idle);
 	app.ui.toggle_class(root, "pv-smart", is_smart);
+	app.ui.toggle_class(root, "pv-enhancing", is_enhancing);
+	app.ui.toggle_class(root, "pv-smart-preview-state", is_smart_preview);
+	app.ui.toggle_class(root, "pv-smart-ready", is_smart_ready);
 	app.ui.toggle_class(root, "pv-live", is_live);
 	app.ui.toggle_class(root, "pv-paused", is_paused);
 	app.ui.toggle_class(root, "pv-transcribing", is_transcribing);
@@ -1019,6 +1028,9 @@ fn render(app: &mut Tern) {
 			<span ref={&mut lobe_cyan} class="pv-lobe pv-lobe-cyan"/>
 			<span ref={&mut rim_el} class="pv-rim"/>
 		</div>
+	);
+	ui!(retain &mut app.ui, root =>
+		<span class="pv-peri" aria-hidden="true"/>
 	);
 	app.phone_ui.voice.aurora_node = Some(aurora_el);
 	app.phone_ui.voice.aurora_lobes = [Some(lobe_ember), Some(lobe_violet), Some(lobe_cyan)];
@@ -1105,16 +1117,20 @@ fn render(app: &mut Tern) {
 		Phase::SmartDraft { busy, suggestion, error, .. } => {
 			if busy {
 				ui!(retain &mut app.ui, root =>
-					<div class="pv-inner">
+					<div class="pv-inner pv-enhancing-row">
 						<button class="pv-cancel tp-press" type="button" aria-label="Закрыть"
 							on:pointerdown={|_, ev| ev.keep_focus()}
 							on:click={|doc, _| super::defer(doc, cancel)}>"×"</button>
-						<span class="pv-status">"✨ Улучшаю промпт…"</span>
+						<span class="pv-sparkle" aria-hidden="true"/>
+						<span class="pv-status pv-status-enhancing">"Улучшаю промпт…"</span>
 					</div>
 				);
 			} else if let Some(preview) = suggestion {
 				ui!(retain &mut app.ui, root =>
 					<div class="pv-smart-box">
+						<div class="pv-smart-head">
+							<span class="pv-smart-badge">"✨ Улучшенный промпт"</span>
+						</div>
 						<div class="pv-smart-preview">{preview}</div>
 						<div class="pv-smart-acts">
 							<button class="pv-chip tp-press" type="button"

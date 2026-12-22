@@ -72,6 +72,62 @@
 			0 8px 20px rgba(0, 0, 0, 0.38);
 	}
 
+	#tn-ph-voice.pv-smart.pv-smart-ready {
+		animation: pvPillPop 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
+	#tn-ph-voice.pv-smart.pv-smart-preview-state {
+		left: 12px;
+		right: 12px;
+		border-radius: 20px;
+		padding: 4px 6px;
+		animation: pvCardExpand 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
+	/* Orbiting GPU perimeter-gradient ring during LLM prompt enhancement & preview */
+	.pv-peri {
+		position: absolute;
+		inset: 0;
+		z-index: 2;
+		border-radius: inherit;
+		padding: 1.5px;
+		pointer-events: none;
+		opacity: 0;
+		background-image: perimeter-gradient(
+			18px,
+			0,
+			#ff8f71 0%,
+			#a87ffb 42%,
+			#4bc8d7 76%,
+			#ff8f71 100%
+		);
+		-webkit-mask:
+			linear-gradient(#000 0 0) content-box,
+			linear-gradient(#000 0 0);
+		-webkit-mask-composite: xor;
+		mask-composite: exclude;
+		transition: opacity 220ms ease;
+	}
+
+	#tn-ph-voice.pv-enhancing .pv-peri {
+		opacity: 1;
+		padding: 2px;
+		animation: pvPeriOrbit 1.7s linear infinite;
+	}
+
+	#tn-ph-voice.pv-smart-preview-state .pv-peri {
+		opacity: 0.72;
+		background-image: perimeter-gradient(
+			20px,
+			0,
+			#ff8f71 0%,
+			#a87ffb 46%,
+			#4bc8d7 82%,
+			#ff8f71 100%
+		);
+		animation: pvPeriOrbitPreview 5.2s linear infinite;
+	}
+
 	#tn-ph-win:has(#panel.ph-typing) #tn-ph-voice.pv-smart {
 		bottom: 84px;
 	}
@@ -106,7 +162,15 @@
 	}
 
 	#tn-ph-voice.pv-smart .pv-aurora {
-		opacity: 0.34;
+		opacity: 0.38;
+	}
+
+	#tn-ph-voice.pv-enhancing .pv-aurora {
+		opacity: 0.92;
+	}
+
+	#tn-ph-voice.pv-smart-preview-state .pv-aurora {
+		opacity: 0.52;
 	}
 
 	#tn-ph-voice.pv-error .pv-aurora {
@@ -171,8 +235,29 @@
 
 	#tn-ph-voice.pv-transcribing .pv-lobe-ember,
 	#tn-ph-voice.pv-transcribing .pv-lobe-violet,
-	#tn-ph-voice.pv-transcribing .pv-lobe-cyan {
-		animation: pvAuroraSweep 2.1s ease-in-out infinite;
+	#tn-ph-voice.pv-transcribing .pv-lobe-cyan,
+	#tn-ph-voice.pv-enhancing .pv-lobe-ember,
+	#tn-ph-voice.pv-enhancing .pv-lobe-violet,
+	#tn-ph-voice.pv-enhancing .pv-lobe-cyan {
+		animation: pvAuroraSweep 1.6s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-enhancing .pv-lobe-ember {
+		animation:
+			pvLobeDriftA 2.2s ease-in-out infinite,
+			pvAuroraSweep 1.6s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-enhancing .pv-lobe-violet {
+		animation:
+			pvLobeDriftB 2.6s ease-in-out infinite,
+			pvAuroraSweep 1.6s ease-in-out infinite;
+	}
+
+	#tn-ph-voice.pv-enhancing .pv-lobe-cyan {
+		animation:
+			pvLobeDriftC 2.4s ease-in-out infinite,
+			pvAuroraSweep 1.6s ease-in-out infinite;
 	}
 
 	#tn-ph-voice.pv-error .pv-lobe-ember,
@@ -404,23 +489,64 @@
 		}
 	}
 
+	.pv-sparkle {
+		flex: none;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--pv-violet);
+		box-shadow:
+			0 0 10px rgba(168, 127, 251, 0.85),
+			0 0 4px rgba(255, 143, 113, 0.7);
+		animation: pvSparklePulse 1.1s ease-in-out infinite;
+	}
+
+	.pv-status-enhancing {
+		padding-right: 10px;
+		color: var(--t1);
+		-stencil-text-effect: reveal;
+		-stencil-text-offset: 0px 3px;
+		-stencil-text-blur: 3px;
+		-stencil-text-stagger: 0.025;
+		animation: pvTextDecode 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
 	.pv-smart-box {
 		position: relative;
 		z-index: 1;
 		flex: 1 1 auto;
 		min-width: 0;
-		padding: 6px 10px;
+		padding: 8px 10px 6px;
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
 	}
 
+	.pv-smart-head {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+
+	.pv-smart-badge {
+		font: 600 11.5px/1 var(--sans);
+		letter-spacing: 0.02em;
+		color: var(--pv-ember);
+		opacity: 0.92;
+	}
+
+	/* TextDecodeWave (OpenCode Reloaded primitive) via native GPU -stencil-text-effect */
 	.pv-smart-preview {
-		font: 400 13.5px/1.38 var(--sans);
+		font: 400 13.5px/1.42 var(--sans);
 		color: var(--t1);
-		max-height: 148px;
+		max-height: 156px;
 		overflow-y: auto;
 		white-space: pre-wrap;
+		-stencil-text-effect: reveal;
+		-stencil-text-offset: 0px 4px;
+		-stencil-text-blur: 3px;
+		-stencil-text-stagger: 0.01;
+		animation: pvTextDecode 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 	}
 
 	.pv-smart-acts {
@@ -428,6 +554,7 @@
 		align-items: center;
 		justify-content: flex-end;
 		gap: 8px;
+		animation: pvActsIn 240ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
 	}
 
 	@keyframes pvLobeDriftA {
@@ -480,6 +607,86 @@
 		}
 	}
 
+	@keyframes pvSparklePulse {
+		0%,
+		100% {
+			transform: scale(1);
+			opacity: 1;
+		}
+		50% {
+			transform: scale(1.32);
+			opacity: 0.55;
+		}
+	}
+
+	@keyframes pvPillPop {
+		from {
+			opacity: 0;
+			transform: translateY(8px) scale(0.94);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0) scale(1);
+		}
+	}
+
+	@keyframes pvCardExpand {
+		from {
+			opacity: 0.65;
+			transform: translateY(6px) scale(0.97);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0) scale(1);
+		}
+	}
+
+	@keyframes pvTextDecode {
+		from {
+			-stencil-progress: 0;
+		}
+		to {
+			-stencil-progress: 1;
+		}
+	}
+
+	@keyframes pvActsIn {
+		from {
+			opacity: 0;
+			transform: translateY(5px);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0);
+		}
+	}
+
+	@keyframes pvPeriOrbit {
+		to {
+			background-image: perimeter-gradient(
+				18px,
+				1,
+				#ff8f71 0%,
+				#a87ffb 42%,
+				#4bc8d7 76%,
+				#ff8f71 100%
+			);
+		}
+	}
+
+	@keyframes pvPeriOrbitPreview {
+		to {
+			background-image: perimeter-gradient(
+				20px,
+				1,
+				#ff8f71 0%,
+				#a87ffb 46%,
+				#4bc8d7 82%,
+				#ff8f71 100%
+			);
+		}
+	}
+
 	@media (prefers-reduced-motion: reduce) {
 		#tn-ph-voice.pv-live .pv-lobe-ember,
 		#tn-ph-voice.pv-live .pv-lobe-violet,
@@ -487,13 +694,30 @@
 		#tn-ph-voice.pv-transcribing .pv-lobe-ember,
 		#tn-ph-voice.pv-transcribing .pv-lobe-violet,
 		#tn-ph-voice.pv-transcribing .pv-lobe-cyan,
-		#tn-ph-voice.pv-live .pv-dot {
+		#tn-ph-voice.pv-enhancing .pv-lobe-ember,
+		#tn-ph-voice.pv-enhancing .pv-lobe-violet,
+		#tn-ph-voice.pv-enhancing .pv-lobe-cyan,
+		#tn-ph-voice.pv-enhancing .pv-peri,
+		#tn-ph-voice.pv-smart-preview-state .pv-peri,
+		#tn-ph-voice.pv-smart.pv-smart-ready,
+		#tn-ph-voice.pv-smart.pv-smart-preview-state,
+		#tn-ph-voice.pv-live .pv-dot,
+		.pv-sparkle,
+		.pv-status-enhancing,
+		.pv-smart-preview,
+		.pv-smart-acts {
 			animation: none;
+		}
+
+		.pv-status-enhancing,
+		.pv-smart-preview {
+			-stencil-text-effect: none;
 		}
 
 		.pv-lobe,
 		.pv-aurora,
 		.pv-rim,
+		.pv-peri,
 		.pv-bar {
 			transition: none;
 		}
