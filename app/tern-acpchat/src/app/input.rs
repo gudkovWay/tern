@@ -430,6 +430,30 @@ impl App {
 			},
 			dock::Action::Unqueue => self.unqueue(),
 			dock::Action::Detach(i) => self.draft.composer.detach(i),
+			dock::Action::Annotate { index, value } => {
+				let Some(encoded) = value.get("data").and_then(Value::as_str) else {
+					return;
+				};
+				let mime = value
+					.get("mime")
+					.and_then(Value::as_str)
+					.filter(|s| !s.is_empty())
+					.unwrap_or("image/png")
+					.to_owned();
+				use stencil_encoding::base64::{Engine as _, STANDARD};
+				let Ok(bytes) = STANDARD.decode(encoded) else {
+					tracing::warn!("annotated image payload was not valid base64");
+					return;
+				};
+				let mut image = crate::composer::Attachment::new(bytes, mime);
+				image.upload_preview(|bytes, mime| {
+					ui.tern
+						.blob(bytes, Some(mime))
+						.map_err(|err| tracing::warn!(%err, "could not preview annotated image"))
+						.ok()
+				});
+				self.draft.composer.replace_attachment(index, image);
+			},
 		}
 	}
 

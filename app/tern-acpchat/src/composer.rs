@@ -358,6 +358,18 @@ impl Composer {
 		}
 	}
 
+	/// Replaces attachment `index` (e.g. after annotating it in Tern); out of
+	/// range does nothing.
+	pub fn replace_attachment(&mut self, index: usize, attachment: Attachment) -> bool {
+		if let Some(slot) = self.attachments.get_mut(index) {
+			*slot = attachment;
+			self.changed();
+			true
+		} else {
+			false
+		}
+	}
+
 	/// The pasted images, in order.
 	pub fn attachments(&self) -> &[Attachment] {
 		&self.attachments

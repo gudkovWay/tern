@@ -68,6 +68,13 @@ pub enum Action {
 	Unqueue,
 	/// Remove attachment `.0`.
 	Detach(usize),
+	/// Tern's image annotator replaced attachment `index` with a new picture.
+	Annotate {
+		/// Attachment index in the composer.
+		index: usize,
+		/// `{mime, data, w, h}` payload from Tern's annotator `change` event.
+		value: serde_json::Value,
+	},
 	/// Open the subagent roster.
 	Agents,
 	/// Show the next pair of running commands.
@@ -488,8 +495,9 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 	col.child(bar(cx)).into()
 }
 
-/// An ordinary image node opens Tern's image viewer on click. Removal is
-/// a separate target in the chip head, never a click on the picture.
+/// Clicking the image opens Tern's GPU image annotator (`annotate`), whose
+/// Done sends a `change` event back to replace the attachment. Removal is a
+/// separate target in the chip head, never a click on the picture.
 fn image_chip(index: usize, image: &Attachment) -> Node<Msg> {
 	let key = format!("a{index}");
 	let label = stencil_i18n::tr!("view_dock.image_number", number = index + 1);
@@ -505,7 +513,9 @@ fn image_chip(index: usize, image: &Attachment) -> Node<Msg> {
 	let mut picture = ui::image()
 		.key("picture")
 		.blob(preview.blob.as_str())
-		.prop("alt", label);
+		.prop("alt", label)
+		.actions(Actions::new().click("annotate"))
+		.on_change(move |ch| msg(Action::Annotate { index, value: ch.value.clone() }));
 	let caption = match preview.size {
 		Some((w, h)) => {
 			picture = picture.prop("w", w).prop("h", h);
@@ -900,6 +910,7 @@ mod tests {
 			.find(|n| n.kind() == "image")
 			.expect("the picture");
 		assert_eq!(picture.props()["blob"], "blob1");
+		assert_eq!(picture.props()["actions"]["click"], "annotate");
 		assert!(picture.props().get("w").is_none(), "an unreadable header has no size");
 		let caption = chip
 			.child_nodes()
