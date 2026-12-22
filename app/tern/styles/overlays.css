@@ -1055,7 +1055,15 @@ html.tn-phone .tn-op.tn-colors {
 	display: grid;
 	place-items: center;
 	&.loading {
-		opacity: 0.7;
+		opacity: 0.78;
+		background: linear-gradient(
+			110deg,
+			var(--fill-2) 25%,
+			var(--fill-4) 50%,
+			var(--fill-2) 75%
+		);
+		background-size: 260% 100%;
+		animation: tnLbThumbShimmer 1.4s var(--ease) infinite;
 	}
 	&.ready .tn-lb-thumb-idx {
 		display: none;
@@ -1085,6 +1093,9 @@ html.tn-phone .tn-op.tn-colors {
 	text-align: center;
 	zoom: var(--tn-zoom, 1);
 }
+.tn-lb .tn-loader {
+	zoom: var(--tn-zoom, 1);
+}
 .tn-lb-err-t {
 	font: 550 14px var(--sans);
 	color: var(--t1);
@@ -1094,6 +1105,20 @@ html.tn-phone .tn-op.tn-colors {
 	color: var(--t3);
 	overflow-wrap: anywhere;
 }
+}
+@keyframes tnLbThumbShimmer {
+	from {
+		background-position: 100% 0;
+	}
+	to {
+		background-position: -100% 0;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.tn-lb-thumb-pic.loading {
+		animation: none;
+		background: var(--fill-2);
+	}
 }
 
 /* ---------- image annotator (annotate.rs): the picture alone on a dark scrim, as large as the
@@ -1337,7 +1362,8 @@ html.tn-touch:not(.tn-desk) .tn-an {
 			opacity: 0;
 			pointer-events: none;
 		}
-		.tn-lb-err {
+		.tn-lb-err,
+		.tn-loader {
 			zoom: 1;
 		}
 		.tn-lb-nav {

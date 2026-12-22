@@ -819,7 +819,10 @@ fn show(app: &mut Tern, at: usize) {
 			loader.shown_ready = false;
 		}
 		if load_state == Some(LoadState::Loading) {
-			failure(ui, lb.frame, Some(("Загрузка…", "")));
+			clear_children(ui, lb.frame);
+			super::loader::Loader::stage()
+				.aria_label("Загрузка…")
+				.mount(ui, lb.frame);
 		} else {
 			let title = tr!("stage.lightbox.image_failed");
 			failure(ui, lb.frame, Some((&title, name.as_ref())));

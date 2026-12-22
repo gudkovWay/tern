@@ -114,6 +114,7 @@ pub(crate) mod keymap;
 pub(crate) mod keys;
 pub mod lightbox;
 pub mod link;
+pub mod loader;
 #[cfg(desktop)]
 pub mod managed;
 #[cfg(desktop)]
