@@ -180,10 +180,16 @@ struct TouchParts {
 	/// `.ed-ph-edit`: puts the caret in the text and raises the keyboard.
 	edit:  NodeId,
 	/// `.ed-ph-info`: the model's facts sheet ([`FileAction::Info`]).
-	info:  NodeId,
+	info:     NodeId,
+	/// `.ed-ph-annotate`: opens the image in Tern's GPU annotator
+	/// ([`FileAction::Annotate`]).
+	annotate: NodeId,
+	/// `.ed-ph-send`: attaches the image straight into the originating chat
+	/// ([`FileAction::SendToChat`]).
+	send:     NodeId,
 	/// `.ed-ph-share`: the picture to the system's share sheet
 	/// ([`FileAction::Share`]).
-	share: NodeId,
+	share:    NodeId,
 }
 
 /// A save that failed, shown inline with its fix ([`Status::save_failed`]).
@@ -1946,7 +1952,10 @@ impl FileView {
 		ui.set_attr(p.find, "hidden", !(self.touch.on && ready && finds));
 		ui.set_attr(p.save, "hidden", !save);
 		ui.set_attr(p.edit, "hidden", !editable || save);
+		let image_ready = self.touch.on && ready && self.mode == Mode::Image;
 		ui.set_attr(p.info, "hidden", !(self.touch.on && self.mode == Mode::Model));
+		ui.set_attr(p.annotate, "hidden", !image_ready);
+		ui.set_attr(p.send, "hidden", !image_ready);
 		ui.set_attr(p.share, "hidden", !(self.touch.on && self.mode == Mode::Image));
 	}
 }
@@ -2193,6 +2202,8 @@ fn mount_touch_parts(ui: &mut UiDocument, root: NodeId, lead: NodeId, bar: NodeI
 	}
 	ui.on(find, EventKind::PointerDown, |_, ev| ev.stop());
 	ui.on(find, EventKind::Click, move |ui, _| touch_find(ui, root));
+	let mut annotate = NodeId::default();
+	let mut send = NodeId::default();
 	let mut share = NodeId::default();
 	let mut info = NodeId::default();
 	let mut save = NodeId::default();
@@ -2201,6 +2212,12 @@ fn mount_touch_parts(ui: &mut UiDocument, root: NodeId, lead: NodeId, bar: NodeI
 	ui.append(bar, ph_end);
 	ui!(patch ui, ph_end =>
 		<span class="ed-ph ed-ph-end">
+			<button ref={&mut annotate} class="ed-ph-annotate" hidden aria-label="Редактировать" title="Редактировать"
+				on:pointerdown={|_, ev| ev.stop()}
+				on:click={move |ui, _| { ui.emit(root, EditorAction::File(FileAction::Annotate)); }}><i:pen/></button>
+			<button ref={&mut send} class="ed-ph-send" hidden aria-label="В чат" title="В чат"
+				on:pointerdown={|_, ev| ev.stop()}
+				on:click={move |ui, _| { ui.emit(root, EditorAction::File(FileAction::SendToChat)); }}><i:arrow-up/></button>
 			<button ref={&mut share} class="ed-ph-share" hidden aria-label={tr!("file_toolbar.share")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={move |ui, _| { ui.emit(root, EditorAction::File(FileAction::Share)); }}><i:share/></button>
@@ -2215,7 +2232,7 @@ fn mount_touch_parts(ui: &mut UiDocument, root: NodeId, lead: NodeId, bar: NodeI
 				on:click={move |ui, _| touch_edit(ui, root)}><i:pen/>{tr!("file_toolbar.edit")}</button>
 		</span>
 	);
-	TouchParts { find, save, edit, info, share }
+	TouchParts { find, save, edit, info, annotate, send, share }
 }
 
 /// The pill's Find: the shown view's find bar, with its replace row in an
@@ -2530,6 +2547,11 @@ impl FileView {
 			&& self.mode != Mode::Hex
 			&& !(self.kind == Kind::Markup && self.fed.binary))
 			|| (self.kind == Kind::Model && self.mode == Mode::Text);
+		if self.mode == Mode::Image {
+			rows.push(MenuEntry::new("Редактировать фото", FileAction::Annotate));
+			rows.push(MenuEntry::new("Отправить в чат", FileAction::SendToChat));
+			rows.push(MenuEntry::separator());
+		}
 		if text {
 			rows.push(MenuEntry::new(tr!("file_actions.save"), FileAction::Save));
 			rows.push(MenuEntry::new(tr!("file_actions.save_as"), FileAction::SaveAs));

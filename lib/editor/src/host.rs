@@ -966,6 +966,11 @@ pub enum FileAction {
 	/// Hand the file to the system's share sheet (a phone's Open in…, Save
 	/// to Files).
 	Share,
+	/// Open the shown image in Tern's GPU image annotator and attach the result
+	/// back to the originating chat.
+	Annotate,
+	/// Attach the shown image straight into the originating chat's prompt.
+	SendToChat,
 	/// Every merge conflict is resolved: save the file, stage it and go
 	/// back (a phone's `✓ Stage Resolved`).
 	StageResolved,
@@ -1000,6 +1005,8 @@ impl FileAction {
 			Self::CopyAsMarkdown => "copy-markdown",
 			Self::Info => "info",
 			Self::Share => "share",
+			Self::Annotate => "annotate",
+			Self::SendToChat => "send-to-chat",
 			Self::StageResolved => "stage-resolved",
 			Self::Show(mode) => return format!("mode:{}", mode.name()),
 			Self::LineEndings(Eol::CrLf) => "eol:crlf",
@@ -1042,6 +1049,8 @@ impl FileAction {
 			"copy-relative-path" => Self::CopyRelativePath,
 			"create-folders" => Self::CreateFolders,
 			"copy-markdown" => Self::CopyAsMarkdown,
+			"annotate" => Self::Annotate,
+			"send-to-chat" => Self::SendToChat,
 			"stage-resolved" => Self::StageResolved,
 			"eol:lf" => Self::LineEndings(Eol::Lf),
 			"eol:crlf" => Self::LineEndings(Eol::CrLf),

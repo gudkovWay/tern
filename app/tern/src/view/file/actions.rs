@@ -141,6 +141,8 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 		},
 		FileAction::Info => info::info(app, id),
 		FileAction::Share => phone::share(app, id),
+		FileAction::Annotate => phone::annotate_image(app, id),
+		FileAction::SendToChat => phone::send_image_to_chat(app, id),
 		FileAction::CreateFolders => {
 			if let Some(doc) = doc {
 				let over = app.files.doc_mut(doc).and_then(|d| {

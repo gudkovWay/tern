@@ -1541,7 +1541,7 @@ impl Views {
 							.map(|s| s.id().to_owned());
 						asks.push(if let Some(sf) = sf {
 							Ask::Annotate {
-								target: super::annotate::Target { pane, sf, node },
+								target: super::annotate::Target::Surface { pane, sf, node },
 								bytes,
 								name,
 							}

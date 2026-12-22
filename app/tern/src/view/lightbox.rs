@@ -58,6 +58,7 @@ enum Action {
 	Step(bool),
 	Open,
 	Canvas,
+	Annotate,
 }
 
 #[derive(PartialEq)]
@@ -145,6 +146,7 @@ fn actions(ui: &mut Document, root: NodeId) {
 				Action::Step(forward) => step(app, forward),
 				Action::Open => open_outside(app),
 				Action::Canvas => open_in_canvas(app),
+				Action::Annotate => annotate_shot(app),
 			}
 		});
 		true
@@ -212,6 +214,8 @@ fn open_on(app: &mut Tern, shots: Vec<Shot>, at: usize, source: bool) {
 	if source {
 		phone::set_source(app, true, false);
 	}
+	#[cfg(native)]
+	super::phone_voice::sync_visibility(app);
 	app.render();
 }
 
@@ -248,6 +252,8 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 				<span ref={&mut name} class="tn-lb-name"/>
 				<span ref={&mut count} class="tn-lb-count"/>
 				<span ref={&mut tools} class="tn-lb-tools"/>
+				<button class="btn sm tn-lb-open" title="Редактировать и отправить в чат"
+					on:click={Action::Annotate}><i:pen/>"Редактировать"</button>
 				<button ref={&mut canvas_btn} class="btn sm tn-lb-open" title="Открыть диаграмму в Canvas"
 					on:click={Action::Canvas}><i:sketch/>"В Canvas"</button>
 				<button ref={&mut open} class="btn sm tn-lb-open" title={tr!("stage.lightbox.open_in_its_app")}
@@ -732,6 +738,45 @@ pub fn menu(app: &mut Tern, x: f32, y: f32, pixel: bool) {
 	super::menus::open_at(app, x, y, items);
 }
 
+/// Closes the lightbox and opens the current image in Tern's GPU annotator,
+/// sending the edited PNG into the focused chat (or most recent running agent).
+pub(super) fn annotate_shot(app: &mut Tern) {
+	let Some((bytes, name)) = app
+		.lightbox
+		.open
+		.as_ref()
+		.and_then(|lb| lb.shots.get(lb.at))
+		.map(|shot| (shot.bytes.clone(), shot.name.clone()))
+	else {
+		return;
+	};
+	let chat_pane = app
+		.session
+		.focus_id()
+		.filter(|&id| {
+			app.session
+				.pane(id)
+				.is_some_and(|p| p.is_agent() || p.term.is_some())
+		})
+		.or_else(|| file::send::targets(app).into_iter().next());
+	let Some(chat_pane) = chat_pane else {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Info,
+			"Нет открытого чата",
+			"Открой чат agy или omp, чтобы отправить туда фото",
+		);
+		return;
+	};
+	close(app);
+	super::annotate::open(
+		app,
+		super::annotate::Target::ChatPaste { chat_pane, file_pane: None },
+		&bytes,
+		&name,
+	);
+}
+
 /// Closes the lightbox and gives focus back to what had it before (else
 /// the grid); whether it was open.
 pub fn close(app: &mut Tern) -> bool {
@@ -755,6 +800,8 @@ pub fn close(app: &mut Tern) -> bool {
 	lb.layer.close(&mut app.ui);
 	let focused = app.ui.focused();
 	super::stage::return_focus(app, focused);
+	#[cfg(native)]
+	super::phone_voice::sync_visibility(app);
 	app.render();
 	true
 }

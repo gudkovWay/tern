@@ -84,6 +84,7 @@ enum Control {
 	Reset,
 	Source(bool),
 	Copy,
+	Annotate,
 	Canvas,
 	Share(Rect),
 }
@@ -147,6 +148,9 @@ impl RetainedComponent for Controls {
 							aria-label="В Canvas" title="В Canvas"
 							on:click={Control::Canvas}><i:sketch/></button>
 					}
+					<button class="tn-lb-fb tp-press tp-btn"
+						aria-label="Редактировать" title="Редактировать"
+						on:click={Control::Annotate}><i:pen/></button>
 					<button class="tn-lb-fb tp-press tp-btn" class:copied={copied}
 						aria-label={label} title={stencil_i18n::tr!("files_carly.lightbox_phone.copy")}
 						on:click={Control::Copy}><i:copy/><i:check/></button>
@@ -239,6 +243,10 @@ pub(super) fn mount(
 				Control::Reset => reset(app),
 				Control::Source(on) => set_source(app, on, true),
 				Control::Copy => copy(app),
+				Control::Annotate => {
+					touch::haptic(app, Haptic::Selection);
+					super::annotate_shot(app);
+				},
 				Control::Canvas => {
 					touch::haptic(app, Haptic::Selection);
 					super::open_in_canvas(app);

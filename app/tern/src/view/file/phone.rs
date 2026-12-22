@@ -608,6 +608,148 @@ pub(super) fn share(app: &mut Tern, id: u64) {
 	app.system.share(data, anchor);
 }
 
+/// Finds the chat/agent pane that opened file page `file_pane`: first walks
+/// `app.session.covered` down to the originating agent (or terminal) pane,
+/// then falls back to the most recently focused running agent pane.
+pub(in crate::view) fn origin_chat_pane(app: &Tern, file_pane: u64) -> Option<u64> {
+	let mut at = file_pane;
+	let mut bottom_term = None;
+	while let Some(under) = app.session.covered(at) {
+		if let Some(p) = app.session.pane(under) {
+			if p.is_agent() {
+				return Some(under);
+			}
+			if p.term.is_some() {
+				bottom_term = Some(under);
+			}
+		}
+		at = under;
+	}
+	bottom_term.or_else(|| super::send::targets(app).into_iter().next())
+}
+
+/// Reads the loaded image bytes for file block `id` (works for both local files
+/// and remote host images streamed to the phone).
+fn image_bytes(app: &Tern, id: u64) -> Option<Vec<u8>> {
+	if let Some(bytes) = app.files.doc_of_block(id).and_then(|d| d.bytes.as_ref()) {
+		return Some(bytes.to_vec());
+	}
+	let file = app.session.pane(id).and_then(Pane::file).map(|b| &b.file)?;
+	if crate::session::hosts::on_this_machine(file.host) {
+		return std::fs::read(&file.path).ok();
+	}
+	None
+}
+
+/// Opens Tern's GPU image annotator on image file block `id`, targeting the
+/// originating chat pane so Done attaches the edited PNG straight back there.
+pub(super) fn annotate_image(app: &mut Tern, id: u64) {
+	let Some(name) = app
+		.session
+		.pane(id)
+		.and_then(Pane::file)
+		.map(|b| b.file.name().to_owned())
+	else {
+		return;
+	};
+	let Some(bytes) = image_bytes(app, id) else {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Error,
+			"Изображение ещё загружается",
+			"Попробуй через секунду",
+		);
+		return;
+	};
+	let Some(chat_pane) = origin_chat_pane(app, id) else {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Info,
+			"Нет открытого чата",
+			"Открой чат agy или omp, чтобы отправить туда фото",
+		);
+		return;
+	};
+	touch::haptic(app, Haptic::Selection);
+	crate::view::annotate::open(
+		app,
+		crate::view::annotate::Target::ChatPaste { chat_pane, file_pane: Some(id) },
+		&bytes,
+		&name,
+	);
+}
+
+/// Sends image file block `id` directly to the originating chat pane's prompt
+/// and pops the covering file page back to that chat.
+pub(super) fn send_image_to_chat(app: &mut Tern, id: u64) {
+	let Some(bytes) = image_bytes(app, id) else {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Error,
+			"Изображение ещё загружается",
+			"Попробуй через секунду",
+		);
+		return;
+	};
+	let Some(chat_pane) = origin_chat_pane(app, id) else {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Info,
+			"Нет открытого чата",
+			"Открой чат agy или omp, чтобы отправить туда фото",
+		);
+		return;
+	};
+	let mime = stencil_filetype::clipboard::sniff_picture(&bytes)
+		.map_or("image/png", |kind| kind.mime())
+		.to_owned();
+	deliver_image_to_chat(app, chat_pane, Some(id), mime, bytes);
+}
+
+/// Pastes an image `(mime, bytes)` into `chat_pane`'s prompt, closes any
+/// covering file page `file_pane` back down to `chat_pane`, and focuses it.
+pub(in crate::view) fn deliver_image_to_chat(
+	app: &mut Tern,
+	chat_pane: u64,
+	file_pane: Option<u64>,
+	mime: String,
+	bytes: Vec<u8>,
+) {
+	if app.session.pane(chat_pane).is_none() {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Error,
+			"Чат уже закрыт",
+			"Не удалось прикрепить изображение",
+		);
+		return;
+	}
+	app.paste_into(chat_pane, "", vec![(mime, bytes)]);
+	if let Some(fp) = file_pane {
+		let mut depth = 0usize;
+		let mut at = fp;
+		let mut covers_chat = false;
+		while let Some(under) = app.session.covered(at) {
+			depth += 1;
+			if under == chat_pane {
+				covers_chat = true;
+				break;
+			}
+			at = under;
+		}
+		if covers_chat {
+			phone_pop(app, fp, depth);
+		} else {
+			app.session.focus(chat_pane);
+		}
+	} else {
+		app.session.focus(chat_pane);
+	}
+	touch::haptic(app, Haptic::Success);
+	stencil_kit::toast(&mut app.ui, "Прикреплено в чат", "Можно дописать промпт и отправить");
+	app.render();
+}
+
 /// Back's label on page `page` over pane `under`: its caller's word when
 /// it gave one, else what `under` is (a file's name, a program's, a
 /// terminal's folder).

@@ -32,9 +32,10 @@
 			align-items: center;
 			gap: 4px;
 		}
-		/* bare glyphs: ⓘ, ⌂, Share; a plate only under the finger */
+		/* bare glyphs: ⓘ, ⌂, Annotate, Share; a plate only under the finger */
 		.ed-img-info,
 		.ed-mdl-home,
+		.ed-ph-end > button.ed-ph-annotate,
 		.ed-ph-end > button.ed-ph-share,
 		.ed-ph-end > button.ed-ph-info {
 			display: inline-flex;
@@ -58,6 +59,33 @@
 			.ico {
 				width: 20px;
 				height: 20px;
+			}
+		}
+		.ed-ph-end > button.ed-ph-annotate {
+			color: var(--t1);
+		}
+		.ed-ph-end > button.ed-ph-send {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			width: 34px;
+			height: 34px;
+			margin: 0 3px;
+			padding: 0;
+			border-radius: 50%;
+			color: #fff;
+			background-color: var(--accent-fill, #e07a5f);
+			transition: transform 0.14s var(--out), background-color 0.14s var(--ease);
+			&:active {
+				background-color: var(--accent-fill-press, #c8684e);
+				transform: scale(0.94);
+			}
+			&[hidden] {
+				display: none;
+			}
+			.ico {
+				width: 17px;
+				height: 17px;
 			}
 		}
 		/* the zoom chip: where the zoom is, a tap to the other level; a flat chip */

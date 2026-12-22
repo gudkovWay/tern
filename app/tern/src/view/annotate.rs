@@ -180,16 +180,42 @@ impl Annotator {
 	}
 }
 
-/// Where the annotated picture goes: image node `node` of surface `sf` in
-/// pane `pane`.
+/// Where the annotated picture goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Target {
-	/// The pane.
-	pub pane: u64,
-	/// The surface's id (`sf`).
-	pub sf:   String,
-	/// The `image` node.
-	pub node: String,
+pub enum Target {
+	/// Replaces image node `node` of surface `sf` in pane `pane` (composer
+	/// attachment chips in omp and ACP/AGY chats).
+	Surface {
+		/// The pane.
+		pane: u64,
+		/// The surface's id (`sf`).
+		sf:   String,
+		/// The `image` node.
+		node: String,
+	},
+	/// Pastes the annotated PNG directly into `chat_pane` (as an attached image
+	/// via mode 5522) and optionally pops covering `file_pane` back to that chat.
+	ChatPaste {
+		/// Target agent/chat pane.
+		chat_pane: u64,
+		/// Optional covering file page to close/pop once attached.
+		file_pane: Option<u64>,
+	},
+}
+
+impl Target {
+	const fn pane(&self) -> u64 {
+		match *self {
+			Self::Surface { pane, .. } | Self::ChatPaste { chat_pane: pane, .. } => pane,
+		}
+	}
+
+	fn node(&self) -> Option<&str> {
+		match self {
+			Self::Surface { node, .. } => Some(node.as_str()),
+			Self::ChatPaste { .. } => None,
+		}
+	}
 }
 
 /// An op that takes the pointer over the picture while armed.
@@ -408,6 +434,8 @@ pub fn open(app: &mut Tern, target: Target, bytes: &[u8], name: &str) {
 	});
 	layout(app);
 	sync(app);
+	#[cfg(native)]
+	super::phone_voice::sync_visibility(app);
 	app.render();
 }
 
@@ -473,6 +501,11 @@ fn toolbar(doc: &mut Document, bar: NodeId) {
 	} else {
 		tr!("stage.annotate.cancel")
 	};
+	let done_label = if matches!(doc.context::<Target>(bar), Some(Target::ChatPaste { .. })) {
+		std::borrow::Cow::Borrowed("В чат")
+	} else {
+		tr!("stage.annotate.done")
+	};
 	ui!(patch doc, bar =>
 		<div class="tn-an-bar" role="toolbar" aria-label={tr!("stage.annotate.annotate_2")}>
 			<div class="tn-an-group">
@@ -514,7 +547,7 @@ fn toolbar(doc: &mut Document, bar: NodeId) {
 				<button class="btn quiet" class:armed={discard} title={tr!("stage.annotate.discard_the_drawing_esc")}
 					on:click={AnnotateAction::Cancel}>{cancel}</button>
 				<button class="btn accent" class:busy={saving} title={done_title}
-					aria-busy={flag(saving)} on:click={AnnotateAction::Done}>{tr!("stage.annotate.done")}</button>
+					aria-busy={flag(saving)} on:click={AnnotateAction::Done}>{done_label}</button>
 			</div>
 		</div>
 	);
@@ -1383,17 +1416,20 @@ fn done(app: &mut Tern) {
 		}
 		e.end_crop();
 	});
-	let listening = app
-		.session
-		.pane(target.pane)
-		.and_then(|p| p.term.as_ref())
-		.is_some_and(|t| {
-			t.screen()
-				.surfaces()
-				.iter()
-				.any(|s| s.id() == target.sf && s.is_open() && s.listens())
-		});
-	if !listening {
+	let reachable = match &target {
+		Target::Surface { pane, sf, .. } => app
+			.session
+			.pane(*pane)
+			.and_then(|p| p.term.as_ref())
+			.is_some_and(|t| {
+				t.screen()
+					.surfaces()
+					.iter()
+					.any(|s| s.id() == sf && s.is_open() && s.listens())
+			}),
+		Target::ChatPaste { chat_pane, .. } => app.session.pane(*chat_pane).is_some(),
+	};
+	if !reachable {
 		stencil_kit::toast_level(
 			&mut app.ui,
 			ToastLevel::Error,
@@ -1425,21 +1461,36 @@ fn done(app: &mut Tern) {
 /// went to another picture). A result that does not encode says so and
 /// keeps the annotator open.
 fn deliver(app: &mut Tern, target: &Target, size: [u32; 2], pixels: Option<PremulBitmap>) {
-	let event = match change(size, pixels) {
-		Ok(value) => json!({"ev": "change", "sf": target.sf, "id": target.node, "value": value}),
-		Err(error) => {
-			attach_failed(app, &error);
-			return;
+	match target {
+		Target::Surface { pane, sf, node } => {
+			let event = match change(size, pixels) {
+				Ok(value) => json!({"ev": "change", "sf": sf, "id": node, "value": value}),
+				Err(error) => {
+					attach_failed(app, &error);
+					return;
+				},
+			};
+			if let Some(term) = app
+				.session
+				.pane_mut(*pane)
+				.and_then(|p| p.term.as_mut())
+			{
+				term.respond(|s| s.surface_event(&event));
+			}
+			close(app);
 		},
-	};
-	if let Some(term) = app
-		.session
-		.pane_mut(target.pane)
-		.and_then(|p| p.term.as_mut())
-	{
-		term.respond(|s| s.surface_event(&event));
+		Target::ChatPaste { chat_pane, file_pane } => {
+			let (mime, bytes, _, _) = match encode(size, pixels) {
+				Ok(encoded) => encoded,
+				Err(error) => {
+					attach_failed(app, &error);
+					return;
+				},
+			};
+			close(app);
+			super::file::phone::deliver_image_to_chat(app, *chat_pane, *file_pane, mime, bytes);
+		},
 	}
-	close(app);
 }
 
 /// Shows Done busy (`on`) from the press until the result reaches the
@@ -1489,16 +1540,25 @@ fn picture(app: &mut Tern) -> Result<Picture, String> {
 		.map_err(|error| error.to_string())
 }
 
-/// The drawn result, `pixels` of a `size` picture ([`picture`]), as the
-/// `change` value, `{mime, data, w, h}`.
-fn change(size: [u32; 2], pixels: Option<PremulBitmap>) -> Result<Value, String> {
+/// Encodes `pixels` of a `size` picture as a lossless PNG `(mime, bytes, w, h)`.
+fn encode(
+	size: [u32; 2],
+	pixels: Option<PremulBitmap>,
+) -> Result<(String, Vec<u8>, u32, u32), String> {
 	let [width, height] = size;
 	let bitmap = pixels
 		.ok_or_else(|| export::ExportError::Raster { width, height }.to_string())?
 		.unpremultiply();
 	let (mime, bytes) = super::window::encoded(bitmap.width, bitmap.height, &bitmap.pixels, None)
 		.ok_or_else(|| tr!("stage.annotate.the_picture_did_not_encode").into_owned())?;
-	Ok(json!({"mime": mime, "data": STANDARD.encode(bytes), "w": bitmap.width, "h": bitmap.height}))
+	Ok((mime.to_owned(), bytes, bitmap.width, bitmap.height))
+}
+
+/// The drawn result, `pixels` of a `size` picture ([`picture`]), as the
+/// `change` value, `{mime, data, w, h}`.
+fn change(size: [u32; 2], pixels: Option<PremulBitmap>) -> Result<Value, String> {
+	let (mime, bytes, width, height) = encode(size, pixels)?;
+	Ok(json!({"mime": mime, "data": STANDARD.encode(bytes), "w": width, "h": height}))
 }
 
 /// Closes the annotator, dropping what was drawn, and gives focus back to
@@ -1519,6 +1579,8 @@ pub fn close(app: &mut Tern) -> bool {
 	shown.layer.close(&mut app.ui);
 	let focused = app.ui.focused();
 	super::stage::return_focus(app, focused);
+	#[cfg(native)]
+	super::phone_voice::sync_visibility(app);
 	app.render();
 	true
 }
@@ -1541,8 +1603,8 @@ pub fn state(app: &Tern) -> Value {
 	};
 	let editor = shown.view.editor();
 	json!({
-		"pane": app.ui.context::<Target>(shown.root).map(|t| t.pane),
-		"node": app.ui.context::<Target>(shown.root).map(|t| t.node.as_str()),
+		"pane": app.ui.context::<Target>(shown.root).map(Target::pane),
+		"node": app.ui.context::<Target>(shown.root).and_then(Target::node),
 		"size": [shown.natural.0, shown.natural.1],
 		"scale": shown.scale,
 		"stage": app.ui.context::<Placement>(shown.root).map(|p| p.rect),
@@ -1600,7 +1662,7 @@ mod tests {
 		app.session.set_wake(stencil_thread::Wake::Noop);
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
 		app.render();
-		let target = Target { pane: 0, sf: String::from("s1"), node: String::from("img") };
+		let target = Target::Surface { pane: 0, sf: String::from("s1"), node: String::from("img") };
 		open(&mut app, target, png, "Image #1");
 		assert!(is_open(&app));
 		app

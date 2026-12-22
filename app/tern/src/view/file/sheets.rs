@@ -80,6 +80,28 @@ pub fn phone_more(app: &mut Tern, pane: u64, page: NodeId) {
 			})
 			.mount(ui, group);
 	}
+	if mode == Mode::Image {
+		Row::new("Редактировать фото")
+			.icon(Icon::Pen)
+			.key("file-annotate")
+			.on_click(move |doc| {
+				crate::view::defer(doc, move |app| {
+					phone_sheet::close(app);
+					super::action(app, pane, FileAction::Annotate);
+				});
+			})
+			.mount(ui, group);
+		Row::new("Отправить в чат")
+			.icon(Icon::ArrowUp)
+			.key("file-send-chat")
+			.on_click(move |doc| {
+				crate::view::defer(doc, move |app| {
+					phone_sheet::close(app);
+					super::action(app, pane, FileAction::SendToChat);
+				});
+			})
+			.mount(ui, group);
+	}
 	Row::new(stencil_i18n::tr!("files_carly.file_sheets.share"))
 		.icon(Icon::Share)
 		.key("file-share")
