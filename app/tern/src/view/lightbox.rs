@@ -33,7 +33,7 @@
 //! the view's tools, Open, Close), `.tn-lb-frame` (the view, or
 //! `.tn-lb-err` when it cannot decode), `.tn-lb-nav.prev` / `.next`.
 
-use std::{rc::Rc, sync::Arc};
+use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use stencil_editor::{
 	EditorAction, EditorPolicy, Handoff, ImageHandle, ImageView, Media, MediaHandle, MediaView,
@@ -42,11 +42,12 @@ use stencil_editor::{
 };
 use stencil_i18n::tr;
 use stencil_kit::{MenuItem, Popover, PopoverDismiss, PopoverFocus, PopoverHandle};
-use stencil_markdown_view::MarkdownView;
-use stencil_ui::{Document, Key, NodeId, ui};
+use stencil_markdown_view::{Hold, MarkdownView, Picture};
+use stencil_media::Look;
+use stencil_ui::{Document, Key, NodeId, PaintCx, Painted, ScrollBlock, gfx, ui};
 use tern_icons::Icon;
 
-use super::{Tern, file};
+use super::{Tern, file, notebook::output::images::Src};
 
 mod phone;
 mod pull;
@@ -56,6 +57,7 @@ mod pull;
 enum Action {
 	Close,
 	Step(bool),
+	Select(usize),
 	Open,
 	Canvas,
 	Annotate,
@@ -102,27 +104,86 @@ pub struct Lightbox {
 	hints: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadState {
+	Ready,
+	Loading,
+	Missing,
+}
+
+struct LinkLoader {
+	pane:        u64,
+	dir:         PathBuf,
+	sources:     Vec<String>,
+	states:      Vec<LoadState>,
+	shown_ready: bool,
+}
+
+struct ThumbPicture(Picture);
+
+impl Painted for ThumbPicture {
+	fn paint(&mut self, cx: &mut PaintCx<'_>) {
+		match &self.0 {
+			Picture::Ready { key, size } => {
+				if let Some(image) = cx.image(*key) {
+					let dst = cx.content.raw();
+					let rect = if size.w > 0.0 && size.h > 0.0 && dst.w > 0.0 && dst.h > 0.0 {
+						let scale = (dst.w / size.w).min(dst.h / size.h);
+						let w = size.w * scale;
+						let h = size.h * scale;
+						gfx::Rect::new(
+							dst.x + (dst.w - w) * 0.5,
+							dst.y + (dst.h - h) * 0.5,
+							w,
+							h,
+						)
+					} else {
+						dst
+					};
+					cx.scene
+						.image(rect, gfx::Radii::all(6.0), image, 1.0, gfx::Sampling::Linear);
+				}
+			},
+			Picture::Vector { svg } => {
+				svg.drawing()
+					.draw(cx.scene, cx.content.raw(), &Look::default());
+			},
+			_ => {},
+		}
+	}
+}
+
 /// The gallery data and renderer endpoints shared by both presentations.
 struct Gallery {
-	layer: PopoverHandle,
+	layer:       PopoverHandle,
 	/// The dialog owns focus, pull gestures and the current renderer.
-	root:  NodeId,
+	root:        NodeId,
 	/// The editor mounts each fresh renderer into these two slots.
-	frame: NodeId,
-	tools: NodeId,
+	frame:       NodeId,
+	tools:       NodeId,
+	/// Horizontal thumbnail strip / slider for multi-image galleries.
+	strip:       NodeId,
+	/// `(button, pic_box)` nodes inside `strip`.
+	thumbs:      Vec<(NodeId, NodeId)>,
+	/// Holds keeping cached thumbnails alive while the lightbox is open.
+	thumb_holds: Vec<Option<Hold>>,
+	/// Whether each thumbnail slot has painted its final image (or failed).
+	thumb_ready: Vec<bool>,
+	/// Async loader for image file links opened from chat replies.
+	loader:      Option<LinkLoader>,
 	/// The phone's 3D viewer's model view.
-	model: Option<MediaHandle>,
+	model:       Option<MediaHandle>,
 	/// The model's fence.
-	fence: Option<Fence>,
+	fence:       Option<Fence>,
 	/// The phone's chrome.
-	phone: Option<phone::Viewer>,
+	phone:       Option<phone::Viewer>,
 	/// The images (none for a model or a video).
-	shots: Vec<Shot>,
+	shots:       Vec<Shot>,
 	/// The one shown.
-	at:    usize,
+	at:          usize,
 	/// The video shown ([`open_video`]) and the player it came from, which
 	/// gets it back on close.
-	video: Option<(VideoHandle, VideoHandle)>,
+	video:       Option<(VideoHandle, VideoHandle)>,
 }
 
 impl Gallery {
@@ -144,6 +205,7 @@ fn actions(ui: &mut Document, root: NodeId) {
 					close(app);
 				},
 				Action::Step(forward) => step(app, forward),
+				Action::Select(index) => select(app, index),
 				Action::Open => open_outside(app),
 				Action::Canvas => open_in_canvas(app),
 				Action::Annotate => annotate_shot(app),
@@ -163,9 +225,77 @@ pub fn open(app: &mut Tern, shots: Vec<Shot>, at: usize) {
 	open_on(app, shots, at, false);
 }
 
+/// Opens image file links collected from a chat reply (`Output::OpenImages`
+/// or Carly links), starting async local/remote host loads immediately.
+pub fn open_links(
+	app: &mut Tern,
+	pane: u64,
+	targets: Vec<tern_surface::ImageLink>,
+	at: usize,
+) {
+	if targets.is_empty() {
+		return;
+	}
+	let dir = app
+		.session
+		.pane(pane)
+		.map(|p| p.dir.path.clone())
+		.unwrap_or_default();
+	let local_host = crate::session::hosts::on_this_machine(crate::session::hosts::host_of(pane));
+	let mut shots = Vec::with_capacity(targets.len());
+	let mut sources = Vec::with_capacity(targets.len());
+	let mut states = Vec::with_capacity(targets.len());
+	let mut pictures = Vec::with_capacity(targets.len());
+	let mut holds = Vec::with_capacity(targets.len());
+	for link in targets {
+		let (picture, hold, encoded) =
+			app.notebooks
+				.images
+				.resolve_shot(&mut app.ui, pane, &dir, &link.target);
+		let href = local_host
+			.then(|| {
+				super::notebook::output::images::local_path(&dir, &link.target, true)
+					.and_then(|p| stencil_os::path::file_url(&p))
+			})
+			.flatten();
+		let state = if encoded.is_some() {
+			LoadState::Ready
+		} else if picture == Picture::Missing {
+			LoadState::Missing
+		} else {
+			LoadState::Loading
+		};
+		shots.push(Shot {
+			bytes: encoded.unwrap_or_else(|| Arc::from([])),
+			name: link.name,
+			href,
+			source: None,
+		});
+		sources.push(link.target);
+		states.push(state);
+		pictures.push(picture);
+		holds.push(hold);
+	}
+	super::notebook::fetch_images(app);
+	let loader = LinkLoader { pane, dir, sources, states, shown_ready: false };
+	open_with(app, shots, at, false, Some(loader), Some(pictures), holds);
+}
+
 /// Shows `shots[at]`, on the phone on its Source when `source` (a diagram
 /// that does not draw).
 fn open_on(app: &mut Tern, shots: Vec<Shot>, at: usize, source: bool) {
+	open_with(app, shots, at, source, None, None, Vec::new());
+}
+
+fn open_with(
+	app: &mut Tern,
+	shots: Vec<Shot>,
+	at: usize,
+	source: bool,
+	loader: Option<LinkLoader>,
+	init_pics: Option<Vec<Picture>>,
+	thumb_holds: Vec<Option<Hold>>,
+) {
 	if shots.is_empty() {
 		return;
 	}
@@ -176,12 +306,12 @@ fn open_on(app: &mut Tern, shots: Vec<Shot>, at: usize, source: bool) {
 	let on_phone = super::phone::on(app);
 	let ui = &mut app.ui;
 	let layer = layer(ui);
-	let (root, frame, tools, phone) = if on_phone {
-		let (root, frame, tools, viewer) = phone::mount(ui, layer.root, false, false);
-		(root, frame, tools, Some(viewer))
+	let (root, frame, tools, strip, phone) = if on_phone {
+		let (root, frame, tools, strip, viewer) = phone::mount(ui, layer.root, false, false);
+		(root, frame, tools, strip, Some(viewer))
 	} else {
-		let (root, frame, tools) = desktop(ui, layer.root);
-		(root, frame, tools, None)
+		let (root, frame, tools, strip) = desktop(ui, layer.root);
+		(root, frame, tools, strip, None)
 	};
 	actions(ui, root);
 	pull::wire(ui, root, frame);
@@ -203,6 +333,11 @@ fn open_on(app: &mut Tern, shots: Vec<Shot>, at: usize, source: bool) {
 		root,
 		frame,
 		tools,
+		strip,
+		thumbs: Vec::new(),
+		thumb_holds,
+		thumb_ready: Vec::new(),
+		loader,
 		phone,
 		shots,
 		at,
@@ -210,6 +345,7 @@ fn open_on(app: &mut Tern, shots: Vec<Shot>, at: usize, source: bool) {
 		fence: None,
 		video: None,
 	});
+	build_strip(app, init_pics);
 	show(app, at);
 	if source {
 		phone::set_source(app, true, false);
@@ -236,14 +372,15 @@ fn layer(ui: &mut Document) -> PopoverHandle {
 	layer
 }
 
-/// The desktop's overlay: the bar over the frame, the side buttons.
-fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
+/// The desktop's overlay: the bar over the frame, the thumbnail strip, the side buttons.
+fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId, NodeId) {
 	let mut name = NodeId::default();
 	let mut count = NodeId::default();
 	let mut tools = NodeId::default();
 	let mut canvas_btn = NodeId::default();
 	let mut open = NodeId::default();
 	let mut frame = NodeId::default();
+	let mut strip = NodeId::default();
 	let root = ui!(retain ui, host =>
 		<div class="tn-lb" data-theme="dark" role="dialog" aria-label={tr!("stage.lightbox.image")} tabindex="-1"
 			on:keydown={|doc, ev| key(doc, ev)}
@@ -262,6 +399,8 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 					on:click={Action::Close}><i:x/></button>
 			</div>
 			<div ref={&mut frame} class="tn-lb-frame"/>
+			<div ref={&mut strip} class="tn-lb-strip" role="listbox" aria-label="Изображения"
+				on:pointerdown={|_, ev| ev.stop()}/>
 			<button class="icon-btn tn-lb-nav prev" title={tr!("stage.lightbox.previous_image")} aria-label={tr!("stage.lightbox.previous_image_2")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={Action::Step(false)}><i:chev-r/></button>
@@ -290,7 +429,7 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 		let link = doc.context::<Caption>(node).is_some_and(|c| c.link);
 		doc.toggle_class(node, "off", !link);
 	});
-	(root, frame, tools)
+	(root, frame, tools, strip)
 }
 
 /// Shows mermaid diagram `source` large (a figure's Open).
@@ -371,7 +510,7 @@ pub fn open_model(app: &mut Tern, lang: &str, source: String) {
 	let waker = file::editor_host::waker(app);
 	let ui = &mut app.ui;
 	let layer = layer(ui);
-	let (root, frame, tools, viewer) = phone::mount(ui, layer.root, true, hint);
+	let (root, frame, tools, strip, viewer) = phone::mount(ui, layer.root, true, hint);
 	actions(ui, root);
 	let bytes: Arc<[u8]> = Arc::from(source.as_bytes());
 	let mut view = MediaView::new(frame, tools);
@@ -399,6 +538,11 @@ pub fn open_model(app: &mut Tern, lang: &str, source: String) {
 		root,
 		frame,
 		tools,
+		strip,
+		thumbs: Vec::new(),
+		thumb_holds: Vec::new(),
+		thumb_ready: Vec::new(),
+		loader: None,
 		model: Some(model),
 		fence: Some(Fence { lang: lang.to_owned(), text: source }),
 		phone: Some(viewer),
@@ -422,7 +566,7 @@ pub fn open_video(app: &mut Tern, from: Handoff, name: String, back: VideoHandle
 	let waker = file::editor_host::waker(app);
 	let ui = &mut app.ui;
 	let layer = layer(ui);
-	let (root, frame, tools) = desktop(ui, layer.root);
+	let (root, frame, tools, strip) = desktop(ui, layer.root);
 	actions(ui, root);
 	ui.add_class(root, "video");
 	ui.provide(root, EditorPolicy {
@@ -445,6 +589,11 @@ pub fn open_video(app: &mut Tern, from: Handoff, name: String, back: VideoHandle
 		root,
 		frame,
 		tools,
+		strip,
+		thumbs: Vec::new(),
+		thumb_holds: Vec::new(),
+		thumb_ready: Vec::new(),
+		loader: None,
 		model: None,
 		fence: None,
 		phone: None,
@@ -453,6 +602,165 @@ pub fn open_video(app: &mut Tern, from: Handoff, name: String, back: VideoHandle
 		video: Some((video, back)),
 	});
 	app.render();
+}
+
+fn paint_thumb(ui: &mut Document, pic: NodeId, picture: Picture) -> bool {
+	let ready = matches!(picture, Picture::Ready { .. } | Picture::Vector { .. });
+	let done = ready || picture == Picture::Missing;
+	ui.toggle_class(pic, "loading", !done);
+	if ready {
+		ui.set_painted(pic, ThumbPicture(picture));
+	} else {
+		ui.clear_painted(pic);
+	}
+	done
+}
+
+fn build_strip(app: &mut Tern, init_pics: Option<Vec<Picture>>) {
+	let Tern { ui, lightbox, notebooks, .. } = app;
+	let Some(lb) = lightbox.open.as_mut() else {
+		return;
+	};
+	if lb.shots.len() < 2 {
+		return;
+	}
+	let desktop = lb.phone.is_none();
+	let count = lb.shots.len();
+	let mut thumbs = Vec::with_capacity(count);
+	let mut ready = vec![false; count];
+	if lb.thumb_holds.len() < count {
+		lb.thumb_holds.resize_with(count, || None);
+	}
+	let strip = lb.strip;
+	let mut init_pics = init_pics;
+	for i in 0..count {
+		let label = if lb.shots[i].name.is_empty() {
+			format!("{}", i + 1)
+		} else {
+			lb.shots[i].name.clone()
+		};
+		let idx_text = format!("{}", i + 1);
+		let mut btn = NodeId::default();
+		let mut pic = NodeId::default();
+		ui!(retain ui, strip =>
+			<button ref={&mut btn} class="tn-lb-thumb" role="option" title={label.clone()}
+				on:pointerdown={|_, ev| ev.stop()}
+				on:click={Action::Select(i)}>
+				<div ref={&mut pic} class="tn-lb-thumb-pic"/>
+				<span class="tn-lb-thumb-idx">{idx_text}</span>
+				if desktop {
+					<span class="tn-lb-thumb-lbl">{label}</span>
+				}
+			</button>
+		);
+		let picture = if let Some(pics) = init_pics.as_mut() {
+			pics.get(i).cloned().unwrap_or(Picture::Missing)
+		} else if !lb.shots[i].bytes.is_empty() {
+			let (_, picture, hold) =
+				notebooks.images.picture(ui, Src::Bytes(&lb.shots[i].bytes), None);
+			lb.thumb_holds[i] = hold;
+			picture
+		} else {
+			Picture::Missing
+		};
+		ready[i] = paint_thumb(ui, pic, picture);
+		thumbs.push((btn, pic));
+	}
+	lb.thumbs = thumbs;
+	lb.thumb_ready = ready;
+}
+
+fn sync_strip_selection(app: &mut Tern) {
+	let Some(lb) = app.lightbox.open.as_ref() else {
+		return;
+	};
+	if lb.thumbs.is_empty() {
+		return;
+	}
+	let mut active = None;
+	for (i, &(btn, _)) in lb.thumbs.iter().enumerate() {
+		let on = i == lb.at;
+		app.ui.toggle_class(btn, "active", on);
+		app.ui
+			.set_attr(btn, "aria-selected", if on { "true" } else { "false" });
+		if on {
+			active = Some(btn);
+		}
+	}
+	if let Some(btn) = active {
+		app.ui
+			.scroll_into_view_within(btn, lb.strip, ScrollBlock::Nearest);
+	}
+}
+
+/// Refreshes thumbnails and the active shot when `app.notebooks.images` finishes
+/// decoding or receiving remote host image files.
+pub fn refresh_images(app: &mut Tern) {
+	let mut changed = false;
+	let mut reload_current = None;
+	{
+		let Tern { ui, lightbox, notebooks, .. } = app;
+		let Some(lb) = lightbox.open.as_mut() else {
+			return;
+		};
+		if let Some(loader) = lb.loader.as_mut() {
+			let pane = loader.pane;
+			let dir = loader.dir.clone();
+			for i in 0..loader.sources.len() {
+				if loader.states[i] != LoadState::Loading {
+					continue;
+				}
+				let (picture, hold, encoded) =
+					notebooks.images.resolve_shot(ui, pane, &dir, &loader.sources[i]);
+				if let Some(bytes) = encoded {
+					lb.shots[i].bytes = bytes;
+					loader.states[i] = LoadState::Ready;
+					changed = true;
+				} else if picture == Picture::Missing {
+					loader.states[i] = LoadState::Missing;
+					changed = true;
+				}
+				if i < lb.thumb_holds.len() {
+					lb.thumb_holds[i] = hold;
+				}
+				if let Some(&(_, pic)) = lb.thumbs.get(i) {
+					let done = paint_thumb(ui, pic, picture);
+					if let Some(slot) = lb.thumb_ready.get_mut(i) {
+						*slot = done;
+					}
+					if done {
+						changed = true;
+					}
+				}
+				if i == lb.at && !loader.shown_ready && loader.states[i] != LoadState::Loading {
+					reload_current = Some(lb.at);
+				}
+			}
+		} else if !lb.thumbs.is_empty() {
+			for i in 0..lb.thumbs.len() {
+				if lb.thumb_ready.get(i).copied().unwrap_or(true) || lb.shots[i].bytes.is_empty() {
+					continue;
+				}
+				let (_, picture, hold) =
+					notebooks.images.picture(ui, Src::Bytes(&lb.shots[i].bytes), None);
+				if i < lb.thumb_holds.len() {
+					lb.thumb_holds[i] = hold;
+				}
+				let done = paint_thumb(ui, lb.thumbs[i].1, picture);
+				lb.thumb_ready[i] = done;
+				if done {
+					changed = true;
+				}
+			}
+		}
+	}
+	if let Some(at) = reload_current {
+		show(app, at);
+		changed = true;
+	}
+	if changed {
+		app.render();
+	}
 }
 
 /// Shows image `at` in a fresh view (opening fitted).
@@ -467,6 +775,56 @@ fn show(app: &mut Tern, at: usize) {
 	};
 	lb.at = at;
 	pull::reset(ui, lb.root);
+	let name = if shot.name.is_empty() {
+		tr!("stage.lightbox.image")
+	} else {
+		std::borrow::Cow::Borrowed(shot.name.as_str())
+	};
+	let load_state = lb.loader.as_ref().and_then(|l| l.states.get(at).copied());
+	if matches!(load_state, Some(LoadState::Loading | LoadState::Missing)) {
+		if let Some(view) = ui.take_state::<ImageHandle>(lb.root) {
+			view.unmount(ui);
+		}
+		if let Some(loader) = lb.loader.as_mut() {
+			loader.shown_ready = false;
+		}
+		if load_state == Some(LoadState::Loading) {
+			let detail = name.as_ref();
+			ui!(patch ui, lb.frame =>
+				<div class="tn-lb-frame">
+					<div class="tn-lb-err tn-lb-loading" role="status">
+						<span class="tn-lb-err-t">"Загрузка…"</span>
+						<span class="tn-lb-err-s">{detail}</span>
+					</div>
+				</div>
+			);
+		} else {
+			let title = tr!("stage.lightbox.image_failed");
+			failure(ui, lb.frame, Some((&title, name.as_ref())));
+		}
+		ui.set_attr(
+			lb.root,
+			"aria-label",
+			tr!("stage.lightbox.image_2", name = AsRef::<str>::as_ref(&name),),
+		);
+		let count = if lb.phone.is_none() && lb.shots.len() > 1 {
+			format!("{} / {}", at + 1, lb.shots.len())
+		} else {
+			String::new()
+		};
+		ui.provide(
+			lb.root,
+			Caption { name: name.into_owned(), count, link: shot.href.is_some(), canvas: false },
+		);
+		if lb.phone.is_some() {
+			phone::shown(app);
+		}
+		sync_strip_selection(app);
+		return;
+	}
+	if let Some(loader) = lb.loader.as_mut() {
+		loader.shown_ready = true;
+	}
 	if let Some(view) = ui.take_state::<ImageHandle>(lb.root) {
 		view.unmount(ui);
 	} else {
@@ -501,11 +859,6 @@ fn show(app: &mut Tern, at: usize) {
 		},
 		_ => false,
 	});
-	let name = if shot.name.is_empty() {
-		tr!("stage.lightbox.image")
-	} else {
-		std::borrow::Cow::Borrowed(shot.name.as_str())
-	};
 	view.with(ui, |ui, v| {
 		v.set_wheel_zoom(true);
 		v.load(ui, Arc::clone(&shot.bytes), &name, &waker);
@@ -530,6 +883,7 @@ fn show(app: &mut Tern, at: usize) {
 	if lb.phone.is_some() {
 		phone::shown(app);
 	}
+	sync_strip_selection(app);
 }
 
 /// Steps to the next (`forward`) or previous image, wrapping around.
@@ -541,12 +895,32 @@ fn step(app: &mut Tern, forward: bool) {
 	if n < 2 {
 		return;
 	}
+	let on_phone = lb.phone.is_some();
 	let at = if forward {
 		(lb.at + 1) % n
 	} else {
 		(lb.at + n - 1) % n
 	};
+	if on_phone {
+		super::touch::haptic(app, super::touch::Haptic::Selection);
+	}
 	show(app, at);
+	app.render();
+}
+
+/// Jumps directly to image `index` in the gallery strip.
+fn select(app: &mut Tern, index: usize) {
+	let Some(lb) = app.lightbox.open.as_ref() else {
+		return;
+	};
+	if index >= lb.shots.len() || index == lb.at {
+		return;
+	}
+	let on_phone = lb.phone.is_some();
+	if on_phone {
+		super::touch::haptic(app, super::touch::Haptic::Selection);
+	}
+	show(app, index);
 	app.render();
 }
 
@@ -746,6 +1120,7 @@ pub(super) fn annotate_shot(app: &mut Tern) {
 		.open
 		.as_ref()
 		.and_then(|lb| lb.shots.get(lb.at))
+		.filter(|s| !s.bytes.is_empty())
 		.map(|shot| (shot.bytes.clone(), shot.name.clone()))
 	else {
 		return;

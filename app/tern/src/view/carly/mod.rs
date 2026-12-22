@@ -842,6 +842,95 @@ fn dismissed(app: &mut Tern) {
 /// a text selection; a secondary press (⌃-click on macOS) opens its menu, to
 /// open or copy it. A path resolves against `pane` (the Carly block's), else
 /// the focused pane.
+fn is_image_path_href(href: &str) -> bool {
+	let path = href.split('#').next().unwrap_or(href);
+	if path.is_empty() {
+		return false;
+	}
+	if !path.starts_with("file:") {
+		let has_scheme = path.split_once(':').is_some_and(|(scheme, _)| {
+			scheme.len() > 1
+				&& scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+				&& scheme
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+		});
+		if has_scheme {
+			return false;
+		}
+	}
+	let stripped = path.split('?').next().unwrap_or(path);
+	let base = stripped.rsplit(['/', '\\']).next().unwrap_or(stripped);
+	let Some((_, ext)) = base.rsplit_once('.') else {
+		return false;
+	};
+	matches!(
+		ext.to_ascii_lowercase().as_str(),
+		"png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "ico" | "svg"
+	)
+}
+
+fn collect_carly_images(
+	doc: &Document,
+	target: NodeId,
+	clicked_url: &str,
+) -> Option<(Vec<tern_surface::ImageLink>, usize)> {
+	if !is_image_path_href(clicked_url) {
+		return None;
+	}
+	let clicked_el = doc.closest(target, "[data-href],a[href],.ilink[data-go],code.md-loc[data-go]")?;
+	let scope = doc
+		.closest(clicked_el, ".cy-turn")
+		.or_else(|| doc.closest(clicked_el, ".md"))?;
+	let mut items: Vec<tern_surface::ImageLink> = Vec::new();
+	let mut seen: stencil_hash::HashMap<String, usize> = stencil_hash::HashMap::default();
+	let mut at = None;
+	let mut stack = vec![scope];
+	while let Some(n) = stack.pop() {
+		let is_link = (doc.node(n).tag() == Some(stencil_ui::Tag::A) && doc.attr(n, "href").is_some())
+			|| (doc.has_class(n, "sf-link") && doc.attr(n, "data-href").is_some())
+			|| (doc.node(n).tag() == Some(stencil_ui::Tag::Code)
+				&& doc.has_class(n, "md-loc")
+				&& doc.attr(n, "data-go").is_some())
+			|| (doc.has_class(n, "ilink") && doc.attr(n, "data-go").is_some());
+		if is_link {
+			if let Some(href) = doc
+				.attr(n, "data-href")
+				.or_else(|| doc.attr(n, "href"))
+				.or_else(|| doc.attr(n, "data-go"))
+				.and_then(|v| v.text())
+				.map(|v| v.into_owned())
+				&& is_image_path_href(&href)
+			{
+				if let Some(&idx) = seen.get(&href) {
+					if n == clicked_el {
+						at = Some(idx);
+					}
+				} else {
+					let idx = items.len();
+					seen.insert(href.clone(), idx);
+					if n == clicked_el || (at.is_none() && href == clicked_url) {
+						at = Some(idx);
+					}
+					let stripped = href.split(['#', '?']).next().unwrap_or(&href);
+					let stripped = stripped.strip_prefix("file://").unwrap_or(stripped);
+					let decoded = stencil_encoding::percent::decode_str_lossy(stripped);
+					let name = decoded
+						.rsplit(['/', '\\'])
+						.find(|s| !s.is_empty())
+						.map_or_else(|| href.clone(), str::to_owned);
+					items.push(tern_surface::ImageLink { target: href, name });
+				}
+			}
+			continue;
+		}
+		for &child in doc.children(n).iter().rev() {
+			stack.push(child);
+		}
+	}
+	(!items.is_empty()).then(|| (items, at.unwrap_or(0)))
+}
+
 fn links(ui: &mut Document, root: NodeId, pane: Option<u64>) {
 	ui.on(root, EventKind::Click, move |doc, ev| {
 		let Some(url) = stencil_termview::link_at(doc, ev.target) else {
@@ -853,9 +942,16 @@ fn links(ui: &mut Document, root: NodeId, pane: Option<u64>) {
 		ev.prevent();
 		ev.stop();
 		let mods = ev.mods;
+		let gallery = (!mods.alt)
+			.then(|| collect_carly_images(doc, ev.target, &url))
+			.flatten();
 		crate::view::defer(doc, move |app| {
 			let id = pane.or_else(|| app.session.focus_id()).unwrap_or_default();
-			super::open_url(app, id, &url, mods);
+			if let Some((targets, at)) = gallery {
+				super::lightbox::open_links(app, id, targets, at);
+			} else {
+				super::open_url(app, id, &url, mods);
+			}
 		});
 	});
 	ui.on(root, EventKind::PointerDown, move |doc, ev| {

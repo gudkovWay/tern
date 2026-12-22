@@ -515,6 +515,27 @@ impl Images {
 		})
 		.flatten()
 	}
+
+	/// Resolves image source `src` as pane `block` names it (starting local
+	/// decode or remote host fetch if uncached), returning its thumbnail
+	/// `Picture`, cache `Hold`, and encoded bytes once decoded.
+	pub fn resolve_shot(
+		&self,
+		doc: &mut Document,
+		block: u64,
+		dir: &Path,
+		src: &str,
+	) -> (Picture, Option<Hold>, Option<Arc<[u8]>>) {
+		read_from(block, dir, None, src, |from| {
+			let key = Self::key(from)?;
+			self.start(doc, &key, from, header_size(from));
+			let (picture, hold) = self.show(doc, &key);
+			let bytes = self.0.borrow().entries.get(&key).and_then(|e| e.encoded.clone());
+			Some((picture, hold, bytes))
+		})
+		.flatten()
+		.unwrap_or((Picture::Missing, None, None))
+	}
 }
 
 /// Calls `f` with where image source `src` (as an `img` or markdown image

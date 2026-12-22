@@ -848,3 +848,15 @@ fn hibernated_atomic_decor_delete_remaps_decor_for_subsequent_edits() {
 	assert_eq!(after.cursor, 0);
 	assert_eq!(after.decor, None);
 }
+
+#[test]
+fn image_path_href_matches_local_images_and_rejects_web_urls() {
+	assert!(super::acts::is_image_path_href("24-deals.png"));
+	assert!(super::acts::is_image_path_href("file:///tmp/shots/25-cards.PNG#L1"));
+	assert!(super::acts::is_image_path_href("shots/hero.webp?v=2"));
+	assert!(super::acts::is_image_path_href("dir/diagram.svg"));
+	assert!(!super::acts::is_image_path_href("https://example.com/24-deals.png"));
+	assert!(!super::acts::is_image_path_href("http://example.com/a.jpg"));
+	assert!(!super::acts::is_image_path_href("src/app.rs"));
+	assert!(!super::acts::is_image_path_href("README.md"));
+}

@@ -671,6 +671,18 @@ pub enum Ask {
 		/// The modifiers the click held.
 		mods:   Modifiers,
 	},
+	/// Open one or more image file links from the same chat reply in the
+	/// lightbox gallery ([`lightbox::open_links`]).
+	OpenImages {
+		/// The pane.
+		pane:    u64,
+		/// Image links in DOM order.
+		targets: Vec<tern_surface::ImageLink>,
+		/// Clicked image index in `targets`.
+		at:      usize,
+		/// The modifiers the click held.
+		mods:    Modifiers,
+	},
 	/// Open the file a built-in lens's activated row names, from pane
 	/// `pane`, as [`Ask::Open`] does, dropping the word the activating
 	/// double click selected.
@@ -1467,6 +1479,9 @@ impl Views {
 						asks.push(Ask::Copy(text));
 					},
 					Output::Open { target, mods } => asks.push(Ask::Open { pane, target, mods }),
+					Output::OpenImages { targets, at, mods } => {
+						asks.push(Ask::OpenImages { pane, targets, at, mods });
+					},
 					Output::OpenCommit { hash } => asks.push(Ask::OpenCommit { pane, hash }),
 					Output::ReviewChanges => asks.push(Ask::ReviewChanges { pane }),
 					Output::MoveSession => asks.push(Ask::MoveSession { pane }),
@@ -3274,6 +3289,9 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 				crate::plugins::notes::event(app, pane, &owner, &id, act);
 			},
 			Ask::Open { pane, target, mods } => super::open_url(app, pane, &target, mods),
+			Ask::OpenImages { pane, targets, at, mods: _ } => {
+				lightbox::open_links(app, pane, targets, at);
+			},
 			Ask::OpenRow { pane, target } => {
 				app.ui.clear_selection();
 				super::open_url(app, pane, &target, Modifiers::default());

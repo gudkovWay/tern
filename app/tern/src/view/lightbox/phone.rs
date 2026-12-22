@@ -176,12 +176,13 @@ pub(super) fn mount(
 	host: NodeId,
 	model: bool,
 	hint: bool,
-) -> (NodeId, NodeId, NodeId, Viewer) {
+) -> (NodeId, NodeId, NodeId, NodeId, Viewer) {
 	let mut name = NodeId::default();
 	let mut sub = NodeId::default();
 	let mut seg = NodeId::default();
 	let mut frame = NodeId::default();
 	let mut code = NodeId::default();
+	let mut strip = NodeId::default();
 	let mut tools = NodeId::default();
 	let root = ui!(retain ui, host =>
 		<div class="tn-lb phone" class:model={model} data-theme="dark" role="dialog"
@@ -207,6 +208,8 @@ pub(super) fn mount(
 					<span class="tn-lb-hint" role="status"><i:cube/>{stencil_i18n::tr!("files_carly.lightbox_phone.drag_to_turn_pinch_to_zoom")}</span>
 				}
 			</div>
+			<div ref={&mut strip} class="tn-lb-strip" role="listbox" aria-label="Изображения"
+				on:pointerdown={|_, ev| ev.stop()}/>
 			<span ref={&mut tools} class="tn-lb-tools" hidden/>
 			<Controls props={model}/>
 		</div>
@@ -256,7 +259,7 @@ pub(super) fn mount(
 		});
 		true
 	});
-	(root, frame, tools, Viewer { code, sharing: None })
+	(root, frame, tools, strip, Viewer { code, sharing: None })
 }
 
 fn switch(doc: &mut Document, slot: NodeId) {

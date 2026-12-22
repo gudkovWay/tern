@@ -650,9 +650,20 @@ impl State {
 			let hash = ui.attr(chip, "data-commit")?.text()?.into_owned();
 			return Some(Output::OpenCommit { hash });
 		}
-		let open = |target| Output::Open { target, mods: ev.mods };
+		let open = |el: NodeId, target: String| {
+			if !ev.mods.alt
+				&& is_image_path_href(&target)
+				&& let Some((targets, at)) = collect_reply_images(ui, el, &target)
+			{
+				return Output::OpenImages { targets, at, mods: ev.mods };
+			}
+			Output::Open { target, mods: ev.mods }
+		};
+		const LINK_SEL: &str = "[data-href],a[href],.ilink[data-go],code.md-loc[data-go]";
 		if ev.mods.primary {
-			return stencil_termview::link_at(ui, ev.target).map(open);
+			let el = ui.closest(ev.target, LINK_SEL)?;
+			let target = stencil_termview::link_at(ui, el)?;
+			return Some(open(el, target));
 		}
 		// A citation (its chip, pill or cited run, a sources row) or a file
 		// location chip opens on a plain click everywhere.
@@ -662,13 +673,16 @@ impl State {
 				.closest(ev.target, ".sf-cite,.sf-cite-list .src,code.md-loc")
 				.is_some()
 		{
-			return stencil_termview::link_at(ui, ev.target).map(open);
+			let el = ui.closest(ev.target, LINK_SEL)?;
+			let target = stencil_termview::link_at(ui, el)?;
+			return Some(open(el, target));
 		}
 		if !self.host.plain_links || ev.mods.shift || click_selected(ui) {
 			return None;
 		}
 		let inline = ui.closest(ev.target, "a[href],.ilink,.sf-link")?;
-		stencil_termview::link_at(ui, inline).map(open)
+		let target = stencil_termview::link_at(ui, inline)?;
+		Some(open(inline, target))
 	}
 
 	/// Whether a click with `mods` opens a link where one is (a mini
@@ -676,6 +690,97 @@ impl State {
 	pub const fn link_mods(&self, mods: Modifiers) -> bool {
 		mods.primary || (self.host.plain_links && !mods.shift)
 	}
+}
+
+/// Whether `href` names a local/remote-host image file path (never a web URL).
+pub(crate) fn is_image_path_href(href: &str) -> bool {
+	if !crate::files::names_path(href) {
+		return false;
+	}
+	let stripped = href.split(['#', '?']).next().unwrap_or(href);
+	let base = stripped
+		.rsplit(['/', '\\'])
+		.next()
+		.unwrap_or(stripped);
+	let Some((_, ext)) = base.rsplit_once('.') else {
+		return false;
+	};
+	matches!(
+		ext.to_ascii_lowercase().as_str(),
+		"png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "ico" | "svg"
+	)
+}
+
+fn image_link_name(target: &str) -> String {
+	let stripped = target.split(['#', '?']).next().unwrap_or(target);
+	let stripped = stripped.strip_prefix("file://").unwrap_or(stripped);
+	let decoded = stencil_encoding::percent::decode_str_lossy(stripped);
+	decoded
+		.rsplit(['/', '\\'])
+		.find(|s| !s.is_empty())
+		.map_or_else(|| target.to_owned(), str::to_owned)
+}
+
+fn image_gallery_scope(ui: &stencil_ui::Document, el: NodeId) -> Option<NodeId> {
+	ui.closest(el, "[data-chat-part='reply']")
+		.or_else(|| ui.closest(el, "[data-chat-part='prompt']"))
+		.or_else(|| ui.closest(el, ".sf-msg"))
+		.or_else(|| ui.closest(el, ".sf-md"))
+}
+
+fn link_target_of(ui: &stencil_ui::Document, n: NodeId) -> Option<String> {
+	let is_link = (ui.node(n).tag() == Some(Tag::A) && ui.attr(n, "href").is_some())
+		|| (ui.has_class(n, "sf-link") && ui.attr(n, "data-href").is_some())
+		|| (ui.node(n).tag() == Some(Tag::Code)
+			&& ui.has_class(n, "md-loc")
+			&& ui.attr(n, "data-go").is_some())
+		|| (ui.has_class(n, "ilink") && ui.attr(n, "data-go").is_some());
+	if !is_link {
+		return None;
+	}
+	ui.attr(n, "data-href")
+		.or_else(|| ui.attr(n, "href"))
+		.or_else(|| ui.attr(n, "data-go"))?
+		.text()
+		.map(|v| v.into_owned())
+}
+
+fn collect_reply_images(
+	ui: &stencil_ui::Document,
+	clicked_el: NodeId,
+	clicked_target: &str,
+) -> Option<(Vec<ImageLink>, usize)> {
+	if !is_image_path_href(clicked_target) {
+		return None;
+	}
+	let scope = image_gallery_scope(ui, clicked_el)?;
+	let mut items: Vec<ImageLink> = Vec::new();
+	let mut seen: stencil_hash::HashMap<String, usize> = stencil_hash::HashMap::default();
+	let mut at: Option<usize> = None;
+	let mut stack = vec![scope];
+	while let Some(n) = stack.pop() {
+		if let Some(target) = link_target_of(ui, n) {
+			if is_image_path_href(&target) {
+				if let Some(&idx) = seen.get(&target) {
+					if n == clicked_el {
+						at = Some(idx);
+					}
+				} else {
+					let idx = items.len();
+					seen.insert(target.clone(), idx);
+					if n == clicked_el || (at.is_none() && target == clicked_target) {
+						at = Some(idx);
+					}
+					items.push(ImageLink { name: image_link_name(&target), target });
+				}
+			}
+			continue;
+		}
+		for &child in ui.children(n).iter().rev() {
+			stack.push(child);
+		}
+	}
+	(!items.is_empty()).then(|| (items, at.unwrap_or(0)))
 }
 
 /// A menu label for action id `act` (`open-file` → `Open file`).

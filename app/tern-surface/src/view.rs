@@ -845,6 +845,16 @@ pub enum Output {
 		/// The modifiers held (none for a menu's `open`).
 		mods:   Modifiers,
 	},
+	/// Open one or more image file links from the same chat message in the
+	/// host's image gallery/lightbox, starting at `at`.
+	OpenImages {
+		/// Image links in DOM order (deduplicated by target).
+		targets: Vec<ImageLink>,
+		/// Index of the clicked image in `targets`.
+		at:      usize,
+		/// The modifiers held during the click.
+		mods:    Modifiers,
+	},
 	/// Show this commit in the host's git view (a click on an `md` commit
 	/// chip, `` `f474651040` ``): a hash as written, possibly abbreviated,
 	/// of the repository at the program's working directory. Nothing
@@ -1152,6 +1162,15 @@ pub enum FileKind {
 	Dir,
 	/// Nothing there, or nothing the host can tell.
 	Missing,
+}
+
+/// One image file link collected from a chat reply for [`Output::OpenImages`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageLink {
+	/// Link target (`href`, `data-href`, or `data-go`).
+	pub target: String,
+	/// Display file name extracted from `target`.
+	pub name:   String,
 }
 
 /// One image of an [`Output::Zoom`].

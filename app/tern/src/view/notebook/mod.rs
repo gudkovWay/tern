@@ -1038,6 +1038,7 @@ pub fn poll(app: &mut Tern) {
 			}
 			view.phone.refresh_images(ui);
 		}
+		super::lightbox::refresh_images(app);
 		landed = true;
 	}
 	if landed {
@@ -1051,7 +1052,7 @@ pub fn poll(app: &mut Tern) {
 /// A pane asks as itself, whether a notebook's Markdown or a chat's
 /// ([`crate::view::surface::Cx::images`]): the bytes come back under the pane
 /// and show in whatever names them, panes out of sight included.
-fn fetch_images(app: &mut Tern) {
+pub(in crate::view) fn fetch_images(app: &mut Tern) {
 	// The pane's other file reads (a surface's) come back under it too:
 	// the images' keys say which are theirs.
 	const IMAGE: &str = "image:";

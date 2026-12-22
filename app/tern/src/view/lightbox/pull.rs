@@ -33,6 +33,10 @@ const DISMISS_PX: f32 = 110.0;
 /// A flick on at least this fast closes it at any distance; one back this
 /// fast keeps it open (px/s).
 const DISMISS_SPEED: f64 = 700.0;
+/// How far a sideways swipe goes before letting go steps to the next/previous image (px).
+const SWIPE_PX: f32 = 64.0;
+/// A sideways flick at least this fast steps at any distance (px/s).
+const SWIPE_SPEED: f64 = 450.0;
 /// How long the picture slides out before the lightbox closes (ms), as
 /// `.tn-lb.leaving` fades it.
 const LEAVE_MS: f64 = 200.0;
@@ -66,14 +70,22 @@ enum Pull {
 	},
 }
 
+/// Locked axis of a held gesture once it crosses [`SLOP`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Axis {
+	Undecided,
+	Vertical,
+	Horizontal,
+}
+
 /// A gesture holding the picture.
 struct Grip {
 	/// What holds it.
 	by:       By,
 	/// Travel since it began (px, positive right and down).
 	travel:   Vec2,
-	/// It went up or down far enough to be a pull, not a pan.
-	pulling:  bool,
+	/// Locked gesture direction.
+	axis:     Axis,
 	/// Samples of its travel, for a flick.
 	velocity: VelocityTracker,
 }
@@ -92,7 +104,7 @@ impl Grip {
 	fn new(by: By, time: f64) -> Box<Self> {
 		let mut velocity = VelocityTracker::default();
 		velocity.add(time, 0.0, 0.0);
-		Box::new(Self { by, travel: Vec2::ZERO, pulling: false, velocity })
+		Box::new(Self { by, travel: Vec2::ZERO, axis: Axis::Undecided, velocity })
 	}
 }
 
@@ -114,7 +126,7 @@ pub(super) fn reset(ui: &mut Document, root: NodeId) {
 		return;
 	};
 	if let Pull::Held(grip) = &state.pull {
-		if grip.pulling {
+		if grip.axis != Axis::Undecided {
 			settle(ui, root, state.frame);
 		}
 		state.pull = Pull::Idle;
@@ -136,12 +148,16 @@ pub(super) fn stop(ui: &mut Document, root: NodeId) {
 /// margin around it, off the view's own chrome over it (a GIF's controls, the
 /// info card), and the phone's Source does not cover it.
 fn grabbable(ui: &Document, root: NodeId, target: NodeId) -> bool {
-	ui.state::<ImageHandle>(root)
-		.and_then(|v| v.get(ui))
-		.is_some_and(|v| !v.pannable())
+	let image_ok = match ui.state::<ImageHandle>(root).and_then(|v| v.get(ui)) {
+		Some(v) => !v.pannable(),
+		None => ui.has_class(root, "gallery"),
+	};
+	image_ok
 		&& !ui.has_class(root, "source")
 		&& (target == root || ui.closest(target, ".tn-lb-frame").is_some())
-		&& ui.closest(target, ".ed-anim, .ed-info").is_none()
+		&& ui
+			.closest(target, ".ed-anim, .ed-info, .tn-lb-strip, .tn-lb-bar, .tn-lb-top, .tn-lb-foot, .tn-lb-nav")
+			.is_none()
 }
 
 /// A press: on a picture that cannot pan it may pull it.
@@ -272,10 +288,17 @@ fn follow(ui: &mut Document, root: NodeId, travel: Vec2, time: f64) -> bool {
 	grip
 		.velocity
 		.add(time, f64::from(travel.x), f64::from(travel.y));
-	if !grip.pulling {
+	if grip.axis == Axis::Undecided {
 		if travel.y.abs() > SLOP && travel.y.abs() > travel.x.abs() {
-			grip.pulling = true;
+			grip.axis = Axis::Vertical;
 			ui.add_class(root, "pulling");
+		} else if matches!(grip.by, By::Press(_))
+			&& ui.has_class(root, "gallery")
+			&& travel.x.abs() > SLOP
+			&& travel.x.abs() > travel.y.abs()
+		{
+			grip.axis = Axis::Horizontal;
+			ui.add_class(root, "swiping");
 		} else {
 			if travel.x.abs() > SLOP {
 				state.pull = Pull::Idle;
@@ -284,10 +307,19 @@ fn follow(ui: &mut Document, root: NodeId, travel: Vec2, time: f64) -> bool {
 			return false;
 		}
 	}
-	let pulled = pulled(ui, root, travel.y);
-	ui.style(state.frame)
-		.set(P::Transform, transform(travel.y, pulled));
-	ui.style(root).var("--lb-alpha", 1.0 - 0.7 * pulled);
+	match grip.axis {
+		Axis::Vertical => {
+			let pulled = pulled(ui, root, travel.y);
+			ui.style(state.frame)
+				.set(P::Transform, transform(travel.y, pulled));
+			ui.style(root).var("--lb-alpha", 1.0 - 0.7 * pulled);
+		},
+		Axis::Horizontal => {
+			ui.style(state.frame)
+				.set(P::Transform, [Transform::translate_x(travel.x)]);
+		},
+		Axis::Undecided => {},
+	}
 	ui.set_state(root, state);
 	true
 }
@@ -303,10 +335,21 @@ fn release(ui: &mut Document, root: NodeId, time: f64) -> bool {
 		ui.set_state(root, state);
 		return false;
 	};
-	if !grip.pulling {
+	if grip.axis == Axis::Undecided {
 		state.pull = Pull::Idle;
 		ui.set_state(root, state);
 		return false;
+	}
+	if grip.axis == Axis::Horizontal {
+		let dx = grip.travel.x;
+		let along = grip.velocity.velocity(time).x * f64::from(dx.signum());
+		settle(ui, root, state.frame);
+		state.pull = Pull::Idle;
+		ui.set_state(root, state);
+		if (dx.abs() > SWIPE_PX && along > -SWIPE_SPEED) || along > SWIPE_SPEED {
+			ui.emit(root, Action::Step(dx < 0.0));
+		}
+		return true;
 	}
 	let dy = grip.travel.y;
 	// The release's speed along the pull: negative flicks back.
@@ -362,4 +405,5 @@ fn settle(ui: &mut Document, root: NodeId, frame: NodeId) {
 	ui.style(frame).clear(P::Transform);
 	ui.style(root).clear_var("--lb-alpha");
 	ui.remove_class(root, "pulling");
+	ui.remove_class(root, "swiping");
 }

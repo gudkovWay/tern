@@ -9869,6 +9869,66 @@ fn plain_links_open_inline_links_on_click_but_not_node_links_or_shift_clicks() {
 }
 
 #[test]
+fn clicking_image_chip_in_reply_opens_sibling_gallery_in_order() {
+	let mut pane = Pane::new();
+	pane.plain = true;
+	pane.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "reply1", "k": "message", "p": {"role": "omp.assistant"}, "c": [
+				{"id": "md1", "k": "md", "p": {"text": "- [24-top.png](file:///shots/24-top.png)\n- [25-cards.png](file:///shots/25-cards.png)\n- [notes.md](file:///shots/notes.md)\n- [24-top.png](file:///shots/24-top.png)\n- [26-exp.png](file:///shots/26-exp.png)"}}
+			]},
+			{"id": "reply2", "k": "message", "p": {"role": "omp.assistant"}, "c": [
+				{"id": "md2", "k": "md", "p": {"text": "[other.png](file:///shots/other.png)"}}
+			]}
+		]}]
+	]));
+	pane.sync();
+	let _ = pane.view.take();
+	let a = pane
+		.app
+		.ui
+		.query_all("a[href]")
+		.expect("selector")
+		.into_iter()
+		.find(|&n| {
+			pane.app
+				.ui
+				.attr(n, "href")
+				.and_then(|v| v.text())
+				.is_some_and(|h| h.contains("25-cards.png"))
+		})
+		.expect("25-cards.png link");
+	pane.click(a);
+	pane.sync();
+	assert_eq!(pane.view.take(), [Output::OpenImages {
+		targets: vec![
+			tern_surface::ImageLink {
+				target: String::from("file:///shots/24-top.png"),
+				name:   String::from("24-top.png"),
+			},
+			tern_surface::ImageLink {
+				target: String::from("file:///shots/25-cards.png"),
+				name:   String::from("25-cards.png"),
+			},
+			tern_surface::ImageLink {
+				target: String::from("file:///shots/26-exp.png"),
+				name:   String::from("26-exp.png"),
+			},
+		],
+		at:      1,
+		mods:    Modifiers::default(),
+	}]);
+
+	let alt = Modifiers { alt: true, ..Modifiers::default() };
+	pane.click_with(a, alt);
+	pane.sync();
+	assert_eq!(pane.view.take(), [Output::Open {
+		target: String::from("file:///shots/25-cards.png"),
+		mods:   alt,
+	}]);
+}
+
+#[test]
 fn a_click_on_a_skill_chip_in_the_composer_opens_its_skill_file() {
 	let mut pane = Pane::new();
 	pane.plain = true;
