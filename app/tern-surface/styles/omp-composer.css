@@ -2833,19 +2833,25 @@
 	}
 }
 
-/* phone: the context meter runs inside the pill, a 2pt track along its bottom inner edge, inset by the radius;
-   share and window show only on hold */
+/* phone: the context meter runs cleanly inside the pill as a 2pt hairline along
+   its top inner edge, inset by the corner radius; numeric labels stay hidden so
+   they never cut across the pill border or collide with the bottom gesture bar. */
 @scope (.sf-region) {
 	html.tn-phone .sf-meter[data-role='omp.composer.context'] {
-		top: auto;
-		bottom: 3px;
-		left: 16px;
-		right: 16px;
+		top: 2px;
+		bottom: auto;
+		left: 20px;
+		right: 20px;
 		height: 2px;
+		opacity: 0.72;
+		pointer-events: none;
 	}
 	html.tn-phone [data-role='omp.composer.context'] .sf-mt-track {
 		top: 0;
 		height: 2px;
+	}
+	html.tn-phone [data-role='omp.composer.context'] :is(.sf-mt-lbl, .sf-mt-total) {
+		display: none;
 	}
 	html.tn-phone .sf-col[data-role^='omp.editor'] .sf-text.sf-act {
 		font-size: max(11px, 1em);

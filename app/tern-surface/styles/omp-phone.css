@@ -788,11 +788,37 @@
 		.sf-chat-reader [data-role='omp.composer.usage'] {
 			font-size: 11px;
 		}
-		/* the context meter keeps its look (the line on the composer's top edge, its share and window
-		   over it); folded, the pill under it is the target (a tap unfolds it), so a finger passes
-		   through the meter */
+		/* the context meter keeps its look (the line on the composer's top edge);
+		   folded, the pill under it is the target (a tap unfolds it), so a finger passes
+		   through the meter. Keep 1-tap voice dictation (.sf-voice) accessible directly
+		   on the right side of the folded capsule. */
 		.sf-chat-reader.sf-folded .sf-meter[data-role='omp.composer.context'] {
 			pointer-events: none;
+		}
+		.sf-chat-reader.sf-folded
+			.sf-row[data-role='omp.composer.bar']:not(.sf-voice-active)
+			> .sf-voice {
+			position: absolute;
+			right: -4px;
+			top: 50%;
+			margin: 0;
+			height: var(--tp-ctl);
+			transform: translateY(-50%);
+			opacity: 1;
+			pointer-events: auto;
+			z-index: 5;
+			color: var(--accent-ink);
+			&::before {
+				background: color-mix(in srgb, var(--accent) 14%, var(--fill-2));
+			}
+			&:active::before {
+				background: color-mix(in srgb, var(--accent) 26%, var(--fill-3));
+			}
+		}
+		.sf-chat-reader.sf-folded
+			.sf-row[data-role='omp.composer.bar']:not(.sf-voice-active):has(> .sf-voice)
+			> .sf-caption {
+			right: 40px;
 		}
 		/* the HUD's chips: 44px to a finger, drawn where they were (their padding taken back by a
 		   negative margin) */
@@ -853,9 +879,46 @@
 		.sf-row[data-role='omp.ask.pills'] {
 			gap: 8px;
 		}
-		/* an answer's link keeps its underline: a finger has no hover to show it */
+		/* Mobile reading stream polish: softer translucent inline code, generous
+		   line-height, tighter list gutters for 390px screens, and subtle tinted
+		   file/link chips instead of colliding solid boxes & raw underlines. */
+		.sf-region.sf-main.sf-chat-reader {
+			padding: 16px 14px 20px;
+		}
+		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md {
+			font: 14.5px/1.62 var(--sans);
+			letter-spacing: -0.005em;
+		}
+		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md .md :not(pre) > code {
+			font: 12.5px/1.3 var(--tv-font, var(--mono));
+			padding: 1px 5px;
+			border-radius: 5px;
+			background: color-mix(in srgb, var(--t1) 7%, transparent);
+			box-shadow: inset 0 0 0 0.5px var(--l1);
+			overflow-wrap: anywhere;
+		}
+		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md .md :is(ul, ol) {
+			padding-left: 18px;
+		}
+		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md .md ul:not(.tasks) {
+			padding-left: 0;
+			> li {
+				padding-left: 13px;
+				&::before {
+					left: 2px;
+					top: 10px;
+				}
+			}
+		}
+		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md .md li ul {
+			margin-top: 6px;
+		}
 		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md .md a {
-			text-decoration-color: var(--accent-border);
+			padding: 1px 5px;
+			margin: -1px 0;
+			border-radius: 6px;
+			background: color-mix(in srgb, var(--accent) 10%, transparent);
+			text-decoration-color: transparent;
 		}
 	}
 }

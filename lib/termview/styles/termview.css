@@ -563,24 +563,21 @@
 		display: inline-flex;
 	}
 }
-/* on a phone: a 44pt glass pill centred above the dock (a chat's working
-   row and composer), "↓ Latest" and, while the program works, the live
-   turn ("● turn 11", Grid::set_live). It shows from a screen back (.far),
-   rising 8px as it fades in, and fades out over .15s; a tap glides to the
-   end (Grid::glide_to_end) */
+/* on a phone: a compact right-docked glass pill above the composer so prose
+   stays clear in the center ("↓ Latest" and, while working, "● turn N"). */
 html.tn-phone .tv-back {
-	left: 50%;
-	right: auto;
-	gap: 6px;
-	height: var(--tp-ctl);
-	padding: 0 18px 0 16px;
+	left: auto;
+	right: 14px;
+	gap: 5px;
+	height: 34px;
+	padding: 0 13px 0 11px;
 	flex-direction: row;
 	clip-path: none;
-	font: 500 var(--tp-text) / 1 var(--sans);
+	font: 500 13px / 1 var(--sans);
 	color: var(--t1);
 	opacity: 0;
 	pointer-events: none;
-	transform: translateX(-50%) translateY(8px);
+	transform: translateY(8px);
 	-stencil-vibrancy: primary;
 	background-image: linear-gradient(transparent, transparent);
 	animation: none;
@@ -592,9 +589,9 @@ html.tn-phone .tv-back {
 		color: var(--t1);
 	}
 	.ico {
-		width: 16px;
-		height: 16px;
-		color: var(--t2);
+		width: 14px;
+		height: 14px;
+		color: var(--accent-ink, var(--t2));
 	}
 	.lbl {
 		display: none;
@@ -606,13 +603,13 @@ html.tn-phone .tv-back {
 html.tn-phone .tv .tv-back.far {
 	opacity: 1;
 	pointer-events: auto;
-	transform: translateX(-50%);
+	transform: none;
 	transition:
-		opacity 0.3s var(--out),
-		transform 0.3s var(--out),
+		opacity 0.26s var(--out),
+		transform 0.26s var(--out),
 		background-image 0.3s var(--out);
 	&:active {
-		transform: translateX(-50%) scale(0.97);
+		transform: scale(0.97);
 		background-image: linear-gradient(var(--tp-tint), var(--tp-tint));
 		transition:
 			transform 0.1s var(--out),
@@ -641,7 +638,7 @@ html.tn-phone .tv.live .tv-back {
 	html.tn-phone .tv-back,
 	html.tn-phone .tv .tv-back.far,
 	html.tn-phone .tv .tv-back.far:active {
-		transform: translateX(-50%);
+		transform: none;
 	}
 }
 @keyframes tvBack {
@@ -1034,13 +1031,20 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	display: none;
 }
 html.tn-phone {
+	/* Hide noisy right-edge minimap ticks while idle on phone; reveal smoothly
+	   while actively scrolling or holding the right-edge scrubber. */
 	.tv-bar.has.marked {
+		opacity: 0;
 		transition:
 			opacity 0.35s var(--ease),
 			right 0.2s var(--ease),
 			width 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			-stencil-rail-thumb 0.35s var(--ease);
+		&.on,
+		&.drag {
+			opacity: 0.92;
+		}
 		/* the pill is the bar's own background, 2px in from each side (its
 		   clear side borders), so the dashes paint over it */
 		&.scrub {
