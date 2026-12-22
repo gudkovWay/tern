@@ -44,7 +44,7 @@ use stencil_i18n::tr;
 use stencil_kit::{MenuItem, Popover, PopoverDismiss, PopoverFocus, PopoverHandle};
 use stencil_markdown_view::{Hold, MarkdownView, Picture};
 use stencil_media::Look;
-use stencil_ui::{Document, Key, NodeId, PaintCx, Painted, ScrollBlock, gfx, ui};
+use stencil_ui::{Document, EventKind, Key, NodeId, PaintCx, Painted, ScrollBlock, Tag, gfx, ui};
 use tern_icons::Icon;
 
 use super::{Tern, file, notebook::output::images::Src};
@@ -123,30 +123,39 @@ struct ThumbPicture(Picture);
 
 impl Painted for ThumbPicture {
 	fn paint(&mut self, cx: &mut PaintCx<'_>) {
+		let dst = cx.content.raw();
+		if dst.w <= 0.0 || dst.h <= 0.0 {
+			return;
+		}
+		let radii = gfx::Radii::all(7.0);
 		match &self.0 {
 			Picture::Ready { key, size } => {
 				if let Some(image) = cx.image(*key) {
-					let dst = cx.content.raw();
-					let rect = if size.w > 0.0 && size.h > 0.0 && dst.w > 0.0 && dst.h > 0.0 {
-						let scale = (dst.w / size.w).min(dst.h / size.h);
+					let rect = if size.w > 0.0 && size.h > 0.0 {
+						let scale = (dst.w / size.w).max(dst.h / size.h);
 						let w = size.w * scale;
 						let h = size.h * scale;
+						// Bias tall portrait screenshots slightly toward top so headers show clearly.
+						let y_bias = if h > dst.h * 1.15 { 0.22 } else { 0.5 };
 						gfx::Rect::new(
 							dst.x + (dst.w - w) * 0.5,
-							dst.y + (dst.h - h) * 0.5,
+							dst.y + (dst.h - h) * y_bias,
 							w,
 							h,
 						)
 					} else {
 						dst
 					};
+					cx.scene.push_clip(dst, radii);
 					cx.scene
-						.image(rect, gfx::Radii::all(6.0), image, 1.0, gfx::Sampling::Linear);
+						.image(rect, gfx::Radii::all(0.0), image, 1.0, gfx::Sampling::Linear);
+					cx.scene.pop_clip();
 				}
 			},
 			Picture::Vector { svg } => {
-				svg.drawing()
-					.draw(cx.scene, cx.content.raw(), &Look::default());
+				cx.scene.push_clip(dst, radii);
+				svg.drawing().draw(cx.scene, dst, &Look::default());
+				cx.scene.pop_clip();
 			},
 			_ => {},
 		}
@@ -604,10 +613,18 @@ pub fn open_video(app: &mut Tern, from: Handoff, name: String, back: VideoHandle
 	app.render();
 }
 
+fn clear_children(ui: &mut Document, parent: NodeId) {
+	let children: Vec<NodeId> = ui.children(parent).to_vec();
+	for child in children {
+		ui.remove(child);
+	}
+}
+
 fn paint_thumb(ui: &mut Document, pic: NodeId, picture: Picture) -> bool {
 	let ready = matches!(picture, Picture::Ready { .. } | Picture::Vector { .. });
 	let done = ready || picture == Picture::Missing;
 	ui.toggle_class(pic, "loading", !done);
+	ui.toggle_class(pic, "ready", ready);
 	if ready {
 		ui.set_painted(pic, ThumbPicture(picture));
 	} else {
@@ -621,6 +638,8 @@ fn build_strip(app: &mut Tern, init_pics: Option<Vec<Picture>>) {
 	let Some(lb) = lightbox.open.as_mut() else {
 		return;
 	};
+	let strip = lb.strip;
+	clear_children(ui, strip);
 	if lb.shots.len() < 2 {
 		return;
 	}
@@ -631,7 +650,9 @@ fn build_strip(app: &mut Tern, init_pics: Option<Vec<Picture>>) {
 	if lb.thumb_holds.len() < count {
 		lb.thumb_holds.resize_with(count, || None);
 	}
-	let strip = lb.strip;
+	let track = ui.create(Tag::Div);
+	ui.add_class(track, "tn-lb-strip-track");
+	ui.append(strip, track);
 	let mut init_pics = init_pics;
 	for i in 0..count {
 		let label = if lb.shots[i].name.is_empty() {
@@ -639,20 +660,29 @@ fn build_strip(app: &mut Tern, init_pics: Option<Vec<Picture>>) {
 		} else {
 			lb.shots[i].name.clone()
 		};
-		let idx_text = format!("{}", i + 1);
-		let mut btn = NodeId::default();
-		let mut pic = NodeId::default();
-		ui!(retain ui, strip =>
-			<button ref={&mut btn} class="tn-lb-thumb" role="option" title={label.clone()}
-				on:pointerdown={|_, ev| ev.stop()}
-				on:click={Action::Select(i)}>
-				<div ref={&mut pic} class="tn-lb-thumb-pic"/>
-				<span class="tn-lb-thumb-idx">{idx_text}</span>
-				if desktop {
-					<span class="tn-lb-thumb-lbl">{label}</span>
-				}
-			</button>
-		);
+		let btn = ui.create(Tag::Button);
+		ui.add_class(btn, "tn-lb-thumb");
+		ui.set_attr(btn, "role", "option");
+		ui.set_attr(btn, "title", label.clone());
+		ui.on(btn, EventKind::PointerDown, |_, ev| ev.stop());
+		ui.on(btn, EventKind::Click, move |doc, ev| {
+			ev.stop();
+			doc.emit(btn, Action::Select(i));
+		});
+		let pic = ui.create(Tag::Div);
+		ui.add_class(pic, "tn-lb-thumb-pic");
+		let idx = ui.create(Tag::Span);
+		ui.add_class(idx, "tn-lb-thumb-idx");
+		ui.set_text(idx, &format!("{}", i + 1));
+		ui.append(pic, idx);
+		ui.append(btn, pic);
+		if desktop {
+			let lbl = ui.create(Tag::Span);
+			ui.add_class(lbl, "tn-lb-thumb-lbl");
+			ui.set_text(lbl, &label);
+			ui.append(btn, lbl);
+		}
+		ui.append(track, btn);
 		let picture = if let Some(pics) = init_pics.as_mut() {
 			pics.get(i).cloned().unwrap_or(Picture::Missing)
 		} else if !lb.shots[i].bytes.is_empty() {
@@ -789,15 +819,7 @@ fn show(app: &mut Tern, at: usize) {
 			loader.shown_ready = false;
 		}
 		if load_state == Some(LoadState::Loading) {
-			let detail = name.as_ref();
-			ui!(patch ui, lb.frame =>
-				<div class="tn-lb-frame">
-					<div class="tn-lb-err tn-lb-loading" role="status">
-						<span class="tn-lb-err-t">"Загрузка…"</span>
-						<span class="tn-lb-err-s">{detail}</span>
-					</div>
-				</div>
-			);
+			failure(ui, lb.frame, Some(("Загрузка…", "")));
 		} else {
 			let title = tr!("stage.lightbox.image_failed");
 			failure(ui, lb.frame, Some((&title, name.as_ref())));
@@ -827,9 +849,8 @@ fn show(app: &mut Tern, at: usize) {
 	}
 	if let Some(view) = ui.take_state::<ImageHandle>(lb.root) {
 		view.unmount(ui);
-	} else {
-		failure(ui, lb.frame, None);
 	}
+	clear_children(ui, lb.frame);
 	let view = ImageHandle::mount(ui, lb.frame, lb.tools);
 	let view_root = view.root();
 	let policy_waker = waker.clone();
@@ -996,16 +1017,24 @@ fn backdrop(doc: &mut Document, ev: &mut stencil_ui::Event) {
 }
 
 fn failure(ui: &mut Document, frame: NodeId, message: Option<(&str, &str)>) {
-	ui!(patch ui, frame =>
-		<div class="tn-lb-frame">
-			if let Some((title, detail)) = message {
-				<div class="tn-lb-err" role="status">
-					<span class="tn-lb-err-t">{title}</span>
-					<span class="tn-lb-err-s">{detail}</span>
-				</div>
-			}
-		</div>
-	);
+	clear_children(ui, frame);
+	let Some((title, detail)) = message else {
+		return;
+	};
+	let card = ui.create(Tag::Div);
+	ui.add_class(card, "tn-lb-err");
+	ui.set_attr(card, "role", "status");
+	let t = ui.create(Tag::Span);
+	ui.add_class(t, "tn-lb-err-t");
+	ui.set_text(t, title);
+	ui.append(card, t);
+	if !detail.is_empty() {
+		let s = ui.create(Tag::Span);
+		ui.add_class(s, "tn-lb-err-s");
+		ui.set_text(s, detail);
+		ui.append(card, s);
+	}
+	ui.append(frame, card);
 }
 
 /// Advances the view (decodes landing, camera motion); a view that cannot
