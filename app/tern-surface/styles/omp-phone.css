@@ -592,6 +592,7 @@
 		   the gaps beside it, so it lays out as the disc does. It lies over the context meter's
 		   share and window, which run along the composer's foot under it */
 		.sf-chat-reader .sf-attach,
+		.sf-chat-reader .sf-enhance,
 		.sf-chat-reader .sf-voice {
 			--sf-attach: var(--tp-ctl);
 			width: var(--sf-attach);
@@ -624,9 +625,38 @@
 				height: 18px;
 			}
 		}
+		.sf-chat-reader .sf-enhance {
+			margin-left: auto;
+			margin-right: 4px;
+			color: var(--t3);
+			&.has-draft {
+				color: #ff8f71;
+				&::before {
+					background: rgba(255, 143, 113, 0.16);
+				}
+			}
+			&.is-thinking {
+				color: #c7a6ff;
+				&::before {
+					background: rgba(168, 127, 251, 0.24);
+				}
+				.ico {
+					animation: sfEnhBtnPulse 1.1s ease-in-out infinite;
+				}
+			}
+			&.is-undo {
+				color: #4bc8d7;
+				&::before {
+					background: rgba(75, 200, 215, 0.2);
+				}
+			}
+		}
 		.sf-chat-reader .sf-voice {
 			margin-left: auto;
 			margin-right: 0;
+		}
+		.sf-chat-reader .sf-row[data-role='omp.composer.bar']:has(.sf-enhance) .sf-voice {
+			margin-left: 0;
 		}
 		/* Avoid double dictation buttons and negative-margin overlap when mobile
 		   native GigaAM .sf-voice sits beside Send/Stop in the composer bar. */
@@ -834,6 +864,24 @@
 @keyframes ph-fade {
 	from {
 		opacity: 0;
+	}
+}
+
+@keyframes sfEnhBtnPulse {
+	0%,
+	100% {
+		transform: scale(1);
+		opacity: 1;
+	}
+	50% {
+		transform: scale(1.18);
+		opacity: 0.6;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sf-chat-reader .sf-enhance.is-thinking .ico {
+		animation: none;
 	}
 }
 

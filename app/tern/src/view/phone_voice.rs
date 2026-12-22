@@ -40,6 +40,11 @@ pub(super) const SHEET: stencil_ui::Sheet =
 
 const WAVE_BARS: usize = 20;
 const TICK_MS: f64 = 60.0;
+const DECODE_TICK_MS: f64 = 24.0;
+const DECODE_DURATION_MS: f32 = 540.0;
+const UNDO_DECODE_DURATION_MS: f32 = 300.0;
+const UNDO_WINDOW_SECS: u64 = 12;
+const SCRAMBLE_GLYPHS: &[char] = &['#', '0', '3', '=', '/', '+', ':', '€', '*'];
 
 /// Where a dictation session should insert its recognized text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,37 @@ enum Phase {
 	Error(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum EnhanceState {
+	#[default]
+	Idle,
+	Thinking {
+		pane:       u64,
+		instance:   u64,
+		raw:        String,
+		request_id: u64,
+	},
+	Decoding {
+		pane:        u64,
+		instance:    u64,
+		from:        String,
+		to:          String,
+		started_at:  Instant,
+		duration_ms: u32,
+		frame:       u32,
+		/// When `true`, settling transitions to `UndoReady` (forward enhance);
+		/// when `false`, settling returns to `Idle` (undo restore).
+		enable_undo: bool,
+	},
+	UndoReady {
+		pane:       u64,
+		instance:   u64,
+		raw:        String,
+		enhanced:   String,
+		settled_at: Instant,
+	},
+}
+
 enum VoiceReply {
 	Stt {
 		capture_id: u64,
@@ -101,6 +137,12 @@ enum VoiceReply {
 	Rewrite {
 		request_id: u64,
 		target:     VoiceTarget,
+		res:        Result<RewriteResp, String>,
+	},
+	InlineEnhance {
+		request_id: u64,
+		pane:       u64,
+		instance:   u64,
 		res:        Result<RewriteResp, String>,
 	},
 }
@@ -114,6 +156,7 @@ pub struct DictationController {
 	aurora_lobes:     [Option<NodeId>; 3],
 	aurora_rim:       Option<NodeId>,
 	phase:            Phase,
+	enhance:          EnhanceState,
 	target:           Option<VoiceTarget>,
 	capture_id:       u64,
 	request_id:       u64,
@@ -140,6 +183,7 @@ impl Default for DictationController {
 			aurora_lobes:     [None; 3],
 			aurora_rim:       None,
 			phase:            Phase::Idle,
+			enhance:          EnhanceState::Idle,
 			target:           None,
 			capture_id:       0,
 			request_id:       0,
@@ -166,17 +210,130 @@ pub fn mount(app: &mut Tern, parent: NodeId) {
 	app.phone_ui.voice.root = root;
 }
 
-/// Whether the voice controller is currently active (starting, recording,
-/// transcribing, smart-drafting, or showing an inline retry error).
+/// Whether the voice or inline prompt-enhancer controller needs periodic ticks.
 pub fn active(app: &Tern) -> bool {
 	!matches!(app.phone_ui.voice.phase, Phase::Idle)
+		|| !matches!(app.phone_ui.voice.enhance, EnhanceState::Idle)
 }
 
 /// Toggles inline GigaAM dictation for an `omp` / `agy` chat pane.
 pub fn toggle_for_pane(app: &mut Tern, pane: u64) {
+	clear_inline_enhance(app);
 	let host = hosts::host_of(pane);
 	let instance = app.session.pane(pane).map_or(0, |p| p.instance);
 	toggle(app, VoiceTarget::Pane { host, pane, instance });
+}
+
+/// Toggles inline LLM prompt enhancement directly inside pane `pane`'s composer:
+/// - Idle: captures current draft (typed or dictated), lights the composer with
+///   VoiceGlow aurora + GPU `perimeter-gradient`, and runs `mode: "enhance"`.
+/// - Thinking: cancels the in-flight request cleanly.
+/// - Decoding: immediately finishes the OpenCode-Reloaded sweep in place.
+/// - UndoReady: restores the original raw draft with a crisp reverse sweep.
+pub fn toggle_enhance_for_pane(app: &mut Tern, pane: u64) {
+	let instance = app.session.pane(pane).map_or(0, |p| p.instance);
+	match app.phone_ui.voice.enhance.clone() {
+		EnhanceState::Thinking { pane: p, .. } if p == pane => {
+			clear_inline_enhance(app);
+			touch::haptic(app, Haptic::Light);
+			return;
+		},
+		EnhanceState::Decoding { pane: p, instance: inst, from, to, enable_undo, .. }
+			if p == pane =>
+		{
+			if enable_undo {
+				app.phone_ui.voice.enhance = EnhanceState::UndoReady {
+					pane:       p,
+					instance:   inst,
+					raw:        from,
+					enhanced:   to,
+					settled_at: Instant::now(),
+				};
+				push_composer_enhance_fx(app, p, tern_surface::EnhanceFx::UndoReady);
+			} else {
+				clear_inline_enhance(app);
+			}
+			app.render();
+			return;
+		},
+		EnhanceState::UndoReady { pane: p, instance: inst, raw, enhanced, .. }
+			if p == pane && inst == instance =>
+		{
+			if super::composer::replace_draft(app, pane, &raw) {
+				touch::haptic(app, Haptic::Light);
+				super::menus::retype(app);
+				start_inline_decode(app, pane, instance, enhanced, raw, false);
+				return;
+			}
+			clear_inline_enhance(app);
+		},
+		_ => {
+			clear_inline_enhance(app);
+		},
+	}
+
+	let Some(source_text) = super::composer::draft_text(app, pane)
+		.map(|s| s.trim().to_owned())
+		.filter(|s| !s.is_empty())
+	else {
+		touch::haptic(app, Haptic::Error);
+		toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			"Нечего улучшать",
+			"Введи или надиктуй текст промпта",
+		);
+		return;
+	};
+
+	let host = hosts::host_of(pane);
+	let endpoint = match resolve_endpoint(app, host) {
+		Ok(ep) => ep,
+		Err(err) => {
+			touch::haptic(app, Haptic::Error);
+			toast_level(&mut app.ui, ToastLevel::Info, "Улучшение недоступно", &err);
+			return;
+		},
+	};
+	let host_key = host_identity_key(app, host);
+	let creds = Credentials::load_for(&host_key);
+	if creds.bearer.is_empty() {
+		touch::haptic(app, Haptic::Error);
+		toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			"Нет токена Companion",
+			"Привяжи телефон к хосту в настройках",
+		);
+		return;
+	}
+
+	ensure_channel(app);
+	app.phone_ui.voice.request_id = app.phone_ui.voice.request_id.wrapping_add(1);
+	let request_id = app.phone_ui.voice.request_id;
+	app.phone_ui.voice.enhance = EnhanceState::Thinking {
+		pane,
+		instance,
+		raw: source_text.clone(),
+		request_id,
+	};
+	push_composer_enhance_fx(app, pane, tern_surface::EnhanceFx::Thinking);
+	touch::haptic(app, Haptic::Light);
+	app.render();
+	schedule_tick(app);
+
+	let Some(tx) = app.phone_ui.voice.tx.clone() else {
+		return;
+	};
+	let wake = app.session.waker();
+	let bearer = creds.bearer;
+	let _ = stencil_thread::Builder::new("tern-inline-enhance", stencil_thread::Qos::User).spawn(
+		move || {
+			let res = companion::rewrite_prompt(&endpoint, &bearer, &source_text, RewriteMode::Enhance);
+			let _ = tx.send(VoiceReply::InlineEnhance { request_id, pane, instance, res });
+			wake.wake();
+		},
+	);
 }
 
 /// Toggles inline GigaAM dictation targeting a `<textarea>` / `<input>` node.
@@ -221,6 +378,7 @@ pub fn on_lock(app: &mut Tern) {
 		platform_dictation_cancel(capture_id);
 	}
 	app.phone_ui.voice.pending_delivery = None;
+	clear_inline_enhance(app);
 	dismiss_silent(app);
 }
 
@@ -677,8 +835,13 @@ fn schedule_tick(app: &mut Tern) {
 	if app.phone_ui.voice.tick_timer.is_some() || !active(app) {
 		return;
 	}
+	let interval = if matches!(app.phone_ui.voice.enhance, EnhanceState::Decoding { .. }) {
+		DECODE_TICK_MS
+	} else {
+		TICK_MS
+	};
 	let body = app.ui.body();
-	let timer = app.ui.after_for(body, TICK_MS, |doc| {
+	let timer = app.ui.after_for(body, interval, |doc| {
 		super::defer(doc, |app| {
 			app.phone_ui.voice.tick_timer = None;
 			tick(app);
@@ -690,8 +853,155 @@ fn schedule_tick(app: &mut Tern) {
 	app.phone_ui.voice.tick_timer = Some(timer);
 }
 
+fn push_composer_enhance_fx(app: &mut Tern, pane: u64, fx: tern_surface::EnhanceFx<'_>) {
+	let Tern { ui, session, stage, .. } = app;
+	let Some(term) = session.pane(pane).and_then(|p| p.term.as_ref()) else {
+		return;
+	};
+	if let Some(view) = stage.surfaces_only_mut(pane).and_then(|v| v.live_mut(term)) {
+		view.set_enhance_fx(ui, fx);
+	}
+}
+
+fn clear_inline_enhance(app: &mut Tern) {
+	let prev = std::mem::take(&mut app.phone_ui.voice.enhance);
+	let pane = match prev {
+		EnhanceState::Idle => None,
+		EnhanceState::Thinking { pane, .. }
+		| EnhanceState::Decoding { pane, .. }
+		| EnhanceState::UndoReady { pane, .. } => Some(pane),
+	};
+	if let Some(pane) = pane {
+		push_composer_enhance_fx(app, pane, tern_surface::EnhanceFx::Idle);
+		app.render();
+	}
+}
+
+fn start_inline_decode(
+	app: &mut Tern,
+	pane: u64,
+	instance: u64,
+	from: String,
+	to: String,
+	enable_undo: bool,
+) {
+	let duration_ms = if enable_undo {
+		DECODE_DURATION_MS as u32
+	} else {
+		UNDO_DECODE_DURATION_MS as u32
+	};
+	let (done, wave, raw) = decode_sweep_frame(&from, &to, 0.0, 0);
+	push_composer_enhance_fx(
+		app,
+		pane,
+		tern_surface::EnhanceFx::Decoding { done: &done, wave: &wave, raw: &raw },
+	);
+	app.phone_ui.voice.enhance = EnhanceState::Decoding {
+		pane,
+		instance,
+		from,
+		to,
+		started_at: Instant::now(),
+		duration_ms,
+		frame: 0,
+		enable_undo,
+	};
+	// Restart timer at fast 24ms decode cadence.
+	if let Some(tid) = app.phone_ui.voice.tick_timer.take() {
+		let body = app.ui.body();
+		app.ui.cancel_timer_for(body, tid);
+	}
+	app.render();
+	schedule_tick(app);
+}
+
+/// Computes one frame of the OpenCode-Reloaded character-sweep transform from
+/// `from` to `to` at normalized progress `progress` (`0.0..=1.0`), preserving
+/// newlines so multi-line prompts never jitter vertically.
+fn decode_sweep_frame(from: &str, to: &str, progress: f32, frame: u32) -> (String, String, String) {
+	let eased = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powf(2.2);
+	let to_chars: Vec<char> = to.chars().collect();
+	let from_chars: Vec<char> = from.chars().collect();
+	let total = to_chars.len();
+	let done_n = ((total as f32) * eased).round() as usize;
+	let done_n = done_n.min(total);
+	let wave_width = 5usize.min(total.saturating_sub(done_n));
+
+	let done: String = to_chars[..done_n].iter().collect();
+	let mut wave = String::with_capacity(wave_width * 4);
+	for (i, &ch) in to_chars[done_n..done_n + wave_width].iter().enumerate() {
+		if ch == '\n' || ch.is_whitespace() {
+			wave.push(ch);
+		} else {
+			let idx = ((frame as usize).wrapping_mul(3) + done_n + i * 7) % SCRAMBLE_GLYPHS.len();
+			wave.push(SCRAMBLE_GLYPHS[idx]);
+		}
+	}
+	let raw_start = ((from_chars.len() as f32) * eased).round() as usize;
+	let raw_start = raw_start.min(from_chars.len());
+	let raw: String = from_chars[raw_start..].iter().collect();
+	(done, wave, raw)
+}
+
+fn tick_inline_enhance(app: &mut Tern) {
+	match app.phone_ui.voice.enhance.clone() {
+		EnhanceState::Idle => {},
+		EnhanceState::Thinking { pane, instance, .. } => {
+			if app.session.focus_id() != Some(pane) || !pane_matches(app, pane, instance) {
+				clear_inline_enhance(app);
+			}
+		},
+		EnhanceState::Decoding { pane, instance, from, to, started_at, duration_ms, frame, enable_undo } => {
+			if app.session.focus_id() != Some(pane) || !pane_matches(app, pane, instance) {
+				clear_inline_enhance(app);
+				return;
+			}
+			let elapsed = started_at.elapsed().as_millis() as f32;
+			let progress = (elapsed / (duration_ms.max(1) as f32)).min(1.0);
+			if progress >= 1.0 {
+				if enable_undo {
+					app.phone_ui.voice.enhance = EnhanceState::UndoReady {
+						pane,
+						instance,
+						raw: from,
+						enhanced: to,
+						settled_at: Instant::now(),
+					};
+					push_composer_enhance_fx(app, pane, tern_surface::EnhanceFx::UndoReady);
+					touch::haptic(app, Haptic::Success);
+				} else {
+					clear_inline_enhance(app);
+				}
+				app.render();
+				return;
+			}
+			let next_frame = frame.wrapping_add(1);
+			let (done, wave, raw) = decode_sweep_frame(&from, &to, progress, next_frame);
+			if let EnhanceState::Decoding { frame: f, .. } = &mut app.phone_ui.voice.enhance {
+				*f = next_frame;
+			}
+			push_composer_enhance_fx(
+				app,
+				pane,
+				tern_surface::EnhanceFx::Decoding { done: &done, wave: &wave, raw: &raw },
+			);
+			app.render();
+		},
+		EnhanceState::UndoReady { pane, instance, enhanced, settled_at, .. } => {
+			let expired = settled_at.elapsed().as_secs() >= UNDO_WINDOW_SECS;
+			let pane_gone = app.session.focus_id() != Some(pane) || !pane_matches(app, pane, instance);
+			let edited = super::composer::draft_text(app, pane)
+				.is_some_and(|cur| cur.trim() != enhanced.trim());
+			if expired || pane_gone || edited {
+				clear_inline_enhance(app);
+			}
+		},
+	}
+}
+
 fn tick(app: &mut Tern) {
 	poll(app);
+	tick_inline_enhance(app);
 	if let Phase::SmartDraft { shown_at, busy, suggestion, .. } = &app.phone_ui.voice.phase {
 		let Some(target) = app.phone_ui.voice.target else {
 			cancel(app);
@@ -808,18 +1118,26 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 					let delivered = deliver_text(app, target, &text, allow_pty_fallback);
 					if delivered {
 						platform_dictation_status(capture_id, OverlayStatus::Delivered, "Вставлено ✓");
-						let baseline = current_target_text(app, target);
-						app.phone_ui.voice.target = Some(target);
-						app.phone_ui.voice.phase = Phase::SmartDraft {
-							raw:           text,
-							baseline_full: baseline,
-							shown_at:      Instant::now(),
-							busy:          false,
-							suggestion:    None,
-							error:         None,
-						};
-						render(app);
-						schedule_tick(app);
+						if matches!(target, VoiceTarget::Pane { .. }) {
+							// Chat composers have the inline [✨] enhancer button directly
+							// inside the composer bar — no detached popup pill needed.
+							app.phone_ui.voice.phase = Phase::Idle;
+							app.phone_ui.voice.target = None;
+							render(app);
+						} else {
+							let baseline = current_target_text(app, target);
+							app.phone_ui.voice.target = Some(target);
+							app.phone_ui.voice.phase = Phase::SmartDraft {
+								raw:           text,
+								baseline_full: baseline,
+								shown_at:      Instant::now(),
+								busy:          false,
+								suggestion:    None,
+								error:         None,
+							};
+							render(app);
+							schedule_tick(app);
+						}
 					} else if app.phone_ui.voice.backgrounded {
 						// Target editor was unavailable in the background (never write
 						// blindly into a raw PTY): keep as pending draft until return.
@@ -888,6 +1206,65 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 				},
 			}
 		},
+		VoiceReply::InlineEnhance { request_id, pane, instance, res } => {
+			let raw = match &app.phone_ui.voice.enhance {
+				EnhanceState::Thinking { pane: p, instance: inst, request_id: rid, raw }
+					if *p == pane && *inst == instance && *rid == request_id =>
+				{
+					raw.clone()
+				},
+				_ => return,
+			};
+			match res {
+				Ok(rw) => {
+					let clean = rw.text.trim().to_owned();
+					if !rw.changed || clean.is_empty() {
+						clear_inline_enhance(app);
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Info,
+							"Промпт уже чистый",
+							"Улучшения не требуются",
+						);
+						return;
+					}
+					// Stale-draft guard: don't clobber if the user rewrote the draft mid-flight.
+					if let Some(cur) = super::composer::draft_text(app, pane)
+						&& !cur.trim().is_empty()
+						&& cur.trim() != raw.trim()
+					{
+						clear_inline_enhance(app);
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Info,
+							"Черновик изменился",
+							"Не перезаписываю, чтобы не потерять правки",
+						);
+						return;
+					}
+					if !pane_matches(app, pane, instance)
+						|| !super::composer::replace_draft(app, pane, &clean)
+					{
+						clear_inline_enhance(app);
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Info,
+							"Не удалось применить",
+							"Вкладка или поле ввода изменились",
+						);
+						return;
+					}
+					super::menus::retype(app);
+					touch::haptic(app, Haptic::Selection);
+					start_inline_decode(app, pane, instance, raw, clean, true);
+				},
+				Err(err) => {
+					clear_inline_enhance(app);
+					touch::haptic(app, Haptic::Error);
+					toast_level(&mut app.ui, ToastLevel::Info, "Ошибка улучшения", &err);
+				},
+			}
+		},
 	}
 }
 
@@ -896,18 +1273,24 @@ fn try_flush_pending_delivery(app: &mut Tern) {
 		return;
 	};
 	if deliver_text(app, target, &text, true) {
-		let baseline = current_target_text(app, target);
-		app.phone_ui.voice.target = Some(target);
-		app.phone_ui.voice.phase = Phase::SmartDraft {
-			raw:           text,
-			baseline_full: baseline,
-			shown_at:      Instant::now(),
-			busy:          false,
-			suggestion:    None,
-			error:         None,
-		};
-		render(app);
-		schedule_tick(app);
+		if matches!(target, VoiceTarget::Pane { .. }) {
+			app.phone_ui.voice.phase = Phase::Idle;
+			app.phone_ui.voice.target = None;
+			render(app);
+		} else {
+			let baseline = current_target_text(app, target);
+			app.phone_ui.voice.target = Some(target);
+			app.phone_ui.voice.phase = Phase::SmartDraft {
+				raw:           text,
+				baseline_full: baseline,
+				shown_at:      Instant::now(),
+				busy:          false,
+				suggestion:    None,
+				error:         None,
+			};
+			render(app);
+			schedule_tick(app);
+		}
 	}
 }
 

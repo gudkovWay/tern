@@ -990,6 +990,12 @@ pub enum Output {
 		/// The mic button.
 		anchor: NodeId,
 	},
+	/// Enhance or undo-enhance the prompt draft directly inside the composer:
+	/// the composer bar's sparkle button ([`Env::voice`]).
+	Enhance {
+		/// The sparkle button.
+		anchor: NodeId,
+	},
 	/// Edit the composer's draft in the host's editor: the expand button at
 	/// the composer's top right ([`Env::draft_editor`]). The host reads it with
 	/// [`View::draft`] and hands it back with [`View::redraft`].
@@ -1910,6 +1916,39 @@ struct DockMotion {
 	flip_anims: Vec<AnimId>,
 }
 
+/// Live visual state of the inline prompt enhancer inside a chat composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnhanceFx<'a> {
+	/// Enhancer is idle: remove all aurora, rim, and decode overlay chrome.
+	Idle,
+	/// LLM is enhancing the draft: show bottom-edge VoiceGlow aurora +
+	/// orbiting `perimeter-gradient()` rim on the prompt composer itself.
+	Thinking,
+	/// Rewritten prompt arrived: play the in-place OpenCode-Reloaded
+	/// character-sweep overlay (`done` + glowing `wave` cursor + shrinking
+	/// `raw` tail) directly over the prompt editor text.
+	Decoding {
+		/// Finalized enhanced prefix to the left of the sweep frontier.
+		done: &'a str,
+		/// Active scrambled/transforming glyphs right at the frontier.
+		wave: &'a str,
+		/// Remaining un-rewritten suffix of the original draft.
+		raw:  &'a str,
+	},
+	/// Rewrite finished: clear overlay and switch the inline button to a
+	/// temporary 1-tap Undo affordance.
+	UndoReady,
+}
+
+impl View {
+	/// Updates the inline prompt-enhancer chrome and in-place OpenCode-Reloaded
+	/// rewrite sweep directly on this view's composer card.
+	pub fn set_enhance_fx(&self, ui: &mut stencil_ui::Document, fx: EnhanceFx<'_>) {
+		let mut st = self.st.borrow_mut();
+		apply_enhance_fx(ui, &mut st, fx);
+	}
+}
+
 /// The dock's composer as last found and the decos the view draws around
 /// it: its caption, the bar's brand, + button, place and tag chips, the
 /// welcome card's slot and the bar's chips in an open ask.
@@ -1926,6 +1965,18 @@ pub(crate) struct Composer {
 	attach:         Option<NodeId>,
 	/// The composer bar's mic button ([`sync_voice`]), while drawn.
 	voice:          Option<NodeId>,
+	/// The composer bar's inline prompt-enhancer sparkle button
+	/// ([`sync_enhance`]), while drawn.
+	enhance:        Option<NodeId>,
+	/// Bottom-edge VoiceGlow aurora mounted inside the composer card while
+	/// enhancing or decoding a prompt rewrite.
+	enh_aurora:     Option<NodeId>,
+	/// Orbiting GPU `perimeter-gradient()` ring mounted inside the composer
+	/// card while enhancing or decoding a prompt rewrite.
+	enh_peri:       Option<NodeId>,
+	/// In-place OpenCode-Reloaded decode overlay (`overlay`, `done`, `wave`,
+	/// `raw`) mounted over the composer editor during a rewrite sweep.
+	enh_decode:     Option<[NodeId; 4]>,
 	/// The expand button at the composer's top right ([`sync_expand`]), while
 	/// drawn.
 	expand:         Option<NodeId>,

@@ -563,6 +563,12 @@ pub enum Ask {
 		/// The pane.
 		pane: u64,
 	},
+	/// Enhance (or undo-enhance) pane `pane`'s prompt draft inline inside the composer.
+	#[cfg(native)]
+	Enhance {
+		/// The pane.
+		pane: u64,
+	},
 	/// Edit pane `pane`'s composer draft in the draft editor (its expand
 	/// button, [`super::draft`]).
 	EditDraft {
@@ -1457,6 +1463,10 @@ impl Views {
 					Output::Voice { .. } => asks.push(Ask::Voice { pane }),
 					#[cfg(not(native))]
 					Output::Voice { .. } => {},
+					#[cfg(native)]
+					Output::Enhance { .. } => asks.push(Ask::Enhance { pane }),
+					#[cfg(not(native))]
+					Output::Enhance { .. } => {},
 					Output::EditDraft => asks.push(Ask::EditDraft { pane }),
 					Output::Pasted { text, card } => {
 						let card = card.and_then(|id| {
@@ -3342,6 +3352,8 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 			Ask::Attach { pane, anchor } => super::attach::menu(app, pane, anchor),
 			#[cfg(native)]
 			Ask::Voice { pane } => super::phone_voice::toggle_for_pane(app, pane),
+			#[cfg(native)]
+			Ask::Enhance { pane } => super::phone_voice::toggle_enhance_for_pane(app, pane),
 			Ask::EditDraft { pane } => {
 				super::draft::open(app, pane);
 			},

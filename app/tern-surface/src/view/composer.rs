@@ -881,6 +881,218 @@ pub(super) fn sync_voice(cx: &mut Cx<'_>) -> bool {
 	!already
 }
 
+/// Keeps an inline prompt-enhancer sparkle button (`button.sf-deco.sf-enhance`)
+/// directly before `.sf-voice` inside the dock's composer bar while
+/// [`Env::voice`] is enabled: works for both dictated and typed drafts.
+pub(super) fn sync_enhance(cx: &mut Cx<'_>) -> bool {
+	let host = bar_el(cx).filter(|_| cx.env.voice);
+	let old = cx
+		.st
+		.composer
+		.enhance
+		.take()
+		.filter(|&el| cx.ui.contains(el));
+	let Some(host) = host else {
+		let Some(el) = old else {
+			return false;
+		};
+		cx.ui.remove(el);
+		return true;
+	};
+	let el = old.unwrap_or_else(|| {
+		let el = cx.ui.create(Tag::Button);
+		cx.ui.add_class(el, "sf-deco");
+		cx.ui.add_class(el, "sf-enhance");
+		cx.ui.set_attr(el, "aria-label", "Улучшить промпт");
+		cx.ui.set_attr(el, "title", "Улучшить промпт");
+		chips::append_icon(cx.ui, el, Icon::Sparkle);
+		cx.on(el, EventKind::PointerDown, |_, _, ev| ev.keep_focus());
+		cx.on(el, EventKind::Click, move |st, _, ev| {
+			ev.stop();
+			st.out.push(Output::Enhance { anchor: el });
+		});
+		el
+	});
+	// Place right before `.sf-voice` (or Send/Stop if `.sf-voice` isn't mounted).
+	let before = cx
+		.st
+		.composer
+		.voice
+		.filter(|&v| cx.ui.parent(v) == Some(host))
+		.or_else(|| {
+			cx.ui.children(host).iter().copied().find(|&c| {
+				matches!(
+					cx.ui.attr(c, "data-role").and_then(|v| v.text()).as_deref(),
+					Some("omp.composer.send" | "omp.composer.stop")
+				)
+			})
+		});
+	let already = match before {
+		Some(b) => {
+			let kids = cx.ui.children(host);
+			let bi = kids.iter().position(|&k| k == b);
+			let ei = kids.iter().position(|&k| k == el);
+			bi.is_some() && ei == bi.and_then(|i| i.checked_sub(1))
+		},
+		None => cx.ui.children(host).last() == Some(&el),
+	};
+	if !already {
+		cx.ui.insert_before(host, el, before);
+	}
+	let has_draft = composer_editor(cx.ui, cx.st)
+		.is_some_and(|(_, m)| kinds::editor::has_content(cx.ui, m));
+	cx.ui.toggle_class(el, "has-draft", has_draft);
+	cx.st.composer.enhance = Some(el);
+	!already
+}
+
+/// Applies [`EnhanceFx`] directly onto the composer card and editor row:
+/// VoiceGlow bottom aurora + GPU `perimeter-gradient()` while thinking,
+/// in-place OpenCode-Reloaded character-sweep overlay while decoding, and a
+/// 1-tap Undo indicator once settled.
+pub(super) fn apply_enhance_fx(
+	ui: &mut stencil_ui::Document,
+	st: &mut State,
+	fx: super::EnhanceFx<'_>,
+) {
+	use super::EnhanceFx;
+
+	let composer_el = st
+		.composer
+		.ids
+		.borrow()
+		.col
+		.as_deref()
+		.and_then(|id| st.nodes.get(id))
+		.map(|m| m.el)
+		.filter(|&el| ui.contains(el));
+	let editor_row = composer_editor(ui, st)
+		.and_then(|(_, m)| ui.parent(m.el))
+		.filter(|&el| ui.contains(el));
+	let btn = st.composer.enhance.filter(|&el| ui.contains(el));
+
+	let active_glow = matches!(fx, EnhanceFx::Thinking | EnhanceFx::Decoding { .. });
+	let is_thinking = matches!(fx, EnhanceFx::Thinking);
+	let is_decoding = matches!(fx, EnhanceFx::Decoding { .. });
+	let is_undo = matches!(fx, EnhanceFx::UndoReady);
+
+	if let Some(col) = composer_el {
+		ui.toggle_class(col, "sf-enhancing", is_thinking);
+		ui.toggle_class(col, "sf-decoding", is_decoding);
+	}
+	if let Some(b) = btn {
+		ui.toggle_class(b, "is-thinking", is_thinking);
+		ui.toggle_class(b, "is-decoding", is_decoding);
+		ui.toggle_class(b, "is-undo", is_undo);
+		let label = if is_undo {
+			"Вернуть исходный черновик"
+		} else if is_thinking {
+			"Отменить улучшение"
+		} else {
+			"Улучшить промпт"
+		};
+		ui.set_attr(b, "aria-label", label);
+		ui.set_attr(b, "title", label);
+	}
+
+	if active_glow {
+		if let Some(col) = composer_el {
+			let aurora = st
+				.composer
+				.enh_aurora
+				.filter(|&el| ui.contains(el))
+				.unwrap_or_else(|| {
+					let wrap = ui.create(Tag::Div);
+					ui.add_class(wrap, "sf-enh-aurora");
+					ui.set_attr(wrap, "aria-hidden", "true");
+					for cls in ["sf-enh-lobe-ember", "sf-enh-lobe-violet", "sf-enh-lobe-cyan"] {
+						let lobe = ui.create(Tag::Span);
+						ui.add_class(lobe, "sf-enh-lobe");
+						ui.add_class(lobe, cls);
+						ui.append(wrap, lobe);
+					}
+					let first = ui.children(col).first().copied();
+					ui.insert_before(col, wrap, first);
+					wrap
+				});
+			if ui.parent(aurora) != Some(col) {
+				let first = ui.children(col).first().copied();
+				ui.insert_before(col, aurora, first);
+			}
+			st.composer.enh_aurora = Some(aurora);
+
+			let peri = st
+				.composer
+				.enh_peri
+				.filter(|&el| ui.contains(el))
+				.unwrap_or_else(|| {
+					let ring = ui.create(Tag::Span);
+					ui.add_class(ring, "sf-enh-peri");
+					ui.set_attr(ring, "aria-hidden", "true");
+					ui.append(col, ring);
+					ring
+				});
+			if ui.parent(peri) != Some(col) {
+				ui.append(col, peri);
+			}
+			st.composer.enh_peri = Some(peri);
+		}
+	} else {
+		if let Some(el) = st.composer.enh_aurora.take()
+			&& ui.contains(el)
+		{
+			ui.remove(el);
+		}
+		if let Some(el) = st.composer.enh_peri.take()
+			&& ui.contains(el)
+		{
+			ui.remove(el);
+		}
+	}
+
+	match fx {
+		EnhanceFx::Decoding { done, wave, raw } => {
+			if let Some(row) = editor_row {
+				let nodes = st
+					.composer
+					.enh_decode
+					.filter(|[ov, ..]| ui.contains(*ov))
+					.unwrap_or_else(|| {
+						let ov = ui.create(Tag::Div);
+						ui.add_class(ov, "sf-decode-overlay");
+						ui.set_attr(ov, "aria-hidden", "true");
+						let s_done = ui.create(Tag::Span);
+						ui.add_class(s_done, "sf-dec-done");
+						let s_wave = ui.create(Tag::Span);
+						ui.add_class(s_wave, "sf-dec-wave");
+						let s_raw = ui.create(Tag::Span);
+						ui.add_class(s_raw, "sf-dec-raw");
+						ui.append(ov, s_done);
+						ui.append(ov, s_wave);
+						ui.append(ov, s_raw);
+						ui.append(row, ov);
+						[ov, s_done, s_wave, s_raw]
+					});
+				if ui.parent(nodes[0]) != Some(row) {
+					ui.append(row, nodes[0]);
+				}
+				ui.set_text(nodes[1], done);
+				ui.set_text(nodes[2], wave);
+				ui.toggle_class(nodes[2], "empty", wave.is_empty());
+				ui.set_text(nodes[3], raw);
+				st.composer.enh_decode = Some(nodes);
+			}
+		},
+		_ => {
+			if let Some([ov, ..]) = st.composer.enh_decode.take()
+				&& ui.contains(ov)
+			{
+				ui.remove(ov);
+			}
+		},
+	}
+}
+
 /// Fits the composer's rim, context line and Spine's paper to the mode chip.
 /// Read the drawn row so an exiting chip keeps its room until it disappears.
 /// A props pass can replace the column's inline style without moving the chip:

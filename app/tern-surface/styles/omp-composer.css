@@ -668,6 +668,7 @@
 
 	/* the text line: mode chip · editor; preserve its wrapped height in the composer column */
 	[data-role='omp.composer.line'] {
+		position: relative;
 		flex: none;
 		align-items: flex-start;
 		gap: 10px;
@@ -1778,6 +1779,7 @@
 			[data-role='omp.composer.stop'],
 			[data-role='omp.composer.skip'],
 			.sf-attach,
+			.sf-enhance,
 			.sf-voice,
 			.sf-place,
 			.sf-tags
@@ -1837,6 +1839,7 @@
 			[data-role='omp.composer.stop'],
 			[data-role='omp.composer.skip'],
 			.sf-attach,
+			.sf-enhance,
 			.sf-voice,
 			.sf-place,
 			.sf-tags
@@ -2844,5 +2847,212 @@
 	}
 	html.tn-phone .sf-col[data-role^='omp.editor'] .sf-text.sf-act {
 		font-size: max(11px, 1em);
+	}
+
+	/* =========================================================================
+	 * Inline Prompt Enhancer inside the composer card:
+	 *   - VoiceGlow (recent.design/y7m2ncp) bottom-edge chromatic aurora +
+	 *     GPU perimeter-gradient() rim on `.sf-col[data-role^='omp.editor']`
+	 *   - OpenCode Reloaded (recent.design/giax8gr) in-place character-sweep
+	 *     decode overlay directly over `.sf-editor` text
+	 * ========================================================================= */
+
+	.sf-col[data-role^='omp.editor'] > .sf-enh-aurora {
+		position: absolute;
+		inset: 0;
+		z-index: 0;
+		border-radius: inherit;
+		overflow: hidden;
+		pointer-events: none;
+		opacity: 0.92;
+		transition: opacity 240ms var(--ease);
+	}
+
+	.sf-col[data-role^='omp.editor'].sf-decoding > .sf-enh-aurora {
+		opacity: 0.56;
+	}
+
+	.sf-col[data-role^='omp.editor'] > .sf-enh-aurora .sf-enh-lobe {
+		position: absolute;
+		bottom: -18px;
+		height: 52px;
+		border-radius: 50%;
+		pointer-events: none;
+		filter: blur(14px);
+	}
+
+	.sf-col[data-role^='omp.editor'] > .sf-enh-aurora .sf-enh-lobe-ember {
+		left: 4%;
+		width: 48%;
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(255, 143, 113, 0.86) 0%,
+			rgba(255, 143, 113, 0.36) 48%,
+			transparent 78%
+		);
+		animation:
+			sfEnhDriftA 2.3s ease-in-out infinite,
+			sfEnhPulse 1.7s ease-in-out infinite;
+	}
+
+	.sf-col[data-role^='omp.editor'] > .sf-enh-aurora .sf-enh-lobe-violet {
+		left: 26%;
+		width: 50%;
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(168, 127, 251, 0.88) 0%,
+			rgba(168, 127, 251, 0.38) 48%,
+			transparent 78%
+		);
+		animation:
+			sfEnhDriftB 2.7s ease-in-out infinite,
+			sfEnhPulse 1.7s ease-in-out infinite;
+	}
+
+	.sf-col[data-role^='omp.editor'] > .sf-enh-aurora .sf-enh-lobe-cyan {
+		left: 48%;
+		width: 48%;
+		background: radial-gradient(
+			ellipse at 50% 100%,
+			rgba(75, 200, 215, 0.84) 0%,
+			rgba(75, 200, 215, 0.34) 48%,
+			transparent 78%
+		);
+		animation:
+			sfEnhDriftC 2.5s ease-in-out infinite,
+			sfEnhPulse 1.7s ease-in-out infinite;
+	}
+
+	.sf-col[data-role^='omp.editor'] > .sf-enh-peri {
+		position: absolute;
+		inset: 0;
+		z-index: 2;
+		border-radius: inherit;
+		padding: 1.75px;
+		pointer-events: none;
+		background-image: perimeter-gradient(
+			16px,
+			0,
+			#ff8f71 0%,
+			#a87ffb 42%,
+			#4bc8d7 76%,
+			#ff8f71 100%
+		);
+		-webkit-mask:
+			linear-gradient(#000 0 0) content-box,
+			linear-gradient(#000 0 0);
+		-webkit-mask-composite: xor;
+		mask-composite: exclude;
+		animation: sfEnhPeriOrbit 1.7s linear infinite;
+	}
+
+	.sf-col[data-role^='omp.editor'].sf-decoding > .sf-enh-peri {
+		opacity: 0.78;
+		animation: sfEnhPeriOrbit 2.8s linear infinite;
+	}
+
+	/* Keep composer children cleanly above the aurora layer */
+	.sf-col[data-role^='omp.editor']:is(.sf-enhancing, .sf-decoding) > :not(.sf-enh-aurora):not(.sf-enh-peri) {
+		position: relative;
+		z-index: 1;
+	}
+
+	/* In-place OpenCode Reloaded decode sweep directly over the editor text */
+	.sf-col[data-role^='omp.editor'].sf-decoding .sf-editor {
+		opacity: 0;
+	}
+
+	.sf-decode-overlay {
+		position: absolute;
+		inset: 0;
+		z-index: 3;
+		pointer-events: none;
+		overflow: hidden;
+		white-space: pre-wrap;
+		word-break: break-word;
+		font: inherit;
+		line-height: inherit;
+	}
+
+	.sf-dec-done {
+		color: var(--t1);
+	}
+
+	.sf-dec-wave {
+		color: #ff8f71;
+		background-color: rgba(255, 110, 96, 0.24);
+		border-radius: 3px;
+		border-right: 2px solid #ff6b5b;
+		font-family: var(--mono);
+		font-weight: 550;
+		&.empty {
+			border-right: 0;
+			background-color: transparent;
+		}
+	}
+
+	.sf-dec-raw {
+		color: var(--t3);
+		opacity: 0.7;
+	}
+}
+
+@keyframes sfEnhDriftA {
+	0%,
+	100% {
+		left: 2%;
+	}
+	50% {
+		left: 14%;
+	}
+}
+
+@keyframes sfEnhDriftB {
+	0%,
+	100% {
+		left: 28%;
+	}
+	50% {
+		left: 20%;
+	}
+}
+
+@keyframes sfEnhDriftC {
+	0%,
+	100% {
+		left: 50%;
+	}
+	50% {
+		left: 40%;
+	}
+}
+
+@keyframes sfEnhPulse {
+	0%,
+	100% {
+		opacity: 0.56;
+	}
+	50% {
+		opacity: 1;
+	}
+}
+
+@keyframes sfEnhPeriOrbit {
+	to {
+		background-image: perimeter-gradient(
+			16px,
+			1,
+			#ff8f71 0%,
+			#a87ffb 42%,
+			#4bc8d7 76%,
+			#ff8f71 100%
+		);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sf-region .sf-col[data-role^='omp.editor'] > .sf-enh-aurora .sf-enh-lobe,
+	.sf-region .sf-col[data-role^='omp.editor'] > .sf-enh-peri {
+		animation: none;
 	}
 }
