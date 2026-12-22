@@ -1243,7 +1243,8 @@ pub fn ask_from_overlay(
 		String::from(
 			"Source: Android floating overlay over another app on the user's phone.\n\
 			 A live screenshot or shared image from the phone screen is attached.\n\
-			 Answer directly about the attached image/content; ignore desktop workspace panes unless the user explicitly asks about them.",
+			 Focus on the attached phone screenshot (ignore desktop workspace panes unless explicitly asked).\n\
+			 IMPORTANT: If the user asks a factual, hardware-spec, compatibility, or price question about a product/entity visible on the screenshot, identify the exact model/name from the image and IMMEDIATELY verify it online via `web_search` (and `read` on an official/spec URL if needed) instead of guessing from the screenshot pixels.",
 		)
 	} else {
 		String::from(

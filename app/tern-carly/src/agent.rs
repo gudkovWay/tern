@@ -776,11 +776,11 @@ impl Agent {
 			"--mode",
 			"rpc",
 			"--no-tools",
-			// omp's file and shell tools beside the host's. They start in her
+			// omp's file, shell, and web search tools beside the host's. They start in her
 			// workspace (this process's cwd); the user's files are absolute
 			// paths or a `cd` away.
 			"--tools",
-			"read,grep,bash,write",
+			"read,grep,bash,write,web_search",
 			"--no-skills",
 			"--no-rules",
 			"--no-extensions",
