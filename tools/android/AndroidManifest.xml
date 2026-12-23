@@ -33,6 +33,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Optional self-heal for ScreenCaptureService after HyperOS SwipeUpClean pushes it into
+         Android's mCrashedServices ("This service is malfunctioning."): only active when explicitly
+         granted via `adb shell pm grant so.stencil.tern android.permission.WRITE_SECURE_SETTINGS`. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <!-- Reading an omp folder in shared storage (Settings › Advanced ›
          omp folder), asked for only when the user taps Allow there: all

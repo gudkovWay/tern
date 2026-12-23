@@ -1,6 +1,7 @@
 package so.stencil.platform;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
@@ -8,6 +9,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.ColorSpace;
 import android.hardware.HardwareBuffer;
@@ -18,15 +20,19 @@ import android.os.Looper;
 import android.os.Parcel;
 import android.os.Process;
 import android.os.ResultReceiver;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,6 +60,10 @@ public final class ScreenCaptureService extends AccessibilityService {
     private static final int JPEG_QUALITY = 82;
     private static final long LOCAL_TIMEOUT_MS = 1000L;
     private static final long IPC_TIMEOUT_MS = 1200L;
+    private static final long RECOVERY_TOGGLE_DELAY_MS = 200L;
+    private static final long RECOVERY_POLL_STEP_MS = 100L;
+    private static final long RECOVERY_POLL_MAX_MS = 1000L;
+    private static final long RECOVERY_COOLDOWN_MS = 8000L;
 
     static final String ACTION_CAPTURE = "so.stencil.platform.capture.ACTION_CAPTURE";
     static final String ACTION_PING = "so.stencil.platform.capture.ACTION_PING";
@@ -68,6 +78,8 @@ public final class ScreenCaptureService extends AccessibilityService {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    private static final AtomicBoolean RECOVERING = new AtomicBoolean(false);
+    private static volatile long lastRecoveryElapsedMs;
 
     private static volatile ScreenCaptureService instance;
     private BroadcastReceiver ipcReceiver;
@@ -222,6 +234,12 @@ public final class ScreenCaptureService extends AccessibilityService {
     /**
      * True when Android 11+ capture is supported and the service is actively
      * connected either in-process or in the live {@code :capture} process.
+     *
+     * Queries {@link AccessibilityManager#getEnabledAccessibilityServiceList}
+     * first because Android populates it from {@code mBoundServices} (excluding
+     * {@code mCrashedServices}) and it does not depend on cache files surviving
+     * OEM cleaners. Falls back to the durable PID marker if the manager cannot
+     * be queried.
      */
     public static boolean isAvailable(Context context) {
         if (Build.VERSION.SDK_INT < 30) {
@@ -233,6 +251,59 @@ public final class ScreenCaptureService extends AccessibilityService {
         if (context == null) {
             return false;
         }
+        Boolean bound = isBoundInAccessibilityManager(context);
+        if (bound != null) {
+            return bound;
+        }
+        return isPidMarkerLive(context);
+    }
+
+    /**
+     * Returns {@code Boolean.TRUE} when {@link ScreenCaptureService} is actively
+     * bound in {@link AccessibilityManager}, {@code Boolean.FALSE} when the
+     * manager answered without it (disabled or in {@code mCrashedServices}), or
+     * {@code null} if the manager could not be queried.
+     */
+    private static Boolean isBoundInAccessibilityManager(Context context) {
+        try {
+            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            AccessibilityManager am =
+                    (AccessibilityManager) app.getSystemService(Context.ACCESSIBILITY_SERVICE);
+            if (am == null) {
+                return null;
+            }
+            List<AccessibilityServiceInfo> list =
+                    am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+            if (list == null) {
+                return null;
+            }
+            ComponentName target = new ComponentName(app, ScreenCaptureService.class);
+            for (AccessibilityServiceInfo info : list) {
+                if (info == null) {
+                    continue;
+                }
+                String id = info.getId();
+                if (!TextUtils.isEmpty(id)) {
+                    ComponentName parsed = ComponentName.unflattenFromString(id);
+                    if (target.equals(parsed)) {
+                        return Boolean.TRUE;
+                    }
+                }
+                if (info.getResolveInfo() != null && info.getResolveInfo().serviceInfo != null) {
+                    String pkg = info.getResolveInfo().serviceInfo.packageName;
+                    String cls = info.getResolveInfo().serviceInfo.name;
+                    if (target.getPackageName().equals(pkg) && target.getClassName().equals(cls)) {
+                        return Boolean.TRUE;
+                    }
+                }
+            }
+            return Boolean.FALSE;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isPidMarkerLive(Context context) {
         File marker = pidFile(context);
         if (!marker.isFile()) {
             return false;
@@ -258,6 +329,138 @@ public final class ScreenCaptureService extends AccessibilityService {
         String procName = nul >= 0 ? cmdline.substring(0, nul) : cmdline.trim();
         String expected = context.getPackageName() + ":capture";
         return procName.startsWith(expected);
+    }
+
+    /**
+     * True when the service is opted-in in Accessibility Settings, currently
+     * detached/crashed (e.g. after HyperOS {@code SwipeUpClean}), and this app
+     * holds {@code WRITE_SECURE_SETTINGS} to rebind it without manual toggling.
+     */
+    static boolean canAutoRecover(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 30) {
+            return false;
+        }
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (isAvailable(app) || !isEnabledInSettings(app)) {
+            return false;
+        }
+        return app.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * Attempts a single rate-limited Settings.Secure off/on toggle for
+     * {@link ScreenCaptureService} alone (preserving every other enabled
+     * accessibility service) so Android's {@code AccessibilityManagerService}
+     * clears {@code mCrashedServices} and rebinds {@code :capture}.
+     * Always invokes {@code onFinished} on the main thread when provided.
+     */
+    static void recoverIfDetached(Context context, Runnable onFinished) {
+        if (context == null) {
+            if (onFinished != null) {
+                MAIN.post(onFinished);
+            }
+            return;
+        }
+        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!canAutoRecover(app)) {
+            if (onFinished != null) {
+                MAIN.post(onFinished);
+            }
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (lastRecoveryElapsedMs > 0L && (now - lastRecoveryElapsedMs) < RECOVERY_COOLDOWN_MS) {
+            if (onFinished != null) {
+                MAIN.post(onFinished);
+            }
+            return;
+        }
+        if (!RECOVERING.compareAndSet(false, true)) {
+            if (onFinished != null) {
+                MAIN.postDelayed(onFinished, RECOVERY_TOGGLE_DELAY_MS + RECOVERY_POLL_STEP_MS * 3L);
+            }
+            return;
+        }
+        lastRecoveryElapsedMs = now;
+        final ComponentName cn = new ComponentName(app, ScreenCaptureService.class);
+        final String fullName = cn.flattenToString();
+        try {
+            String current = Settings.Secure.getString(
+                    app.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            List<String> withoutSelf = filterOutService(current, cn);
+            Log.i(TAG, "auto-recovering detached ScreenCaptureService via Settings.Secure toggle");
+            Settings.Secure.putString(
+                    app.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    TextUtils.join(":", withoutSelf));
+        } catch (Throwable t) {
+            Log.w(TAG, "failed to detach ScreenCaptureService during auto-recovery", t);
+            RECOVERING.set(false);
+            if (onFinished != null) {
+                MAIN.post(onFinished);
+            }
+            return;
+        }
+
+        MAIN.postDelayed(() -> {
+            try {
+                String current = Settings.Secure.getString(
+                        app.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                List<String> restored = filterOutService(current, cn);
+                restored.add(fullName);
+                Settings.Secure.putString(
+                        app.getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        TextUtils.join(":", restored));
+                Settings.Secure.putInt(
+                        app.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            } catch (Throwable t) {
+                Log.w(TAG, "failed to re-enable ScreenCaptureService during auto-recovery", t);
+                RECOVERING.set(false);
+                if (onFinished != null) {
+                    onFinished.run();
+                }
+                return;
+            }
+            pollRecovered(app, SystemClock.elapsedRealtime() + RECOVERY_POLL_MAX_MS, onFinished);
+        }, RECOVERY_TOGGLE_DELAY_MS);
+    }
+
+    private static void pollRecovered(final Context app, final long deadlineMs, final Runnable onFinished) {
+        if (isAvailable(app) || SystemClock.elapsedRealtime() >= deadlineMs) {
+            RECOVERING.set(false);
+            FloatingAssistantService.onScreenCaptureAvailabilityChanged();
+            if (onFinished != null) {
+                onFinished.run();
+            }
+            return;
+        }
+        MAIN.postDelayed(() -> pollRecovered(app, deadlineMs, onFinished), RECOVERY_POLL_STEP_MS);
+    }
+
+    private static List<String> filterOutService(String rawEnabled, ComponentName target) {
+        List<String> out = new ArrayList<>();
+        if (TextUtils.isEmpty(rawEnabled)) {
+            return out;
+        }
+        String full = target.flattenToString();
+        String shortName = target.flattenToShortString();
+        for (String raw : rawEnabled.split(":")) {
+            String item = raw.trim();
+            if (item.isEmpty()) {
+                continue;
+            }
+            if (full.equalsIgnoreCase(item) || shortName.equalsIgnoreCase(item)) {
+                continue;
+            }
+            ComponentName parsed = ComponentName.unflattenFromString(item);
+            if (target.equals(parsed)) {
+                continue;
+            }
+            out.add(item);
+        }
+        return out;
     }
 
     /** Opens Android's Accessibility Settings so the user can opt in once. */
@@ -597,7 +800,14 @@ public final class ScreenCaptureService extends AccessibilityService {
 
     private static File pidFile(Context context) {
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        return new File(new File(app.getCacheDir(), SHARE_DIR_NAME), PID_FILE_NAME);
+        File base = app.getNoBackupFilesDir();
+        if (base == null) {
+            base = app.getFilesDir();
+        }
+        if (base == null) {
+            base = app.getCacheDir();
+        }
+        return new File(new File(base, SHARE_DIR_NAME), PID_FILE_NAME);
     }
 
     private static void writePidMarker(Context context) {

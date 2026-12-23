@@ -479,6 +479,18 @@ public final class FloatingAssistantService extends Service {
         registerScreenOff();
         registerCaptureStateReceiver();
         ScreenCaptureService.ping(this);
+        scheduleCaptureAutoRecover();
+    }
+
+    private void scheduleCaptureAutoRecover() {
+        MAIN.postDelayed(() -> {
+            if (instance != this || appLocked) {
+                return;
+            }
+            if (ScreenCaptureService.canAutoRecover(this)) {
+                ScreenCaptureService.recoverIfDetached(this, this::refreshComposerVisibility);
+            }
+        }, 450L);
     }
 
     @Override
@@ -491,6 +503,7 @@ public final class FloatingAssistantService extends Service {
         }
         ensureDotMounted();
         syncDotVisibility();
+        scheduleCaptureAutoRecover();
         if (ACTION_OPEN_SHARE.equals(action) && intent != null) {
             removeAutoScreenshotFile();
             String text = intent.getStringExtra(EXTRA_SHARED_TEXT);
@@ -1636,17 +1649,22 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         if (!ScreenCaptureService.isAvailable(this)) {
-            String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
-                    ? modeLabels[0]
-                    : "Assistant";
-            boolean enabledInSettings = ScreenCaptureService.isEnabledInSettings(this);
-            String toastMsg = enabledInSettings
-                    ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
-                    : "Включи «Экран для " + name + "» в Спец. возможностях";
-            dismissDockImmediate();
-            syncDotVisibility();
-            Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
-            ScreenCaptureService.openSettings(this);
+            if (ScreenCaptureService.canAutoRecover(this)) {
+                capturingScreen = true;
+                ScreenCaptureService.recoverIfDetached(this, () -> {
+                    capturingScreen = false;
+                    if (appLocked) {
+                        return;
+                    }
+                    if (ScreenCaptureService.isAvailable(this)) {
+                        captureScreenFromDock(autoPrompt);
+                    } else {
+                        openCaptureSettingsFromDock();
+                    }
+                });
+                return;
+            }
+            openCaptureSettingsFromDock();
             return;
         }
         capturingScreen = true;
@@ -1689,6 +1707,20 @@ public final class FloatingAssistantService extends Service {
         }, 90L);
     }
 
+    private void openCaptureSettingsFromDock() {
+        String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
+                ? modeLabels[0]
+                : "Assistant";
+        boolean enabledInSettings = ScreenCaptureService.isEnabledInSettings(this);
+        String toastMsg = enabledInSettings
+                ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
+                : "Включи «Экран для " + name + "» в Спец. возможностях";
+        dismissDockImmediate();
+        syncDotVisibility();
+        Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
+        ScreenCaptureService.openSettings(this);
+    }
+
     private static final class DockSubOption {
         final int glyphKind;
         final String label;
@@ -1711,16 +1743,22 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         if (!ScreenCaptureService.isAvailable(this)) {
-            String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
-                    ? modeLabels[0]
-                    : "Assistant";
-            boolean enabledInSettings = ScreenCaptureService.isEnabledInSettings(this);
-            String toastMsg = enabledInSettings
-                    ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
-                    : "Включи «Экран для " + name + "» в Спец. возможностях";
-            hideCard();
-            Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
-            ScreenCaptureService.openSettings(this);
+            if (ScreenCaptureService.canAutoRecover(this)) {
+                capturingScreen = true;
+                ScreenCaptureService.recoverIfDetached(this, () -> {
+                    capturingScreen = false;
+                    if (appLocked) {
+                        return;
+                    }
+                    if (ScreenCaptureService.isAvailable(this)) {
+                        captureScreenFromCard();
+                    } else {
+                        openCaptureSettingsFromCard();
+                    }
+                });
+                return;
+            }
+            openCaptureSettingsFromCard();
             return;
         }
         capturingScreen = true;
@@ -1773,6 +1811,19 @@ public final class FloatingAssistantService extends Service {
                 }
             });
         }, 150L);
+    }
+
+    private void openCaptureSettingsFromCard() {
+        String name = (modeLabels != null && modeLabels.length > 0 && !TextUtils.isEmpty(modeLabels[0]))
+                ? modeLabels[0]
+                : "Assistant";
+        boolean enabledInSettings = ScreenCaptureService.isEnabledInSettings(this);
+        String toastMsg = enabledInSettings
+                ? "Перевключи «Экран для " + name + "» (выкл/вкл) — система отцепила сервис"
+                : "Включи «Экран для " + name + "» в Спец. возможностях";
+        hideCard();
+        Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
+        ScreenCaptureService.openSettings(this);
     }
 
     // ── Expanded Bottom Glass Card (Dialog with real API 31+ Window Blur) ───

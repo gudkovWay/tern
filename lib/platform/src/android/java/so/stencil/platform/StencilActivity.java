@@ -2177,6 +2177,8 @@ public final class StencilActivity extends NativeActivity {
                 }
             }
             scheduleAutoPromptUnlock();
+        } else {
+            ScreenCaptureService.recoverIfDetached(this, null);
         }
     }
 
