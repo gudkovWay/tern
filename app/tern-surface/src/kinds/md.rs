@@ -265,6 +265,8 @@ pub(crate) struct Content<'a> {
 	pub base:        Base,
 	/// Diff fences offer a per-file layout toggle.
 	pub diff_tools:  bool,
+	/// Wide tables offer a phone Cards/Table layout toggle.
+	pub table_tools: bool,
 }
 
 /// Mounts a markdown view of `src` into `parent`.
@@ -293,6 +295,7 @@ pub(crate) fn mount_view(
 		cwd,
 		base,
 		diff_tools,
+		table_tools,
 	} = content;
 	let code_marks = Rc::clone(&marks);
 	let code_hosts = Rc::clone(&mark_hosts);
@@ -304,6 +307,7 @@ pub(crate) fn mount_view(
 		.copy_code(true)
 		.cwd(cwd)
 		.diff_layout_toggle(diff_tools)
+		.table_layout_toggle(table_tools)
 		.streaming(streaming)
 		.definitions(definitions)
 		.fences(true)
@@ -1054,6 +1058,7 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 				cwd:         s.code.cwd(),
 				base:        Rc::clone(&s.base),
 				diff_tools:  true,
+				table_tools: cx.env.phone,
 			});
 			// Animate fresh streaming chunks as they start typing in; skip blur if
 			// an already-long paragraph mounts mid-stream (e.g. scrolling back in).

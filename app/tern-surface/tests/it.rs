@@ -45,6 +45,7 @@ mod suggestions;
 mod swipe;
 mod switch;
 mod table_sort_pick;
+mod tables_phone;
 mod tape;
 mod tool_confirm;
 mod trace;

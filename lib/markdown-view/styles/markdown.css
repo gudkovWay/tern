@@ -257,6 +257,15 @@
 	/* a table whose prose columns moved under each row (Builder::table): a record per row, one
 	   rule under it, its first cell folding the details. The chevron stands before the title;
 	   the titles' head, a title's wrapped lines and the details under it share one edge */
+	.md-tbl-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.md-tbl-lay {
+		display: inline-flex;
+		align-items: center;
+	}
 	.md-recs {
 		--md-rec-in: 20px;
 	}

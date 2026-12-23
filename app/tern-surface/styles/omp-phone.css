@@ -920,6 +920,145 @@
 			background: color-mix(in srgb, var(--accent) 10%, transparent);
 			text-decoration-color: transparent;
 		}
+		/* Mobile markdown tables (OMP & AGY/ACP chats): wide multi-column tables stack each
+		   row into a full-width dark graphite card labeled via td[data-label]::before so cells
+		   never clip off the right edge; compact tables and the 1-tap Table toggle render a
+		   clean scrollable grid without a sticky first column eating 35-50% of the screen. */
+		.sf-md .md .md-tbl-box {
+			margin: 10px 0 14px;
+			> .tbl {
+				margin: 0;
+			}
+		}
+		.sf-md .md .md-tbl-bar {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			margin: 0 0 6px;
+			padding: 0 2px;
+		}
+		.sf-md .md .md-tbl-meta {
+			font: 500 11px/1 var(--sans);
+			font-variant-numeric: tabular-nums;
+			letter-spacing: 0.02em;
+			color: var(--t3);
+		}
+		.sf-md .md .md-tbl-lay {
+			display: inline-flex;
+			align-items: center;
+			gap: 2px;
+			padding: 2px;
+			border-radius: 8px;
+			background: var(--bg-4);
+			box-shadow: inset 0 0 0 1px var(--l1);
+			.icon-btn {
+				width: 30px;
+				height: 24px;
+				border-radius: 6px;
+				color: var(--t3);
+				.ico {
+					width: 13px;
+					height: 13px;
+				}
+				&.on {
+					background: var(--fill-3);
+					color: var(--t1);
+				}
+			}
+		}
+		.sf-md .md tr:not(.md-det) > :is(th, td):first-child {
+			position: static;
+			left: auto;
+			z-index: auto;
+			background: none;
+			box-shadow: none;
+			animation: none;
+		}
+		.sf-md .md .tbl.md-tbl-wide:not(.md-tbl-grid) {
+			overflow: visible;
+			background: none;
+			box-shadow: none;
+			border-radius: 0;
+			animation: none;
+			mask-image: none;
+			> table {
+				display: block;
+				width: 100%;
+				> thead {
+					display: none;
+				}
+				> tbody {
+					display: flex;
+					flex-direction: column;
+					gap: 8px;
+					> tr {
+						display: flex;
+						flex-direction: column;
+						padding: 10px 12px;
+						border-radius: 10px;
+						background: var(--bg-4);
+						box-shadow: inset 0 0 0 1px var(--l1);
+						> td {
+							display: block;
+							width: 100%;
+							padding: 6px 0;
+							border-bottom: 1px solid color-mix(in srgb, var(--l1) 55%, transparent);
+							text-align: left !important;
+							font-size: 13.5px;
+							line-height: 1.5;
+							color: var(--t1);
+							overflow-wrap: break-word;
+							&:first-child {
+								padding-top: 0;
+							}
+							&:last-child {
+								padding-bottom: 0;
+								border-bottom: 0;
+							}
+							&[data-label]::before {
+								content: attr(data-label);
+								display: block;
+								margin-bottom: 2px;
+								font: 500 11px/1.3 var(--sans);
+								letter-spacing: 0.015em;
+								color: var(--t3);
+							}
+							&:empty::after {
+								content: '—';
+								color: var(--t3);
+							}
+						}
+					}
+				}
+			}
+		}
+		.sf-md .md .tbl.md-tbl-grid,
+		.sf-md .md .tbl:not(.md-tbl-wide) {
+			margin: 8px 0 12px;
+			overflow-x: auto;
+			overflow-y: hidden;
+			border-radius: 10px;
+			background: var(--bg-4);
+			box-shadow: inset 0 0 0 1px var(--l1);
+			> table {
+				width: 100%;
+				font-size: 12.5px;
+				line-height: 1.45;
+				-stencil-table-break: 14em;
+				-stencil-table-floor: min(12em, 65%);
+			}
+			th,
+			td {
+				padding: 7px 10px;
+			}
+			th {
+				font-size: 11.5px;
+				color: var(--t3);
+			}
+		}
+		.sf-md .md .md-tbl-box > .tbl.md-tbl-grid {
+			margin: 0;
+		}
 	}
 }
 

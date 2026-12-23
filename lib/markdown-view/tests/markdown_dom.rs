@@ -1232,6 +1232,59 @@ fn prose_columns_fold_under_their_row() {
 	assert!(doc.node(det).layout().has_box, "and opens them again");
 }
 
+/// Wide multi-column tables receive `.md-tbl-wide` and `data-label` on body
+/// cells for phone card rendering; compact tables stay plain grids; and
+/// `table_layout_toggle(true)` wires a Cards/Table switcher for wide tables.
+#[test]
+fn wide_table_marks_labels_and_toggles_grid_mode() {
+	let src = "| step_order | step_name | input_fields |\n|---:|---|---|\n| 0 | `ingress_filter` | \
+	           `appeal_id`, `version`, `order_id`, `client_id` |\n\n| Key | Val |\n|---|---|\n| a | \
+	           1 |";
+	let mut doc = Document::new();
+	setup(&mut doc);
+	doc.set_viewport(390.0, 800.0, 1.0);
+	let body = doc.body();
+	let _handle = MarkdownView::default()
+		.source(src)
+		.table_layout_toggle(true)
+		.mount(&mut doc, body);
+	doc.update(0.0);
+	let md = elements(&doc, body)[0].1;
+
+	let boxes = with_class(&doc, md, "md-tbl-box");
+	assert_eq!(boxes.len(), 1, "only the wide table gets a toggle bar box");
+	let tables = with_class(&doc, md, "tbl");
+	let [wide, compact] = tables[..] else {
+		panic!("expected two .tbl wrappers");
+	};
+	assert!(doc.has_class(wide, "md-tbl-wide"));
+	assert!(!doc.has_class(compact, "md-tbl-wide"));
+
+	let wide_table = elements(&doc, wide)[0].1;
+	let tbody = elements(&doc, wide_table)[1].1;
+	let row = elements(&doc, tbody)[0].1;
+	let labels: Vec<_> = elements(&doc, row)
+		.iter()
+		.map(|&(_, td)| attr(&doc, td, "data-label").unwrap_or_default())
+		.collect();
+	assert_eq!(labels, ["step_order", "step_name", "input_fields"]);
+
+	let grid_btn = with_class(&doc, boxes[0], "md-tbl-lay-g")[0];
+	let cards_btn = with_class(&doc, boxes[0], "md-tbl-lay-c")[0];
+	assert!(!doc.has_class(wide, "md-tbl-grid"), "wide table starts in card mode");
+	assert_eq!(attr(&doc, cards_btn, "aria-pressed").as_deref(), Some("true"));
+	assert_eq!(attr(&doc, grid_btn, "aria-pressed").as_deref(), Some("false"));
+
+	click(&mut doc, grid_btn);
+	assert!(doc.has_class(wide, "md-tbl-grid"), "Table button switches to grid mode");
+	assert_eq!(attr(&doc, grid_btn, "aria-pressed").as_deref(), Some("true"));
+	assert_eq!(attr(&doc, cards_btn, "aria-pressed").as_deref(), Some("false"));
+
+	click(&mut doc, cards_btn);
+	assert!(!doc.has_class(wide, "md-tbl-grid"), "Cards button switches back");
+	assert_eq!(attr(&doc, cards_btn, "aria-pressed").as_deref(), Some("true"));
+}
+
 /// With sources on, a complete figure's Source toggle swaps its drawing for
 /// its fence's code and back, its Copy copies that code and a click on its
 /// drawing reports the figure; a figure still streaming offers none of them.

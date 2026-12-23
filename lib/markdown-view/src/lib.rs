@@ -280,6 +280,37 @@ pub(crate) fn detail_columns(
 	(prose.iter().filter(|&&p| p).count() >= 2).then_some(prose)
 }
 
+/// True when a headed table has enough columns or wide cells that a narrow
+/// phone viewport clips or crushes it as a grid (so phone shells present it as
+/// stacked key-value cards by default, with an opt-in toggle back to grid).
+pub(crate) fn is_wide_table(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> bool {
+	if head.is_empty() || rows.is_empty() {
+		return false;
+	}
+	let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+	if cols < 2 {
+		return false;
+	}
+	let mut col_max = vec![0usize; cols];
+	for (k, h) in head.iter().enumerate() {
+		col_max[k] = col_max[k].max(plain(h).trim().chars().count().min(60));
+	}
+	let mut max_cell = 0usize;
+	for row in rows {
+		for (k, cell) in row.iter().enumerate() {
+			let len = cell.text_len();
+			max_cell = max_cell.max(len);
+			col_max[k] = col_max[k].max(len.min(60));
+		}
+	}
+	let total: usize = col_max.iter().sum();
+	if cols >= 3 {
+		total > 36 || max_cell > 24
+	} else {
+		(col_max[0] > 22 && col_max[1] > 40) || (total > 72 && max_cell > 48)
+	}
+}
+
 /// Copy callback: receives the code block's text.
 pub type OnCopy = Rc<dyn Fn(&mut Document, &str)>;
 
@@ -609,6 +640,9 @@ pub struct Hooks {
 	/// Let each diff file switch layouts in place
 	/// ([`MarkdownView::diff_layout_toggle`]).
 	pub diff_tools:    bool,
+	/// Let wide tables switch between stacked mobile cards and a scrollable
+	/// grid in place ([`MarkdownView::table_layout_toggle`]).
+	pub table_tools:   bool,
 }
 
 /// File location callback: a chip clicked, with its target.
@@ -644,6 +678,7 @@ fn hooks_eq(a: &Hooks, b: &Hooks) -> bool {
 		&& opt_rc_eq(&a.on_goto, &b.on_goto)
 		&& opt_rc_eq(&a.on_commit, &b.on_commit)
 		&& a.diff_tools == b.diff_tools
+		&& a.table_tools == b.table_tools
 }
 
 /// Where a mapped render records its DOM (see [`Builder::sink`]).
@@ -1411,6 +1446,14 @@ impl MarkdownView {
 		self
 	}
 
+	/// Gives wide tables a compact Cards/Table layout toggle (styled on phone
+	/// shells).
+	#[must_use]
+	pub const fn table_layout_toggle(mut self, enabled: bool) -> Self {
+		self.hooks.table_tools = enabled;
+		self
+	}
+
 	/// Tells `f` the target of a file location chip clicked
 	/// ([`Hooks::on_goto`]).
 	#[must_use]
@@ -1670,6 +1713,15 @@ fn mark_layout(doc: &mut Document, group: NodeId, unified: bool) {
 	for i in 0..doc.children(group).len() {
 		let button = doc.children(group)[i];
 		let on = doc.has_class(button, "md-lay-u") == unified;
+		doc.toggle_class(button, "on", on);
+		doc.set_attr(button, "aria-pressed", if on { "true" } else { "false" });
+	}
+}
+
+fn mark_table_layout(doc: &mut Document, group: NodeId, grid: bool) {
+	for i in 0..doc.children(group).len() {
+		let button = doc.children(group)[i];
+		let on = doc.has_class(button, "md-tbl-lay-g") == grid;
 		doc.toggle_class(button, "on", on);
 		doc.set_attr(button, "aria-pressed", if on { "true" } else { "false" });
 	}
@@ -3571,13 +3623,29 @@ impl<'b> Builder<'b> {
 		head: &[Vec<Inline>],
 		rows: &[Vec<Cell>],
 	) -> NodeId {
-		let wrap = self.el(parent, Tag::Div, &["tbl"]);
-		let table = self.el(wrap, Tag::Table, &[]);
 		let details = if self.sink.is_none() {
 			detail_columns(head, rows)
 		} else {
 			None
 		};
+		let wide = self.hooks.table_tools
+			&& self.sink.is_none()
+			&& details.is_none()
+			&& is_wide_table(head, rows);
+		let (root, wrap) = if wide {
+			let box_el = self.el(parent, Tag::Div, &["md-tbl-box"]);
+			let bar = self.el(box_el, Tag::Div, &["md-tbl-bar"]);
+			let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+			let meta = self.el(bar, Tag::Span, &["md-tbl-meta"]);
+			self.doc.append_text(meta, &format!("{cols} × {}", rows.len()));
+			let wrap = self.el(box_el, Tag::Div, &["tbl", "md-tbl-wide"]);
+			self.table_layout(wrap, bar);
+			(box_el, wrap)
+		} else {
+			let wrap = self.el(parent, Tag::Div, &["tbl"]);
+			(wrap, wrap)
+		};
+		let table = self.el(wrap, Tag::Table, &[]);
 		let under = |k: usize| details.as_ref().is_some_and(|d| d.get(k) == Some(&true));
 		// An HTML table without a header row has none.
 		if !head.is_empty() {
@@ -3598,19 +3666,50 @@ impl<'b> Builder<'b> {
 			for row in rows {
 				self.table_record(table, align, details, &labels, row);
 			}
-			return wrap;
+			return root;
 		}
+		let labels: Vec<String> = if self.hooks.table_tools {
+			head.iter().map(|h| plain(h).trim().to_owned()).collect()
+		} else {
+			Vec::new()
+		};
 		let tbody = self.el(table, Tag::Tbody, &[]);
 		for row in rows {
 			let tr = self.el(tbody, Tag::Tr, &[]);
 			self.source_row(tr, |this| {
 				for (k, cell) in row.iter().enumerate() {
 					let td = this.cell(tr, Tag::Td, align.get(k).copied());
+					if let Some(label) = labels.get(k)
+						&& !label.is_empty()
+					{
+						this.doc.set_attr(td, "data-label", label.clone());
+					}
 					this.cell_content(td, cell);
 				}
 			});
 		}
-		wrap
+		root
+	}
+
+	/// A wide table's phone layout toggle (`span.md-tbl-lay` of a stacked-cards
+	/// button and a grid button). Clicking switches `.md-tbl-grid` on `wrap`.
+	fn table_layout(&mut self, wrap: NodeId, bar: NodeId) {
+		let group = self.el(bar, Tag::Span, &["md-tbl-lay"]);
+		for (grid, icon, class, label) in [
+			(false, Icon::Unified, "md-tbl-lay-c", "Cards"),
+			(true, Icon::Split, "md-tbl-lay-g", "Table"),
+		] {
+			let button = IconButton::default()
+				.icon(icon)
+				.label(label)
+				.mount_in(self.doc, group);
+			self.doc.add_class(button, class);
+			self.doc.on_event(button, EventKind::Click, move |doc, _| {
+				doc.toggle_class(wrap, "md-tbl-grid", grid);
+				mark_table_layout(doc, group, grid);
+			});
+		}
+		mark_table_layout(self.doc, group, false);
 	}
 
 	/// Table row `row` as `tbody.md-rec.open > tr.md-sum + tr.md-det`: the

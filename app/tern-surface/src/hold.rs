@@ -414,6 +414,11 @@ fn md_blocks(ui: &UiDocument, el: Option<NodeId>, node: &Node, out: &mut Vec<Blo
 				table_rows(ui, b, &mut rows);
 				push(rows.join("\n"), Look::Prose, b);
 			},
+			_ if ui.has_class(b, "tbl") || ui.has_class(b, "md-tbl-box") => {
+				let mut rows = Vec::new();
+				table_rows(ui, b, &mut rows);
+				push(rows.join("\n"), Look::Prose, b);
+			},
 			_ if ui.has_class(b, "code") => {
 				let pre = ui
 					.children(b)
