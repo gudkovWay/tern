@@ -85,6 +85,41 @@ fn build(app: &mut Tern, parts: Parts, deck: Option<&Deck>, tab_named: bool) {
 	super::phone_agent::actions(app, parts.page);
 	search(&mut app.ui, parts.page);
 	quick_tiles(app, parts.page);
+	#[cfg(native)]
+	if super::phone_plugins::has_block(app, "wt-flow", "flow") {
+		let status = super::widgets::status(&app.session);
+		let meta = status.git.as_ref().map_or_else(
+			|| String::from("Diff · Финалайз · Ship"),
+			|g| {
+				let mut parts = Vec::new();
+				if let Some(b) = &g.branch {
+					parts.push(b.clone());
+				}
+				let dirty = g.modified + g.staged + g.untracked;
+				if dirty > 0 {
+					parts.push(format!("●{dirty}"));
+				}
+				if parts.is_empty() {
+					String::from("Diff · Финалайз · Ship")
+				} else {
+					parts.join(" · ")
+				}
+			},
+		);
+		let group = phone_sheet::group(&mut app.ui, parts.page, "Worktrunk Flow");
+		Row::new("Worktrunk Flow")
+			.icon(Icon::Branch)
+			.value(meta)
+			.chevron()
+			.key("wt-flow")
+			.on_click(|doc| {
+				crate::view::defer(doc, |app| {
+					phone_sheet::close(app);
+					super::phone_plugins::open_wt_flow(app, None);
+				})
+			})
+			.mount(&mut app.ui, group);
+	}
 	if let Some(pane) = app.session.focus_id() {
 		super::file::sheets::phone_more(app, pane, parts.page);
 	}

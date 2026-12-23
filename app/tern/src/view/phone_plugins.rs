@@ -70,6 +70,35 @@ pub(crate) fn ready_plugin_count(app: &Tern) -> usize {
 		.map_or(0, |h| h.plugins.catalog.ready().count())
 }
 
+/// Whether `plugin_id.block_id` is ready on the active host.
+pub(crate) fn has_block(app: &Tern, plugin_id: &str, block_id: &str) -> bool {
+	let host_id = app.session.current_host();
+	app.session.host(host_id).is_some_and(|h| {
+		h.plugins.catalog.ready().any(|entry| {
+			entry.id == plugin_id && entry.blocks.iter().any(|b| b.id == block_id)
+		})
+	})
+}
+
+/// Opens `wt-flow.flow` on the active host targeting `dir_override` (or the
+/// focused pane's directory) and passing the focused pane id so "Send to
+/// finalize" pre-selects this exact session.
+pub(crate) fn open_wt_flow(app: &mut Tern, dir_override: Option<std::path::PathBuf>) {
+	let host = app.session.current_host();
+	let dir = dir_override.unwrap_or_else(|| app.session.start_dir());
+	let cwd_str = dir.to_string_lossy().into_owned();
+	let pane_str = app
+		.session
+		.focus_id()
+		.map(|id| id.to_string())
+		.unwrap_or_default();
+	let args = vec![cwd_str, pane_str, String::from("branch")];
+	touch::haptic(app, Haptic::Light);
+	app.session
+		.new_plugin_block(host, "wt-flow.flow", args, Some(dir), Where::Default);
+	app.render();
+}
+
 fn widget_icon(icon: Option<&str>) -> Icon {
 	icon.and_then(tern_surface::icons::named)
 		.unwrap_or(Icon::Puzzle)
@@ -494,13 +523,18 @@ pub fn open_hub(app: &mut Tern) {
 							let kind = kind.clone();
 							super::defer(doc, move |app| {
 								phone_sheet::close(app);
+								if kind == "wt-flow.flow" {
+									open_wt_flow(app, None);
+									return;
+								}
 								touch::haptic(app, Haptic::Light);
 								let host = app.session.current_host();
+								let dir = app.session.start_dir();
 								app.session.new_plugin_block(
 									host,
 									&kind,
 									Vec::new(),
-									None,
+									Some(dir),
 									Where::Default,
 								);
 								app.render();

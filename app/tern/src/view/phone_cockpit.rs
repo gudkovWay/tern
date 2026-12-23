@@ -176,6 +176,19 @@ pub fn open_url(app: &mut Tern, url: &str) -> bool {
 		open_new_agent(app, true);
 		return true;
 	}
+	if base == "tern://gitlab" {
+		let mut repo = None;
+		for pair in raw_query.split('&') {
+			if let Some((k, v)) = pair.split_once('=')
+				&& k == "repo"
+				&& !v.trim().is_empty()
+			{
+				repo = Some(v.trim().to_owned());
+			}
+		}
+		open_gitlab(app, repo);
+		return true;
+	}
 	if base == "tern://cockpit-pair" {
 		let mut code = String::new();
 		let mut device = None;

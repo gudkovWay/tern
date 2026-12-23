@@ -1904,6 +1904,10 @@ pub(crate) fn follow_link(
 		}
 		return;
 	}
+	#[cfg(native)]
+	if phone_cockpit::open_url(app, url) {
+		return;
+	}
 	#[cfg(wasm)]
 	if app.is_embed() {
 		crate::web::embed::open_url(app, url);

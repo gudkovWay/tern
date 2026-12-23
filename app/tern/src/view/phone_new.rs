@@ -190,6 +190,22 @@ fn fill(app: &mut Tern) {
 	phone_sheet::section(ui, page, &tr!("phone.new.workspace_blocks"));
 	let group = phone_sheet::group(ui, page, &tr!("phone.new.workspace_blocks"));
 	#[cfg(native)]
+	if super::phone_plugins::has_block(app, "wt-flow", "flow") {
+		Row::new("Worktrunk Flow · Diff & Ship")
+			.icon(Icon::Branch)
+			.value("Diff · Финалайз · wt ship")
+			.chevron()
+			.on_click(|doc| {
+				super::defer(doc, |app| {
+					let dir = folder(app);
+					phone_sheet::close(app);
+					super::phone_plugins::open_wt_flow(app, Some(dir));
+				});
+			})
+			.mount(&mut app.ui, group);
+	}
+	let ui = &mut app.ui;
+	#[cfg(native)]
 	Row::new("GitLab · MR и релиз")
 		.icon(Icon::TileGit)
 		.value("Push · Merge · Тег · CI")
