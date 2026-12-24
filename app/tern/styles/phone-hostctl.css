@@ -10,9 +10,90 @@
 	.dw-hc {
 		display: flex;
 		flex-direction: column;
+		gap: 8px;
 		padding: 6px 12px 8px;
 		&[hidden] {
 			display: none;
+		}
+	}
+
+	/* Serene single Desktop Agent Glance check-in card */
+	.dw-glance-card {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 12px 12px 11px;
+		border-radius: 16px;
+		background:
+			radial-gradient(110% 75% at 94% 0%, color-mix(in srgb, var(--accent, #ff8f71) 14%, transparent), transparent 64%),
+			color-mix(in srgb, var(--bg-3, var(--bg-2)) 88%, #101319);
+		box-shadow:
+			inset 0 0 0 1px var(--l2),
+			inset 0 1px 0 rgb(255 255 255 / 8%),
+			0 8px 22px -12px rgba(0, 0, 0, 0.56);
+	}
+
+	.dw-glance-head {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		min-width: 0;
+	}
+
+	.dw-glance-dot {
+		flex: none;
+		width: 7px;
+		height: 7px;
+		border-radius: 999px;
+		background: var(--accent, #ff8f71);
+		box-shadow: 0 0 10px color-mix(in srgb, var(--accent, #ff8f71) 55%, transparent);
+		&[data-human="true"] {
+			background: var(--warn, #e9b96e);
+			box-shadow: 0 0 10px color-mix(in srgb, var(--warn, #e9b96e) 50%, transparent);
+		}
+	}
+
+	.dw-glance-title {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font: 550 12.5px/1.2 var(--sans);
+		color: var(--t1);
+	}
+
+	.dw-glance-preview {
+		padding: 8px 10px;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--bg-1, #13161b) 78%, transparent);
+		box-shadow: inset 0 0 0 1px var(--l1);
+		font: 400 11.5px/1.35 var(--sans);
+		color: var(--t2);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.dw-glance-cta {
+		height: 34px;
+		padding: 0 14px;
+		border: 0;
+		border-radius: 999px;
+		background: var(--accent, #ff8f71);
+		color: #14161a;
+		font: 600 12.5px/1 var(--sans);
+		text-align: center;
+		transition: transform 0.09s ease-out, filter 0.12s ease;
+		&:active {
+			transform: scale(0.97);
+		}
+		&:disabled {
+			opacity: 0.5;
+		}
+		&.human {
+			background: color-mix(in srgb, var(--warn, #e9b96e) 22%, var(--fill-2));
+			color: var(--t1);
+			box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn, #e9b96e) 42%, transparent);
 		}
 	}
 

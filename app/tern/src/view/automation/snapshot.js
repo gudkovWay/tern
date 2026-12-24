@@ -119,41 +119,71 @@ function(op) {
 		}
 		return null;
 	};
+	const reducedMotion = () => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
 	const showCursor = (x, y, pulse) => {
 		const host = document.body ?? document.documentElement;
 		if (!host) return;
+		const reduce = reducedMotion();
 		let cur = store.cursor;
 		if (!cur || !cur.isConnected) {
 			cur = document.createElement("div");
 			cur.dataset.ternOverlay = "1";
 			cur.style.cssText = "position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;"
-				+ "width:18px;height:18px;margin:-3px 0 0 -3px;border-radius:999px;"
-				+ "border:2px solid #e07a5f;background:rgba(224,122,95,.28);"
-				+ "box-shadow:0 2px 10px rgba(0,0,0,.35);opacity:0;"
-				+ "transition:transform 220ms cubic-bezier(.22,1,.36,1),opacity 220ms ease;";
+				+ "width:26px;height:26px;margin:-4px 0 0 -4px;opacity:0;"
+				+ (reduce ? "" : "transition:transform 220ms cubic-bezier(.22,1,.36,1),opacity 220ms ease;");
+			cur.innerHTML = `<svg width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg">`
+				+ `<circle cx="9" cy="9" r="8" fill="rgba(255,143,113,.22)" stroke="rgba(255,143,113,.55)" stroke-width="1"/>`
+				+ `<path d="M7.5 5.5L18.5 12.2L13.1 13.7L11.2 19L7.5 5.5Z" fill="#ff8f71" stroke="#181b20" stroke-width="1.3" stroke-linejoin="round"/>`
+				+ `</svg>`;
 			host.appendChild(cur);
 			store.cursor = cur;
 		}
 		cur.style.opacity = "1";
 		cur.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
-		if (pulse) {
+		if (pulse && !reduce) {
 			const ring = document.createElement("div");
 			ring.dataset.ternOverlay = "1";
 			ring.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;`
-				+ "z-index:2147483647;pointer-events:none;width:14px;height:14px;"
-				+ "margin:-7px 0 0 -7px;border-radius:999px;border:2px solid #e07a5f;"
-				+ "opacity:.9;transform:scale(.6);transition:transform 380ms ease-out,opacity 380ms ease-out;";
+				+ "z-index:2147483647;pointer-events:none;width:16px;height:16px;"
+				+ "margin:-8px 0 0 -8px;border-radius:999px;border:1.5px solid #ff8f71;"
+				+ "box-shadow:0 0 14px rgba(255,143,113,.45);opacity:.92;transform:scale(.6);"
+				+ "transition:transform 420ms cubic-bezier(.22,1,.36,1),opacity 420ms ease-out;";
 			host.appendChild(ring);
 			requestAnimationFrame(() => {
-				ring.style.transform = "scale(2.6)";
+				ring.style.transform = "scale(2.8)";
 				ring.style.opacity = "0";
 			});
-			setTimeout(() => ring.remove(), 420);
+			setTimeout(() => ring.remove(), 440);
 		}
 		clearTimeout(store.cursorTimer);
 		store.cursorTimer = setTimeout(() => {
 			if (store.cursor?.isConnected) store.cursor.style.opacity = "0";
-		}, 2400);
+		}, 2600);
+	};
+	const clearSpotlight = () => {
+		if (store.spotlightCleanup) {
+			store.spotlightCleanup("dismissed");
+		}
+	};
+	const cssSelector = element => {
+		const parts = [];
+		for (let current = element; current instanceof Element; current = current.parentElement) {
+			const tag = CSS.escape(current.localName);
+			if (current.id) {
+				const id = "#" + CSS.escape(current.id);
+				if (current.getRootNode().querySelectorAll?.(id).length === 1) {
+					parts.unshift(id);
+					break;
+				}
+			}
+			const parent = current.parentElement;
+			const same = parent ? Array.from(parent.children)
+				.filter(sibling => sibling.localName === current.localName) : [];
+			parts.unshift(same.length > 1
+				? tag + ":nth-of-type(" + (same.indexOf(current) + 1) + ")" : tag);
+			if (!parent) break;
+		}
+		return parts.join(" > ");
 	};
 	const visible = element => {
 		for (let current = element; current; current = current.parentElement
@@ -162,6 +192,150 @@ function(op) {
 		}
 		return true;
 	};
+	if (op.op === "clear_spotlight") {
+		clearSpotlight();
+		return {cleared: true};
+	}
+	if (op.op === "nudge_at") {
+		const x = Number(op.x ?? 0), y = Number(op.y ?? 0);
+		showCursor(x, y, true);
+		const el = document.elementFromPoint(x, y);
+		if (!el || el.dataset?.ternOverlay === "1") {
+			return {x, y, url: location.href, title: document.title};
+		}
+		const role = el.getAttribute("role")?.split(/\s+/)[0] || "";
+		const rect = el.getBoundingClientRect();
+		const text = clip(el.textContent || el.getAttribute("aria-label") || "");
+		return {
+			x, y,
+			url: location.href,
+			title: document.title,
+			element: {
+				ref: ref(el),
+				selector: cssSelector(el),
+				tag: el.localName,
+				role: role || el.localName,
+				text,
+				box: {x: rect.x, y: rect.y, width: rect.width, height: rect.height},
+			},
+		};
+	}
+	if (op.op === "spotlight") {
+		clearSpotlight();
+		const host = document.body ?? document.documentElement;
+		if (!host) return failure("failed", "document has no body");
+		let rect = null;
+		if (op.ref) {
+			const el = lookup(op.ref);
+			if (!el || !visible(el)) return failure("not_found", "stale or hidden ref: " + op.ref);
+			el.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
+			rect = el.getBoundingClientRect();
+		} else if (op.selector) {
+			let el = null;
+			try { el = document.querySelector(op.selector); } catch (_) {
+				return failure("invalid", "invalid spotlight selector");
+			}
+			if (!el || !visible(el)) return failure("not_found", "no visible element: " + op.selector);
+			el.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
+			rect = el.getBoundingClientRect();
+		} else if (op.box && typeof op.box === "object") {
+			rect = {
+				left: Number(op.box.x ?? 0),
+				top: Number(op.box.y ?? 0),
+				width: Math.max(16, Number(op.box.width ?? 120)),
+				height: Math.max(16, Number(op.box.height ?? 32)),
+			};
+			rect.right = rect.left + rect.width;
+			rect.bottom = rect.top + rect.height;
+		} else {
+			return failure("invalid", "spotlight requires ref, selector, or box");
+		}
+		const title = clean(op.title || "Обрати внимание");
+		const caption = clean(op.caption || "");
+		const actionLabel = clean(op.actionLabel || "Исправить");
+		const dismissLabel = clean(op.dismissLabel || "Позже");
+		const pad = 6;
+		const rx = Math.max(4, rect.left - pad);
+		const ry = Math.max(4, rect.top - pad);
+		const rw = Math.min(innerWidth - rx - 4, rect.width + pad * 2);
+		const rh = Math.min(innerHeight - ry - 4, rect.height + pad * 2);
+		return new Promise(resolve => {
+			const ring = document.createElement("div");
+			ring.dataset.ternOverlay = "1";
+			ring.style.cssText = `position:fixed;left:${Math.round(rx)}px;top:${Math.round(ry)}px;`
+				+ `width:${Math.round(rw)}px;height:${Math.round(rh)}px;z-index:2147483646;`
+				+ "pointer-events:none;box-sizing:border-box;border-radius:10px;"
+				+ "border:1.5px solid #ff8f71;background:rgba(255,143,113,.08);"
+				+ "box-shadow:0 0 0 1px rgba(255,143,113,.22),0 0 24px rgba(255,143,113,.26);";
+
+			const card = document.createElement("div");
+			card.dataset.ternOverlay = "1";
+			const cardW = 290;
+			const placeBelow = ry + rh + 148 < innerHeight;
+			const cardTop = placeBelow ? ry + rh + 12 : Math.max(12, ry - 136);
+			const cardLeft = Math.max(12, Math.min(innerWidth - cardW - 12, rx));
+			card.style.cssText = `position:fixed;left:${Math.round(cardLeft)}px;top:${Math.round(cardTop)}px;`
+				+ `width:${cardW}px;z-index:2147483647;box-sizing:border-box;padding:14px 16px;`
+				+ "border-radius:16px;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;"
+				+ "background:rgba(24,27,32,.94);color:#eef1f6;backdrop-filter:blur(18px);"
+				+ "box-shadow:inset 0 0 0 1px rgba(255,255,255,.11),inset 0 1px 0 rgba(255,255,255,.14),0 18px 42px rgba(0,0,0,.62);";
+
+			const h = document.createElement("div");
+			h.style.cssText = "font-size:13.5px;font-weight:600;line-height:1.3;margin-bottom:5px;color:#f3f5f8;";
+			h.textContent = title;
+			card.appendChild(h);
+
+			if (caption) {
+				const p = document.createElement("div");
+				p.style.cssText = "font-size:12px;line-height:1.45;color:rgba(235,240,248,.72);margin-bottom:12px;";
+				p.textContent = caption;
+				card.appendChild(p);
+			}
+
+			const row = document.createElement("div");
+			row.style.cssText = "display:flex;align-items:center;gap:8px;";
+
+			const btnFix = document.createElement("button");
+			btnFix.type = "button";
+			btnFix.textContent = actionLabel;
+			btnFix.style.cssText = "height:30px;padding:0 14px;border:0;border-radius:999px;cursor:pointer;"
+				+ "background:#ff8f71;color:#14161a;font-size:12px;font-weight:600;";
+
+			const btnLater = document.createElement("button");
+			btnLater.type = "button";
+			btnLater.textContent = dismissLabel;
+			btnLater.style.cssText = "height:30px;padding:0 12px;border:0;border-radius:999px;cursor:pointer;"
+				+ "background:rgba(255,255,255,.08);color:rgba(235,240,248,.82);font-size:12px;font-weight:500;";
+
+			row.appendChild(btnFix);
+			row.appendChild(btnLater);
+			card.appendChild(row);
+			host.appendChild(ring);
+			host.appendChild(card);
+
+			let done = false;
+			const onKey = ev => {
+				if (ev.key === "Escape") {
+					ev.preventDefault();
+					ev.stopImmediatePropagation();
+					finish("dismissed");
+				}
+			};
+			const finish = action => {
+				if (done) return;
+				done = true;
+				removeEventListener("keydown", onKey, true);
+				ring.remove();
+				card.remove();
+				if (store.spotlightCleanup === finish) store.spotlightCleanup = null;
+				resolve({action, url: location.href, title: document.title});
+			};
+			btnFix.addEventListener("click", () => finish("fix"));
+			btnLater.addEventListener("click", () => finish("later"));
+			addEventListener("keydown", onKey, true);
+			store.spotlightCleanup = finish;
+		});
+	}
 	if (op.op === "act") {
 		const element = lookup(op.ref);
 		if (!element || !visible(element)) {

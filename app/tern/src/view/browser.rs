@@ -82,7 +82,7 @@ use crate::{
 };
 
 const PHONE: Sheet = sheet!("../../styles/browser-phone.css");
-const AGENT_CTL: Sheet = sheet!("../../styles/browser-agent.css");
+const AGENT_CTL: Sheet = sheet!("../../styles/browser-agent.css", effects);
 
 /// Where browser blocks' address fields send what is typed: Google, for
 /// searches and the searches it predicts.
@@ -584,6 +584,30 @@ fn mount(ui: &mut Document, body: NodeId, id: u64, tabs: &Tabs) -> Browser {
 		true
 	});
 	ui.set_attr(view.field(), "title", Command::FocusAddress.title());
+	// Ghost Co-Pilot instant auto-yield on human interaction & Alt+Click nudge.
+	ui.on_capture(view.area(), EventKind::PointerDown, move |doc, ev| {
+		if ev.mods.alt {
+			let rect = doc.rect(ev.current).raw();
+			let lx = f64::from(ev.x - rect.x).max(0.0);
+			let ly = f64::from(ev.y - rect.y).max(0.0);
+			ev.stop();
+			ev.prevent();
+			super::defer(doc, move |app| super::automation::nudge_at(app, id, lx, ly));
+			return;
+		}
+		super::defer(doc, move |app| {
+			if app.automation.drives(id) && !app.automation.paused(id) {
+				super::automation::auto_yield(app, id);
+			}
+		});
+	});
+	ui.on_capture(view.area(), EventKind::KeyDown, move |doc, _| {
+		super::defer(doc, move |app| {
+			if app.automation.drives(id) && !app.automation.paused(id) {
+				super::automation::auto_yield(app, id);
+			}
+		});
+	});
 	ui.on(view.area(), EventKind::Magnify, move |doc, ev| {
 		if ev.is_prevented() || doc.closest(ev.current, ".pip:not(.pip-expanded)").is_some() {
 			return;
@@ -1229,6 +1253,8 @@ pub fn sync(app: &mut Tern) {
 		let want = !overlay && !away && focus == Some(id) && ui.focused() != Some(web.field());
 		let tabs = session.pane(id).and_then(Pane::tabs);
 		let root = web.root();
+		ui.toggle_class(root, "bw-agent-active", driven && !paused);
+		ui.toggle_class(root, "bw-agent-paused", driven && paused);
 		if let Some(ctl) = ui.query_all(".bw-agent-ctl").ok().and_then(|all| {
 			all.into_iter()
 				.find(|&n| ui.ancestors(n).any(|a| a == root))

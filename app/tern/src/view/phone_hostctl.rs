@@ -26,8 +26,9 @@ use tern_icons::Icon;
 use super::{
 	Tern,
 	companion::{
-		self, Credentials, Endpoint, FanInfo, NoiseMode, SYSTEM_ZERO_SHA, SystemNoiseResp,
-		SystemPowerAction, SystemScreenResp, SystemShutdownResp, SystemStats,
+		self, AgentGlance, AgentGlanceTakeoverReq, Credentials, Endpoint, FanInfo, NoiseMode,
+		SYSTEM_ZERO_SHA, SystemNoiseResp, SystemPowerAction, SystemScreenResp, SystemShutdownResp,
+		SystemStats,
 	},
 	phone, phone_cockpit,
 	phone_sheet::{self, Detent, Dismiss, Spec},
@@ -47,6 +48,8 @@ const RESOLVED_CLOSE_DELAY_MS: f64 = 900.0;
 
 enum Reply {
 	Stats { host: HostId, epoch: u64, res: Result<SystemStats, String> },
+	Glance { host: HostId, epoch: u64, res: Result<AgentGlance, String> },
+	GlanceTakeover { host: HostId, res: Result<AgentGlance, String> },
 	Screen { host: HostId, res: Result<SystemScreenResp, String> },
 	Noise { host: HostId, res: Result<SystemNoiseResp, String> },
 	Shutdown {
@@ -70,6 +73,10 @@ struct DrawerStamp {
 	noise:          String,
 	action_pending: bool,
 	sync_pending:   bool,
+	glance_active:  bool,
+	glance_step:    String,
+	glance_title:   String,
+	glance_control: String,
 }
 
 /// Live mobile host-control state mounted on [`super::PhoneUi`].
@@ -78,6 +85,7 @@ pub struct HostCtl {
 	host:                 Option<HostId>,
 	epoch:                u64,
 	stats:                Option<SystemStats>,
+	glance:               Option<AgentGlance>,
 	drawer_open:          bool,
 	detail_page:          Option<NodeId>,
 	confirm_page:         Option<NodeId>,
@@ -88,6 +96,7 @@ pub struct HostCtl {
 	confirm_error:        Option<String>,
 	confirm_needs_setup:  bool,
 	in_flight_stats:      bool,
+	in_flight_glance:     bool,
 	in_flight_action:     bool,
 	optimistic_screen_on: Option<bool>,
 	optimistic_noise:     Option<String>,
@@ -215,10 +224,12 @@ fn reconcile_host(app: &mut Tern) {
 		hc.host = Some(current);
 		hc.epoch = hc.epoch.wrapping_add(1);
 		hc.stats = None;
+		hc.glance = None;
 		hc.optimistic_screen_on = None;
 		hc.optimistic_noise = None;
 		hc.consecutive_errors = 0;
 		hc.in_flight_stats = false;
+		hc.in_flight_glance = false;
 		hc.drawer_stamp = None;
 	}
 }
@@ -295,7 +306,10 @@ fn schedule_reply_poll(app: &mut Tern) {
 		super::defer(doc, |app| {
 			app.phone_ui.hostctl.reply_timer = None;
 			drain_replies(app);
-			if app.phone_ui.hostctl.in_flight_stats || app.phone_ui.hostctl.in_flight_action {
+			if app.phone_ui.hostctl.in_flight_stats
+				|| app.phone_ui.hostctl.in_flight_glance
+				|| app.phone_ui.hostctl.in_flight_action
+			{
 				schedule_reply_poll(app);
 			}
 		});
@@ -384,12 +398,58 @@ fn fetch_stats(app: &mut Tern) {
 	}
 	let host = active_host(app);
 	let epoch = app.phone_ui.hostctl.epoch;
-	let bearer = creds.bearer;
+	let bearer = creds.bearer.clone();
+	let ep_stats = ep.clone();
 	app.phone_ui.hostctl.in_flight_stats = true;
 	spawn_job(app, "tern-hc-stats", move || Reply::Stats {
 		host,
 		epoch,
-		res: companion::system_stats(&ep, &bearer),
+		res: companion::system_stats(&ep_stats, &bearer),
+	});
+	if !app.phone_ui.hostctl.in_flight_glance {
+		app.phone_ui.hostctl.in_flight_glance = true;
+		let bearer_g = creds.bearer;
+		spawn_job(app, "tern-hc-glance", move || Reply::Glance {
+			host,
+			epoch,
+			res: companion::agent_glance_get(&ep, &bearer_g).map(|r| r.glance),
+		});
+	}
+}
+
+fn toggle_glance_takeover(app: &mut Tern) {
+	if app.phone_ui.hostctl.in_flight_action {
+		return;
+	}
+	let Ok(ep) = resolve_endpoint(app) else {
+		toast_level(&mut app.ui, ToastLevel::Error, "Нет подключения", "Хост недоступен");
+		return;
+	};
+	let creds = creds_for_active_host(app);
+	if creds.bearer.is_empty() {
+		return;
+	}
+	let cur_human = app
+		.phone_ui
+		.hostctl
+		.glance
+		.as_ref()
+		.is_some_and(|g| g.control == "human");
+	let next_control = if cur_human { "agent" } else { "human" };
+	let host = active_host(app);
+	app.phone_ui.hostctl.in_flight_action = true;
+	touch::haptic(app, Haptic::Light);
+	redraw_all(app);
+
+	let bearer = creds.bearer;
+	spawn_job(app, "tern-hc-takeover", move || Reply::GlanceTakeover {
+		host,
+		res: companion::agent_glance_takeover(
+			&ep,
+			&bearer,
+			&AgentGlanceTakeoverReq { control: Some(next_control), nudge: None },
+		)
+		.map(|r| r.glance),
 	});
 }
 
@@ -549,6 +609,31 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 					if app.phone_ui.hostctl.consecutive_errors >= 2 {
 						app.phone_ui.hostctl.stats = None;
 					}
+				},
+			}
+		},
+		Reply::Glance { host, epoch, res } => {
+			app.phone_ui.hostctl.in_flight_glance = false;
+			if host != cur || epoch != app.phone_ui.hostctl.epoch {
+				return;
+			}
+			if let Ok(glance) = res {
+				app.phone_ui.hostctl.glance = glance.active.then_some(glance);
+			}
+		},
+		Reply::GlanceTakeover { host, res } => {
+			app.phone_ui.hostctl.in_flight_action = false;
+			if host != cur {
+				return;
+			}
+			match res {
+				Ok(glance) => {
+					touch::haptic(app, Haptic::Success);
+					app.phone_ui.hostctl.glance = glance.active.then_some(glance);
+				},
+				Err(err) => {
+					touch::haptic(app, Haptic::Error);
+					toast_level(&mut app.ui, ToastLevel::Error, "На компе", &err);
 				},
 			}
 		},
@@ -735,6 +820,7 @@ fn render_drawer(app: &mut Tern) {
 		.filter(|h| h.id != LOCAL)
 		.count();
 	let hc = &app.phone_ui.hostctl;
+	let glance_opt = hc.glance.clone().filter(|g| g.active);
 	let Some(stats) = hc.stats.clone() else {
 		let stamp = DrawerStamp {
 			visible:        false,
@@ -748,6 +834,10 @@ fn render_drawer(app: &mut Tern) {
 			noise:          String::new(),
 			action_pending: false,
 			sync_pending:   false,
+			glance_active:  false,
+			glance_step:    String::new(),
+			glance_title:   String::new(),
+			glance_control: String::new(),
 		};
 		if hc.drawer_stamp.as_ref() == Some(&stamp) {
 			return;
@@ -767,6 +857,10 @@ fn render_drawer(app: &mut Tern) {
 	let metrics = compact_metrics_line(&stats);
 	let fan_pill = primary_fan_pill(&stats.fans);
 	let dot_tone = header_dot_tone(&stats, screen_on);
+	let glance_active = glance_opt.is_some();
+	let glance_step = glance_opt.as_ref().map(|g| g.step.clone()).unwrap_or_default();
+	let glance_title = glance_opt.as_ref().map(|g| g.title.clone()).unwrap_or_default();
+	let glance_control = glance_opt.as_ref().map(|g| g.control.clone()).unwrap_or_default();
 
 	let stamp = DrawerStamp {
 		visible: true,
@@ -780,6 +874,10 @@ fn render_drawer(app: &mut Tern) {
 		noise: noise.as_str().to_owned(),
 		action_pending,
 		sync_pending,
+		glance_active,
+		glance_step,
+		glance_title,
+		glance_control,
 	};
 	if app.phone_ui.hostctl.drawer_stamp.as_ref() == Some(&stamp) {
 		return;
@@ -788,6 +886,11 @@ fn render_drawer(app: &mut Tern) {
 
 	app.ui.set_attr(container, "hidden", false);
 	clear_children(&mut app.ui, container);
+
+	// Serene single Desktop Agent Glance card when an agent is working on PC.
+	if let Some(glance) = glance_opt {
+		mount_glance_card(&mut app.ui, container, &glance, action_pending);
+	}
 
 	let screen_badge = if screen_on { "ON" } else { "OFF" };
 	let screen_badge_tone = if screen_on { "ok" } else { "sleep" };
@@ -892,11 +995,57 @@ fn detail_header(app: &Tern) -> (String, String) {
 	(hostname, sub)
 }
 
+fn mount_glance_card(
+	ui: &mut Document,
+	parent: NodeId,
+	glance: &AgentGlance,
+	action_pending: bool,
+) {
+	let step = if glance.step.trim().is_empty() {
+		String::from("Работает на компе")
+	} else {
+		glance.step.clone()
+	};
+	let heading = format!("На компе · {step}");
+	let preview = glance
+		.preview_text
+		.as_deref()
+		.filter(|s| !s.trim().is_empty())
+		.unwrap_or(&glance.title)
+		.trim()
+		.to_owned();
+	let is_human = glance.control == "human";
+	let cta_label = if is_human { "Вернуть агенту" } else { "Перехватить" };
+	let gcard = ui.create(Tag::Div);
+	ui.append(parent, gcard);
+	ui!(patch ui, gcard =>
+		<div class="dw-glance-card">
+			<div class="dw-glance-head">
+				<span class="dw-glance-dot" data-human={if is_human { "true" } else { "false" }} aria-hidden="true"/>
+				<span class="dw-glance-title">{heading}</span>
+			</div>
+			if !preview.is_empty() {
+				<div class="dw-glance-preview">{preview}</div>
+			}
+			<button class="dw-glance-cta tp-press" class:human={is_human} type="button"
+				disabled={action_pending}
+				on:click={|doc, _| super::defer(doc, toggle_glance_takeover)}>
+				{cta_label}
+			</button>
+		</div>
+	);
+}
+
 fn render_detail(app: &mut Tern, page: NodeId) {
 	clear_children(&mut app.ui, page);
 	let root = app.ui.create(Tag::Div);
 	app.ui.append(page, root);
 	app.ui.add_class(root, "hc-card");
+
+	if let Some(glance) = app.phone_ui.hostctl.glance.clone().filter(|g| g.active) {
+		let pending = app.phone_ui.hostctl.in_flight_action;
+		mount_glance_card(&mut app.ui, root, &glance, pending);
+	}
 
 	// 0. Layered multi-host deck rail when more than one remote PC host is configured
 	let hosts: Vec<(HostId, String, bool)> = {

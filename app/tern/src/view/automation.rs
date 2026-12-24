@@ -89,6 +89,8 @@ use stencil_webview::{
 use tern_plugins::vm::Awaitable;
 
 use super::Tern;
+#[cfg(desktop)]
+use super::companion::{self, AgentGlance, AgentGlanceUpdate, Credentials, Endpoint};
 use crate::{
 	daemon::browser_error,
 	layout::{Corner, Dir},
@@ -298,12 +300,17 @@ enum Waiting {
 		/// The block.
 		block: u64,
 	},
+	/// User `Alt+Click` nudge hit-test inside `BrowserView`.
+	Nudge {
+		/// The block.
+		block: u64,
+	},
 }
 
 impl Waiting {
 	/// Whether it answers a script's op (not the window's own call).
 	const fn asked(&self) -> bool {
-		!matches!(self, Self::Arm { .. } | Self::Own { .. })
+		!matches!(self, Self::Arm { .. } | Self::Own { .. } | Self::Nudge { .. })
 	}
 
 	/// The block whose page the call went to.
@@ -314,7 +321,8 @@ impl Waiting {
 			| Self::Act { block, .. }
 			| Self::Steps { block, .. }
 			| Self::Arm { block }
-			| Self::Own { block } => *block,
+			| Self::Own { block }
+			| Self::Nudge { block } => *block,
 		}
 	}
 }
@@ -337,16 +345,31 @@ struct Opening {
 #[derive(Debug, Default)]
 pub struct Automation {
 	/// Calls on the pages, for the window to hand over.
-	web:     WebCalls,
+	web:               WebCalls,
 	/// Blocks scripts drive.
-	blocks:  Vec<Driven>,
+	blocks:            Vec<Driven>,
 	/// What each call in flight is for.
-	waiting: HashMap<u64, Waiting>,
+	waiting:           HashMap<u64, Waiting>,
 	/// `open`s waiting for their page.
-	opening: Vec<Opening>,
+	opening:           Vec<Opening>,
 	/// Clipboard ops waiting for the host, in the order they came: the
 	/// text to write, or `None` to read.
-	clips:   Vec<(To, Option<String>)>,
+	clips:             Vec<(To, Option<String>)>,
+	/// Deduplication key for the last published Desktop Agent Glance payload.
+	#[cfg(desktop)]
+	last_glance_key:   Option<String>,
+	/// Whether a Desktop Agent Glance poll is currently in flight.
+	#[cfg(desktop)]
+	glance_in_flight:  bool,
+	/// Periodic timer polling `GET /v1/agent/glance` only while a block is driven.
+	#[cfg(desktop)]
+	glance_timer:      Option<TimerId>,
+	#[cfg(desktop)]
+	glance_reply_timer: Option<TimerId>,
+	#[cfg(desktop)]
+	glance_rx:         Option<flume::Receiver<AgentGlance>>,
+	#[cfg(desktop)]
+	glance_tx:         Option<flume::Sender<AgentGlance>>,
 }
 
 impl Automation {
@@ -416,7 +439,55 @@ pub fn take_control(app: &mut Tern, block: u64) {
 		"Управление перехвачено",
 		"Действия агента на паузе — нажмите «Вернуть агенту», когда закончите",
 	);
+	publish_glance(app, block, "Управление у вас");
 	app.render();
+}
+
+/// Instant auto-yield when the user clicks or types directly inside an
+/// agent-controlled `BrowserView`: transitions cleanly to `"Вы · Вернуть агенту"`
+/// without intrusive toast clutter.
+pub fn auto_yield(app: &mut Tern, block: u64) {
+	let url = app
+		.session
+		.pane(block)
+		.and_then(Pane::page)
+		.map(|p| shown_url(p).to_owned())
+		.unwrap_or_default();
+	let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block) else {
+		return;
+	};
+	if driven.paused_by_user {
+		return;
+	}
+	driven.paused_by_user = true;
+	driven.paused_url = Some(url.clone());
+	driven.ring.push(json!({
+		"kind": "user_took_control",
+		"reason": "auto_yield",
+		"url": url,
+	}));
+	publish_glance(app, block, "Управление у вас");
+	app.render();
+}
+
+/// `Alt+Click` inside `BrowserView`: resolves the DOM element at `(x, y)` in
+/// the isolated world, flashes an Ember ring, records a `user_nudge` event, and
+/// attaches the element reference into the active agent composer or Carly draft.
+pub fn nudge_at(app: &mut Tern, block: u64, x: f64, y: f64) {
+	let Some(node) = app
+		.stage
+		.registered::<stencil_kit::browser::Browser>(block)
+		.and_then(|web| web.page(&app.ui))
+	else {
+		return;
+	};
+	let id = app.automation.web.call(
+		node,
+		dom_call(&json!({ "op": "nudge_at", "x": x, "y": y })),
+	);
+	app.automation
+		.waiting
+		.insert(id, Waiting::Nudge { block });
 }
 
 /// Hands control of `block` back to the driving agent, recording any navigation
@@ -446,6 +517,7 @@ pub fn hand_back(app: &mut Tern, block: u64) {
 		std::mem::take(&mut driven.queued)
 	};
 	stencil_kit::toast(&mut app.ui, "Управление возвращено агенту", "");
+	publish_glance(app, block, "Продолжаю работу");
 	for (to, op) in queued {
 		if let Some(answer) = execute(app, &to, &op) {
 			reply(app, &to, answer);
@@ -486,7 +558,7 @@ pub fn cancel(app: &mut Tern, lua: &Lua) {
 		| Waiting::Read { to, .. }
 		| Waiting::Act { to, .. }
 		| Waiting::Steps { to, .. } => !to.owns(lua),
-		Waiting::Arm { .. } | Waiting::Own { .. } => true,
+		Waiting::Arm { .. } | Waiting::Own { .. } | Waiting::Nudge { .. } => true,
 	});
 	for opening in app.automation.opening.extract_if(.., |o| o.to.owns(lua)) {
 		let (owner, timer) = opening.timeout;
@@ -755,7 +827,10 @@ fn on_block(app: &mut Tern, to: &To, block: u64, name: &str, op: &Json) -> Optio
 	// While the user took manual control, hold mutating ops so the user can
 	// finish 2FA/login undisturbed while read-only inspection (`state`,
 	// `events`, `snapshot`, `close`, `release`) keeps working.
-	let read_only = matches!(name, "state" | "events" | "snapshot" | "close" | "release" | "pick");
+	let read_only = matches!(
+		name,
+		"state" | "events" | "snapshot" | "close" | "release" | "pick" | "spotlight" | "clear_spotlight"
+	);
 	if !read_only
 		&& let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block)
 		&& driven.paused_by_user
@@ -773,7 +848,20 @@ fn on_block(app: &mut Tern, to: &To, block: u64, name: &str, op: &Json) -> Optio
 			pick(app, &target);
 			None
 		},
-		"goto" => Some(goto(app, block, op)),
+		"spotlight" | "clear_spotlight" => {
+			let id = app.automation.web.call(target.node, dom_call(op));
+			app.automation
+				.waiting
+				.insert(id, Waiting::Read { to: target.to.clone(), block: target.block });
+			None
+		},
+		"goto" => {
+			let res = goto(app, block, op);
+			if res.is_ok() {
+				publish_glance(app, block, "Открываю страницу");
+			}
+			Some(res)
+		},
 		"nav" => Some(nav(app, node, op)),
 		"viewport" => Some(viewport(app, block, op)),
 		"dialogs" => Some(dialogs(app, block, node, op)),
@@ -931,6 +1019,17 @@ fn act(app: &mut Tern, target: &Target<'_>, op: &Json) -> Result<(), Fail> {
 		}
 	}
 	driven(app, target.block, target.node);
+	let step_label = match action {
+		"click" => "Нажимаю элемент",
+		"fill" => "Заполняю поле",
+		"select" => "Выбираю вариант",
+		"check" | "uncheck" => "Переключаю опцию",
+		"scroll" => "Прокручиваю страницу",
+		"hover" => "Навожу курсор",
+		"press" => "Отправляю клавишу",
+		_ => "Работаю со страницей",
+	};
+	publish_glance(app, target.block, step_label);
 	let id = app.automation.web.call(target.node, dom_call(op));
 	app.automation.waiting.insert(id, Waiting::Act {
 		to:    target.to.clone(),
@@ -1458,7 +1557,7 @@ pub fn forget_gone(app: &mut Tern) {
 			| Waiting::Read { to, block }
 			| Waiting::Act { to, block, .. }
 			| Waiting::Steps { to, block, .. } => Some((to, block)),
-			Waiting::Arm { .. } | Waiting::Own { .. } => None,
+			Waiting::Arm { .. } | Waiting::Own { .. } | Waiting::Nudge { .. } => None,
 		})
 		.collect();
 	for Opening { to, timeout: (owner, timer), .. } in closed {
@@ -1472,6 +1571,9 @@ pub fn forget_gone(app: &mut Tern) {
 	for (to, block) in lost.into_iter().chain(dropped_queued) {
 		let host = host_of_caller(&to);
 		reply(app, &to, Err(no_block(host, block)));
+	}
+	if app.automation.blocks.is_empty() {
+		clear_glance(app);
 	}
 }
 
@@ -1575,6 +1677,9 @@ fn release(app: &mut Tern, block: u64, node: NodeId) -> Json {
 		app.automation.waiting.insert(id, Waiting::Own { block });
 	}
 	app.ui.set_web_offstage(node, None);
+	if app.automation.blocks.is_empty() {
+		clear_glance(app);
+	}
 	// Undriven, it shows only in its own tab again.
 	app.render();
 	json!({})
@@ -1771,8 +1876,264 @@ fn answered(app: &mut Tern, id: u64, result: Result<webcall::WebAnswer, String>)
 		},
 		// Answered either way: the page takes calls (a headless session's
 		// refuse them all).
-		Waiting::Arm { block } => finish_open(app, block),
+		Waiting::Arm { block } => {
+			finish_open(app, block);
+			publish_glance(app, block, "Открываю страницу");
+		},
 		Waiting::Own { .. } => {},
+		Waiting::Nudge { block } => {
+			if let Ok(val) = dom_answer(result) {
+				handle_nudge_result(app, block, &val);
+			}
+		},
+	}
+}
+
+fn handle_nudge_result(app: &mut Tern, block: u64, val: &Json) {
+	let url = val.get("url").and_then(Json::as_str).unwrap_or_default();
+	let el = val.get("element");
+	let selector = el
+		.and_then(|e| e.get("selector"))
+		.and_then(Json::as_str)
+		.unwrap_or_default();
+	let text = el
+		.and_then(|e| e.get("text"))
+		.and_then(Json::as_str)
+		.unwrap_or_default();
+	let tag = el
+		.and_then(|e| e.get("tag"))
+		.and_then(Json::as_str)
+		.unwrap_or("element");
+	let x = val.get("x").and_then(Json::as_f64).unwrap_or(0.0).round() as i64;
+	let y = val.get("y").and_then(Json::as_f64).unwrap_or(0.0).round() as i64;
+
+	if let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block) {
+		driven.ring.push(json!({
+			"kind": "user_nudge",
+			"x": x,
+			"y": y,
+			"selector": selector,
+			"text": text,
+			"url": url,
+		}));
+	}
+
+	let label = if !text.is_empty() {
+		format!("«{text}» ({selector})")
+	} else if !selector.is_empty() {
+		format!("{tag} ({selector})")
+	} else {
+		format!("точка ({x}, {y})")
+	};
+	let draft = format!("На странице ({url}) обрати внимание на {label}: ");
+
+	// Attach into the most recently focused agent pane if one exists, else Carly draft.
+	let target_agent = super::file::send::targets(app).into_iter().next();
+	if let Some(agent_pane) = target_agent {
+		app.session.focus(agent_pane);
+		app.render();
+		if !super::composer::insert_in_pane(app, agent_pane, &draft) {
+			app.paste_into(agent_pane, &draft, Vec::new());
+		}
+	} else {
+		super::recall::insert_into_composer_or_carly(app, &draft);
+	}
+	stencil_kit::toast(&mut app.ui, "Элемент прикреплён", &label);
+}
+
+#[cfg(desktop)]
+fn publish_glance(app: &mut Tern, block: u64, step: &str) {
+	if app.session.ephemeral() || super::phone::on(app) {
+		return;
+	}
+	let paused = app.automation.paused(block);
+	let control = if paused { "human" } else { "agent" };
+	let (title, url) = app
+		.session
+		.pane(block)
+		.and_then(Pane::page)
+		.map(|p| {
+			let t = if p.title.trim().is_empty() {
+				p.site()
+			} else {
+				p.title.clone()
+			};
+			(t, shown_url(p).to_owned())
+		})
+		.unwrap_or_else(|| (String::from("Браузер"), String::new()));
+	let dedup = format!("1|{block}|{control}|{step}|{title}");
+	if app.automation.last_glance_key.as_deref() == Some(dedup.as_str()) {
+		schedule_glance_poll(app);
+		return;
+	}
+	app.automation.last_glance_key = Some(dedup);
+	let creds = Credentials::load_for("local");
+	if creds.bearer.is_empty() {
+		return;
+	}
+	let bearer = creds.bearer;
+	let step_owned = step.to_owned();
+	let target_pane = format!("pane-{block}");
+	let preview = if url.is_empty() { None } else { Some(url) };
+	let _ = stencil_thread::Builder::new("tern-glance-pub", stencil_thread::Qos::Background)
+		.spawn(move || {
+			let update = AgentGlanceUpdate {
+				active:       true,
+				title:        &title,
+				step:         &step_owned,
+				target_pane:  Some(&target_pane),
+				preview_text: preview.as_deref(),
+				control,
+			};
+			let _ = companion::agent_glance_update(&Endpoint::Direct, &bearer, &update);
+		});
+	schedule_glance_poll(app);
+}
+
+#[cfg(not(desktop))]
+fn publish_glance(_app: &mut Tern, _block: u64, _step: &str) {}
+
+#[cfg(desktop)]
+fn clear_glance(app: &mut Tern) {
+	cancel_glance_poll(app);
+	if app.automation.last_glance_key.is_none() || app.session.ephemeral() {
+		return;
+	}
+	app.automation.last_glance_key = None;
+	let creds = Credentials::load_for("local");
+	if creds.bearer.is_empty() {
+		return;
+	}
+	let bearer = creds.bearer;
+	let _ = stencil_thread::Builder::new("tern-glance-clr", stencil_thread::Qos::Background)
+		.spawn(move || {
+			let update = AgentGlanceUpdate {
+				active:       false,
+				title:        "",
+				step:         "",
+				target_pane:  None,
+				preview_text: None,
+				control:      "agent",
+			};
+			let _ = companion::agent_glance_update(&Endpoint::Direct, &bearer, &update);
+		});
+}
+
+#[cfg(not(desktop))]
+fn clear_glance(_app: &mut Tern) {}
+
+#[cfg(desktop)]
+fn schedule_glance_poll(app: &mut Tern) {
+	if app.automation.glance_timer.is_some()
+		|| app.automation.blocks.is_empty()
+		|| app.session.ephemeral()
+		|| super::phone::on(app)
+	{
+		return;
+	}
+	let body = app.ui.body();
+	let timer = app.ui.after_for(body, 2_000.0, |doc| {
+		super::defer(doc, |app| {
+			app.automation.glance_timer = None;
+			if !app.automation.blocks.is_empty() {
+				poll_glance_once(app);
+				schedule_glance_poll(app);
+			}
+		});
+	});
+	app.automation.glance_timer = Some(timer);
+}
+
+#[cfg(desktop)]
+fn cancel_glance_poll(app: &mut Tern) {
+	let body = app.ui.body();
+	if let Some(tid) = app.automation.glance_timer.take() {
+		app.ui.cancel_timer_for(body, tid);
+	}
+	if let Some(tid) = app.automation.glance_reply_timer.take() {
+		app.ui.cancel_timer_for(body, tid);
+	}
+}
+
+#[cfg(desktop)]
+fn poll_glance_once(app: &mut Tern) {
+	if app.automation.glance_in_flight || app.automation.blocks.is_empty() {
+		return;
+	}
+	let creds = Credentials::load_for("local");
+	if creds.bearer.is_empty() {
+		return;
+	}
+	if app.automation.glance_tx.is_none() {
+		let (tx, rx) = flume::unbounded();
+		app.automation.glance_tx = Some(tx);
+		app.automation.glance_rx = Some(rx);
+	}
+	let Some(tx) = app.automation.glance_tx.clone() else {
+		return;
+	};
+	app.automation.glance_in_flight = true;
+	if app.automation.glance_reply_timer.is_none() {
+		let body = app.ui.body();
+		let timer = app.ui.after_for(body, 120.0, |doc| {
+			super::defer(doc, |app| {
+				app.automation.glance_reply_timer = None;
+				drain_glance_replies(app);
+			});
+		});
+		app.automation.glance_reply_timer = Some(timer);
+	}
+	let wake = app.session.waker();
+	let bearer = creds.bearer;
+	let _ = stencil_thread::Builder::new("tern-glance-poll", stencil_thread::Qos::Background)
+		.spawn(move || {
+			if let Ok(resp) = companion::agent_glance_get(&Endpoint::Direct, &bearer) {
+				let _ = tx.send(resp.glance);
+				wake.wake();
+			}
+		});
+}
+
+#[cfg(desktop)]
+fn drain_glance_replies(app: &mut Tern) {
+	app.automation.glance_in_flight = false;
+	let mut updates = Vec::new();
+	if let Some(rx) = &app.automation.glance_rx {
+		while let Ok(g) = rx.try_recv() {
+			updates.push(g);
+		}
+	}
+	let Some(block) = app.automation.blocks.last().map(|d| d.block) else {
+		return;
+	};
+	for g in updates {
+		if !g.takeover_requested && g.nudge.is_none() {
+			continue;
+		}
+		if g.takeover_requested {
+			if g.control == "human" && !app.automation.paused(block) {
+				take_control(app, block);
+			} else if g.control == "agent" && app.automation.paused(block) {
+				hand_back(app, block);
+			}
+		}
+		if let Some(nudge) = g.nudge.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+			if let Some(driven) = app.automation.blocks.iter_mut().find(|d| d.block == block) {
+				driven.ring.push(json!({
+					"kind": "remote_nudge",
+					"text": nudge,
+				}));
+			}
+			super::recall::insert_into_composer_or_carly(app, nudge);
+		}
+		let creds = Credentials::load_for("local");
+		if !creds.bearer.is_empty() {
+			let bearer = creds.bearer;
+			let _ = stencil_thread::Builder::new("tern-glance-ack", stencil_thread::Qos::Background)
+				.spawn(move || {
+					let _ = companion::agent_glance_ack_takeover(&Endpoint::Direct, &bearer);
+				});
+		}
 	}
 }
 
