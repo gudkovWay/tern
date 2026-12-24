@@ -44,6 +44,7 @@ import android.view.animation.LinearInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.util.Arrays;
 import java.util.Locale;
 
 /**
@@ -87,6 +88,7 @@ public final class VoiceCaptureService extends Service {
     static final int STATUS_ERROR = 4;
 
     private static final String ACTION_START = "so.stencil.platform.voice.START";
+    private static final String ACTION_OVERLAY_START = "so.stencil.platform.voice.OVERLAY_START";
     private static final String ACTION_PAUSE = "so.stencil.platform.voice.PAUSE";
     private static final String ACTION_RESUME = "so.stencil.platform.voice.RESUME";
     private static final String ACTION_TOGGLE_PAUSE = "so.stencil.platform.voice.TOGGLE_PAUSE";
@@ -94,6 +96,12 @@ public final class VoiceCaptureService extends Service {
     private static final String ACTION_CANCEL = "so.stencil.platform.voice.CANCEL";
     private static final String EXTRA_CAPTURE_ID = "capture_id";
     private static final String EXTRA_TARGET_LABEL = "target_label";
+
+    interface OverlayCallback {
+        void onStarted(long captureId);
+        void onFinished(long captureId, byte[] pcm);
+        void onCancelled(long captureId, String error);
+    }
 
     // Dark cloud-glass & ChromaticRimAurora palette aligned with FloatingAssistantService.
     private static final int COL_PILL_BG = 0xEB181B22;
@@ -121,10 +129,13 @@ public final class VoiceCaptureService extends Service {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile VoiceCaptureService instance;
     private static volatile boolean hostForeground = true;
+    private static volatile OverlayCallback pendingOverlayCallback;
 
     private WindowManager wm;
     private BroadcastReceiver screenOffReceiver;
 
+    private int activeOwner = VoiceRecorder.OWNER_NONE;
+    private OverlayCallback overlayCallback;
     private long activeCaptureId = 0L;
     private String targetLabel = "Чат";
     private boolean recording = false;
@@ -229,6 +240,82 @@ public final class VoiceCaptureService extends Service {
         }
     }
 
+    static String startOverlayCapture(Context context, long captureId, OverlayCallback callback) {
+        if (!VoiceRecorder.hasPermission(context)) {
+            return "error: Разрешите микрофон в приложении";
+        }
+        if (FloatingAssistantService.isLocked()) {
+            return "error: Приложение заблокировано";
+        }
+        if (VoiceRecorder.isRecording()) {
+            return "error: Микрофон уже занят";
+        }
+        pendingOverlayCallback = callback;
+        Intent intent = new Intent(context, VoiceCaptureService.class);
+        intent.setAction(ACTION_OVERLAY_START);
+        intent.putExtra(EXTRA_CAPTURE_ID, captureId);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+            return "starting";
+        } catch (Throwable t) {
+            pendingOverlayCallback = null;
+            Log.w(TAG, "failed to start overlay VoiceCaptureService", t);
+            return "error: " + (t.getMessage() != null ? t.getMessage() : "FGS start failed");
+        }
+    }
+
+    static boolean pauseOverlayCapture(long captureId) {
+        VoiceCaptureService svc = instance;
+        if (svc != null && svc.activeOwner == VoiceRecorder.OWNER_OVERLAY
+                && svc.activeCaptureId == captureId) {
+            MAIN.post(() -> svc.handlePause(captureId));
+            return true;
+        }
+        return VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_OVERLAY, captureId);
+    }
+
+    static boolean resumeOverlayCapture(long captureId) {
+        VoiceCaptureService svc = instance;
+        if (svc != null && svc.activeOwner == VoiceRecorder.OWNER_OVERLAY
+                && svc.activeCaptureId == captureId) {
+            MAIN.post(() -> svc.handleResume(captureId));
+            return true;
+        }
+        return VoiceRecorder.resumeOwned(VoiceRecorder.OWNER_OVERLAY, captureId);
+    }
+
+    static void finishOverlayCapture(long captureId) {
+        VoiceCaptureService svc = instance;
+        if (svc != null && svc.activeOwner == VoiceRecorder.OWNER_OVERLAY
+                && svc.activeCaptureId == captureId) {
+            MAIN.post(() -> svc.handleFinish(captureId));
+        } else {
+            OverlayCallback cb = pendingOverlayCallback;
+            pendingOverlayCallback = null;
+            byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_OVERLAY, captureId);
+            if (cb != null) {
+                cb.onFinished(captureId, pcm);
+            } else if (pcm != null) {
+                Arrays.fill(pcm, (byte) 0);
+            }
+        }
+    }
+
+    static void cancelOverlayCapture(long captureId) {
+        pendingOverlayCallback = null;
+        VoiceCaptureService svc = instance;
+        if (svc != null && svc.activeOwner == VoiceRecorder.OWNER_OVERLAY
+                && (captureId == 0L || svc.activeCaptureId == captureId)) {
+            MAIN.post(() -> svc.handleCancel(captureId, true));
+        } else if (VoiceRecorder.isOwnedBy(VoiceRecorder.OWNER_OVERLAY, captureId)) {
+            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, captureId);
+        }
+    }
+
     static void pauseCapture(Context context, long captureId) {
         VoiceCaptureService svc = instance;
         if (svc != null) {
@@ -286,6 +373,7 @@ public final class VoiceCaptureService extends Service {
     }
 
     static void onAppLocked(Context context) {
+        pendingOverlayCallback = null;
         VoiceCaptureService svc = instance;
         if (svc != null) {
             MAIN.post(() -> svc.handleCancel(svc.activeCaptureId, true));
@@ -293,6 +381,9 @@ public final class VoiceCaptureService extends Service {
             long id = VoiceRecorder.activeCaptureId();
             VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_DICTATION, id);
             StencilActivity.deliverDictationEvent(id, EV_CANCELLED, "", new byte[0]);
+        } else if (VoiceRecorder.activeOwner() == VoiceRecorder.OWNER_OVERLAY) {
+            long id = VoiceRecorder.activeCaptureId();
+            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, id);
         }
     }
 
@@ -324,6 +415,9 @@ public final class VoiceCaptureService extends Service {
         switch (action) {
             case ACTION_START:
                 handleStart(reqCaptureId, intent.getStringExtra(EXTRA_TARGET_LABEL));
+                break;
+            case ACTION_OVERLAY_START:
+                handleOverlayStart(reqCaptureId);
                 break;
             case ACTION_PAUSE:
                 handlePause(reqCaptureId);
@@ -357,11 +451,21 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(autoHideStatus);
         if (recording) {
             long id = activeCaptureId;
+            int owner = activeOwner;
+            OverlayCallback cb = overlayCallback;
             recording = false;
             paused = false;
+            activeOwner = VoiceRecorder.OWNER_NONE;
+            overlayCallback = null;
             StencilActivity.setVoiceKeepScreenOn(false);
-            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_DICTATION, id);
-            StencilActivity.deliverDictationEvent(id, EV_CANCELLED, "", new byte[0]);
+            VoiceRecorder.cancelOwned(owner, id);
+            if (owner == VoiceRecorder.OWNER_OVERLAY) {
+                if (cb != null) {
+                    cb.onCancelled(id, "");
+                }
+            } else {
+                StencilActivity.deliverDictationEvent(id, EV_CANCELLED, "", new byte[0]);
+            }
         } else {
             StencilActivity.setVoiceKeepScreenOn(false);
         }
@@ -419,6 +523,8 @@ public final class VoiceCaptureService extends Service {
             clearAndStop();
             return;
         }
+        activeOwner = VoiceRecorder.OWNER_DICTATION;
+        overlayCallback = null;
         activeCaptureId = captureId;
         targetLabel = sanitizeLabel(label);
         deliveryStatus = STATUS_CLEAR;
@@ -451,32 +557,87 @@ public final class VoiceCaptureService extends Service {
         MAIN.post(tickLoop);
     }
 
+    private void handleOverlayStart(long captureId) {
+        MAIN.removeCallbacks(autoHideStatus);
+        OverlayCallback cb = pendingOverlayCallback;
+        pendingOverlayCallback = null;
+        if (recording) {
+            if (cb != null) {
+                cb.onCancelled(captureId, "Микрофон уже занят");
+            }
+            return;
+        }
+        if (FloatingAssistantService.isLocked()) {
+            if (cb != null) {
+                cb.onCancelled(captureId, "Приложение заблокировано");
+            }
+            clearAndStop();
+            return;
+        }
+        activeOwner = VoiceRecorder.OWNER_OVERLAY;
+        overlayCallback = cb;
+        activeCaptureId = captureId;
+        targetLabel = "Голос";
+        deliveryStatus = STATUS_CLEAR;
+        deliveryMessage = "";
+
+        if (!promoteForeground()) {
+            if (cb != null) {
+                cb.onCancelled(captureId, "Микрофон недоступен в фоне");
+            }
+            clearAndStop();
+            return;
+        }
+
+        String res = VoiceRecorder.startOwned(
+                this, VoiceRecorder.OWNER_OVERLAY, captureId, recorderListener);
+        if (!"ok".equals(res)) {
+            String msg = res.startsWith("error:") ? res.substring(6).trim() : res;
+            if (cb != null) {
+                cb.onCancelled(captureId, msg);
+            }
+            clearAndStop();
+            return;
+        }
+
+        recording = true;
+        paused = false;
+        updateNotification();
+        if (cb != null) {
+            cb.onStarted(captureId);
+        }
+    }
+
     private void handlePause(long captureId) {
         if (!recording || activeCaptureId != captureId || paused) {
             return;
         }
-        if (!VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_DICTATION, captureId)) {
+        if (!VoiceRecorder.pauseOwned(activeOwner, captureId)) {
             return;
         }
         paused = true;
-        StencilActivity.setVoiceKeepScreenOn(false);
         updateNotification();
-        refreshPillState();
-        StencilActivity.deliverDictationEvent(captureId, EV_PAUSED, "", new byte[0]);
+        if (activeOwner == VoiceRecorder.OWNER_DICTATION) {
+            StencilActivity.setVoiceKeepScreenOn(false);
+            refreshPillState();
+            StencilActivity.deliverDictationEvent(captureId, EV_PAUSED, "", new byte[0]);
+        }
     }
 
     private void handleResume(long captureId) {
         if (!recording || activeCaptureId != captureId || !paused) {
             return;
         }
-        if (!VoiceRecorder.resumeOwned(VoiceRecorder.OWNER_DICTATION, captureId)) {
+        if (!VoiceRecorder.resumeOwned(activeOwner, captureId)) {
             return;
         }
         paused = false;
-        StencilActivity.setVoiceKeepScreenOn(true);
         updateNotification();
-        refreshPillState();
-        StencilActivity.deliverDictationEvent(captureId, EV_RESUMED, "", new byte[0]);
+        if (activeOwner == VoiceRecorder.OWNER_DICTATION) {
+            StencilActivity.setVoiceKeepScreenOn(true);
+            refreshPillState();
+            StencilActivity.deliverDictationEvent(captureId, EV_RESUMED, "", new byte[0]);
+        }
     }
 
     private void handleFinish(long captureId) {
@@ -484,24 +645,51 @@ public final class VoiceCaptureService extends Service {
             return;
         }
         MAIN.removeCallbacks(tickLoop);
+        int owner = activeOwner;
+        OverlayCallback cb = overlayCallback;
         recording = false;
         paused = false;
-        StencilActivity.setVoiceKeepScreenOn(false);
-        byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_DICTATION, captureId);
+        byte[] pcm = VoiceRecorder.stopOwned(owner, captureId);
         demoteForeground();
+        if (owner == VoiceRecorder.OWNER_OVERLAY) {
+            overlayCallback = null;
+            clearAndStop();
+            if (cb != null) {
+                cb.onFinished(captureId, pcm);
+            } else if (pcm != null) {
+                Arrays.fill(pcm, (byte) 0);
+            }
+            return;
+        }
+        StencilActivity.setVoiceKeepScreenOn(false);
         StencilActivity.deliverDictationEvent(captureId, EV_FINISHED, "", pcm);
         onRecordingEndedForPcm(pcm);
     }
 
     private void handleLimitReached(long captureId, byte[] pcm) {
         if (!recording || activeCaptureId != captureId) {
+            if (pcm != null) {
+                Arrays.fill(pcm, (byte) 0);
+            }
             return;
         }
         MAIN.removeCallbacks(tickLoop);
+        int owner = activeOwner;
+        OverlayCallback cb = overlayCallback;
         recording = false;
         paused = false;
-        StencilActivity.setVoiceKeepScreenOn(false);
         demoteForeground();
+        if (owner == VoiceRecorder.OWNER_OVERLAY) {
+            overlayCallback = null;
+            clearAndStop();
+            if (cb != null) {
+                cb.onFinished(captureId, pcm);
+            } else if (pcm != null) {
+                Arrays.fill(pcm, (byte) 0);
+            }
+            return;
+        }
+        StencilActivity.setVoiceKeepScreenOn(false);
         StencilActivity.deliverDictationEvent(captureId, EV_FINISHED, "limit", pcm);
         onRecordingEndedForPcm(pcm);
     }
@@ -511,10 +699,20 @@ public final class VoiceCaptureService extends Service {
             return;
         }
         MAIN.removeCallbacks(tickLoop);
+        int owner = activeOwner;
+        OverlayCallback cb = overlayCallback;
         recording = false;
         paused = false;
-        StencilActivity.setVoiceKeepScreenOn(false);
         demoteForeground();
+        if (owner == VoiceRecorder.OWNER_OVERLAY) {
+            overlayCallback = null;
+            clearAndStop();
+            if (cb != null) {
+                cb.onCancelled(captureId, error != null ? error : "Ошибка микрофона");
+            }
+            return;
+        }
+        StencilActivity.setVoiceKeepScreenOn(false);
         StencilActivity.deliverDictationEvent(captureId, EV_FAILED, error, new byte[0]);
         clearAndStop();
     }
@@ -538,12 +736,19 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(tickLoop);
         MAIN.removeCallbacks(autoHideStatus);
         boolean wasActive = recording && (captureId == 0L || activeCaptureId == captureId);
+        int owner = activeOwner;
+        OverlayCallback cb = overlayCallback;
+        overlayCallback = null;
         if (wasActive) {
             long id = activeCaptureId;
             recording = false;
             paused = false;
-            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_DICTATION, id);
-            if (notifyNative) {
+            VoiceRecorder.cancelOwned(owner, id);
+            if (owner == VoiceRecorder.OWNER_OVERLAY) {
+                if (notifyNative && cb != null) {
+                    cb.onCancelled(id, "");
+                }
+            } else if (notifyNative) {
                 StencilActivity.deliverDictationEvent(id, EV_CANCELLED, "", new byte[0]);
             }
         }
@@ -574,6 +779,8 @@ public final class VoiceCaptureService extends Service {
         MAIN.removeCallbacks(autoHideStatus);
         recording = false;
         paused = false;
+        activeOwner = VoiceRecorder.OWNER_NONE;
+        overlayCallback = null;
         StencilActivity.setVoiceKeepScreenOn(false);
         deliveryStatus = STATUS_CLEAR;
         deliveryMessage = "";
@@ -699,7 +906,8 @@ public final class VoiceCaptureService extends Service {
     // ── Draggable Floating Mascot Pill (visible only while !hostForeground) ──
 
     private void syncPillVisibility() {
-        boolean wantPill = !hostForeground
+        boolean wantPill = activeOwner == VoiceRecorder.OWNER_DICTATION
+                && !hostForeground
                 && !FloatingAssistantService.isLocked()
                 && FloatingAssistantService.canDrawOverlays(this)
                 && (recording || deliveryStatus != STATUS_CLEAR);

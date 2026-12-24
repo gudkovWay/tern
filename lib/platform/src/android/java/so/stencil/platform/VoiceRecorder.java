@@ -9,6 +9,7 @@ import android.media.MediaRecorder;
 import android.media.audiofx.NoiseSuppressor;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
 
 /**
  * Lightweight 16 kHz mono signed PCM16LE microphone recorder for voice dictation.
@@ -43,10 +44,23 @@ final class VoiceRecorder {
     private static volatile int activeOwner = OWNER_NONE;
     private static volatile long activeCaptureId = 0L;
     private static volatile long capturedBytes = 0L;
+    private static final class ZeroingByteArrayOutputStream extends ByteArrayOutputStream {
+        ZeroingByteArrayOutputStream(int size) {
+            super(size);
+        }
+
+        void wipeAndReset() {
+            if (buf != null) {
+                Arrays.fill(buf, (byte) 0);
+            }
+            count = 0;
+        }
+    }
+
     private static AudioRecord audioRecord;
     private static NoiseSuppressor noiseSuppressor;
     private static Thread worker;
-    private static ByteArrayOutputStream pcm;
+    private static ZeroingByteArrayOutputStream pcm;
 
     private VoiceRecorder() {}
 
@@ -104,7 +118,7 @@ final class VoiceRecorder {
                 rec.release();
                 return "error: AudioRecord failed to initialize";
             }
-            ByteArrayOutputStream out = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 4);
+            ZeroingByteArrayOutputStream out = new ZeroingByteArrayOutputStream(SAMPLE_RATE * 2 * 4);
             NoiseSuppressor ns = null;
             try {
                 if (NoiseSuppressor.isAvailable()) {
@@ -152,7 +166,7 @@ final class VoiceRecorder {
             }
             final AudioRecord localRec = rec;
             final NoiseSuppressor localNs = ns;
-            final ByteArrayOutputStream localOut = out;
+            final ZeroingByteArrayOutputStream localOut = out;
             final long localId = captureId;
             final int localOwner = owner;
             Thread t = new Thread(() -> {
@@ -237,12 +251,18 @@ final class VoiceRecorder {
                         if (limitHit) {
                             synchronized (localOut) {
                                 finalized = localOut.toByteArray();
+                                localOut.wipeAndReset();
                             }
                             if (listener != null) {
                                 listener.onLimitReached(localId, finalized);
                             }
-                        } else if (listener != null) {
-                            listener.onReadError(localId, readError);
+                        } else {
+                            synchronized (localOut) {
+                                localOut.wipeAndReset();
+                            }
+                            if (listener != null) {
+                                listener.onReadError(localId, readError);
+                            }
                         }
                     }
                 }
@@ -339,7 +359,7 @@ final class VoiceRecorder {
         AudioRecord rec;
         NoiseSuppressor ns;
         Thread t;
-        ByteArrayOutputStream out;
+        ZeroingByteArrayOutputStream out;
         synchronized (LOCK) {
             if (checkOwner && (!recording || activeOwner != owner || activeCaptureId != captureId)) {
                 return new byte[0];
@@ -382,10 +402,17 @@ final class VoiceRecorder {
             rec.release();
         }
         if (!keepBytes || out == null) {
+            if (out != null) {
+                synchronized (out) {
+                    out.wipeAndReset();
+                }
+            }
             return new byte[0];
         }
         synchronized (out) {
-            return out.toByteArray();
+            byte[] copy = out.toByteArray();
+            out.wipeAndReset();
+            return copy;
         }
     }
 
