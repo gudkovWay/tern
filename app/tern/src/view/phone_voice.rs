@@ -105,6 +105,7 @@ enum EnhanceState {
 		instance:   u64,
 		raw:        String,
 		request_id: u64,
+		epoch:      u64,
 	},
 	Decoding {
 		pane:        u64,
@@ -127,20 +128,31 @@ enum EnhanceState {
 	},
 }
 
+#[derive(Clone, Debug)]
+struct PendingFeedback {
+	host:       HostId,
+	pane:       Option<u64>,
+	input:      Option<NodeId>,
+	history_id: String,
+}
+
 enum VoiceReply {
 	Stt {
 		capture_id: u64,
 		request_id: u64,
+		epoch:      u64,
 		target:     VoiceTarget,
 		res:        Result<SttResp, String>,
 	},
 	Rewrite {
 		request_id: u64,
+		epoch:      u64,
 		target:     VoiceTarget,
 		res:        Result<RewriteResp, String>,
 	},
 	InlineEnhance {
 		request_id: u64,
+		epoch:      u64,
 		pane:       u64,
 		instance:   u64,
 		res:        Result<RewriteResp, String>,
@@ -149,57 +161,64 @@ enum VoiceReply {
 
 /// Unified dictation state mounted on [`super::PhoneUi`].
 pub struct DictationController {
-	root:             NodeId,
-	timer_node:       Option<NodeId>,
-	bar_nodes:        Vec<NodeId>,
-	aurora_node:      Option<NodeId>,
-	aurora_lobes:     [Option<NodeId>; 3],
-	aurora_rim:       Option<NodeId>,
-	phase:            Phase,
-	enhance:          EnhanceState,
+	root:              NodeId,
+	timer_node:        Option<NodeId>,
+	bar_nodes:         Vec<NodeId>,
+	aurora_node:       Option<NodeId>,
+	aurora_lobes:      [Option<NodeId>; 3],
+	aurora_rim:        Option<NodeId>,
+	phase:             Phase,
+	enhance:           EnhanceState,
 	inline_voice_pane: Option<u64>,
-	target:           Option<VoiceTarget>,
-	capture_id:       u64,
-	request_id:       u64,
-	started_at:       Option<Instant>,
-	elapsed_ms:       u64,
-	wave:             [f32; WAVE_BARS],
-	smooth_level:     f32,
-	aurora_phase:     f32,
-	last_pcm:         Option<Vec<u8>>,
-	pending_delivery: Option<(VoiceTarget, String)>,
-	backgrounded:     bool,
-	rx:               Option<flume::Receiver<VoiceReply>>,
-	tx:               Option<flume::Sender<VoiceReply>>,
-	tick_timer:       Option<TimerId>,
+	target:            Option<VoiceTarget>,
+	capture_id:        u64,
+	request_id:        u64,
+	/// Monotonic epoch bumped on Esc, cancel, or new edit/request so stale
+	/// in-flight STT/Enhance responses are silently dropped without clobbering
+	/// user text.
+	turn_epoch:        u64,
+	pending_feedback:  Option<PendingFeedback>,
+	started_at:        Option<Instant>,
+	elapsed_ms:        u64,
+	wave:              [f32; WAVE_BARS],
+	smooth_level:      f32,
+	aurora_phase:      f32,
+	last_pcm:          Option<Vec<u8>>,
+	pending_delivery:  Option<(VoiceTarget, String)>,
+	backgrounded:      bool,
+	rx:                Option<flume::Receiver<VoiceReply>>,
+	tx:                Option<flume::Sender<VoiceReply>>,
+	tick_timer:        Option<TimerId>,
 }
 
 impl Default for DictationController {
 	fn default() -> Self {
 		Self {
-			root:             NodeId::default(),
-			timer_node:       None,
-			bar_nodes:        Vec::new(),
-			aurora_node:      None,
-			aurora_lobes:     [None; 3],
-			aurora_rim:       None,
-			phase:            Phase::Idle,
-			enhance:          EnhanceState::Idle,
+			root:              NodeId::default(),
+			timer_node:        None,
+			bar_nodes:         Vec::new(),
+			aurora_node:       None,
+			aurora_lobes:      [None; 3],
+			aurora_rim:        None,
+			phase:             Phase::Idle,
+			enhance:           EnhanceState::Idle,
 			inline_voice_pane: None,
-			target:           None,
-			capture_id:       0,
-			request_id:       0,
-			started_at:       None,
-			elapsed_ms:       0,
-			wave:             [0.08; WAVE_BARS],
-			smooth_level:     0.0,
-			aurora_phase:     0.0,
-			last_pcm:         None,
-			pending_delivery: None,
-			backgrounded:     false,
-			rx:               None,
-			tx:               None,
-			tick_timer:       None,
+			target:            None,
+			capture_id:        0,
+			request_id:        0,
+			turn_epoch:        0,
+			pending_feedback:  None,
+			started_at:        None,
+			elapsed_ms:        0,
+			wave:              [0.08; WAVE_BARS],
+			smooth_level:      0.0,
+			aurora_phase:      0.0,
+			last_pcm:          None,
+			pending_delivery:  None,
+			backgrounded:      false,
+			rx:                None,
+			tx:                None,
+			tick_timer:        None,
 		}
 	}
 }
@@ -288,9 +307,124 @@ pub fn toggle_for_pane(app: &mut Tern, pane: u64) {
 	toggle(app, VoiceTarget::Pane { host, pane, instance });
 }
 
-/// Clears transient inline enhance state when the user submits a prompt.
+/// Clears transient inline enhance state when the user submits a prompt
+/// and fires best-effort passive feedback (`POST /v1/voice/feedback`) if a
+/// prior STT/Enhance `historyId` is pending for the focused pane.
 pub fn on_submit(app: &mut Tern) {
+	if let Some(pane) = app.session.focus_id() {
+		on_submit_pane(app, pane);
+	} else {
+		clear_inline_enhance(app);
+	}
+}
+
+/// Called right before pane `pane` submits its prompt draft: dispatches
+/// non-blocking `POST /v1/voice/feedback` when a voice/enhance `historyId`
+/// exists for `pane`, then clears transient enhance UI state.
+pub fn on_submit_pane(app: &mut Tern, pane: u64) {
+	let final_text = super::composer::draft_text(app, pane)
+		.map(|s| s.trim().to_owned())
+		.filter(|s| !s.is_empty());
+	if let Some(text) = final_text {
+		flush_pending_feedback(app, Some(pane), None, &text);
+	}
 	clear_inline_enhance(app);
+}
+
+/// Called when an input node (such as Carly's field or New Agent prompt)
+/// submits `final_text`: sends non-blocking passive feedback if a `historyId`
+/// was recorded for that input.
+pub fn on_submit_input(app: &mut Tern, node: NodeId, final_text: &str) {
+	let trimmed = final_text.trim();
+	if !trimmed.is_empty() {
+		flush_pending_feedback(app, None, Some(node), trimmed);
+	}
+}
+
+fn flush_pending_feedback(
+	app: &mut Tern,
+	pane: Option<u64>,
+	input: Option<NodeId>,
+	user_final: &str,
+) {
+	let matches = app.phone_ui.voice.pending_feedback.as_ref().is_some_and(|fb| {
+		(pane.is_some() && fb.pane == pane) || (input.is_some() && fb.input == input)
+	});
+	if !matches {
+		return;
+	}
+	let Some(fb) = app.phone_ui.voice.pending_feedback.take() else {
+		return;
+	};
+	if fb.history_id.is_empty() {
+		return;
+	}
+	let Ok(endpoint) = resolve_endpoint(app, fb.host) else {
+		return;
+	};
+	let host_key = host_identity_key(app, fb.host);
+	let creds = Credentials::load_for(&host_key);
+	if creds.bearer.is_empty() {
+		return;
+	}
+	let id = fb.history_id;
+	let final_owned = user_final.to_owned();
+	let bearer = creds.bearer;
+	let _ = stencil_thread::Builder::new("tern-voice-feedback", stencil_thread::Qos::Background)
+		.spawn(move || {
+			let _ = companion::submit_voice_feedback(&endpoint, &bearer, &id, &final_owned);
+		});
+}
+
+/// Bumps `turn_epoch` and cancels any in-flight Enhance or STT request on
+/// `Esc` without wiping user text. Returns `true` if an in-flight request was
+/// cancelled.
+pub fn cancel_in_flight_on_escape(app: &mut Tern) -> bool {
+	if matches!(app.phone_ui.voice.enhance, EnhanceState::Thinking { .. }) {
+		app.phone_ui.voice.turn_epoch = app.phone_ui.voice.turn_epoch.wrapping_add(1);
+		clear_inline_enhance(app);
+		return true;
+	}
+	if matches!(
+		app.phone_ui.voice.phase,
+		Phase::Transcribing | Phase::SmartDraft { busy: true, .. }
+	) {
+		app.phone_ui.voice.turn_epoch = app.phone_ui.voice.turn_epoch.wrapping_add(1);
+		dismiss_silent(app);
+		return true;
+	}
+	false
+}
+
+/// Whether keyboard `Alt+E` prompt enhancement is currently applicable
+/// (focused chat composer pane or open Carly input).
+pub fn enhance_shortcut_available(app: &Tern) -> bool {
+	if super::carly::is_open(app) {
+		return true;
+	}
+	let Some(pane) = super::composer::focused_grid(app) else {
+		return false;
+	};
+	super::composer::draft_text(app, pane).is_some()
+		|| app
+			.session
+			.pane(pane)
+			.is_some_and(|p| p.is_agent() || p.is_carly())
+}
+
+/// Keyboard `Alt+E` entrypoint ("пиши грязно → Alt+E → чисто"): enhances the
+/// active chat composer draft or open Carly draft.
+pub fn enhance_focused(app: &mut Tern) {
+	if super::carly::is_open(app) {
+		let input = app.carly.input(&app.ui);
+		if app.ui.contains(input) {
+			enhance_input(app, input);
+			return;
+		}
+	}
+	if let Some(pane) = super::composer::focused_grid(app) {
+		toggle_enhance_for_pane(app, pane);
+	}
 }
 
 /// Handles an inline voice control tap emitted from `[data-role='omp.composer.bar']`.
@@ -398,12 +532,15 @@ pub fn toggle_enhance_for_pane(app: &mut Tern, pane: u64) {
 
 	ensure_channel(app);
 	app.phone_ui.voice.request_id = app.phone_ui.voice.request_id.wrapping_add(1);
+	app.phone_ui.voice.turn_epoch = app.phone_ui.voice.turn_epoch.wrapping_add(1);
 	let request_id = app.phone_ui.voice.request_id;
+	let epoch = app.phone_ui.voice.turn_epoch;
 	app.phone_ui.voice.enhance = EnhanceState::Thinking {
 		pane,
 		instance,
 		raw: source_text.clone(),
 		request_id,
+		epoch,
 	};
 	push_composer_enhance_fx(app, pane, tern_surface::EnhanceFx::Thinking);
 	touch::haptic(app, Haptic::Light);
@@ -415,7 +552,7 @@ pub fn toggle_enhance_for_pane(app: &mut Tern, pane: u64) {
 	};
 	let wake = app.session.waker();
 	let bearer = creds.bearer;
-	let context = context_for_pane(app, pane);
+	let context = context_for_pane(app, pane, Some(&source_text));
 	let _ = stencil_thread::Builder::new("tern-inline-enhance", stencil_thread::Qos::User).spawn(
 		move || {
 			let res = companion::rewrite_prompt(
@@ -425,7 +562,13 @@ pub fn toggle_enhance_for_pane(app: &mut Tern, pane: u64) {
 				RewriteMode::Enhance,
 				context.as_ref(),
 			);
-			let _ = tx.send(VoiceReply::InlineEnhance { request_id, pane, instance, res });
+			let _ = tx.send(VoiceReply::InlineEnhance {
+				request_id,
+				epoch,
+				pane,
+				instance,
+				res,
+			});
 			wake.wake();
 		},
 	);
@@ -511,7 +654,130 @@ fn repo_from_path(app: &Tern, path: &std::path::Path) -> Option<String> {
 		.map(str::to_owned)
 }
 
-fn context_for_pane(app: &Tern, pane_id: u64) -> Option<companion::RewriteContext> {
+/// Reads the active git branch for `dir` directly from `.git/HEAD` (including
+/// linked worktrees where `.git` is a `gitdir: ...` file) without spawning git.
+pub(super) fn git_branch_for_dir(dir: &std::path::Path) -> Option<String> {
+	let mut cur = dir;
+	for _ in 0..16 {
+		let dot_git = cur.join(".git");
+		let head_path = if dot_git.is_dir() {
+			Some(dot_git.join("HEAD"))
+		} else if dot_git.is_file() {
+			std::fs::read_to_string(&dot_git).ok().and_then(|raw| {
+				let line = raw.lines().next()?.trim();
+				let rel = line.strip_prefix("gitdir:")?.trim();
+				let p = std::path::PathBuf::from(rel);
+				let resolved = if p.is_absolute() { p } else { cur.join(p) };
+				Some(resolved.join("HEAD"))
+			})
+		} else {
+			None
+		};
+		if let Some(head) = head_path
+			&& let Ok(content) = std::fs::read_to_string(head)
+		{
+			let line = content.lines().next().unwrap_or("").trim();
+			if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
+				let branch = branch.trim();
+				if !branch.is_empty() {
+					return Some(branch.to_owned());
+				}
+			}
+			if line.len() >= 7 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+				return Some(line[..7].to_owned());
+			}
+			return None;
+		}
+		cur = cur.parent()?;
+	}
+	None
+}
+
+fn clip_summary(raw: &str, max_chars: usize) -> Option<String> {
+	let collapsed = raw
+		.lines()
+		.map(str::trim)
+		.filter(|l| !l.is_empty())
+		.collect::<Vec<_>>()
+		.join(" | ");
+	let trimmed = collapsed.trim();
+	if trimmed.is_empty() {
+		return None;
+	}
+	if trimmed.chars().count() <= max_chars {
+		Some(trimmed.to_owned())
+	} else {
+		let mut out: String = trimmed.chars().take(max_chars).collect();
+		out.push('…');
+		Some(out)
+	}
+}
+
+/// Collects a concise, privacy-safe summary of the active pane or selection
+/// (for Point/Selection-to-Prompt and `? ` show-prefix mode).
+fn recent_summary_for_pane(app: &Tern, pane_id: u64, draft: Option<&str>) -> Option<String> {
+	let show_prefix = draft.is_some_and(|d| d.trim_start().starts_with("? "));
+	let mut parts: Vec<String> = Vec::new();
+	if show_prefix {
+		parts.push(String::from("show_mode=true"));
+	}
+	// Active terminal selection in focused pane, if any.
+	if let Some(sel) = app
+		.session
+		.pane(pane_id)
+		.and_then(|p| p.term.as_ref())
+		.and_then(|t| t.screen().selection_text())
+		&& let Some(c) = clip_summary(&sel, 220)
+	{
+		parts.push(format!("selection: {c}"));
+	}
+	// Sibling visible file/git selection on the current tab (Point-to-Prompt).
+	if parts.len() <= usize::from(show_prefix)
+		&& let Some(tab) = app.session.tab()
+	{
+		for &pid in &tab.root.leaves() {
+			if pid == pane_id {
+				continue;
+			}
+			if let Some(snip) = super::file::send::snippet(app, pid)
+				&& let Some(c) = clip_summary(&snip.text, 200)
+			{
+				let name = snip
+					.file
+					.path
+					.file_name()
+					.and_then(|s| s.to_str())
+					.unwrap_or("file");
+				parts.push(format!("{name}:{}-{}: {c}", snip.first, snip.last));
+				break;
+			}
+		}
+	}
+	if let Some(pane) = app.session.pane(pane_id) {
+		if let Some(title) = clip_summary(&pane.title, 80) {
+			parts.push(format!("pane: {title}"));
+		}
+	}
+	if parts.is_empty() {
+		None
+	} else {
+		clip_summary(&parts.join(" · "), 320)
+	}
+}
+
+fn default_rewrite_mode() -> Option<String> {
+	if cfg!(desktop) {
+		Some(String::from("code_prompt"))
+	} else {
+		None
+	}
+}
+
+fn context_for_pane(
+	app: &Tern,
+	pane_id: u64,
+	draft: Option<&str>,
+) -> Option<companion::RewriteContext> {
 	let pane = app.session.pane(pane_id)?;
 	let cwd = pane
 		.dir
@@ -528,35 +794,70 @@ fn context_for_pane(app: &Tern, pane_id: u64) -> Option<companion::RewriteContex
 	let repo = (!pane.dir.path.as_os_str().is_empty())
 		.then(|| repo_from_path(app, &pane.dir.path))
 		.flatten();
-	Some(companion::RewriteContext { repo, cwd, branch: None, harness, pane_title })
+	let branch = (!pane.dir.path.as_os_str().is_empty())
+		.then(|| git_branch_for_dir(&pane.dir.path))
+		.flatten();
+	let recent_summary = recent_summary_for_pane(app, pane_id, draft);
+	Some(companion::RewriteContext {
+		repo,
+		cwd,
+		branch,
+		harness,
+		pane_title,
+		recent_summary,
+		mode: default_rewrite_mode(),
+		vanished_context: None,
+	})
 }
 
-fn context_for_target(app: &Tern, target: VoiceTarget) -> Option<companion::RewriteContext> {
+fn context_for_target(
+	app: &Tern,
+	target: VoiceTarget,
+	draft: Option<&str>,
+) -> Option<companion::RewriteContext> {
 	match target {
-		VoiceTarget::Pane { pane, .. } => context_for_pane(app, pane),
+		VoiceTarget::Pane { pane, .. } => context_for_pane(app, pane, draft),
 		VoiceTarget::Input { node, .. } => {
-			if let Some(ctx) = app.phone_ui.cockpit.voice_context(node) {
+			if let Some(mut ctx) = app.phone_ui.cockpit.voice_context(node) {
+				if ctx.branch.is_none()
+					&& let Some(cwd) = ctx.cwd.as_deref()
+				{
+					ctx.branch = git_branch_for_dir(std::path::Path::new(cwd));
+				}
+				if ctx.mode.is_none() {
+					ctx.mode = default_rewrite_mode();
+				}
 				return Some(ctx);
 			}
 			if super::carly::is_input(app, node) {
-				let cwd = app
-					.session
-					.focus_id()
-					.and_then(|id| app.session.pane(id))
+				let focus_id = app.session.focus_id();
+				let pane = focus_id.and_then(|id| app.session.pane(id));
+				let cwd = pane
 					.and_then(|p| p.dir.path.to_str())
 					.filter(|s| !s.is_empty())
 					.map(str::to_owned);
+				let branch = pane
+					.filter(|p| !p.dir.path.as_os_str().is_empty())
+					.and_then(|p| git_branch_for_dir(&p.dir.path));
+				let repo = pane
+					.filter(|p| !p.dir.path.as_os_str().is_empty())
+					.and_then(|p| repo_from_path(app, &p.dir.path));
+				let recent_summary =
+					focus_id.and_then(|id| recent_summary_for_pane(app, id, draft));
 				return Some(companion::RewriteContext {
-					repo:       None,
+					repo,
 					cwd,
-					branch:     None,
-					harness:    Some(String::from("carly")),
-					pane_title: None,
+					branch,
+					harness: Some(String::from("carly")),
+					pane_title: pane.map(|p| p.title.clone()).filter(|t| !t.is_empty()),
+					recent_summary,
+					mode: default_rewrite_mode(),
+					vanished_context: None,
 				});
 			}
 			app.session
 				.focus_id()
-				.and_then(|id| context_for_pane(app, id))
+				.and_then(|id| context_for_pane(app, id, draft))
 		},
 	}
 }
@@ -745,6 +1046,7 @@ fn start(app: &mut Tern, target: VoiceTarget) {
 			let vc = &mut app.phone_ui.voice;
 			vc.capture_id = next_capture;
 			vc.request_id = vc.request_id.wrapping_add(1);
+			vc.turn_epoch = vc.turn_epoch.wrapping_add(1);
 			vc.target = Some(target);
 			vc.phase = Phase::Starting;
 			vc.started_at = None;
@@ -811,6 +1113,7 @@ pub fn cancel(app: &mut Tern) {
 fn dismiss_silent(app: &mut Tern) {
 	let vc = &mut app.phone_ui.voice;
 	vc.request_id = vc.request_id.wrapping_add(1);
+	vc.turn_epoch = vc.turn_epoch.wrapping_add(1);
 	vc.phase = Phase::Idle;
 	vc.target = None;
 	vc.started_at = None;
@@ -867,9 +1170,12 @@ fn dispatch_stt(app: &mut Tern) {
 		return;
 	}
 	ensure_channel(app);
+	let repo_hint = context_for_target(app, target, None).and_then(|c| c.repo);
 	let vc = &mut app.phone_ui.voice;
 	vc.request_id = vc.request_id.wrapping_add(1);
+	vc.turn_epoch = vc.turn_epoch.wrapping_add(1);
 	let request_id = vc.request_id;
+	let epoch = vc.turn_epoch;
 	vc.phase = Phase::Transcribing;
 	platform_dictation_status(capture_id, OverlayStatus::Transcribing, "Распознаю…");
 	touch::haptic(app, Haptic::Selection);
@@ -883,8 +1189,14 @@ fn dispatch_stt(app: &mut Tern) {
 	let bearer = creds.bearer;
 	let _ = stencil_thread::Builder::new("tern-voice-stt", stencil_thread::Qos::User).spawn(
 		move || {
-			let res = companion::transcribe_pcm16(&endpoint, &bearer, &pcm);
-			let _ = tx.send(VoiceReply::Stt { capture_id, request_id, target, res });
+			let res = companion::transcribe_pcm16_opts(
+				&endpoint,
+				&bearer,
+				&pcm,
+				repo_hint.as_deref(),
+				Some(epoch),
+			);
+			let _ = tx.send(VoiceReply::Stt { capture_id, request_id, epoch, target, res });
 			wake.wake();
 		},
 	);
@@ -933,7 +1245,9 @@ fn request_rewrite(app: &mut Tern, mode: RewriteMode) {
 	ensure_channel(app);
 	let vc = &mut app.phone_ui.voice;
 	vc.request_id = vc.request_id.wrapping_add(1);
+	vc.turn_epoch = vc.turn_epoch.wrapping_add(1);
 	let request_id = vc.request_id;
+	let epoch = vc.turn_epoch;
 	if let Phase::SmartDraft { baseline_full, busy, suggestion, error, .. } = &mut vc.phase {
 		*baseline_full = Some(source_text.clone());
 		*busy = true;
@@ -949,7 +1263,7 @@ fn request_rewrite(app: &mut Tern, mode: RewriteMode) {
 	};
 	let wake = app.session.waker();
 	let bearer = creds.bearer;
-	let context = context_for_target(app, target);
+	let context = context_for_target(app, target, Some(&source_text));
 	let _ = stencil_thread::Builder::new("tern-voice-rewrite", stencil_thread::Qos::User).spawn(
 		move || {
 			let res = companion::rewrite_prompt(
@@ -959,7 +1273,7 @@ fn request_rewrite(app: &mut Tern, mode: RewriteMode) {
 				mode,
 				context.as_ref(),
 			);
-			let _ = tx.send(VoiceReply::Rewrite { request_id, target, res });
+			let _ = tx.send(VoiceReply::Rewrite { request_id, epoch, target, res });
 			wake.wake();
 		},
 	);
@@ -1105,7 +1419,10 @@ fn clear_inline_enhance(app: &mut Tern) {
 		EnhanceState::Idle => None,
 		EnhanceState::Thinking { pane, .. }
 		| EnhanceState::Decoding { pane, .. }
-		| EnhanceState::UndoReady { pane, .. } => Some(pane),
+		| EnhanceState::UndoReady { pane, .. } => {
+			app.phone_ui.voice.turn_epoch = app.phone_ui.voice.turn_epoch.wrapping_add(1);
+			Some(pane)
+		},
 	};
 	if let Some(pane) = pane {
 		push_composer_enhance_fx(app, pane, tern_surface::EnhanceFx::Idle);
@@ -1345,14 +1662,27 @@ fn update_live_recording(app: &mut Tern) {
 
 fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 	match reply {
-		VoiceReply::Stt { capture_id, request_id, target, res } => {
+		VoiceReply::Stt { capture_id, request_id, epoch, target, res } => {
 			if request_id != app.phone_ui.voice.request_id
 				|| capture_id != app.phone_ui.voice.capture_id
+				|| epoch != app.phone_ui.voice.turn_epoch
 			{
 				return;
 			}
 			match res {
 				Ok(stt) => {
+					if let Some(hid) = stt.history_id.clone().filter(|s| !s.is_empty()) {
+						let (pane, input) = match target {
+							VoiceTarget::Pane { pane, .. } => (Some(pane), None),
+							VoiceTarget::Input { node, .. } => (None, Some(node)),
+						};
+						app.phone_ui.voice.pending_feedback = Some(PendingFeedback {
+							host: target.host(),
+							pane,
+							input,
+							history_id: hid,
+						});
+					}
 					let text = stt.text.trim().to_owned();
 					app.phone_ui.voice.last_pcm = None;
 					if stt.no_speech || text.is_empty() {
@@ -1419,14 +1749,27 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 				},
 			}
 		},
-		VoiceReply::Rewrite { request_id, target, res } => {
+		VoiceReply::Rewrite { request_id, epoch, target, res } => {
 			if request_id != app.phone_ui.voice.request_id
+				|| epoch != app.phone_ui.voice.turn_epoch
 				|| app.phone_ui.voice.target != Some(target)
 			{
 				return;
 			}
 			match res {
 				Ok(rw) => {
+					if let Some(hid) = rw.history_id.clone().filter(|s| !s.is_empty()) {
+						let (pane, input) = match target {
+							VoiceTarget::Pane { pane, .. } => (Some(pane), None),
+							VoiceTarget::Input { node, .. } => (None, Some(node)),
+						};
+						app.phone_ui.voice.pending_feedback = Some(PendingFeedback {
+							host: target.host(),
+							pane,
+							input,
+							history_id: hid,
+						});
+					}
 					let clean = rw.text.trim().to_owned();
 					if !rw.changed || clean.is_empty() {
 						toast_level(
@@ -1460,17 +1803,32 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 				},
 			}
 		},
-		VoiceReply::InlineEnhance { request_id, pane, instance, res } => {
+		VoiceReply::InlineEnhance { request_id, epoch, pane, instance, res } => {
+			if epoch != app.phone_ui.voice.turn_epoch {
+				return;
+			}
 			let raw = match &app.phone_ui.voice.enhance {
-				EnhanceState::Thinking { pane: p, instance: inst, request_id: rid, raw }
-					if *p == pane && *inst == instance && *rid == request_id =>
-				{
+				EnhanceState::Thinking {
+					pane: p,
+					instance: inst,
+					request_id: rid,
+					epoch: ep,
+					raw,
+				} if *p == pane && *inst == instance && *rid == request_id && *ep == epoch => {
 					raw.clone()
 				},
 				_ => return,
 			};
 			match res {
 				Ok(rw) => {
+					if let Some(hid) = rw.history_id.clone().filter(|s| !s.is_empty()) {
+						app.phone_ui.voice.pending_feedback = Some(PendingFeedback {
+							host: hosts::host_of(pane),
+							pane: Some(pane),
+							input: None,
+							history_id: hid,
+						});
+					}
 					let clean = rw.text.trim().to_owned();
 					if !rw.changed || clean.is_empty() {
 						clear_inline_enhance(app);
@@ -1998,4 +2356,48 @@ fn platform_voice_rms() -> f32 {
 #[cfg(not(target_os = "android"))]
 fn platform_voice_rms() -> f32 {
 	0.0
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn git_branch_reads_regular_and_worktree_head() {
+		let dir = std::env::temp_dir().join(format!(
+			"tern-voice-git-test-{}",
+			std::process::id()
+		));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+		std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feat/skydive-tern\n")
+			.expect("write HEAD");
+		assert_eq!(
+			git_branch_for_dir(&dir).as_deref(),
+			Some("feat/skydive-tern")
+		);
+
+		// Linked worktree .git file pointing to gitdir
+		let wt = dir.join("wt");
+		let gitdir = dir.join("wt-gitdir");
+		std::fs::create_dir_all(&wt).expect("mkdir wt");
+		std::fs::create_dir_all(&gitdir).expect("mkdir gitdir");
+		std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").expect("write wt HEAD");
+		std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display()))
+			.expect("write .git file");
+		assert_eq!(git_branch_for_dir(&wt).as_deref(), Some("main"));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn clip_summary_collapses_whitespace_and_truncates() {
+		assert_eq!(clip_summary("  \n  ", 20), None);
+		assert_eq!(
+			clip_summary("line1\n  line2  \n", 40).as_deref(),
+			Some("line1 | line2")
+		);
+		let clipped = clip_summary("abcdefghij", 5).expect("clipped");
+		assert_eq!(clipped, "abcde…");
+	}
 }

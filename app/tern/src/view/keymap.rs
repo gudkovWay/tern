@@ -906,6 +906,8 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("pc:alt+right", Action::Run(Command::NavigateForward)),
 	// Cursor's ⌘L adds the selection to its chat; ⌘L selects the line here.
 	("alt+cmd+l", Action::Run(Command::SendSelectionToAgent)),
+	// Telegraph-style prompt enhancement inside chat composers and Carly.
+	("alt+e", Action::Run(Command::EnhancePrompt)),
 	// Inline AI Edit: ⌘K is Tern's global Command Palette, so ⌘I / Ctrl+I
 	// (Cursor/Zed alternate, scoped to code views) opens the inline assistant.
 	("apple:cmd+i", Action::Run(Command::InlineAiEdit)),

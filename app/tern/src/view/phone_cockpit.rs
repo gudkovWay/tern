@@ -160,11 +160,14 @@ impl Cockpit {
 			return None;
 		}
 		Some(companion::RewriteContext {
-			repo:       self.selected_repo_id.clone(),
-			cwd:        self.selected_worktree_path.clone(),
-			branch:     None,
-			harness:    Some(self.agent.label().to_lowercase()),
-			pane_title: None,
+			repo:             self.selected_repo_id.clone(),
+			cwd:              self.selected_worktree_path.clone(),
+			branch:           None,
+			harness:          Some(self.agent.label().to_lowercase()),
+			pane_title:       None,
+			recent_summary:   None,
+			mode:             None,
+			vanished_context: None,
 		})
 	}
 }

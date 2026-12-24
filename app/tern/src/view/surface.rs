@@ -3398,7 +3398,7 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 			},
 			Ask::SendWhileBusy { pane } => {
 				#[cfg(native)]
-				super::phone_voice::on_submit(app);
+				super::phone_voice::on_submit_pane(app, pane);
 				let _ = super::composer::send_submit_enter(app, pane);
 			},
 			Ask::EditDraft { pane } => {

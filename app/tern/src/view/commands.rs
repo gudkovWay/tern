@@ -60,6 +60,9 @@ pub enum Command {
 	/// she shows ([`super::carly`]).
 	#[key(label = "core.commands.carly", icon = Icon::Sparkle)]
 	Carly,
+	/// Enhance the active composer or Carly prompt draft via Companion (`Alt+E`).
+	#[key(text = "Enhance prompt", icon = Icon::Sparkle)]
+	EnhancePrompt,
 	/// Start a new conversation with Carly (she saves what matters from the
 	/// last one first).
 	#[key(label = "core.commands.carly_new_conversation", icon = Icon::Sparkle)]
@@ -1676,6 +1679,10 @@ impl Command {
 			},
 			Self::FocusChanges | Self::FocusBranches => super::files::in_repo(app),
 			Self::SendSelectionToAgent => super::file::send::available(app),
+			#[cfg(native)]
+			Self::EnhancePrompt => super::phone_voice::enhance_shortcut_available(app),
+			#[cfg(not(native))]
+			Self::EnhancePrompt => false,
 			Self::InlineAiEdit | Self::TriggerEditPrediction => super::file::inline_ai::available(app),
 			Self::ToggleEditPredictions => true,
 			Self::MacosPermissions => cfg!(target_os = "macos"),
@@ -2007,6 +2014,11 @@ impl Command {
 			Self::NewTab => s.new_tab(),
 			Self::Carly => {
 				super::carly::toggle(app);
+				return;
+			},
+			Self::EnhancePrompt => {
+				#[cfg(native)]
+				super::phone_voice::enhance_focused(app);
 				return;
 			},
 			Self::CarlyNewConversation => {

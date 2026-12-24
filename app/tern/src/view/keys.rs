@@ -689,6 +689,8 @@ fn applies_at(app: &Tern, here: &Here, action: &Action) -> bool {
 		// Where a composer holds a draft, or in the draft editor (back to
 		// the composer); elsewhere ⌃G stays the program's or the view's.
 		Action::Run(Command::EditDraft) => super::draft::applies(app),
+		// Only in a chat composer or open Carly input; elsewhere Alt+E stays the terminal's.
+		Action::Run(Command::EnhancePrompt) => Command::EnhancePrompt.available(app),
 		// In a chat with a glance; elsewhere ⌘. stays the view's or the
 		// program's.
 		Action::Run(Command::FocusGlance) => super::surface::has_glance(app),
@@ -1516,6 +1518,13 @@ fn keydown_acts(app: &mut Tern, press: &KeyPress, mods: Modifiers, time: f64) ->
 		&& press.mods == Modifiers::default()
 		&& app.ui.layer_owns_back()
 		&& dismiss_chrome(app)
+	{
+		return true;
+	}
+	#[cfg(native)]
+	if matches!(key, Key::Escape)
+		&& press.mods == Modifiers::default()
+		&& super::phone_voice::cancel_in_flight_on_escape(app)
 	{
 		return true;
 	}

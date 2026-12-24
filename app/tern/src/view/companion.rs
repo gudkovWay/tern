@@ -156,10 +156,19 @@ pub struct SttHealth {
 #[serde(rename_all = "camelCase")]
 pub struct HealthResp {
 	/// Companion broker readiness.
-	pub ok:  bool,
+	pub ok:                bool,
 	/// STT worker readiness.
 	#[serde(default)]
-	pub stt: SttHealth,
+	pub stt:               SttHealth,
+	/// Active prompt-enhancer route (`"gateway"` vs `"omp"`).
+	#[serde(default)]
+	pub enhancer_route:    Option<String>,
+	/// Whether the 60s ephemeral spatial ring API is available.
+	#[serde(default)]
+	pub ring_available:    bool,
+	/// Whether the Phone ↔ PC handoff & glance API is available.
+	#[serde(default)]
+	pub handoff_available: bool,
 }
 
 /// One Git worktree entry from `GET /v1/projects`.
@@ -216,6 +225,12 @@ pub struct SttResp {
 	/// GigaAM inference duration in milliseconds.
 	#[serde(default)]
 	pub inference_ms: u64,
+	/// Voice history entry identifier used for passive feedback submission.
+	#[serde(default)]
+	pub history_id:   Option<String>,
+	/// Client turn epoch echoed back for stale-response fencing.
+	#[serde(default)]
+	pub epoch:        Option<u64>,
 }
 
 /// Mode for `POST /v1/rewrite` (`Smart Composer`).
@@ -253,6 +268,12 @@ pub struct RewriteResp {
 	/// Rewrite latency on the host in milliseconds.
 	#[serde(default)]
 	pub latency_ms: u64,
+	/// Execution route (`"gateway"`, `"omp"`, `"deterministic"`).
+	#[serde(default)]
+	pub route:      Option<String>,
+	/// Voice history entry identifier used for passive feedback submission.
+	#[serde(default)]
+	pub history_id: Option<String>,
 }
 
 /// `POST /v1/auth/pair-claim` response.
@@ -722,10 +743,34 @@ pub fn transcribe_pcm16(
 	bearer: &str,
 	pcm16le: &[u8],
 ) -> Result<SttResp, String> {
+	transcribe_pcm16_opts(endpoint, bearer, pcm16le, None, None)
+}
+
+/// Sends raw 16 kHz mono PCM16LE bytes to `POST /v1/stt` with optional repo
+/// hint (for repo-scoped glossary fixes) and monotonic client turn `epoch`.
+///
+/// # Errors
+/// Returns an error if STT fails or is unavailable.
+pub fn transcribe_pcm16_opts(
+	endpoint: &Endpoint,
+	bearer: &str,
+	pcm16le: &[u8],
+	repo: Option<&str>,
+	epoch: Option<u64>,
+) -> Result<SttResp, String> {
+	let mut path = String::from("/v1/stt");
+	let mut sep = '?';
+	if let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+		let _ = write!(path, "{sep}repo={}", encode_query(repo));
+		sep = '&';
+	}
+	if let Some(epoch) = epoch {
+		let _ = write!(path, "{sep}epoch={epoch}");
+	}
 	let body = request(
 		endpoint,
 		"POST",
-		"/v1/stt",
+		&path,
 		Some(bearer),
 		None,
 		Some("audio/pcm;rate=16000;channels=1"),
@@ -735,25 +780,34 @@ pub fn transcribe_pcm16(
 }
 
 /// Active session context passed to `POST /v1/rewrite` so the prompt enhancer
-/// resolves repo-scoped STT aliases accurately.
+/// resolves repo-scoped STT aliases, git branch, and active pane context.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RewriteContext {
 	/// Matched repository ID (e.g. `p2p-frontend`, `ru-market`).
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub repo:       Option<String>,
+	pub repo:             Option<String>,
 	/// Working directory path on the host.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub cwd:        Option<String>,
+	pub cwd:              Option<String>,
 	/// Active git branch, when known without spawning git.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub branch:     Option<String>,
+	pub branch:           Option<String>,
 	/// Target harness (`omp`, `agy`, `carly`, ...).
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub harness:    Option<String>,
+	pub harness:          Option<String>,
 	/// Focused pane title, when non-empty.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub pane_title: Option<String>,
+	pub pane_title:       Option<String>,
+	/// Concise summary of the active pane or current selection.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub recent_summary:   Option<String>,
+	/// Prompt styling mode (`code_prompt`, `ru_chat`, `en_tech`, `command_note`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub mode:             Option<String>,
+	/// Optional vanished error/toast context recalled from the 60s spatial ring.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub vanished_context: Option<String>,
 }
 
 /// Sends a prompt draft to `POST /v1/rewrite` (`mode: "fix" | "rephrase" | "enhance"`).
@@ -786,6 +840,529 @@ pub fn rewrite_prompt(
 		&raw,
 	)?;
 	serde_json::from_slice(&body).map_err(|e| format!("invalid rewrite JSON: {e}"))
+}
+
+/// Reports the final user-submitted text for a previous voice/rewrite entry
+/// (`POST /v1/voice/feedback`) so passive glossary mining learns corrections.
+///
+/// # Errors
+/// Returns an error if the request fails.
+pub fn submit_voice_feedback(
+	endpoint: &Endpoint,
+	bearer: &str,
+	id: &str,
+	user_final: &str,
+) -> Result<(), String> {
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Body<'a> {
+		id:         &'a str,
+		user_final: &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { id, user_final })
+		.map_err(|e| format!("encode feedback body: {e}"))?;
+	let _ = request(
+		endpoint,
+		"POST",
+		"/v1/voice/feedback",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	Ok(())
+}
+
+// ── Ephemeral 60-second spatial temporal ring (/v1/ring/*) ──────────────────
+
+/// One recalled item from the companion's RAM-only 60s spatial ring.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingEntry {
+	/// Unique entry ID.
+	pub id:       String,
+	/// Spatial slot (`"left"`, `"center"`, `"right"`, `"phone"`).
+	#[serde(default)]
+	pub slot:     String,
+	/// Source identifier (`"terminal"`, `"banner"`, `"browser"`, `"android"`, ...).
+	#[serde(default)]
+	pub source:   String,
+	/// Short human-readable title.
+	#[serde(default)]
+	pub title:    String,
+	/// Snippet body text.
+	#[serde(default)]
+	pub text:     String,
+	/// Age in seconds at response time.
+	#[serde(default)]
+	pub age_sec:  u64,
+	/// Whether the toast/error already disappeared from view.
+	#[serde(default)]
+	pub vanished: bool,
+	/// Optional monotonic epoch.
+	#[serde(default)]
+	pub epoch:    Option<u64>,
+}
+
+/// Request payload for `POST /v1/ring/push`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingPushReq<'a> {
+	/// Spatial slot (`"left"`, `"center"`, `"right"`, `"phone"`).
+	pub slot:     &'a str,
+	/// Source label (`"terminal"`, `"banner"`, `"pane"`, ...).
+	pub source:   &'a str,
+	/// Short title.
+	pub title:    &'a str,
+	/// Snippet body text.
+	pub text:     &'a str,
+	/// Whether this event already disappeared (e.g. faded banner).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub vanished: Option<bool>,
+	/// Optional monotonic epoch.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub epoch:    Option<u64>,
+}
+
+/// Response from `POST /v1/ring/push`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingPushResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:      bool,
+	/// Assigned entry ID when stored.
+	#[serde(default)]
+	pub id:      Option<String>,
+	/// Current live ring entry count.
+	#[serde(default)]
+	pub count:   usize,
+	/// Non-empty (e.g. `"privacy"`) when dropped by the fail-closed privacy filter.
+	#[serde(default)]
+	pub skipped: Option<String>,
+}
+
+/// Response from `GET /v1/ring/recent`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingRecentResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:      bool,
+	/// Ring TTL in seconds (typically 60).
+	#[serde(default)]
+	pub ttl_sec: u64,
+	/// Recent non-expired entries.
+	#[serde(default)]
+	pub entries: Vec<RingEntry>,
+}
+
+/// Response from `POST /v1/ring/query`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingQueryResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:      bool,
+	/// Best matching entry, if any.
+	#[serde(default)]
+	pub best:    Option<RingEntry>,
+	/// Ranked matching entries.
+	#[serde(default)]
+	pub matches: Vec<RingEntry>,
+}
+
+/// Response from `POST /v1/ring/purge`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingPurgeResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:     bool,
+	/// Number of entries removed from RAM.
+	#[serde(default)]
+	pub purged: usize,
+}
+
+/// Pushes an ephemeral entry into the companion 60s RAM ring (`POST /v1/ring/push`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn ring_push(
+	endpoint: &Endpoint,
+	bearer: &str,
+	req: &RingPushReq<'_>,
+) -> Result<RingPushResp, String> {
+	let raw = serde_json::to_vec(req).map_err(|e| format!("encode ring push: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/ring/push",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid ring push JSON: {e}"))
+}
+
+/// Fetches recent entries from the companion 60s RAM ring (`GET /v1/ring/recent`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn ring_recent(
+	endpoint: &Endpoint,
+	bearer: &str,
+	limit: usize,
+) -> Result<RingRecentResp, String> {
+	let path = format!("/v1/ring/recent?limit={}", limit.clamp(1, 100));
+	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid ring recent JSON: {e}"))
+}
+
+/// Queries the companion 60s spatial ring (`POST /v1/ring/query`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn ring_query(
+	endpoint: &Endpoint,
+	bearer: &str,
+	query: &str,
+	slot: Option<&str>,
+) -> Result<RingQueryResp, String> {
+	#[derive(Serialize)]
+	struct Body<'a> {
+		query: &'a str,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		slot:  Option<&'a str>,
+	}
+	let raw = serde_json::to_vec(&Body { query, slot })
+		.map_err(|e| format!("encode ring query: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/ring/query",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid ring query JSON: {e}"))
+}
+
+/// Immediately purges all entries from the companion 60s RAM ring (`POST /v1/ring/purge`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn ring_purge(endpoint: &Endpoint, bearer: &str) -> Result<RingPurgeResp, String> {
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/ring/purge",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		b"{}",
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid ring purge JSON: {e}"))
+}
+
+// ── Phone ↔ PC Handoff (/v1/handoff*) ────────────────────────────────────────
+
+/// One queued Phone ↔ PC handoff item.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffItem {
+	/// Unique item ID.
+	pub id:            String,
+	/// Target device (`"desktop"` or `"phone"`).
+	#[serde(default)]
+	pub target:        String,
+	/// Kind (`"open_and_analyze"`, `"recall"`, `"note"`, `"url"`).
+	#[serde(default)]
+	pub kind:          String,
+	/// Short display title.
+	#[serde(default)]
+	pub title:         String,
+	/// Body text or snippet.
+	#[serde(default)]
+	pub text:          String,
+	/// Optional web URL to open.
+	#[serde(default)]
+	pub url:           Option<String>,
+	/// Optional prompt draft for Carly/agent.
+	#[serde(default)]
+	pub prompt:        Option<String>,
+	/// Optional repository hint.
+	#[serde(default)]
+	pub repo:          Option<String>,
+	/// Optional originating device name.
+	#[serde(default)]
+	pub source_device: Option<String>,
+}
+
+/// Request payload for `POST /v1/handoff`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPushReq<'a> {
+	/// Target device (`"desktop"` or `"phone"`).
+	pub target:        &'a str,
+	/// Kind (`"open_and_analyze"`, `"recall"`, `"note"`, `"url"`).
+	pub kind:          &'a str,
+	/// Short title.
+	pub title:         &'a str,
+	/// Main text body.
+	pub text:          &'a str,
+	/// Optional URL.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub url:           Option<&'a str>,
+	/// Optional prompt text.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub prompt:        Option<&'a str>,
+	/// Optional repository ID.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub repo:          Option<&'a str>,
+	/// Optional originating device label.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub source_device: Option<&'a str>,
+}
+
+/// Response from `POST /v1/handoff`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPushResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok: bool,
+	/// Assigned handoff ID.
+	#[serde(default)]
+	pub id: String,
+}
+
+/// Response from `GET /v1/handoff/pending`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPendingResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:    bool,
+	/// Unacknowledged pending items for the requested target.
+	#[serde(default)]
+	pub items: Vec<HandoffItem>,
+}
+
+/// Enqueues a Phone ↔ PC handoff item (`POST /v1/handoff`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn handoff_push(
+	endpoint: &Endpoint,
+	bearer: &str,
+	req: &HandoffPushReq<'_>,
+) -> Result<HandoffPushResp, String> {
+	let raw = serde_json::to_vec(req).map_err(|e| format!("encode handoff push: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/handoff",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid handoff push JSON: {e}"))
+}
+
+/// Fetches unacknowledged handoff items for `target` (`"desktop"` or `"phone"`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn handoff_pending(
+	endpoint: &Endpoint,
+	bearer: &str,
+	target: &str,
+) -> Result<HandoffPendingResp, String> {
+	let path = format!("/v1/handoff/pending?target={}", encode_query(target));
+	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid handoff pending JSON: {e}"))
+}
+
+/// Acknowledges a handoff item by ID (`POST /v1/handoff/{id}/ack`).
+///
+/// # Errors
+/// Returns an error on transport or auth failure.
+pub fn handoff_ack(endpoint: &Endpoint, bearer: &str, id: &str) -> Result<(), String> {
+	let path = format!("/v1/handoff/{}/ack", encode_query(id));
+	let _ = request(
+		endpoint,
+		"POST",
+		&path,
+		Some(bearer),
+		None,
+		Some("application/json"),
+		b"{}",
+	)?;
+	Ok(())
+}
+
+// ── Ghost Co-Pilot Desktop Agent Glance (/v1/agent/glance*) ──────────────────
+
+/// Live state of an autonomous agent operating on Desktop `BrowserView`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGlance {
+	/// Whether an agent browser session is currently active on Desktop.
+	#[serde(default)]
+	pub active:             bool,
+	/// Page or task title.
+	#[serde(default)]
+	pub title:              String,
+	/// Concise current step description (e.g. `"Проверяю оплату"`).
+	#[serde(default)]
+	pub step:               String,
+	/// Optional target pane identifier/label.
+	#[serde(default)]
+	pub target_pane:        Option<String>,
+	/// Optional concise preview text for the mobile check-in card.
+	#[serde(default)]
+	pub preview_text:       Option<String>,
+	/// Active owner (`"agent"` or `"human"`).
+	#[serde(default)]
+	pub control:            String,
+	/// True when the phone/user requested a control toggle or nudge.
+	#[serde(default)]
+	pub takeover_requested: bool,
+	/// Optional one-shot nudge instruction from the user.
+	#[serde(default)]
+	pub nudge:              Option<String>,
+}
+
+/// Request payload for `POST /v1/agent/glance`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGlanceUpdate<'a> {
+	/// Whether the agent session is active.
+	pub active:       bool,
+	/// Page or task title.
+	pub title:        &'a str,
+	/// Concise human-facing current step.
+	pub step:         &'a str,
+	/// Optional pane ID/name.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub target_pane:  Option<&'a str>,
+	/// Optional preview line.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub preview_text: Option<&'a str>,
+	/// Active controller (`"agent"` or `"human"`).
+	pub control:      &'a str,
+}
+
+/// Response wrapper for `GET /v1/agent/glance` and `POST /v1/agent/glance`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGlanceResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:     bool,
+	/// Current glance state.
+	#[serde(default)]
+	pub glance: AgentGlance,
+}
+
+/// Request payload for `POST /v1/agent/glance/takeover`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGlanceTakeoverReq<'a> {
+	/// Requested control state (`"human"` or `"agent"`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub control: Option<&'a str>,
+	/// Optional nudge text for the active agent.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub nudge:   Option<&'a str>,
+}
+
+/// Publishes Desktop Ghost Co-Pilot state (`POST /v1/agent/glance`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn agent_glance_update(
+	endpoint: &Endpoint,
+	bearer: &str,
+	update: &AgentGlanceUpdate<'_>,
+) -> Result<AgentGlanceResp, String> {
+	let raw = serde_json::to_vec(update).map_err(|e| format!("encode glance update: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/agent/glance",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid glance update JSON: {e}"))
+}
+
+/// Fetches Desktop Ghost Co-Pilot state (`GET /v1/agent/glance`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn agent_glance_get(endpoint: &Endpoint, bearer: &str) -> Result<AgentGlanceResp, String> {
+	let body = request(endpoint, "GET", "/v1/agent/glance", Some(bearer), None, None, &[])?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid glance JSON: {e}"))
+}
+
+/// Requests takeover/hand-back or sends a nudge (`POST /v1/agent/glance/takeover`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn agent_glance_takeover(
+	endpoint: &Endpoint,
+	bearer: &str,
+	req: &AgentGlanceTakeoverReq<'_>,
+) -> Result<AgentGlanceResp, String> {
+	let raw = serde_json::to_vec(req).map_err(|e| format!("encode glance takeover: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/agent/glance/takeover",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid glance takeover JSON: {e}"))
+}
+
+/// Clears the one-shot takeover/nudge flag once Desktop consumes it
+/// (`POST /v1/agent/glance/ack-takeover`).
+///
+/// # Errors
+/// Returns an error on transport or auth failure.
+pub fn agent_glance_ack_takeover(endpoint: &Endpoint, bearer: &str) -> Result<(), String> {
+	let _ = request(
+		endpoint,
+		"POST",
+		"/v1/agent/glance/ack-takeover",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		b"{}",
+	)?;
+	Ok(())
+}
+
+/// Minimal percent-encoder for query parameters and path segments.
+fn encode_query(input: &str) -> String {
+	let mut out = String::with_capacity(input.len());
+	for b in input.bytes() {
+		if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+			out.push(b as char);
+		} else {
+			let _ = write!(out, "%{b:02X}");
+		}
+	}
+	out
 }
 
 /// Claims a one-shot 6-digit pairing code while `tern-companion` is running
@@ -1499,5 +2076,70 @@ mod system_tests {
 		assert_eq!(SYSTEM_ZERO_SHA.len(), 64);
 		assert_eq!(SystemPowerAction::Poweroff.challenge_action(), "system_poweroff");
 		assert_eq!(SystemPowerAction::Reboot.challenge_action(), "system_reboot");
+	}
+
+	#[test]
+	fn parses_skydive_v2_wire_contracts() {
+		let health: HealthResp = serde_json::from_str(
+			r#"{"ok":true,"stt":{"ok":true,"model":"gigaam","loaded":true},"enhancerRoute":"gateway","ringAvailable":true,"handoffAvailable":true}"#,
+		)
+		.expect("health v2");
+		assert_eq!(health.enhancer_route.as_deref(), Some("gateway"));
+		assert!(health.ring_available);
+		assert!(health.handoff_available);
+
+		let stt: SttResp = serde_json::from_str(
+			r#"{"text":"поправь баг","noSpeech":false,"durationMs":900,"inferenceMs":120,"historyId":"h-1","epoch":7}"#,
+		)
+		.expect("stt v2");
+		assert_eq!(stt.history_id.as_deref(), Some("h-1"));
+		assert_eq!(stt.epoch, Some(7));
+
+		let rw: RewriteResp = serde_json::from_str(
+			r#"{"text":"Исправь ошибку","changed":true,"latencyMs":180,"route":"gateway","historyId":"h-2"}"#,
+		)
+		.expect("rewrite v2");
+		assert_eq!(rw.route.as_deref(), Some("gateway"));
+		assert_eq!(rw.history_id.as_deref(), Some("h-2"));
+
+		let ctx = RewriteContext {
+			repo: Some(String::from("tern")),
+			cwd: Some(String::from("/tmp/tern")),
+			branch: Some(String::from("feat/skydive-tern")),
+			harness: Some(String::from("omp")),
+			pane_title: Some(String::from("dev")),
+			recent_summary: Some(String::from("error in webhook.ts:84")),
+			mode: Some(String::from("code_prompt")),
+			vanished_context: None,
+		};
+		let ctx_json = serde_json::to_string(&ctx).expect("serialize context");
+		assert!(ctx_json.contains(r#""recentSummary":"error in webhook.ts:84""#));
+		assert!(ctx_json.contains(r#""mode":"code_prompt""#));
+		assert!(!ctx_json.contains("vanishedContext"));
+
+		let ring: RingRecentResp = serde_json::from_str(
+			r#"{"ok":true,"ttlSec":60,"entries":[{"id":"r1","slot":"left","source":"terminal","title":"Сборка прервана","text":"TypeError","ageSec":14,"vanished":true,"epoch":3}]}"#,
+		)
+		.expect("ring recent");
+		assert_eq!(ring.ttl_sec, 60);
+		assert_eq!(ring.entries.len(), 1);
+		assert_eq!(ring.entries[0].slot, "left");
+		assert!(ring.entries[0].vanished);
+
+		let handoff: HandoffPendingResp = serde_json::from_str(
+			r#"{"ok":true,"items":[{"id":"ho-1","target":"desktop","kind":"open_and_analyze","title":"PR #42","text":"check diff","url":"https://example.com","prompt":"Разбери PR","repo":"tern","sourceDevice":"poco"}]}"#,
+		)
+		.expect("handoff pending");
+		assert_eq!(handoff.items.len(), 1);
+		assert_eq!(handoff.items[0].source_device.as_deref(), Some("poco"));
+
+		let glance: AgentGlanceResp = serde_json::from_str(
+			r#"{"ok":true,"glance":{"active":true,"title":"Тестовая оплата","step":"Проверяю оплату","targetPane":"pane-2","previewText":"4 900 ₽","control":"agent","takeoverRequested":true,"nudge":"Нажми кнопку ниже"}}"#,
+		)
+		.expect("agent glance");
+		assert!(glance.glance.active);
+		assert!(glance.glance.takeover_requested);
+		assert_eq!(glance.glance.nudge.as_deref(), Some("Нажми кнопку ниже"));
+		assert_eq!(encode_query("feat/skydive tern"), "feat%2Fskydive%20tern");
 	}
 }

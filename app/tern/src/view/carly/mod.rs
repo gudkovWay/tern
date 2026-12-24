@@ -178,7 +178,7 @@ impl Carly {
 			.expect("mounted Carly pill")
 	}
 
-	fn input(&self, doc: &Document) -> NodeId {
+	pub(super) fn input(&self, doc: &Document) -> NodeId {
 		composer_input(doc, self.pill(doc).editor.expect("pill composer"))
 	}
 }
@@ -1380,6 +1380,8 @@ fn submit(app: &mut Tern) {
 		new_conversation(app);
 		return;
 	}
+	#[cfg(native)]
+	super::phone_voice::on_submit_input(app, input, &text);
 	let target = app.carly.target.or_else(|| app.session.focus_id());
 	send(app, text, attached, target);
 }

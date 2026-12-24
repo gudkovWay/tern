@@ -713,14 +713,18 @@ pub fn sending(app: &mut Tern, id: u64, input: Sending<'_>) {
 	if sleeping(app, id) {
 		app.session.wake_pane(id);
 	}
-	if let Sending::Key(key, mods, _) = input
-		&& let Some(pane) = app.session.pane_mut(id)
-		&& pane.agent.carly_turn
-		&& pane.agent.prompt.is_none()
-		&& submits_prompt(pane, key, mods)
-	{
-		pane.agent.carly_turn = false;
-		app.wakes.screens_stale = true;
+	let is_submit = matches!(input, Sending::Key(key, mods, _)
+		if app.session.pane(id).is_some_and(|p| submits_prompt(p, key, mods)));
+	if is_submit {
+		#[cfg(native)]
+		super::phone_voice::on_submit_pane(app, id);
+		if let Some(pane) = app.session.pane_mut(id)
+			&& pane.agent.carly_turn
+			&& pane.agent.prompt.is_none()
+		{
+			pane.agent.carly_turn = false;
+			app.wakes.screens_stale = true;
+		}
 	}
 	let sent = match input {
 		Sending::Text(text) => EditSent::Text(text),
@@ -737,7 +741,10 @@ fn submits_prompt(pane: &Pane, key: TermKey, mods: Mods) -> bool {
 	};
 	let send = match (key, mods) {
 		(TermKey::Enter, Mods::EMPTY) => true,
-		(TermKey::Enter | TermKey::Char('q'), Mods::CTRL) => {
+		(TermKey::Enter, Mods::CTRL) => {
+			surfaces.app() == Some("omp") || pane.status_app() == Some("omp") || pane.is_agent()
+		},
+		(TermKey::Char('q'), Mods::CTRL) => {
 			surfaces.app() == Some("omp") || pane.status_app() == Some("omp")
 		},
 		_ => false,
