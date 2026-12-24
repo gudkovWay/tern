@@ -74,6 +74,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
@@ -141,6 +142,7 @@ public final class FloatingAssistantService extends Service {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicLong NEXT_REQ_ID = new AtomicLong(1);
+    private static final AtomicLong NEXT_VOICE_CAPTURE_ID = new AtomicLong(1);
     private static final Random RNG = new Random();
 
     private static volatile FloatingAssistantService instance;
@@ -155,12 +157,16 @@ public final class FloatingAssistantService extends Service {
     private static volatile String[] modeSubs = new String[] {"Быстрый ответ", "Новая вкладка", "Новая вкладка"};
     private static volatile String lastStatus = "";
     private static volatile String lastReply = "";
+    private static volatile OverlayActionsHelper.SpotlightSpec lastSpotlight = null;
     private static volatile boolean lastBusy = false;
     private static volatile boolean lastUnread = false;
 
     private WindowManager wm;
     private BroadcastReceiver screenOffReceiver;
+    private BroadcastReceiver userPresentReceiver;
     private BroadcastReceiver captureStateReceiver;
+    private OverlaySpotlightView spotlightController;
+    private OverlayRecallCard recallCard;
 
     // Floating edge handle / active corner mascot window
     private FrameLayout dotRoot;
@@ -209,6 +215,7 @@ public final class FloatingAssistantService extends Service {
     private ImageView shareThumbView;
     private TextView shareTitleView;
     private TextView shareSubView;
+    private LinearLayout actionChipsRow;
 
     // Single unified bottom composer capsule (text mode <-> voice recording <-> transcribing)
     private FrameLayout composerFrame;
@@ -216,6 +223,8 @@ public final class FloatingAssistantService extends Service {
     private FrameLayout screenBtn;
     private GlyphView screenGlyph;
     private EditText promptInput;
+    private FrameLayout enhanceBtn;
+    private GlyphView enhanceGlyph;
     private FrameLayout micBtn;
     private FrameLayout sendBtn;
 
@@ -234,6 +243,14 @@ public final class FloatingAssistantService extends Service {
     private boolean voiceRecording = false;
     private boolean voicePaused = false;
     private boolean voiceTranscribing = false;
+    private long activeVoiceCaptureId = 0L;
+    private boolean voiceUsingFgs = false;
+    private boolean enhancing = false;
+    private long activeEnhanceReqId = 0L;
+    private boolean enhanceUndoAvailable = false;
+    private String preEnhanceDraft = "";
+    private boolean suppressingDraftWatcher = false;
+    private OverlayActionsHelper.SpotlightSpec pendingSpotlight = null;
     private long voiceElapsedMs = 0L;
     private long voiceStartedAtMs = 0L;
     private int savedSelectionStart = -1;
@@ -347,6 +364,7 @@ public final class FloatingAssistantService extends Service {
         if (locked) {
             lastReply = "";
             lastStatus = "";
+            lastSpotlight = null;
             lastBusy = false;
             lastUnread = false;
             FloatingAssistantService svc = instance;
@@ -382,13 +400,22 @@ public final class FloatingAssistantService extends Service {
         if (appLocked) {
             return;
         }
+        OverlayActionsHelper.ParsedReply parsed = OverlayActionsHelper.parseReplySpotlight(reply);
         lastStatus = status != null ? status : "";
-        lastReply = reply != null ? reply : "";
+        lastReply = parsed.cleanText;
+        if (parsed.spotlight != null) {
+            lastSpotlight = parsed.spotlight;
+        } else if (busy && TextUtils.isEmpty(parsed.cleanText)) {
+            lastSpotlight = null;
+        }
         lastBusy = busy;
         lastUnread = unread;
         FloatingAssistantService svc = instance;
         if (svc != null) {
-            MAIN.post(svc::refreshStatusUi);
+            MAIN.post(() -> {
+                svc.pendingSpotlight = lastSpotlight;
+                svc.refreshStatusUi();
+            });
         }
     }
 
@@ -399,6 +426,98 @@ public final class FloatingAssistantService extends Service {
         FloatingAssistantService svc = instance;
         if (svc != null) {
             MAIN.post(() -> svc.applyVoiceDraft(text, error));
+        }
+    }
+
+    static void deliverEnhanceResult(long reqId, String text, String error) {
+        if (appLocked) {
+            return;
+        }
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(() -> svc.applyEnhanceResult(reqId, text, error));
+        }
+    }
+
+    static void deliverHandoffResult(Context context, long reqId, boolean ok, String message) {
+        if (appLocked) {
+            return;
+        }
+        final Context appCtx = context != null
+                ? context.getApplicationContext()
+                : (instance != null ? instance.getApplicationContext() : null);
+        MAIN.post(() -> {
+            String toastText = ok
+                    ? (!TextUtils.isEmpty(message) ? message : "Отправлено на комп")
+                    : (!TextUtils.isEmpty(message) ? message : "Не удалось отправить на комп");
+            if (appCtx != null) {
+                Toast.makeText(appCtx, toastText, Toast.LENGTH_SHORT).show();
+            }
+            FloatingAssistantService svc = instance;
+            if (svc != null && svc.cardVisible && svc.statusLineView != null && !ok) {
+                svc.statusLineView.setText(toastText);
+                svc.statusLineView.setTextColor(COL_ERROR);
+                svc.statusLineView.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
+    static void deliverRecallEntries(long reqId, String entriesJson, String error) {
+        if (appLocked) {
+            return;
+        }
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(() -> {
+                if (svc.recallCard != null) {
+                    svc.recallCard.deliverEntries(reqId, entriesJson, error);
+                }
+            });
+        }
+    }
+
+    static void showSpotlightFromNative(float x, float y, float w, float h, String caption) {
+        if (appLocked) {
+            return;
+        }
+        lastSpotlight = new OverlayActionsHelper.SpotlightSpec(x, y, w, h, caption);
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(() -> {
+                svc.pendingSpotlight = lastSpotlight;
+                if (svc.spotlightController != null) {
+                    svc.spotlightController.show(x, y, w, h, caption);
+                }
+                svc.refreshActionChips();
+            });
+        }
+    }
+
+    static void clearSpotlightFromNative() {
+        lastSpotlight = null;
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(() -> {
+                svc.pendingSpotlight = null;
+                if (svc.spotlightController != null) {
+                    svc.spotlightController.dismissImmediate();
+                }
+                svc.refreshActionChips();
+            });
+        }
+    }
+
+    static void handoffToDesktop(
+            Context context, String kind, String title, String text, String url, String prompt) {
+        if (appLocked) {
+            return;
+        }
+        long reqId = NEXT_REQ_ID.getAndIncrement();
+        boolean dispatched = StencilActivity.deliverOverlayHandoff(reqId, kind, title, text, url, prompt);
+        if (!dispatched && context != null) {
+            Context appCtx = context.getApplicationContext();
+            MAIN.post(() -> Toast.makeText(
+                    appCtx, "Открой основное приложение один раз", Toast.LENGTH_SHORT).show());
         }
     }
 
@@ -476,7 +595,31 @@ public final class FloatingAssistantService extends Service {
         super.onCreate();
         instance = this;
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        spotlightController = new OverlaySpotlightView(this, wm);
+        recallCard = new OverlayRecallCard(this, wm, new OverlayRecallCard.Callback() {
+            @Override
+            public void onSendToDesktop(OverlayRecallCard.RecallItem item) {
+                if (appLocked || item == null) {
+                    return;
+                }
+                String url = OverlayActionsHelper.extractFirstUrl(item.text);
+                handoffToDesktop(
+                        FloatingAssistantService.this,
+                        "recall",
+                        TextUtils.isEmpty(item.title) ? "Мелькнуло" : item.title,
+                        item.text,
+                        url,
+                        "");
+                syncDotVisibility();
+            }
+
+            @Override
+            public void onDismissed() {
+                syncDotVisibility();
+            }
+        });
         registerScreenOff();
+        registerUserPresent();
         registerCaptureStateReceiver();
         ScreenCaptureService.ping(this);
         scheduleCaptureAutoRecover();
@@ -538,6 +681,13 @@ public final class FloatingAssistantService extends Service {
             }
             screenOffReceiver = null;
         }
+        if (userPresentReceiver != null) {
+            try {
+                unregisterReceiver(userPresentReceiver);
+            } catch (Exception ignored) {
+            }
+            userPresentReceiver = null;
+        }
         if (captureStateReceiver != null) {
             try {
                 unregisterReceiver(captureStateReceiver);
@@ -556,21 +706,13 @@ public final class FloatingAssistantService extends Service {
             @Override
             public void onReceive(Context context, Intent intent) {
                 if (intent != null && Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
-                    if (StencilActivity.isAppLockEnabledStatic(context)) {
+                    boolean lockAfter = StencilActivity.isAppLockEnabledStatic(context);
+                    if (lockAfter) {
                         appLocked = true;
-                        handleLocked();
-                    } else {
-                        // Save battery while screen is off: fold dock & pause mascot animators.
-                        MAIN.post(() -> {
-                            dismissDockImmediate();
-                            if (headerMascot != null) {
-                                headerMascot.pauseAnimations();
-                            }
-                            if (cornerMascot != null) {
-                                cornerMascot.pauseAnimations();
-                            }
-                        });
                     }
+                    // Unconditionally tear down ALL overlays, cancel animators, stop
+                    // recording/FGS, and zero PCM/draft/recall memory on screen off.
+                    MAIN.post(FloatingAssistantService.this::handleLocked);
                 }
             }
         };
@@ -579,6 +721,33 @@ public final class FloatingAssistantService extends Service {
             registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(screenOffReceiver, filter);
+        }
+    }
+
+    private void registerUserPresent() {
+        if (userPresentReceiver != null) {
+            return;
+        }
+        userPresentReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent != null && Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                    MAIN.post(() -> {
+                        if (!appLocked && isEnabled(FloatingAssistantService.this)
+                                && canDrawOverlays(FloatingAssistantService.this)
+                                && !hostForeground) {
+                            ensureDotMounted();
+                            syncDotVisibility();
+                        }
+                    });
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(Intent.ACTION_USER_PRESENT);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(userPresentReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(userPresentReceiver, filter);
         }
     }
 
@@ -608,15 +777,29 @@ public final class FloatingAssistantService extends Service {
         MAIN.removeCallbacks(voiceTick);
         MAIN.removeCallbacks(autoCollapseRunnable);
         MAIN.removeCallbacks(dockIdleSleepRunnable);
-        if (voiceRecording) {
+        if (voiceRecording || activeVoiceCaptureId != 0L) {
+            long cid = activeVoiceCaptureId;
+            boolean useFgs = voiceUsingFgs;
             voiceRecording = false;
             voicePaused = false;
-            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
+            activeVoiceCaptureId = 0L;
+            voiceUsingFgs = false;
+            if (useFgs) {
+                VoiceCaptureService.cancelOverlayCapture(cid);
+            } else {
+                VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, cid);
+            }
         }
         voiceTranscribing = false;
+        enhancing = false;
+        activeEnhanceReqId = 0L;
+        enhanceUndoAvailable = false;
+        preEnhanceDraft = "";
         capturingScreen = false;
         savedDraftText = "";
         pendingSharedText = "";
+        pendingSpotlight = null;
+        lastSpotlight = null;
         deletePendingTempFiles();
         pendingImagePaths.clear();
         pendingIsScreenshot = false;
@@ -624,6 +807,12 @@ public final class FloatingAssistantService extends Service {
     }
 
     private void teardownAllViews() {
+        if (spotlightController != null) {
+            spotlightController.dismissImmediate();
+        }
+        if (recallCard != null) {
+            recallCard.clearAndDismissImmediate();
+        }
         dismissDockImmediate();
         dismissCardImmediate();
         hideDismissTarget();
@@ -811,7 +1000,9 @@ public final class FloatingAssistantService extends Service {
         if (dotRoot == null) {
             return;
         }
-        boolean show = !appLocked && !cardVisible && !dockVisible && !hostForeground && !dictationOverlayActive;
+        boolean recallOpen = recallCard != null && recallCard.isShowing();
+        boolean show = !appLocked && !cardVisible && !dockVisible && !recallOpen
+                && !hostForeground && !dictationOverlayActive;
         dotRoot.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
         if (!show && cornerMascot != null) {
             cornerMascot.pauseAnimations();
@@ -1423,6 +1614,12 @@ public final class FloatingAssistantService extends Service {
         });
         addDockSlot(agBtn);
 
+        // 5b. Instant Recall ("Мелькнуло" — on-demand GET /v1/ring/recent, zero idle polling)
+        DockIconButton recallBtn = new DockIconButton(this, GlyphView.KIND_RECALL, COL_ACCENT, false, false);
+        recallBtn.setContentDescription("Мелькнуло");
+        recallBtn.setOnClickListener(v -> openRecallFromOverlay());
+        addDockSlot(recallBtn);
+
         // 6. PC quick jump (returns straight to Tern workspace)
         DockIconButton pcBtn = new DockIconButton(this, GlyphView.KIND_PC, COL_TEXT_SECONDARY, false, false);
         pcBtn.setContentDescription("ПК / Tern");
@@ -1599,6 +1796,22 @@ public final class FloatingAssistantService extends Service {
                 return true;
             default:
                 return false;
+        }
+    }
+
+    private void openRecallFromOverlay() {
+        if (appLocked || recallCard == null || !canDrawOverlays(this)) {
+            return;
+        }
+        dismissDockImmediate();
+        if (cardVisible) {
+            hideCard();
+        }
+        long reqId = NEXT_REQ_ID.getAndIncrement();
+        recallCard.showLoading(reqId);
+        syncDotVisibility();
+        if (!StencilActivity.deliverOverlayRecallFetch(reqId)) {
+            recallCard.deliverEntries(reqId, "[]", "Открой основное приложение один раз");
         }
     }
 
@@ -1842,6 +2055,7 @@ public final class FloatingAssistantService extends Service {
             refreshHeaderAndMenu();
             refreshStatusUi();
             refreshSharePreview();
+            refreshActionChips();
             refreshComposerVisibility();
             return;
         }
@@ -1875,20 +2089,9 @@ public final class FloatingAssistantService extends Service {
             DisplayMetrics dm = getResources().getDisplayMetrics();
             int cardWidth = Math.min(dm.widthPixels - dp(24), dp(400));
 
-            GradientDrawable winBg = new GradientDrawable();
-            winBg.setCornerRadius(dpf(28));
-            winBg.setColor(hasBlur ? COL_CARD_BLUR : COL_CARD_SOLID);
-            winBg.setStroke(dp(1), COL_HAIRLINE_CARD);
-            w.setBackgroundDrawable(winBg);
-            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            OverlayActionsHelper.applyCardWindowSurface(this, w, wm, 28f);
             w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                     | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH);
-            if (Build.VERSION.SDK_INT >= 31 && hasBlur) {
-                try {
-                    w.setBackgroundBlurRadius(80);
-                } catch (Throwable ignored) {
-                }
-            }
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.type = overlayType();
             lp.width = cardWidth;
@@ -1959,6 +2162,7 @@ public final class FloatingAssistantService extends Service {
             refreshHeaderAndMenu();
             refreshStatusUi();
             refreshSharePreview();
+            refreshActionChips();
             refreshComposerVisibility();
         } catch (Exception e) {
             Log.w(TAG, "failed to show floating assistant dialog", e);
@@ -2184,6 +2388,20 @@ public final class FloatingAssistantService extends Service {
         View spacer = new View(this);
         head.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
+        // Compact on-demand "Мелькнуло" recall button (zero idle polling)
+        FrameLayout recallHit = new FrameLayout(this);
+        FrameLayout recallCircle = new FrameLayout(this);
+        GradientDrawable recallBg = new GradientDrawable();
+        recallBg.setShape(GradientDrawable.OVAL);
+        recallBg.setColor(COL_SUB_SURFACE);
+        recallCircle.setBackground(recallBg);
+        GlyphView recallGlyph = new GlyphView(this, GlyphView.KIND_RECALL, COL_ACCENT, dp(13));
+        recallCircle.addView(recallGlyph, new FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER));
+        recallHit.addView(recallCircle, new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
+        recallHit.setContentDescription("Мелькнуло");
+        recallHit.setOnClickListener(v -> openRecallFromOverlay());
+        head.addView(recallHit, new LinearLayout.LayoutParams(dp(40), dp(44)));
+
         // 48×48dp touch target containing a crisp 28×28dp circular close icon
         FrameLayout closeHit = new FrameLayout(this);
         FrameLayout closeCircle = new FrameLayout(this);
@@ -2305,6 +2523,15 @@ public final class FloatingAssistantService extends Service {
         sharePreviewBox.setVisibility(View.GONE);
         root.addView(sharePreviewBox, shBoxLp);
 
+        // ── 4b. Calm Quick-Action Chips Row ("Суть" / "На комп" / "Ответить" / "Показать")
+        actionChipsRow = new LinearLayout(this);
+        actionChipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionChipsRow.setGravity(Gravity.CENTER_VERTICAL);
+        actionChipsRow.setPadding(dp(2), 0, dp(2), dp(8));
+        actionChipsRow.setVisibility(View.GONE);
+        root.addView(actionChipsRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         // ── 5. Unified Bottom Composer Capsule (54dp min height, 27dp radius)
         composerFrame = new FrameLayout(this);
         GradientDrawable compBg = new GradientDrawable();
@@ -2350,6 +2577,13 @@ public final class FloatingAssistantService extends Service {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (!suppressingDraftWatcher) {
+                    enhanceUndoAvailable = false;
+                    if (enhancing) {
+                        enhancing = false;
+                        activeEnhanceReqId = 0L;
+                    }
+                }
                 refreshComposerVisibility();
             }
             @Override
@@ -2358,6 +2592,14 @@ public final class FloatingAssistantService extends Service {
         textComposerRow.addView(
                 promptInput,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        enhanceBtn = new FrameLayout(this);
+        enhanceGlyph = new GlyphView(this, GlyphView.KIND_SPARKLE, COL_TEXT_SECONDARY, dp(17));
+        enhanceBtn.addView(enhanceGlyph, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        enhanceBtn.setContentDescription("Улучшить");
+        enhanceBtn.setOnClickListener(v -> triggerInlineEnhanceOrUndo());
+        enhanceBtn.setVisibility(View.GONE);
+        textComposerRow.addView(enhanceBtn, new LinearLayout.LayoutParams(dp(36), dp(38)));
 
         micBtn = new FrameLayout(this);
         GlyphView micGlyph = new GlyphView(this, GlyphView.KIND_MIC, COL_TEXT_PRIMARY, dp(19));
@@ -2551,10 +2793,25 @@ public final class FloatingAssistantService extends Service {
         transcribingRow.setVisibility(voiceTranscribing ? View.VISIBLE : View.GONE);
 
         if (sendBtn != null && promptInput != null) {
-            boolean hasDraft = !promptInput.getText().toString().trim().isEmpty()
+            String draft = promptInput.getText().toString().trim();
+            boolean hasDraft = !draft.isEmpty()
                     || !pendingSharedText.isEmpty()
                     || !pendingImagePaths.isEmpty();
             sendBtn.setVisibility(hasDraft ? View.VISIBLE : View.GONE);
+            if (enhanceBtn != null && enhanceGlyph != null) {
+                boolean showEnhance = !voiceRecording && !voiceTranscribing
+                        && (enhanceUndoAvailable || enhancing || draft.length() >= 3);
+                enhanceBtn.setVisibility(showEnhance ? View.VISIBLE : View.GONE);
+                if (enhanceUndoAvailable) {
+                    enhanceGlyph.setKind(GlyphView.KIND_UNDO);
+                    enhanceGlyph.setColor(COL_ACCENT);
+                    enhanceBtn.setContentDescription("Вернуть исходный текст");
+                } else {
+                    enhanceGlyph.setKind(GlyphView.KIND_SPARKLE);
+                    enhanceGlyph.setColor(enhancing ? COL_ACCENT : COL_TEXT_SECONDARY);
+                    enhanceBtn.setContentDescription("Улучшить");
+                }
+            }
         }
         if (screenGlyph != null) {
             int col = pendingIsScreenshot
@@ -2562,6 +2819,184 @@ public final class FloatingAssistantService extends Service {
                     : (ScreenCaptureService.isAvailable(this) ? COL_TEXT_PRIMARY : COL_PLACEHOLDER);
             screenGlyph.setColor(col);
         }
+        refreshActionChips();
+    }
+
+    private void refreshActionChips() {
+        if (actionChipsRow == null) {
+            return;
+        }
+        actionChipsRow.removeAllViews();
+        if (voiceRecording || voiceTranscribing) {
+            actionChipsRow.setVisibility(View.GONE);
+            return;
+        }
+        boolean hasContext = !TextUtils.isEmpty(pendingSharedText)
+                || !pendingImagePaths.isEmpty()
+                || !TextUtils.isEmpty(lastReply);
+        boolean hasSpotlight = pendingSpotlight != null;
+        if (!hasContext && !hasSpotlight) {
+            actionChipsRow.setVisibility(View.GONE);
+            return;
+        }
+
+        if (hasSpotlight) {
+            TextView showChip = OverlayActionsHelper.makeActionChip(this, "Показать", true, () -> {
+                OverlayActionsHelper.SpotlightSpec sp = pendingSpotlight;
+                if (sp != null && spotlightController != null) {
+                    spotlightController.show(sp.x, sp.y, sp.w, sp.h, sp.caption);
+                    hideCard();
+                }
+            });
+            addActionChipView(showChip, false);
+        }
+
+        if (!hasSpotlight) {
+            TextView essenceChip = OverlayActionsHelper.makeActionChip(this, "Суть", false, () -> {
+                selectedMode = 0;
+                if (!TextUtils.isEmpty(pendingSharedText) || !pendingImagePaths.isEmpty()) {
+                    if (promptInput != null) {
+                        setPromptProgrammatically("Дай краткую суть без лишних вступлений.");
+                    }
+                    submitOverlayPrompt();
+                } else if (!TextUtils.isEmpty(lastReply)) {
+                    if (promptInput != null) {
+                        setPromptProgrammatically("Сократи это до 2–3 главных пунктов.");
+                    }
+                    submitOverlayPrompt();
+                } else {
+                    captureScreenFromCard();
+                }
+            });
+            addActionChipView(essenceChip, false);
+
+            TextView pcChip = OverlayActionsHelper.makeActionChip(this, "На комп", true, this::triggerHandoffFromCard);
+            addActionChipView(pcChip, true);
+        } else {
+            TextView pcChip = OverlayActionsHelper.makeActionChip(this, "На комп", false, this::triggerHandoffFromCard);
+            addActionChipView(pcChip, true);
+        }
+
+        TextView replyChip = OverlayActionsHelper.makeActionChip(this, "Ответить", false, () -> {
+            if (promptInput != null) {
+                promptInput.requestFocus();
+                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.showSoftInput(promptInput, InputMethodManager.SHOW_IMPLICIT);
+                }
+                scheduleCardImeSync();
+            }
+        });
+        addActionChipView(replyChip, true);
+
+        actionChipsRow.setVisibility(View.VISIBLE);
+    }
+
+    private void addActionChipView(TextView chip, boolean addLeftMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (addLeftMargin) {
+            lp.leftMargin = dp(8);
+        }
+        actionChipsRow.addView(chip, lp);
+    }
+
+    private void setPromptProgrammatically(String text) {
+        if (promptInput == null) {
+            return;
+        }
+        suppressingDraftWatcher = true;
+        try {
+            promptInput.setText(text);
+            promptInput.setSelection(promptInput.getText().length());
+            savedDraftText = text;
+        } finally {
+            suppressingDraftWatcher = false;
+        }
+    }
+
+    private void triggerInlineEnhanceOrUndo() {
+        if (appLocked || promptInput == null) {
+            return;
+        }
+        if (enhanceUndoAvailable) {
+            enhanceUndoAvailable = false;
+            setPromptProgrammatically(preEnhanceDraft);
+            preEnhanceDraft = "";
+            refreshComposerVisibility();
+            return;
+        }
+        if (enhancing) {
+            return;
+        }
+        String raw = promptInput.getText().toString().trim();
+        if (raw.length() < 3) {
+            return;
+        }
+        preEnhanceDraft = promptInput.getText().toString();
+        long reqId = NEXT_REQ_ID.getAndIncrement();
+        activeEnhanceReqId = reqId;
+        enhancing = true;
+        refreshComposerVisibility();
+        if (statusLineView != null) {
+            statusLineView.setText("Улучшаю…");
+            statusLineView.setTextColor(COL_PLACEHOLDER);
+            statusLineView.setVisibility(View.VISIBLE);
+        }
+        String rewriteMode = selectedMode == 0 ? "ru_chat" : "code_prompt";
+        String recentSummary = !TextUtils.isEmpty(pendingSharedText)
+                ? pendingSharedText.trim()
+                : (!TextUtils.isEmpty(lastReply) ? lastReply.trim() : "");
+        if (recentSummary.length() > 280) {
+            recentSummary = recentSummary.substring(0, 280);
+        }
+        if (!StencilActivity.deliverOverlayEnhance(reqId, raw, rewriteMode, recentSummary)) {
+            enhancing = false;
+            activeEnhanceReqId = 0L;
+            refreshComposerVisibility();
+            if (statusLineView != null) {
+                statusLineView.setText("Открой основное приложение один раз");
+                statusLineView.setTextColor(COL_ERROR);
+                statusLineView.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    private void applyEnhanceResult(long reqId, String text, String error) {
+        if (!enhancing || reqId != activeEnhanceReqId) {
+            return;
+        }
+        enhancing = false;
+        activeEnhanceReqId = 0L;
+        if (!TextUtils.isEmpty(error) || TextUtils.isEmpty(text)) {
+            refreshComposerVisibility();
+            if (statusLineView != null) {
+                statusLineView.setText(!TextUtils.isEmpty(error) ? error : "Не удалось улучшить");
+                statusLineView.setTextColor(COL_ERROR);
+                statusLineView.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        enhanceUndoAvailable = true;
+        setPromptProgrammatically(text.trim());
+        if (statusLineView != null && "Улучшаю…".equals(statusLineView.getText().toString())) {
+            statusLineView.setVisibility(View.GONE);
+        }
+        refreshComposerVisibility();
+    }
+
+    private void triggerHandoffFromCard() {
+        if (appLocked) {
+            return;
+        }
+        String draft = promptInput != null ? promptInput.getText().toString().trim() : "";
+        OverlayActionsHelper.HandoffPayload payload = OverlayActionsHelper.buildHandoffPayload(
+                pendingSharedText, draft, lastReply, "");
+        if (TextUtils.isEmpty(payload.text) && TextUtils.isEmpty(payload.url)) {
+            Toast.makeText(this, "Добавь текст или ссылку", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        handoffToDesktop(this, "open_and_analyze", payload.title, payload.text, payload.url, draft);
     }
 
     private void refreshStatusUi() {
@@ -2597,6 +3032,7 @@ public final class FloatingAssistantService extends Service {
             }
         }
         refreshHeaderAndMenu();
+        refreshActionChips();
 
         // After launching a background agent tab, show crisp confirmation briefly then collapse.
         if (cardVisible && !lastBusy && lastReply.isEmpty() && lastStatus.endsWith("✓") && selectedMode != 0) {
@@ -2822,16 +3258,65 @@ public final class FloatingAssistantService extends Service {
             savedSelectionStart = Math.max(0, promptInput.getSelectionStart());
             savedSelectionEnd = Math.max(savedSelectionStart, promptInput.getSelectionEnd());
         }
-        String res = VoiceRecorder.startOwned(this, VoiceRecorder.OWNER_OVERLAY, 0L, null);
-        if (!"ok".equals(res)) {
-            String msg = res.startsWith("error:") ? res.substring(6).trim() : res;
-            if (statusLineView != null) {
-                statusLineView.setText(msg.isEmpty() ? "Микрофон недоступен в фоне" : msg);
-                statusLineView.setTextColor(COL_ERROR);
-                statusLineView.setVisibility(View.VISIBLE);
+        final long captureId = NEXT_VOICE_CAPTURE_ID.getAndIncrement();
+        VoiceCaptureService.OverlayCallback cb = new VoiceCaptureService.OverlayCallback() {
+            @Override
+            public void onStarted(long id) {
+                MAIN.post(() -> {
+                    if (appLocked || id != activeVoiceCaptureId) {
+                        VoiceCaptureService.cancelOverlayCapture(id);
+                    }
+                });
             }
-            return;
+
+            @Override
+            public void onFinished(long id, byte[] pcm) {
+                MAIN.post(() -> handleOverlayVoiceFinished(id, pcm));
+            }
+
+            @Override
+            public void onCancelled(long id, String error) {
+                MAIN.post(() -> {
+                    if (id != activeVoiceCaptureId) {
+                        return;
+                    }
+                    MAIN.removeCallbacks(voiceTick);
+                    voiceRecording = false;
+                    voicePaused = false;
+                    activeVoiceCaptureId = 0L;
+                    voiceUsingFgs = false;
+                    setCardKeepScreenOn(false);
+                    if (headerMascot != null) {
+                        headerMascot.setListeningLevel(0f);
+                        headerMascot.setSleeping(false);
+                    }
+                    refreshComposerVisibility();
+                    if (!TextUtils.isEmpty(error) && statusLineView != null) {
+                        statusLineView.setText(error);
+                        statusLineView.setTextColor(COL_ERROR);
+                        statusLineView.setVisibility(View.VISIBLE);
+                    }
+                });
+            }
+        };
+
+        String res = VoiceCaptureService.startOverlayCapture(this, captureId, cb);
+        boolean usingFgs = "starting".equals(res);
+        if (!usingFgs) {
+            // Fallback only if FGS launch failed (never bypasses exclusive owner lock).
+            String direct = VoiceRecorder.startOwned(this, VoiceRecorder.OWNER_OVERLAY, captureId, null);
+            if (!"ok".equals(direct)) {
+                String msg = direct.startsWith("error:") ? direct.substring(6).trim() : direct;
+                if (statusLineView != null) {
+                    statusLineView.setText(msg.isEmpty() ? "Микрофон недоступен в фоне" : msg);
+                    statusLineView.setTextColor(COL_ERROR);
+                    statusLineView.setVisibility(View.VISIBLE);
+                }
+                return;
+            }
         }
+        activeVoiceCaptureId = captureId;
+        voiceUsingFgs = usingFgs;
         voiceRecording = true;
         voicePaused = false;
         setCardKeepScreenOn(true);
@@ -2856,7 +3341,11 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         if (voicePaused) {
-            VoiceRecorder.resumeOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
+            if (voiceUsingFgs) {
+                VoiceCaptureService.resumeOverlayCapture(activeVoiceCaptureId);
+            } else {
+                VoiceRecorder.resumeOwned(VoiceRecorder.OWNER_OVERLAY, activeVoiceCaptureId);
+            }
             voicePaused = false;
             setCardKeepScreenOn(true);
             voiceStartedAtMs = System.currentTimeMillis();
@@ -2867,7 +3356,11 @@ public final class FloatingAssistantService extends Service {
                 headerMascot.setSleeping(false);
             }
         } else {
-            VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
+            if (voiceUsingFgs) {
+                VoiceCaptureService.pauseOverlayCapture(activeVoiceCaptureId);
+            } else {
+                VoiceRecorder.pauseOwned(VoiceRecorder.OWNER_OVERLAY, activeVoiceCaptureId);
+            }
             voiceElapsedMs += Math.max(0L, System.currentTimeMillis() - voiceStartedAtMs);
             voicePaused = true;
             setCardKeepScreenOn(false);
@@ -2883,10 +3376,18 @@ public final class FloatingAssistantService extends Service {
 
     private void cancelVoiceCapture() {
         MAIN.removeCallbacks(voiceTick);
+        long cid = activeVoiceCaptureId;
+        boolean useFgs = voiceUsingFgs;
         voiceRecording = false;
         voicePaused = false;
+        activeVoiceCaptureId = 0L;
+        voiceUsingFgs = false;
         setCardKeepScreenOn(false);
-        VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
+        if (useFgs) {
+            VoiceCaptureService.cancelOverlayCapture(cid);
+        } else {
+            VoiceRecorder.cancelOwned(VoiceRecorder.OWNER_OVERLAY, cid);
+        }
         if (headerMascot != null) {
             headerMascot.setListeningLevel(0f);
             headerMascot.setSleeping(false);
@@ -2899,6 +3400,8 @@ public final class FloatingAssistantService extends Service {
             return;
         }
         MAIN.removeCallbacks(voiceTick);
+        long cid = activeVoiceCaptureId;
+        boolean useFgs = voiceUsingFgs;
         voiceRecording = false;
         voicePaused = false;
         setCardKeepScreenOn(false);
@@ -2906,8 +3409,28 @@ public final class FloatingAssistantService extends Service {
             headerMascot.setListeningLevel(0f);
             headerMascot.setSleeping(false);
         }
-        byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_OVERLAY, 0L);
-        if (pcm == null || pcm.length < 1600) {
+        if (useFgs) {
+            voiceTranscribing = true;
+            refreshComposerVisibility();
+            VoiceCaptureService.finishOverlayCapture(cid);
+            return;
+        }
+        activeVoiceCaptureId = 0L;
+        voiceUsingFgs = false;
+        byte[] pcm = VoiceRecorder.stopOwned(VoiceRecorder.OWNER_OVERLAY, cid);
+        handleOverlayVoiceFinished(cid, pcm);
+    }
+
+    private void handleOverlayVoiceFinished(long captureId, byte[] pcm) {
+        if (activeVoiceCaptureId == captureId) {
+            activeVoiceCaptureId = 0L;
+            voiceUsingFgs = false;
+        }
+        if (appLocked || pcm == null || pcm.length < 1600) {
+            if (pcm != null) {
+                Arrays.fill(pcm, (byte) 0);
+            }
+            voiceTranscribing = false;
             refreshComposerVisibility();
             return;
         }
@@ -2917,6 +3440,7 @@ public final class FloatingAssistantService extends Service {
             StencilActivity.deliverOverlayVoicePcm(pcm);
         } catch (Throwable t) {
             Log.w(TAG, "overlay voice JNI unavailable", t);
+            Arrays.fill(pcm, (byte) 0);
             voiceTranscribing = false;
             refreshComposerVisibility();
         }
@@ -2979,8 +3503,16 @@ public final class FloatingAssistantService extends Service {
             return;
         }
 
-        promptInput.setText("");
-        savedDraftText = "";
+        enhanceUndoAvailable = false;
+        preEnhanceDraft = "";
+        enhancing = false;
+        activeEnhanceReqId = 0L;
+        pendingSpotlight = null;
+        lastSpotlight = null;
+        if (spotlightController != null) {
+            spotlightController.dismissImmediate();
+        }
+        setPromptProgrammatically("");
         pendingSharedText = "";
         pendingImagePaths.clear();
         pendingIsScreenshot = false;
@@ -3755,6 +4287,9 @@ public final class FloatingAssistantService extends Service {
         static final int KIND_SUMMARY = 12;
         static final int KIND_TRANSLATE = 13;
         static final int KIND_TRIM = 14;
+        static final int KIND_SPARKLE = 15;
+        static final int KIND_UNDO = 16;
+        static final int KIND_RECALL = 17;
 
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -3928,6 +4463,46 @@ public final class FloatingAssistantService extends Service {
                     canvas.drawLine(cx - r * 0.40f, cy + r * 0.34f, cx - r * 0.16f, cy, stroke);
                     canvas.drawLine(cx + r * 0.40f, cy - r * 0.34f, cx + r * 0.16f, cy, stroke);
                     canvas.drawLine(cx + r * 0.40f, cy + r * 0.34f, cx + r * 0.16f, cy, stroke);
+                    break;
+                }
+                case KIND_SPARKLE: {
+                    // Calm 4-point sparkle + micro dot for inline prompt enhance
+                    Path sp = new Path();
+                    sp.moveTo(cx - r * 0.08f, cy - r * 0.86f);
+                    sp.quadTo(cx + r * 0.04f, cy - r * 0.10f, cx + r * 0.78f, cy - r * 0.02f);
+                    sp.quadTo(cx + r * 0.04f, cy + r * 0.08f, cx - r * 0.08f, cy + r * 0.84f);
+                    sp.quadTo(cx - r * 0.18f, cy + r * 0.08f, cx - r * 0.86f, cy - r * 0.02f);
+                    sp.quadTo(cx - r * 0.18f, cy - r * 0.10f, cx - r * 0.08f, cy - r * 0.86f);
+                    sp.close();
+                    canvas.drawPath(sp, stroke);
+                    canvas.drawCircle(cx + r * 0.62f, cy - r * 0.62f, r * 0.15f, fill);
+                    break;
+                }
+                case KIND_UNDO: {
+                    // Crisp curved undo arrow
+                    Path u = new Path();
+                    u.moveTo(cx - r * 0.68f, cy - r * 0.22f);
+                    u.lineTo(cx + r * 0.14f, cy - r * 0.22f);
+                    u.cubicTo(cx + r * 0.78f, cy - r * 0.22f, cx + r * 0.78f, cy + r * 0.62f, cx + r * 0.10f, cy + r * 0.62f);
+                    u.lineTo(cx - r * 0.32f, cy + r * 0.62f);
+                    canvas.drawPath(u, stroke);
+                    Path tip = new Path();
+                    tip.moveTo(cx - r * 0.36f, cy - r * 0.56f);
+                    tip.lineTo(cx - r * 0.72f, cy - r * 0.22f);
+                    tip.lineTo(cx - r * 0.36f, cy + r * 0.12f);
+                    canvas.drawPath(tip, stroke);
+                    break;
+                }
+                case KIND_RECALL: {
+                    // Calm 60s rewind arc + center ember dot ("Мелькнуло")
+                    RectF arc = new RectF(cx - r * 0.76f, cy - r * 0.76f, cx + r * 0.76f, cy + r * 0.76f);
+                    canvas.drawArc(arc, -155f, 290f, false, stroke);
+                    Path tip = new Path();
+                    tip.moveTo(cx - r * 0.86f, cy - r * 0.12f);
+                    tip.lineTo(cx - r * 0.68f, cy - r * 0.56f);
+                    tip.lineTo(cx - r * 0.28f, cy - r * 0.34f);
+                    canvas.drawPath(tip, stroke);
+                    canvas.drawCircle(cx, cy, r * 0.20f, fill);
                     break;
                 }
                 default:

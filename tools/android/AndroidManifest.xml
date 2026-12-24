@@ -173,6 +173,18 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+        <!-- 1-Tap Desktop Handoff Share Target ("На комп · Открыть в Tern") -->
+        <activity-alias
+            android:name="so.stencil.platform.QuickShareDesktopAlias"
+            android:targetActivity="so.stencil.platform.QuickShareActivity"
+            android:exported="true"
+            android:label="На комп · Открыть в Tern">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
         <!-- A notification's buttons answer it without opening Tern; only
              Tern's own notifications may send to it. -->
         <receiver

@@ -246,6 +246,11 @@ public final class StencilActivity extends NativeActivity {
     private static native void nativeOverlayAction(
             long reqId, String mode, String prompt, String sharedText, String[] imagePaths);
     private static native void nativeOverlayVoicePcm(byte[] pcm);
+    private static native void nativeOverlayEnhance(
+            long reqId, String text, String mode, String recentSummary);
+    private static native void nativeOverlayHandoff(
+            long reqId, String kind, String title, String text, String url, String prompt);
+    private static native void nativeOverlayRecallFetch(long reqId);
     private static native void nativeDictationEvent(
             long captureId, int kind, String message, byte[] pcm);
 
@@ -280,6 +285,48 @@ public final class StencilActivity extends NativeActivity {
             nativeOverlayVoicePcm(pcm);
         } catch (UnsatisfiedLinkError e) {
             Log.w(TAG, "nativeOverlayVoicePcm not bound", e);
+        }
+    }
+
+    static boolean deliverOverlayEnhance(
+            long reqId, String text, String mode, String recentSummary) {
+        try {
+            nativeOverlayEnhance(
+                    reqId,
+                    text != null ? text : "",
+                    mode != null ? mode : "ru_chat",
+                    recentSummary != null ? recentSummary : "");
+            return true;
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOverlayEnhance not bound", e);
+            return false;
+        }
+    }
+
+    static boolean deliverOverlayHandoff(
+            long reqId, String kind, String title, String text, String url, String prompt) {
+        try {
+            nativeOverlayHandoff(
+                    reqId,
+                    kind != null ? kind : "open_and_analyze",
+                    title != null ? title : "",
+                    text != null ? text : "",
+                    url != null ? url : "",
+                    prompt != null ? prompt : "");
+            return true;
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOverlayHandoff not bound", e);
+            return false;
+        }
+    }
+
+    static boolean deliverOverlayRecallFetch(long reqId) {
+        try {
+            nativeOverlayRecallFetch(reqId);
+            return true;
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOverlayRecallFetch not bound", e);
+            return false;
         }
     }
 
@@ -371,6 +418,26 @@ public final class StencilActivity extends NativeActivity {
 
     public void overlayDeliverVoiceDraft(String text, String error) {
         FloatingAssistantService.deliverVoiceDraft(text, error);
+    }
+
+    public void overlayDeliverEnhanceResult(long reqId, String text, String error) {
+        FloatingAssistantService.deliverEnhanceResult(reqId, text, error);
+    }
+
+    public void overlayDeliverHandoffResult(long reqId, boolean ok, String message) {
+        FloatingAssistantService.deliverHandoffResult(this, reqId, ok, message);
+    }
+
+    public void overlayDeliverRecallEntries(long reqId, String entriesJson, String error) {
+        FloatingAssistantService.deliverRecallEntries(reqId, entriesJson, error);
+    }
+
+    public void overlayShowSpotlight(float x, float y, float w, float h, String caption) {
+        FloatingAssistantService.showSpotlightFromNative(x, y, w, h, caption);
+    }
+
+    public void overlayClearSpotlight() {
+        FloatingAssistantService.clearSpotlightFromNative();
     }
 
     public boolean isAppLocked() {

@@ -37,22 +37,40 @@ public final class QuickShareActivity extends Activity {
             Toast.makeText(this, "Сначала разблокируйте приложение", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!FloatingAssistantService.canDrawOverlays(this)) {
+        boolean directToDesktop = intent.getComponent() != null
+                && intent.getComponent().getClassName().endsWith("QuickShareDesktopAlias");
+        if (!directToDesktop && !FloatingAssistantService.canDrawOverlays(this)) {
             Toast.makeText(this, "Включите «Поверх других приложений» в Настройках", Toast.LENGTH_LONG).show();
             return;
         }
         String action = intent.getAction();
         String sharedText = "";
+        String subjectText = "";
         ArrayList<String> imagePaths = new ArrayList<>();
 
         CharSequence subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
         CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        if (!TextUtils.isEmpty(subject)) {
+            subjectText = subject.toString().trim();
+        }
         if (!TextUtils.isEmpty(subject) && !TextUtils.isEmpty(text)) {
-            sharedText = subject.toString().trim() + "\n" + text.toString().trim();
+            sharedText = subjectText + "\n" + text.toString().trim();
         } else if (!TextUtils.isEmpty(text)) {
             sharedText = text.toString().trim();
         } else if (!TextUtils.isEmpty(subject)) {
-            sharedText = subject.toString().trim();
+            sharedText = subjectText;
+        }
+
+        if (directToDesktop) {
+            if (sharedText.isEmpty()) {
+                Toast.makeText(this, "Нет текста или ссылки для отправки", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            OverlayActionsHelper.HandoffPayload payload =
+                    OverlayActionsHelper.buildHandoffPayload(sharedText, "", "", subjectText);
+            FloatingAssistantService.handoffToDesktop(
+                    this, "open_and_analyze", payload.title, payload.text, payload.url, "");
+            return;
         }
 
         if (Intent.ACTION_SEND.equals(action)) {
