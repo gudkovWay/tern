@@ -35,6 +35,43 @@ pub struct OverlayAction {
 	pub image_paths: Vec<String>,
 }
 
+/// Inline prompt-enhance request submitted from the floating overlay composer.
+#[derive(Clone, Debug)]
+pub struct OverlayEnhanceReq {
+	/// Monotonic request identifier for stale-response fencing.
+	pub req_id:         i64,
+	/// Raw user draft to enhance.
+	pub text:           String,
+	/// Rewrite styling mode (`ru_chat` or `code_prompt`).
+	pub mode:           String,
+	/// Concise recent screen/share summary for enhancer context.
+	pub recent_summary: String,
+}
+
+/// One-tap desktop handoff request submitted from the overlay or Quick Share.
+#[derive(Clone, Debug)]
+pub struct OverlayHandoffReq {
+	/// Monotonic request identifier.
+	pub req_id: i64,
+	/// Handoff kind (`open_and_analyze`, `recall`, `note`, `url`).
+	pub kind:   String,
+	/// Short display title.
+	pub title:  String,
+	/// Body text or snippet.
+	pub text:   String,
+	/// Optional URL extracted from shared content.
+	pub url:    String,
+	/// Optional prompt instruction.
+	pub prompt: String,
+}
+
+/// On-demand 60s recall fetch request from the overlay (zero idle polling).
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayRecallReq {
+	/// Monotonic request identifier.
+	pub req_id: i64,
+}
+
 /// Outcome of starting voice capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceStart {
@@ -112,6 +149,9 @@ static APP_LOCK_CHANGED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_PENDING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_ACTIONS: Mutex<VecDeque<OverlayAction>> = Mutex::new(VecDeque::new());
 static OVERLAY_VOICE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+static OVERLAY_ENHANCE: Mutex<VecDeque<OverlayEnhanceReq>> = Mutex::new(VecDeque::new());
+static OVERLAY_HANDOFF: Mutex<VecDeque<OverlayHandoffReq>> = Mutex::new(VecDeque::new());
+static OVERLAY_RECALL: Mutex<VecDeque<OverlayRecallReq>> = Mutex::new(VecDeque::new());
 static DICTATION_PENDING: AtomicBool = AtomicBool::new(false);
 static DICTATION_EVENTS: Mutex<VecDeque<DictationEvent>> = Mutex::new(VecDeque::new());
 
@@ -145,6 +185,21 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 					jni_str!("nativeOverlayVoicePcm"),
 					jni_str!("([B)V"),
 					native_overlay_voice_pcm as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeOverlayEnhance"),
+					jni_str!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+					native_overlay_enhance as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeOverlayHandoff"),
+					jni_str!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+					native_overlay_handoff as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeOverlayRecallFetch"),
+					jni_str!("(J)V"),
+					native_overlay_recall_fetch as *mut c_void,
 				),
 				NativeMethod::from_raw_parts(
 					jni_str!("nativeDictationEvent"),
@@ -224,6 +279,103 @@ extern "system" fn native_overlay_voice_pcm(
 			bridge.waker.wake();
 		}
 	}
+}
+
+extern "system" fn native_overlay_enhance<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	req_id: i64,
+	text: JString<'local>,
+	mode: JString<'local>,
+	recent_summary: JString<'local>,
+) {
+	let parsed = env.with_env(|env| -> jni::errors::Result<OverlayEnhanceReq> {
+		let text_s = if text.is_null() {
+			String::new()
+		} else {
+			text.mutf8_chars(env)?.to_str().into_owned()
+		};
+		let mode_s = if mode.is_null() {
+			String::new()
+		} else {
+			mode.mutf8_chars(env)?.to_str().into_owned()
+		};
+		let summary_s = if recent_summary.is_null() {
+			String::new()
+		} else {
+			recent_summary.mutf8_chars(env)?.to_str().into_owned()
+		};
+		Ok(OverlayEnhanceReq {
+			req_id,
+			text: text_s,
+			mode: mode_s,
+			recent_summary: summary_s,
+		})
+	});
+	if let jni::Outcome::Ok(req) = parsed.into_outcome() {
+		OVERLAY_ENHANCE.lock().push_back(req);
+		OVERLAY_PENDING.store(true, Ordering::Release);
+		if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+			bridge.waker.wake();
+		}
+	}
+}
+
+extern "system" fn native_overlay_handoff<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	req_id: i64,
+	kind: JString<'local>,
+	title: JString<'local>,
+	text: JString<'local>,
+	url: JString<'local>,
+	prompt: JString<'local>,
+) {
+	let parsed = env.with_env(|env| -> jni::errors::Result<OverlayHandoffReq> {
+		let read = |env: &mut jni::Env<'_>, s: &JString<'_>| -> jni::errors::Result<String> {
+			if s.is_null() {
+				Ok(String::new())
+			} else {
+				Ok(s.mutf8_chars(env)?.to_str().into_owned())
+			}
+		};
+		Ok(OverlayHandoffReq {
+			req_id,
+			kind: read(env, &kind)?,
+			title: read(env, &title)?,
+			text: read(env, &text)?,
+			url: read(env, &url)?,
+			prompt: read(env, &prompt)?,
+		})
+	});
+	if let jni::Outcome::Ok(req) = parsed.into_outcome() {
+		OVERLAY_HANDOFF.lock().push_back(req);
+		OVERLAY_PENDING.store(true, Ordering::Release);
+		if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+			bridge.waker.wake();
+		}
+	}
+}
+
+extern "system" fn native_overlay_recall_fetch(
+	_env: EnvUnowned<'_>,
+	_class: JClass<'_>,
+	req_id: i64,
+) {
+	OVERLAY_RECALL.lock().push_back(OverlayRecallReq { req_id });
+	OVERLAY_PENDING.store(true, Ordering::Release);
+	if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+		bridge.waker.wake();
+	}
+}
+
+fn update_overlay_pending_flag() {
+	let any = !OVERLAY_ACTIONS.lock().is_empty()
+		|| !OVERLAY_VOICE.lock().is_empty()
+		|| !OVERLAY_ENHANCE.lock().is_empty()
+		|| !OVERLAY_HANDOFF.lock().is_empty()
+		|| !OVERLAY_RECALL.lock().is_empty();
+	OVERLAY_PENDING.store(any, Ordering::Release);
 }
 
 /// Returns whether any floating overlay action or voice buffer is waiting.
@@ -413,11 +565,8 @@ pub fn dictation_is_paused() -> bool {
 /// Drains pending actions submitted from the floating overlay card.
 pub fn take_overlay_actions() -> Vec<OverlayAction> {
 	let _ = ensure_registered();
-	let mut q = OVERLAY_ACTIONS.lock();
-	let out: Vec<_> = q.drain(..).collect();
-	if OVERLAY_VOICE.lock().is_empty() {
-		OVERLAY_PENDING.store(false, Ordering::Release);
-	}
+	let out: Vec<_> = OVERLAY_ACTIONS.lock().drain(..).collect();
+	update_overlay_pending_flag();
 	out
 }
 
@@ -425,10 +574,32 @@ pub fn take_overlay_actions() -> Vec<OverlayAction> {
 pub fn take_overlay_voice_pcm() -> Option<Vec<u8>> {
 	let _ = ensure_registered();
 	let item = OVERLAY_VOICE.lock().pop_front();
-	if OVERLAY_ACTIONS.lock().is_empty() && OVERLAY_VOICE.lock().is_empty() {
-		OVERLAY_PENDING.store(false, Ordering::Release);
-	}
+	update_overlay_pending_flag();
 	item
+}
+
+/// Drains pending inline enhance requests submitted from the overlay composer.
+pub fn take_overlay_enhance_reqs() -> Vec<OverlayEnhanceReq> {
+	let _ = ensure_registered();
+	let out: Vec<_> = OVERLAY_ENHANCE.lock().drain(..).collect();
+	update_overlay_pending_flag();
+	out
+}
+
+/// Drains pending desktop handoff requests submitted from the overlay or share target.
+pub fn take_overlay_handoff_reqs() -> Vec<OverlayHandoffReq> {
+	let _ = ensure_registered();
+	let out: Vec<_> = OVERLAY_HANDOFF.lock().drain(..).collect();
+	update_overlay_pending_flag();
+	out
+}
+
+/// Drains pending on-demand recall fetch requests from the overlay.
+pub fn take_overlay_recall_reqs() -> Vec<OverlayRecallReq> {
+	let _ = ensure_registered();
+	let out: Vec<_> = OVERLAY_RECALL.lock().drain(..).collect();
+	update_overlay_pending_flag();
+	out
 }
 
 /// Returns whether Android `SYSTEM_ALERT_WINDOW` permission is granted.
@@ -541,6 +712,95 @@ pub fn overlay_deliver_voice_draft(text: &str, error: &str) {
 			jni_str!("overlayDeliverVoiceDraft"),
 			jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
 			&[JValue::Object(&j_text), JValue::Object(&j_err)],
+		)?;
+		Ok(())
+	});
+}
+
+/// Delivers inline prompt-enhance text (or error) back to the floating overlay.
+pub fn overlay_deliver_enhance_result(req_id: i64, text: &str, error: &str) {
+	let _ = with_activity(|env, activity| {
+		let j_text = env.new_string(text)?;
+		let j_err = env.new_string(error)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayDeliverEnhanceResult"),
+			jni_sig!("(JLjava/lang/String;Ljava/lang/String;)V"),
+			&[
+				JValue::Long(req_id),
+				JValue::Object(&j_text),
+				JValue::Object(&j_err),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Delivers desktop handoff result back to the floating overlay or Quick Share.
+pub fn overlay_deliver_handoff_result(req_id: i64, ok: bool, message: &str) {
+	let _ = with_activity(|env, activity| {
+		let j_msg = env.new_string(message)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayDeliverHandoffResult"),
+			jni_sig!("(JZLjava/lang/String;)V"),
+			&[
+				JValue::Long(req_id),
+				JValue::Bool(ok),
+				JValue::Object(&j_msg),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Delivers serialized JSON entries (or error) for the mobile recall card.
+pub fn overlay_deliver_recall_entries(req_id: i64, entries_json: &str, error: &str) {
+	let _ = with_activity(|env, activity| {
+		let j_json = env.new_string(entries_json)?;
+		let j_err = env.new_string(error)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayDeliverRecallEntries"),
+			jni_sig!("(JLjava/lang/String;Ljava/lang/String;)V"),
+			&[
+				JValue::Long(req_id),
+				JValue::Object(&j_json),
+				JValue::Object(&j_err),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Highlights a normalized screen rectangle `[0..1]` with a click-through spotlight frame.
+pub fn overlay_show_spotlight(x: f32, y: f32, w: f32, h: f32, caption: &str) {
+	let _ = with_activity(|env, activity| {
+		let j_cap = env.new_string(caption)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayShowSpotlight"),
+			jni_sig!("(FFFFLjava/lang/String;)V"),
+			&[
+				JValue::Float(x),
+				JValue::Float(y),
+				JValue::Float(w),
+				JValue::Float(h),
+				JValue::Object(&j_cap),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Immediately dismisses any active click-through spotlight frame.
+pub fn overlay_clear_spotlight() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("overlayClearSpotlight"),
+			jni_sig!("()V"),
+			&[],
 		)?;
 		Ok(())
 	});

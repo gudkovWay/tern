@@ -1340,7 +1340,8 @@ pub fn ask_from_overlay(
 			"Source: Android floating overlay over another app on the user's phone.\n\
 			 A live screenshot or shared image from the phone screen is attached.\n\
 			 Focus on the attached phone screenshot (ignore desktop workspace panes unless explicitly asked).\n\
-			 IMPORTANT: If the user asks a factual, hardware-spec, compatibility, or price question about a product/entity visible on the screenshot, identify the exact model/name from the image and IMMEDIATELY verify it online via `web_search` (and `read` on an official/spec URL if needed) instead of guessing from the screenshot pixels.",
+			 IMPORTANT: If the user asks a factual, hardware-spec, compatibility, or price question about a product/entity visible on the screenshot, identify the exact model/name from the image and IMMEDIATELY verify it online via `web_search` (and `read` on an official/spec URL if needed) instead of guessing from the screenshot pixels.\n\
+			 If the user asks where a specific button, toggle, price, or hidden clause is on the phone screen (or you spot a specific UI region worth pointing out), append a single marker on its own final line in normalized 0..1 screen coordinates: `[[spotlight:x,y,w,h|short Russian caption]]` (the Android overlay strips this marker and renders a calm click-through highlight when the user taps \"Показать\").",
 		)
 	} else {
 		String::from(
