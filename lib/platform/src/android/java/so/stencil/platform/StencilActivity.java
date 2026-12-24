@@ -231,7 +231,7 @@ public final class StencilActivity extends NativeActivity {
     private static final String SECURITY_PREFS = "stencil_security";
     private static final String KEY_APP_LOCK_ENABLED = "app_lock_enabled";
     private static volatile boolean appLocked;
-    private boolean appLockEnabled = true;
+    private volatile boolean appLockEnabled = true;
     private boolean autoPromptPending;
     private boolean promptInFlight;
     private CancellationSignal unlockCancel;
@@ -393,6 +393,7 @@ public final class StencilActivity extends NativeActivity {
     }
 
     public void setOverlayEnabled(boolean enabled) {
+        FloatingAssistantService.setEnabledPref(this, enabled);
         runOnUiThread(() -> {
             if (enabled && !FloatingAssistantService.canDrawOverlays(this)) {
                 FloatingAssistantService.setEnabled(this, true);
@@ -449,10 +450,10 @@ public final class StencilActivity extends NativeActivity {
     }
 
     public void setAppLockEnabled(boolean enabled) {
+        appLockEnabled = enabled;
+        SharedPreferences prefs = getSharedPreferences(SECURITY_PREFS, MODE_PRIVATE);
+        prefs.edit().putBoolean(KEY_APP_LOCK_ENABLED, enabled).apply();
         runOnUiThread(() -> {
-            appLockEnabled = enabled;
-            SharedPreferences prefs = getSharedPreferences(SECURITY_PREFS, MODE_PRIVATE);
-            prefs.edit().putBoolean(KEY_APP_LOCK_ENABLED, enabled).apply();
             if (!enabled && appLocked) {
                 unlockApp();
             }
@@ -2245,6 +2246,11 @@ public final class StencilActivity extends NativeActivity {
             }
             scheduleAutoPromptUnlock();
         } else {
+            if (FloatingAssistantService.isEnabled(this)
+                    && FloatingAssistantService.canDrawOverlays(this)
+                    && !FloatingAssistantService.isOverlayMounted()) {
+                FloatingAssistantService.startOverlay(this);
+            }
             ScreenCaptureService.recoverIfDetached(this, null);
         }
     }

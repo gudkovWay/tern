@@ -134,6 +134,13 @@ pub struct Cockpit {
 	gitlab_page:            Option<NodeId>,
 	mr_page:                Option<NodeId>,
 	pipeline_page:          Option<NodeId>,
+	// Setup toggle rows updated in place so typing into the vault form is never wiped
+	#[cfg(target_os = "android")]
+	setup_lock_row:         Option<NodeId>,
+	#[cfg(target_os = "android")]
+	setup_overlay_row:      Option<NodeId>,
+	#[cfg(target_os = "android")]
+	setup_toggle_stamp:     Option<(bool, bool, bool)>,
 	// Background channel + UI poll timer
 	rx:                     Option<flume::Receiver<Reply>>,
 	tx:                     Option<flume::Sender<Reply>>,
@@ -364,6 +371,12 @@ fn on_sheet_closed(app: &mut Tern) {
 	ck.pairing_node = None;
 	ck.device_node = None;
 	ck.tag_input_node = None;
+	#[cfg(target_os = "android")]
+	{
+		ck.setup_lock_row = None;
+		ck.setup_overlay_row = None;
+		ck.setup_toggle_stamp = None;
+	}
 }
 
 fn active_host(app: &Tern) -> HostId {
@@ -414,6 +427,7 @@ fn schedule_poll(app: &mut Tern) {
 		super::defer(doc, |app| {
 			app.phone_ui.cockpit.poll_timer = None;
 			drain_replies(app);
+			sync_setup_toggles(app);
 			if app.phone_ui.cockpit.open {
 				schedule_poll(app);
 			}
@@ -761,6 +775,53 @@ fn clear_children(app: &mut Tern, parent: NodeId) {
 
 // ── Companion & Biometrics Setup (Settings → Connections) ────────────────────
 
+#[cfg(any(target_os = "android", test))]
+const fn setup_lock_label(enabled: bool) -> &'static str {
+	if enabled { "Вкл" } else { "Выкл" }
+}
+
+#[cfg(any(target_os = "android", test))]
+const fn setup_overlay_label(enabled: bool, can_draw: bool) -> &'static str {
+	if enabled && can_draw {
+		"Вкл"
+	} else if enabled {
+		"Нужно право"
+	} else {
+		"Выкл"
+	}
+}
+
+#[cfg(any(target_os = "android", test))]
+const fn next_overlay_enabled(enabled: bool, can_draw: bool) -> bool {
+	!(enabled && can_draw)
+}
+
+#[cfg(target_os = "android")]
+fn sync_setup_toggles(app: &mut Tern) {
+	let lock_row = app.phone_ui.cockpit.setup_lock_row;
+	let overlay_row = app.phone_ui.cockpit.setup_overlay_row;
+	if lock_row.is_none() && overlay_row.is_none() {
+		return;
+	}
+	let lock_on = stencil_platform::android::device_bridge::is_app_lock_enabled();
+	let overlay_on = stencil_platform::android::device_bridge::is_overlay_enabled();
+	let can_draw = stencil_platform::android::device_bridge::can_draw_overlays();
+	let stamp = (lock_on, overlay_on, can_draw);
+	if app.phone_ui.cockpit.setup_toggle_stamp == Some(stamp) {
+		return;
+	}
+	app.phone_ui.cockpit.setup_toggle_stamp = Some(stamp);
+	if let Some(row) = lock_row {
+		phone_sheet::set_row_value(&mut app.ui, row, setup_lock_label(lock_on));
+	}
+	if let Some(row) = overlay_row {
+		phone_sheet::set_row_value(&mut app.ui, row, setup_overlay_label(overlay_on, can_draw));
+	}
+}
+
+#[cfg(not(target_os = "android"))]
+fn sync_setup_toggles(_app: &mut Tern) {}
+
 fn render_setup(app: &mut Tern, page: NodeId) {
 	let creds = creds_for_active_host(app);
 	let status = app
@@ -782,20 +843,27 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 			}
 		});
 
+	#[cfg(target_os = "android")]
+	let mut setup_rows: Option<(NodeId, NodeId, (bool, bool, bool))> = None;
+
 	let ui = &mut app.ui;
 
 	#[cfg(target_os = "android")]
 	{
 		let lock_on = stencil_platform::android::device_bridge::is_app_lock_enabled();
 		let sec = phone_sheet::group(ui, page, "Защита входа в Tern");
-		Row::new("Биометрия при входе и блокировке экрана")
+		let lock_row = Row::new("Биометрия при входе и блокировке экрана")
 			.icon(Icon::Shield)
-			.value(if lock_on { "Вкл" } else { "Выкл" })
-			.on_click(move |doc| {
-				super::defer(doc, move |app| {
-					let next = !lock_on;
+			.value(setup_lock_label(lock_on))
+			.on_click(|doc| {
+				super::defer(doc, |app| {
+					let next = !stencil_platform::android::device_bridge::is_app_lock_enabled();
 					stencil_platform::android::device_bridge::set_app_lock_enabled(next);
 					touch::haptic(app, Haptic::Selection);
+					if let Some(row) = app.phone_ui.cockpit.setup_lock_row {
+						phone_sheet::set_row_value(&mut app.ui, row, setup_lock_label(next));
+					}
+					app.phone_ui.cockpit.setup_toggle_stamp = None;
 					toast_level(
 						&mut app.ui,
 						ToastLevel::Success,
@@ -806,7 +874,7 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 							"Tern открывается без проверки отпечатка"
 						},
 					);
-					redraw_active(app);
+					sync_setup_toggles(app);
 				});
 			})
 			.mount(ui, sec);
@@ -824,21 +892,25 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 		let overlay_on = stencil_platform::android::device_bridge::is_overlay_enabled();
 		let can_draw = stencil_platform::android::device_bridge::can_draw_overlays();
 		let ov = phone_sheet::group(ui, page, "Плавающий Carly (поверх приложений)");
-		Row::new("Плавающий кружок Carly")
+		let overlay_row = Row::new("Плавающий кружок Carly")
 			.icon(Icon::Sparkle)
-			.value(if overlay_on && can_draw {
-				"Вкл"
-			} else if overlay_on {
-				"Нужно право"
-			} else {
-				"Выкл"
-			})
-			.on_click(move |doc| {
-				super::defer(doc, move |app| {
-					let next = !(overlay_on && can_draw);
+			.value(setup_overlay_label(overlay_on, can_draw))
+			.on_click(|doc| {
+				super::defer(doc, |app| {
+					let cur_on = stencil_platform::android::device_bridge::is_overlay_enabled();
+					let cur_draw = stencil_platform::android::device_bridge::can_draw_overlays();
+					let next = next_overlay_enabled(cur_on, cur_draw);
 					stencil_platform::android::device_bridge::set_overlay_enabled(next);
 					touch::haptic(app, Haptic::Selection);
-					if next && !stencil_platform::android::device_bridge::can_draw_overlays() {
+					if let Some(row) = app.phone_ui.cockpit.setup_overlay_row {
+						phone_sheet::set_row_value(
+							&mut app.ui,
+							row,
+							setup_overlay_label(next, cur_draw),
+						);
+					}
+					app.phone_ui.cockpit.setup_toggle_stamp = None;
+					if next && !cur_draw {
 						toast_level(
 							&mut app.ui,
 							ToastLevel::Info,
@@ -857,10 +929,11 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 							},
 						);
 					}
-					redraw_active(app);
+					sync_setup_toggles(app);
 				});
 			})
 			.mount(ui, ov);
+		setup_rows = Some((lock_row, overlay_row, (lock_on, overlay_on, can_draw)));
 	}
 
 	let mut vault_stage = NodeId::default();
@@ -933,6 +1006,12 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 	];
 	app.phone_ui.cockpit.pair_code_node = Some(pair_code_in);
 	app.phone_ui.cockpit.device_node = Some(device_in);
+	#[cfg(target_os = "android")]
+	if let Some((lock_row, overlay_row, stamp)) = setup_rows {
+		app.phone_ui.cockpit.setup_lock_row = Some(lock_row);
+		app.phone_ui.cockpit.setup_overlay_row = Some(overlay_row);
+		app.phone_ui.cockpit.setup_toggle_stamp = Some(stamp);
+	}
 
 	let group = phone_sheet::group(ui, page, "Быстрая привязка");
 	Row::new("Привязать по коду (токен + P-256)")
@@ -2147,5 +2226,49 @@ mod pair_vault_tests {
 		assert_eq!(count, 6);
 		assert_eq!(over[5], Some('4'));
 		assert_eq!(pair_dial_degrees(0), 0.0);
+	}
+}
+
+#[cfg(test)]
+mod setup_toggle_tests {
+	use stencil_ui::Document;
+
+	use super::*;
+
+	#[test]
+	fn setup_labels_reflect_live_lock_and_overlay_permission_states() {
+		assert_eq!(setup_lock_label(true), "Вкл");
+		assert_eq!(setup_lock_label(false), "Выкл");
+
+		assert_eq!(setup_overlay_label(false, false), "Выкл");
+		assert_eq!(setup_overlay_label(false, true), "Выкл");
+		assert_eq!(setup_overlay_label(true, false), "Нужно право");
+		assert_eq!(setup_overlay_label(true, true), "Вкл");
+
+		assert!(next_overlay_enabled(false, false));
+		assert!(next_overlay_enabled(false, true));
+		assert!(next_overlay_enabled(true, false));
+		assert!(!next_overlay_enabled(true, true));
+	}
+
+	#[test]
+	fn set_row_value_updates_mounted_row_in_place() {
+		let mut ui = Document::new();
+		let group = phone_sheet::group(&mut ui, ui.body(), "Overlay");
+		let row = Row::new("Плавающий кружок Carly")
+			.value(setup_overlay_label(false, false))
+			.mount(&mut ui, group);
+
+		phone_sheet::set_row_value(&mut ui, row, setup_overlay_label(true, false));
+		let val_node = ui
+			.children(row)
+			.iter()
+			.copied()
+			.find(|&n| ui.has_class(n, "ps-val"))
+			.expect("mounted row should have .ps-val");
+		assert_eq!(ui.text_content(val_node), "Нужно право");
+
+		phone_sheet::set_row_value(&mut ui, row, setup_overlay_label(true, true));
+		assert_eq!(ui.text_content(val_node), "Вкл");
 	}
 }

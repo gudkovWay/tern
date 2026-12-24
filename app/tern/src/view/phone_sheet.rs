@@ -1471,6 +1471,19 @@ impl Row {
 	}
 }
 
+/// Updates the trailing `.ps-val` text of a mounted [`Row`] in place.
+#[cfg(any(target_os = "android", test))]
+pub fn set_row_value(ui: &mut Document, row: NodeId, value: &str) {
+	let target = ui
+		.children(row)
+		.iter()
+		.copied()
+		.find(|&child| ui.has_class(child, "ps-val"));
+	if let Some(node) = target {
+		ui.set_text(node, value);
+	}
+}
+
 /// A row holding a control of its own (`.ps-row.ps-ctl`: a [`stepper`],
 /// color dots) after its icon and label; returns it, for the control.
 pub fn control_row(ui: &mut Document, group: NodeId, label: &str, icon: Option<Icon>) -> NodeId {

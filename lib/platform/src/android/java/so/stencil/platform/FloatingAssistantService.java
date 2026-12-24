@@ -329,13 +329,22 @@ public final class FloatingAssistantService extends Service {
         return sp.getBoolean(PREF_ENABLED, false);
     }
 
+    static void setEnabledPref(Context context, boolean enabled) {
+        SharedPreferences sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putBoolean(PREF_ENABLED, enabled).apply();
+    }
+
+    static boolean isOverlayMounted() {
+        FloatingAssistantService svc = instance;
+        return svc != null && svc.dotRoot != null;
+    }
+
     static boolean canDrawOverlays(Context context) {
         return Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(context);
     }
 
     static void setEnabled(Context context, boolean enabled) {
-        SharedPreferences sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        sp.edit().putBoolean(PREF_ENABLED, enabled).apply();
+        setEnabledPref(context, enabled);
         if (enabled && canDrawOverlays(context) && !appLocked) {
             startOverlay(context);
         } else {
