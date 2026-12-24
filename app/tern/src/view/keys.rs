@@ -691,6 +691,7 @@ fn applies_at(app: &Tern, here: &Here, action: &Action) -> bool {
 		Action::Run(Command::EditDraft) => super::draft::applies(app),
 		// Only in a chat composer or open Carly input; elsewhere Alt+E stays the terminal's.
 		Action::Run(Command::EnhancePrompt) => Command::EnhancePrompt.available(app),
+		Action::Run(Command::InstantRecall) => Command::InstantRecall.available(app),
 		// In a chat with a glance; elsewhere ⌘. stays the view's or the
 		// program's.
 		Action::Run(Command::FocusGlance) => super::surface::has_glance(app),
@@ -1431,6 +1432,10 @@ pub fn back(app: &mut Tern) -> bool {
 /// follow: a chat's popovers, a git interaction, the find bar, then focus on
 /// the window's chrome.
 fn dismiss_chrome(app: &mut Tern) -> bool {
+	if super::recall::is_open(app) {
+		super::recall::close(app);
+		return true;
+	}
 	stencil_kit::dismiss_top_layer(&mut app.ui)
 		|| super::surface::escape(app)
 		|| git_escape(app)

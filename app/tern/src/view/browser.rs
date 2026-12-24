@@ -1149,6 +1149,7 @@ fn overlay_open(app: &Tern) -> bool {
 		|| super::lightbox::is_open(app)
 		|| super::annotate::is_open(app)
 		|| super::hud::is_open(app)
+		|| super::recall::is_open(app)
 		|| super::hosts::popover_open(app)
 		|| super::hosts::dialog_open(app)
 		|| git_covers(app)

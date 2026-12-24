@@ -181,6 +181,7 @@ pub mod quick;
 pub mod quicklook;
 mod reactive;
 pub mod read;
+pub mod recall;
 #[cfg(native)]
 pub mod received;
 pub(crate) mod reconnect;
@@ -477,6 +478,8 @@ pub struct Tern {
 	pub theme_picker:         theme_picker::ThemePicker,
 	/// The HUD (glass, gaps).
 	pub hud:                  hud::Hud,
+	/// Instant Recall ("Что мелькнуло?", Alt+R) and Phone → Desktop Handoff.
+	pub recall:               recall::Recall,
 	/// The colors the window is tinted with (compared, not the catalog
 	/// index: omp's themes reload while Tern runs).
 	pub tint:                 Option<crate::themes::Variant>,
@@ -897,6 +900,7 @@ impl Tern {
 			tab_drag: tabdrag::TabDrag::default(),
 			theme_picker: theme_picker::ThemePicker::default(),
 			hud: hud::Hud::default(),
+			recall: recall::Recall::default(),
 			tint: None,
 			overlay: None,
 			inbox: inbox::Inbox::default(),
@@ -1010,6 +1014,7 @@ impl Tern {
 		panedrag::mount(&mut app);
 		theme_picker::mount(&mut app);
 		hud::mount(&mut app);
+		recall::mount(&mut app);
 		banners::mount(&mut app);
 		needs::mount(&mut app);
 		notices::mount(&mut app);

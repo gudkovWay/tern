@@ -63,6 +63,9 @@ pub enum Command {
 	/// Enhance the active composer or Carly prompt draft via Companion (`Alt+E`).
 	#[key(text = "Enhance prompt", icon = Icon::Sparkle)]
 	EnhancePrompt,
+	/// Open Instant Recall ("Что мелькнуло?") showing recent 60s ephemeral memory (`Alt+R`).
+	#[key(text = "Recall · Что мелькнуло?", icon = Icon::Eye)]
+	InstantRecall,
 	/// Start a new conversation with Carly (she saves what matters from the
 	/// last one first).
 	#[key(label = "core.commands.carly_new_conversation", icon = Icon::Sparkle)]
@@ -1683,6 +1686,7 @@ impl Command {
 			Self::EnhancePrompt => super::phone_voice::enhance_shortcut_available(app),
 			#[cfg(not(native))]
 			Self::EnhancePrompt => false,
+			Self::InstantRecall => cfg!(native),
 			Self::InlineAiEdit | Self::TriggerEditPrediction => super::file::inline_ai::available(app),
 			Self::ToggleEditPredictions => true,
 			Self::MacosPermissions => cfg!(target_os = "macos"),
@@ -2019,6 +2023,10 @@ impl Command {
 			Self::EnhancePrompt => {
 				#[cfg(native)]
 				super::phone_voice::enhance_focused(app);
+				return;
+			},
+			Self::InstantRecall => {
+				super::recall::toggle(app);
 				return;
 			},
 			Self::CarlyNewConversation => {

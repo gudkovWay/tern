@@ -457,6 +457,26 @@ fn announce(app: &mut Tern, pane: u64, seq: u64, alert: Alert) {
 		}
 	}
 	banners::arm::<Note>(&mut app.ui, root, slot);
+	record_ring_banner(app, pane, seq, alert, false);
+}
+
+fn record_ring_banner(app: &mut Tern, pane: u64, seq: u64, alert: Alert, vanished: bool) {
+	if let Some(entry) = app.session.inbox.entries().iter().find(|e| e.seq == seq) {
+		let label = inbox::label(&app.session, pane).unwrap_or_default();
+		let (body, _) = line(alert, &label, &entry.detail);
+		let title = if command_failed(alert) {
+			if label.is_empty() {
+				String::from("Команда завершилась с ошибкой")
+			} else {
+				format!("{label} · ошибка")
+			}
+		} else if label.is_empty() {
+			String::from("Уведомление")
+		} else {
+			label
+		};
+		super::recall::push_banner(app, pane, "banner", &title, &body, vanished);
+	}
 }
 
 /// A finger down on card `slot` (the phone): it may swipe it up; a long
@@ -746,6 +766,11 @@ fn dismissed(app: &mut Tern, slot: NodeId) {
 /// phone) as a swiped one does, its slot closes, and once it is gone the
 /// badge takes its entries in.
 fn fly(app: &mut Tern, slot: NodeId) {
+	if let Some((pane, seq, alert)) = banner(app, slot)
+		.and_then(|b| b.data.seqs.last().copied().map(|seq| (b.data.pane, seq, b.data.alert)))
+	{
+		record_ring_banner(app, pane, seq, alert, true);
+	}
 	let stack = app.banners.root;
 	let Some(card) = banners::slide_off::<Note>(&mut app.ui, stack, slot) else {
 		return;

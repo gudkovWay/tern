@@ -1,0 +1,314 @@
+/* Instant Recall ("Что мелькнуло?", Alt+R) & Phone -> Desktop Handoff card.
+   Dark-ember glass aesthetic matching Tern's visual language: calm focal card,
+   tactile horizontal dot-ribbon, rationed Ember CTA, zero telemetry clutter. */
+
+@layer defaults;
+
+#tn-recall {
+	position: fixed;
+	inset: 0;
+	z-index: 60;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 24px;
+	background: rgb(11 13 18 / 42%);
+	&[hidden] {
+		display: none;
+	}
+}
+
+.rc-card {
+	width: min(460px, calc(100vw - 40px));
+	padding: 16px 18px 16px;
+	border-radius: 18px;
+	background:
+		radial-gradient(120% 80% at 88% 0%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 60%),
+		color-mix(in srgb, var(--bg-2, #1b1f26) 92%, #0e1015);
+	backdrop-filter: blur(22px);
+	box-shadow:
+		inset 0 0 0 1px var(--l2, rgb(255 255 255 / 10%)),
+		inset 0 1px 0 rgb(255 255 255 / 12%),
+		0 24px 56px -18px rgb(0 0 0 / 72%);
+	outline: none;
+}
+
+.rc-body {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+
+.rc-head {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+}
+
+.rc-orb {
+	flex: none;
+	width: 18px;
+	height: 18px;
+	border-radius: 999px;
+	background: radial-gradient(circle at 30% 30%, #ff8f71 0%, #7b5cff 56%, #4bc8d7 100%);
+	box-shadow:
+		inset 0 1px 2px rgb(255 255 255 / 35%),
+		0 0 12px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.rc-title {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 500 14px/1.2 var(--sans);
+	letter-spacing: -0.015em;
+	color: var(--t1);
+}
+
+.rc-age {
+	flex: none;
+	font: 500 12px/1 var(--sans);
+	font-variant-numeric: tabular-nums;
+	color: var(--accent, #ff8f71);
+	white-space: nowrap;
+}
+
+/* Tactile horizontal dot-ribbon (scrubbable via Left / Right or click) */
+.rc-ribbon {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding: 11px 14px;
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--bg-1, #14171d) 82%, transparent);
+	box-shadow: inset 0 0 0 1px var(--l1, rgb(255 255 255 / 7%));
+}
+
+.rc-dot-btn {
+	flex: 1;
+	height: 22px;
+	padding: 0;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+	&:hover .rc-dot {
+		opacity: 0.9;
+	}
+}
+
+.rc-dot {
+	width: 4px;
+	height: 4px;
+	border-radius: 999px;
+	background: var(--t3, rgb(255 255 255 / 26%));
+	opacity: 0.52;
+	transition:
+		transform 0.16s var(--out, ease-out),
+		background-color 0.16s ease,
+		opacity 0.16s ease;
+	&.has-item {
+		height: 7px;
+		width: 3px;
+		opacity: 0.72;
+		background: var(--t2, rgb(255 255 255 / 55%));
+	}
+	&.active {
+		width: 9px;
+		height: 9px;
+		opacity: 1;
+		background: var(--accent, #ff8f71);
+		box-shadow:
+			0 0 0 4px color-mix(in srgb, var(--accent, #ff8f71) 24%, transparent),
+			0 0 14px color-mix(in srgb, var(--accent, #ff8f71) 55%, transparent);
+	}
+}
+
+.rc-snippet {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 12px 14px;
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--bg-1, #14171d) 86%, transparent);
+	box-shadow: inset 0 0 0 1px var(--l1, rgb(255 255 255 / 7%));
+}
+
+.rc-snip-head {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+}
+
+.rc-snip-dot {
+	flex: none;
+	width: 6px;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--accent, #ff8f71);
+}
+
+.rc-snip-title {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 550 13px/1.25 var(--sans);
+	color: var(--t1);
+}
+
+.rc-snip-body {
+	font: 400 12px/1.45 var(--mono);
+	color: var(--t2);
+	white-space: pre-wrap;
+	word-break: break-word;
+	max-height: 92px;
+	overflow: hidden;
+}
+
+.rc-empty {
+	padding: 18px 14px;
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--bg-1, #14171d) 72%, transparent);
+	box-shadow: inset 0 0 0 1px var(--l1, rgb(255 255 255 / 6%));
+	font: 400 13px/1.4 var(--sans);
+	color: var(--t2);
+	text-align: center;
+}
+
+.rc-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.rc-cta {
+	height: 32px;
+	padding: 0 16px;
+	border: 0;
+	border-radius: 999px;
+	background: var(--accent, #ff8f71);
+	color: #14161a;
+	font: 600 12.5px/1 var(--sans);
+	cursor: pointer;
+	white-space: nowrap;
+	transition: filter 0.12s ease, transform 0.09s ease;
+	&:hover {
+		filter: brightness(1.06);
+	}
+	&:active {
+		transform: scale(0.97);
+	}
+	&:disabled {
+		opacity: 0.45;
+		cursor: default;
+	}
+}
+
+.rc-hint {
+	font: 400 11.5px/1.2 var(--sans);
+	color: var(--t3);
+	white-space: nowrap;
+}
+
+/* ---------- Phone -> Desktop Handoff floating pill (#tn-handoff) */
+#tn-handoff {
+	position: fixed;
+	right: 18px;
+	bottom: 22px;
+	z-index: 55;
+	width: min(340px, calc(100vw - 36px));
+	&[hidden] {
+		display: none;
+	}
+}
+
+.ho-card {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 13px 14px;
+	border-radius: 16px;
+	background:
+		radial-gradient(110% 80% at 96% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 64%),
+		color-mix(in srgb, var(--bg-2, #1b1f26) 94%, #0d0f14);
+	backdrop-filter: blur(20px);
+	box-shadow:
+		inset 0 0 0 1px var(--l2, rgb(255 255 255 / 11%)),
+		inset 0 1px 0 rgb(255 255 255 / 10%),
+		0 18px 40px -16px rgb(0 0 0 / 68%);
+}
+
+.ho-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.ho-eyebrow {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 500 12px/1.2 var(--sans);
+	color: var(--t2);
+}
+
+.ho-close {
+	flex: none;
+	width: 24px;
+	height: 24px;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	color: var(--t3);
+	font: 400 15px/1 var(--sans);
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	&:hover {
+		background: var(--fill-2);
+		color: var(--t1);
+	}
+}
+
+.ho-title {
+	font: 550 13px/1.3 var(--sans);
+	color: var(--t1);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ho-body {
+	font: 400 12px/1.4 var(--sans);
+	color: var(--t2);
+	max-height: 52px;
+	overflow: hidden;
+	word-break: break-word;
+}
+
+.ho-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.rc-dot,
+	.rc-cta {
+		transition: none;
+	}
+}

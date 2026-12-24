@@ -908,6 +908,8 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("alt+cmd+l", Action::Run(Command::SendSelectionToAgent)),
 	// Telegraph-style prompt enhancement inside chat composers and Carly.
 	("alt+e", Action::Run(Command::EnhancePrompt)),
+	// 60-second ephemeral Instant Recall ("Что мелькнуло?").
+	("alt+r", Action::Run(Command::InstantRecall)),
 	// Inline AI Edit: ⌘K is Tern's global Command Palette, so ⌘I / Ctrl+I
 	// (Cursor/Zed alternate, scoped to code views) opens the inline assistant.
 	("apple:cmd+i", Action::Run(Command::InlineAiEdit)),

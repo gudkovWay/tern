@@ -4594,6 +4594,7 @@ pub fn focus_grid(app: &mut Tern) {
 		|| super::lightbox::is_open(app)
 		|| super::annotate::is_open(app)
 		|| super::hud::is_open(app)
+		|| super::recall::is_open(app)
 		|| super::hosts::popover_open(app)
 		|| super::prefs::has_focus(app)
 		|| super::files::has_focus(app)
