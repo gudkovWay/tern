@@ -30,6 +30,10 @@ enum SwitchAction {
 	Select(usize),
 	/// Open New with In tab chosen.
 	AddPane,
+	/// Quick-open Agent launcher in `~` (new tab or split).
+	QuickHome(bool),
+	/// Open 1-tap `> A/B/C` mobile steering sheet for the focused agent pane.
+	QuickSteer,
 	/// Bring parked pane `pane` back (`own`: into a tab of its own).
 	Unpark { pane: u64, own: bool },
 }
@@ -98,6 +102,24 @@ fn handle(app: &mut Tern, action: SwitchAction) {
 			phone_sheet::close(app);
 			super::phone_new::open_in_tab(app);
 		},
+		SwitchAction::QuickHome(in_tab) => {
+			phone_sheet::close(app);
+			#[cfg(native)]
+			{
+				let home = super::phone_cockpit::infer_host_home(app);
+				super::phone_cockpit::open_new_agent_at(app, home, in_tab, false);
+			}
+			#[cfg(not(native))]
+			{
+				let _ = in_tab;
+				super::phone_new::open(app);
+			}
+		},
+		SwitchAction::QuickSteer => {
+			phone_sheet::close(app);
+			#[cfg(native)]
+			super::phone_cockpit::open_steer(app);
+		},
 		SwitchAction::Unpark { pane, own } => unpark(app, pane, own),
 	}
 }
@@ -127,13 +149,26 @@ fn fill(app: &mut Tern, page: NodeId) {
 					detail = s.place(p).label
 				)
 			};
-			Some((id, Card::of(s, p), p.label(), sub, id == tab.focus, p.busy()))
+			Some((id, Card::of(s, p), p.label(), sub, id == tab.focus, p.busy() || p.working()))
 		})
 		.collect();
 	let space = s.current_space().name.clone();
-	let others: Vec<_> = tabbar::tab_rows(app, app.session.space)
+	let focus_is_agent = s
+		.focused()
+		.is_some_and(|p| p.is_agent() || super::surface::attaches(p));
+	let others: Vec<(tabbar::TabRow, bool)> = tabbar::tab_rows(app, app.session.space)
 		.into_iter()
 		.filter(|row| row.id != tab_id)
+		.map(|row| {
+			let tab_busy = s.tab_by_id(row.id).is_some_and(|t| {
+				t.root
+					.leaves()
+					.into_iter()
+					.filter_map(|pid| s.pane(pid))
+					.any(|p| p.busy() || p.working())
+			});
+			(row, tab_busy)
+		})
 		.collect();
 	wire(&mut app.ui, page);
 	let ui = &mut app.ui;
@@ -157,18 +192,46 @@ fn fill(app: &mut Tern, page: NodeId) {
 	if !others.is_empty() {
 		phone_sheet::section(ui, page, &tr!("phone.switch.other_tabs_in", space = &space));
 		let group = phone_sheet::group(ui, page, &tr!("phone.switch.other_tabs"));
-		for row in others {
+		for (row, tab_busy) in others {
 			let index = row.index;
 			let sub = if row.sub == row.title {
 				String::new()
 			} else {
 				row.sub.clone()
 			};
-			let node = item(ui, group, &row.deck, &row.title, &sub, false, false);
+			let node = item(ui, group, &row.deck, &row.title, &sub, false, tab_busy);
 			ui.on_event(node, EventKind::Click, move |doc, _| {
 				doc.emit(node, SwitchAction::Select(index));
 			});
 		}
+	}
+	#[cfg(native)]
+	{
+		let quick = phone_sheet::group(ui, page, "Быстрые действия");
+		if focus_is_agent {
+			Row::new("Быстрый ответ (> A / B / C)")
+				.icon(Icon::Sparkle)
+				.value("Steer")
+				.chevron()
+				.on_click(move |doc| {
+					doc.emit(page, SwitchAction::QuickSteer);
+				})
+				.mount(ui, quick);
+		}
+		Row::new("+ Новый таб в ~ (AGY)")
+			.icon(Icon::TabsH)
+			.value("~")
+			.on_click(move |doc| {
+				doc.emit(page, SwitchAction::QuickHome(false));
+			})
+			.mount(ui, quick);
+		Row::new("+ Сплит рядом (AGY)")
+			.icon(Icon::Split)
+			.value("50/50")
+			.on_click(move |doc| {
+				doc.emit(page, SwitchAction::QuickHome(true));
+			})
+			.mount(ui, quick);
 	}
 	parked(app, page, true);
 }

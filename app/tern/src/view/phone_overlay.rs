@@ -10,7 +10,7 @@
 //! `StencilActivity` or disturbing the user's current app.
 
 #[cfg(target_os = "android")]
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 #[cfg(target_os = "android")]
 use serde::Serialize;
@@ -26,10 +26,18 @@ use super::{
 		self, Credentials, Endpoint, HandoffPushReq, RewriteContext, RewriteMode, RewriteResp,
 		RingEntry, SttResp,
 	},
+	phone_cockpit,
 	phone_voice,
 };
 #[cfg(target_os = "android")]
-use crate::settings::AgentPlacement;
+use crate::{session::hosts::HostState, settings::AgentPlacement};
+
+#[cfg(target_os = "android")]
+struct PendingQuicAttachment {
+	pane_id:     u64,
+	created_at:  Instant,
+	attachments: Vec<(String, Vec<u8>)>,
+}
 
 #[cfg(target_os = "android")]
 enum OverlayReply {
@@ -46,6 +54,11 @@ enum OverlayReply {
 		req_id: i64,
 		res:    Result<String, String>,
 	},
+	Outbox {
+		req_id:          i64,
+		idempotency_key: String,
+		res:             Result<String, String>,
+	},
 	Recall {
 		req_id: i64,
 		res:    Result<Vec<RingEntry>, String>,
@@ -56,30 +69,39 @@ enum OverlayReply {
 #[derive(Default)]
 pub struct OverlayState {
 	#[cfg(target_os = "android")]
-	configured_host:       String,
+	configured_host:         String,
 	#[cfg(target_os = "android")]
-	active_turn:           Option<u64>,
+	last_targets_json:       String,
 	#[cfg(target_os = "android")]
-	last_reply:            String,
+	last_host_connected:     bool,
 	#[cfg(target_os = "android")]
-	last_busy:             bool,
+	last_host_incarnation:   u64,
 	#[cfg(target_os = "android")]
-	stt_epoch:             u64,
+	pending_quic_images:     Vec<PendingQuicAttachment>,
 	#[cfg(target_os = "android")]
-	enhance_epoch:         u64,
+	active_turn:             Option<u64>,
 	#[cfg(target_os = "android")]
-	pending_feedback_id:   Option<String>,
+	last_reply:              String,
 	#[cfg(target_os = "android")]
-	pending_feedback_base: String,
+	last_busy:               bool,
 	#[cfg(target_os = "android")]
-	reply_rx:              Option<flume::Receiver<OverlayReply>>,
+	stt_epoch:               u64,
 	#[cfg(target_os = "android")]
-	reply_tx:              Option<flume::Sender<OverlayReply>>,
+	enhance_epoch:           u64,
+	#[cfg(target_os = "android")]
+	pending_feedback_id:     Option<String>,
+	#[cfg(target_os = "android")]
+	pending_feedback_base:   String,
+	#[cfg(target_os = "android")]
+	reply_rx:                Option<flume::Receiver<OverlayReply>>,
+	#[cfg(target_os = "android")]
+	reply_tx:                Option<flume::Sender<OverlayReply>>,
 }
 
 /// Polls floating overlay actions, background GigaAM/Enhance/Handoff/Recall
-/// replies, and live Carly turn output. Called from both `Doc::refresh` (works
-/// while Tern is in the background over Telegram/browser) and `Doc::tick`.
+/// replies, encrypted outbox deliveries, live Desktop targets, QUIC reconnect
+/// notifications, and live Carly turn output. Called from both `Doc::refresh`
+/// (works while Tern is in the background over Telegram/browser) and `Doc::tick`.
 #[cfg(target_os = "android")]
 pub fn poll(app: &mut Tern) {
 	use stencil_platform::android::device_bridge;
@@ -91,15 +113,19 @@ pub fn poll(app: &mut Tern) {
 		let _ = device_bridge::take_overlay_voice_pcm();
 		let _ = device_bridge::take_overlay_enhance_reqs();
 		let _ = device_bridge::take_overlay_handoff_reqs();
+		let _ = device_bridge::take_overlay_outbox_reqs();
 		let _ = device_bridge::take_overlay_recall_reqs();
 		return;
 	}
 
 	sync_host_labels(app);
+	sync_live_targets_and_reconnect(app);
+	flush_pending_quic_attachments(app);
 	drain_replies(app);
 	drain_voice_requests(app);
 	drain_enhance_requests(app);
 	drain_handoff_requests(app);
+	drain_outbox_requests(app);
 	drain_recall_requests(app);
 	drain_actions(app);
 	sync_carly_reply(app);
@@ -115,6 +141,8 @@ fn clear_sensitive_state(app: &mut Tern) {
 	ov.active_turn = None;
 	ov.last_reply.clear();
 	ov.last_busy = false;
+	ov.last_targets_json.clear();
+	ov.pending_quic_images.clear();
 	ov.stt_epoch = ov.stt_epoch.wrapping_add(1);
 	ov.enhance_epoch = ov.enhance_epoch.wrapping_add(1);
 	ov.pending_feedback_id = None;
@@ -160,9 +188,156 @@ fn sync_host_labels(app: &mut Tern) {
 	let title = format!("Carly · {host_name}");
 	device_bridge::overlay_configure_labels(&title, [
 		("carly", "Carly", "Быстрый ответ"),
-		("omp", "OMP", "Новая вкладка"),
-		("agy", "AGY", "Новая вкладка"),
+		("omp", "OMP", "Новый таб / сплит"),
+		("agy", "AGY", "Новый таб / сплит"),
 	]);
+}
+
+#[cfg(target_os = "android")]
+fn current_host_link_stamp(app: &Tern) -> (bool, u64) {
+	let host_id = app.session.current_host();
+	app.session
+		.host(host_id)
+		.map_or((false, 0), |h| (matches!(h.link.state, HostState::Connected), h.link.incarnation))
+}
+
+#[cfg(target_os = "android")]
+fn is_current_host_connected(app: &Tern) -> bool {
+	current_host_link_stamp(app).0
+}
+
+#[cfg(target_os = "android")]
+fn sync_live_targets_and_reconnect(app: &mut Tern) {
+	use stencil_platform::android::device_bridge;
+
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct WirePane {
+		id:          u64,
+		label:       String,
+		cwd:         String,
+		busy:        bool,
+		attaches:    bool,
+		agent:       String,
+		split_count: usize,
+	}
+	#[derive(Serialize)]
+	#[serde(rename_all = "camelCase")]
+	struct WireDir {
+		path:  String,
+		label: String,
+	}
+	#[derive(Serialize)]
+	struct WireTargets {
+		connected: bool,
+		panes:     Vec<WirePane>,
+		dirs:      Vec<WireDir>,
+	}
+
+	let (connected, incarnation) = current_host_link_stamp(app);
+	if connected
+		&& (!app.phone_ui.overlay.last_host_connected
+			|| incarnation != app.phone_ui.overlay.last_host_incarnation)
+	{
+		device_bridge::outbox_notify_quic_reconnected();
+	}
+	app.phone_ui.overlay.last_host_connected = connected;
+	app.phone_ui.overlay.last_host_incarnation = incarnation;
+
+	let home = phone_cockpit::infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
+	let mut panes = Vec::new();
+	let mut dirs: Vec<WireDir> = Vec::new();
+	let mut push_dir = |path: String, label: String| {
+		let norm = path.trim_end_matches('/').to_owned();
+		if norm.is_empty() || phone_cockpit::is_worktree_path(&norm) {
+			return;
+		}
+		if dirs.iter().any(|d| d.path == norm) {
+			return;
+		}
+		dirs.push(WireDir { path: norm, label });
+	};
+	if let Some(h) = home.clone() {
+		push_dir(h, String::from("~"));
+	}
+	for tab in &app.session.tabs {
+		if tab.space != app.session.space {
+			continue;
+		}
+		let leaves = tab.root.leaves();
+		let split_count = leaves.len();
+		for pane_id in leaves {
+			let Some(p) = app.session.pane(pane_id) else {
+				continue;
+			};
+			let cwd = p.dir.path.to_string_lossy().into_owned();
+			let cwd_label = phone_cockpit::short_dir_label(&cwd, home.as_deref());
+			push_dir(cwd.clone(), cwd_label);
+			let agent = if p.is_agent() {
+				String::from("agy")
+			} else {
+				String::new()
+			};
+			panes.push(WirePane {
+				id: pane_id,
+				label: p.label(),
+				cwd,
+				busy: p.busy() || p.working() || p.agent.pending,
+				attaches: p.is_agent() || super::surface::attaches(p),
+				agent,
+				split_count,
+			});
+			if panes.len() >= 10 {
+				break;
+			}
+		}
+		if panes.len() >= 10 {
+			break;
+		}
+	}
+	for q in app.phone_ui.cockpit.cached_quick_dirs() {
+		push_dir(q.path.clone(), q.label.clone());
+		if dirs.len() >= 8 {
+			break;
+		}
+	}
+
+	let payload = WireTargets { connected, panes, dirs };
+	let Ok(json) = serde_json::to_string(&payload) else {
+		return;
+	};
+	if app.phone_ui.overlay.last_targets_json == json {
+		return;
+	}
+	app.phone_ui.overlay.last_targets_json = json.clone();
+	device_bridge::overlay_update_targets(&json);
+}
+
+#[cfg(target_os = "android")]
+fn flush_pending_quic_attachments(app: &mut Tern) {
+	if app.phone_ui.overlay.pending_quic_images.is_empty() {
+		return;
+	}
+	let now = Instant::now();
+	let mut remaining = Vec::new();
+	let pending = std::mem::take(&mut app.phone_ui.overlay.pending_quic_images);
+	for item in pending {
+		if now.duration_since(item.created_at).as_secs() > 30 {
+			continue;
+		}
+		let ready = app
+			.session
+			.pane(item.pane_id)
+			.is_some_and(super::surface::attaches);
+		if ready {
+			for (mime, bytes) in item.attachments {
+				app.paste_into(item.pane_id, "", vec![(mime, bytes)]);
+			}
+		} else if app.session.pane(item.pane_id).is_some() {
+			remaining.push(item);
+		}
+	}
+	app.phone_ui.overlay.pending_quic_images = remaining;
 }
 
 #[cfg(target_os = "android")]
@@ -228,6 +403,15 @@ fn drain_replies(app: &mut Tern) {
 			OverlayReply::Handoff { req_id, res } => match res {
 				Ok(msg) => device_bridge::overlay_deliver_handoff_result(req_id, true, &msg),
 				Err(err) => device_bridge::overlay_deliver_handoff_result(req_id, false, &err),
+			},
+			OverlayReply::Outbox { req_id, idempotency_key, res } => match res {
+				Ok(msg) => {
+					device_bridge::overlay_deliver_outbox_result(req_id, &idempotency_key, true, &msg);
+					device_bridge::overlay_update_status(&msg, "", false, true);
+				},
+				Err(err) => {
+					device_bridge::overlay_deliver_outbox_result(req_id, &idempotency_key, false, &err);
+				},
 			},
 			OverlayReply::Recall { req_id, res } => match res {
 				Ok(entries) => {
@@ -389,6 +573,197 @@ fn drain_handoff_requests(app: &mut Tern) {
 }
 
 #[cfg(target_os = "android")]
+fn drain_outbox_requests(app: &mut Tern) {
+	use stencil_platform::android::device_bridge;
+
+	let reqs = device_bridge::take_overlay_outbox_reqs();
+	for req in reqs {
+		let connected = is_current_host_connected(app);
+
+		// 1. Direct OSC 5522 delivery to an existing idle Desktop pane (delivery-time busy check!).
+		if req.target_mode == "pane" && req.target_pane_id != 0 && connected {
+			let pane_idle = app.session.pane(req.target_pane_id).is_some_and(|p| {
+				!p.busy()
+					&& !p.working()
+					&& !p.agent.pending
+					&& p.exited.is_none()
+					&& (p.is_agent() || super::surface::attaches(p))
+			});
+			if pane_idle {
+				let prev_focus = app.session.focus_id();
+				for att in &req.attachments {
+					app.paste_into(
+						req.target_pane_id,
+						"",
+						vec![(att.mime.clone(), att.bytes.clone())],
+					);
+				}
+				let body = compose_overlay_prompt(&req.prompt, &req.text);
+				if !body.is_empty() {
+					app.session.focus(req.target_pane_id);
+					if !super::composer::insert_in_pane(app, req.target_pane_id, &body) {
+						app.paste_into(req.target_pane_id, &body, Vec::new());
+					}
+					if req.auto_submit {
+						let _ = super::composer::send_submit_enter(app, req.target_pane_id);
+					}
+					if let Some(prev) = prev_focus {
+						app.session.focus(prev);
+					}
+				}
+				app.render();
+				device_bridge::overlay_deliver_outbox_result(
+					req.req_id,
+					&req.idempotency_key,
+					true,
+					"Доставлено ✓",
+				);
+				device_bridge::overlay_update_status("Доставлено ✓", "", false, true);
+				continue;
+			}
+		}
+
+		// 2. Direct QUIC agent spawn (preserves ALL images via PendingQuicAttachment OSC 5522!).
+		if req.kind == "agent_spawn" && connected {
+			let known_home = phone_cockpit::infer_host_home(app)
+				.map(|p| p.to_string_lossy().into_owned());
+			let cwd = if !req.target_cwd.trim().is_empty() {
+				PathBuf::from(req.target_cwd.trim())
+			} else {
+				known_home
+					.as_deref()
+					.map(PathBuf::from)
+					.unwrap_or_else(|| app.session.start_dir())
+			};
+			let placement = if req.target_mode == "split" {
+				AgentPlacement::Split
+			} else {
+				AgentPlacement::NewTab
+			};
+			let agent_id = if req.agent.eq_ignore_ascii_case("omp") { "omp" } else { "agy" };
+			let command = phone_cockpit::agent_command_for_dir(agent_id, &cwd, known_home.as_deref());
+			let body = compose_overlay_prompt(&req.prompt, &req.text);
+			let images: Vec<(String, Vec<u8>)> = req
+				.attachments
+				.iter()
+				.map(|a| (a.mime.clone(), a.bytes.clone()))
+				.collect();
+			let prev_focus = app.session.focus_id();
+
+			let spawned = if body.is_empty() {
+				Ok(app.session.new_agent(cwd, command, Some(placement)))
+			} else {
+				crate::plugins::ops::agents::start(
+					app,
+					cwd,
+					Some(command),
+					body,
+					Some(placement),
+					false,
+				)
+			};
+			match spawned {
+				Ok(pane_id) => {
+					if !images.is_empty() {
+						app.phone_ui.overlay.pending_quic_images.push(PendingQuicAttachment {
+							pane_id,
+							created_at: Instant::now(),
+							attachments: images,
+						});
+						flush_pending_quic_attachments(app);
+					}
+					if let Some(prev) = prev_focus {
+						app.session.focus(prev);
+					}
+					app.render();
+					let msg = if req.attachments.is_empty() {
+						String::from("Доставлено ✓")
+					} else {
+						format!("Доставлено · {} фото ✓", req.attachments.len())
+					};
+					device_bridge::overlay_deliver_outbox_result(
+						req.req_id,
+						&req.idempotency_key,
+						true,
+						&msg,
+					);
+					device_bridge::overlay_update_status(&msg, "", false, true);
+					continue;
+				},
+				Err(_) => {
+					// Fall through to companion handoff below.
+				},
+			}
+		}
+
+		// 3. Companion handoff push (re-tried automatically via OutboxStore on failure).
+		let (endpoint, bearer) = match resolve_companion(app) {
+			Ok(v) => v,
+			Err(err) => {
+				device_bridge::overlay_deliver_outbox_result(
+					req.req_id,
+					&req.idempotency_key,
+					false,
+					&err,
+				);
+				continue;
+			},
+		};
+		let Some(tx) = ensure_channel(app) else {
+			continue;
+		};
+		let req_id = req.req_id;
+		let idem = req.idempotency_key.clone();
+		let kind = if req.kind.trim().is_empty() {
+			String::from("open_and_analyze")
+		} else {
+			req.kind.trim().to_owned()
+		};
+		let title = req.title.trim().chars().take(120).collect::<String>();
+		let text = req.text.trim().chars().take(4000).collect::<String>();
+		let url = (!req.url.trim().is_empty()).then(|| req.url.trim().to_owned());
+		let prompt = (!req.prompt.trim().is_empty()).then(|| req.prompt.trim().to_owned());
+		let wake = app.session.waker();
+		let _ = stencil_thread::Builder::new("tern-overlay-outbox", stencil_thread::Qos::User)
+			.spawn(move || {
+				let payload = HandoffPushReq {
+					target:        "desktop",
+					kind:          &kind,
+					title:         &title,
+					text:          &text,
+					url:           url.as_deref(),
+					prompt:        prompt.as_deref(),
+					repo:          None,
+					source_device: Some("android"),
+				};
+				let res = companion::handoff_push(&endpoint, &bearer, &payload)
+					.map(|_| String::from("Доставлено ✓"));
+				let _ = tx.send(OverlayReply::Outbox {
+					req_id,
+					idempotency_key: idem,
+					res,
+				});
+				wake.wake();
+			});
+	}
+}
+
+#[cfg(target_os = "android")]
+fn compose_overlay_prompt(prompt: &str, shared_text: &str) -> String {
+	let mut out = String::new();
+	if !prompt.trim().is_empty() {
+		out.push_str(prompt.trim());
+	}
+	if !shared_text.trim().is_empty() && shared_text.trim() != prompt.trim() {
+		if !out.is_empty() {
+			out.push_str("\n\nКонтекст:\n");
+		}
+		out.push_str(shared_text.trim());
+	}
+	out
+}
+
+#[cfg(target_os = "android")]
 fn drain_recall_requests(app: &mut Tern) {
 	use stencil_platform::android::device_bridge;
 
@@ -509,68 +884,71 @@ fn spawn_agent_tab(
 ) {
 	use stencil_platform::android::device_bridge;
 
-	let command = if cmd == "agy" {
-		super::phone_cockpit::acp_command(cmd)
-	} else {
-		cmd.to_owned()
-	};
-
-	let mut full_prompt = String::new();
-	if !prompt.trim().is_empty() {
-		full_prompt.push_str(prompt.trim());
-	}
-	if !shared_text.trim().is_empty() {
-		if !full_prompt.is_empty() {
-			full_prompt.push_str("\n\nКонтекст (Share):\n");
-		}
-		full_prompt.push_str(shared_text.trim());
-	}
-	if !image_paths.is_empty() {
-		// Preserve shared image attachments instead of dropping them silently,
-		// and clean up temporary overlay files after queuing the tab.
-		if !full_prompt.is_empty() {
-			full_prompt.push_str("\n\n");
-		}
-		full_prompt.push_str(&format!(
-			"[Приложено {} изображений из Android Share/экрана; для визуального анализа также доступно через Carly]",
-			image_paths.len()
-		));
-		for path in image_paths {
-			let _ = std::fs::remove_file(path);
-		}
-	}
-	if full_prompt.trim().is_empty() {
-		device_bridge::overlay_update_status("Пустой промпт — введи задачу", "", false, false);
-		return;
-	}
-
+	let known_home = phone_cockpit::infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
 	let cwd = app
 		.session
 		.focus_id()
 		.and_then(|id| app.session.pane(id))
 		.map(|p| p.dir.path.clone())
 		.filter(|p| !p.as_os_str().is_empty())
-		.unwrap_or_else(|| {
-			std::env::var_os("HOME")
-				.map(PathBuf::from)
-				.unwrap_or_else(|| PathBuf::from("/"))
-		});
-	let prev_focus = app.session.focus_id();
+		.or_else(|| known_home.as_deref().map(PathBuf::from))
+		.unwrap_or_else(|| PathBuf::from("/"));
+	let command = phone_cockpit::agent_command_for_dir(cmd, &cwd, known_home.as_deref());
 
-	match crate::plugins::ops::agents::start(
-		app,
-		cwd,
-		Some(command),
-		full_prompt,
-		Some(AgentPlacement::NewTab),
-		false,
-	) {
-		Ok(_pane_id) => {
+	// Preserve every shared/captured image as binary OSC 5522 payload — NEVER drop them!
+	let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+	for path in image_paths {
+		if let Ok(bytes) = std::fs::read(path)
+			&& !bytes.is_empty()
+		{
+			images.push((mime_for_path(path).to_owned(), bytes));
+		}
+	}
+
+	let full_prompt = compose_overlay_prompt(prompt, shared_text);
+	if full_prompt.trim().is_empty() && images.is_empty() {
+		device_bridge::overlay_update_status("Пустой промпт — введи задачу", "", false, false);
+		return;
+	}
+
+	let prev_focus = app.session.focus_id();
+	let spawned = if full_prompt.trim().is_empty() {
+		Ok(app.session.new_agent(cwd, command, Some(AgentPlacement::NewTab)))
+	} else {
+		crate::plugins::ops::agents::start(
+			app,
+			cwd,
+			Some(command),
+			full_prompt,
+			Some(AgentPlacement::NewTab),
+			false,
+		)
+	};
+
+	match spawned {
+		Ok(pane_id) => {
+			let img_count = images.len();
+			if !images.is_empty() {
+				app.phone_ui.overlay.pending_quic_images.push(PendingQuicAttachment {
+					pane_id,
+					created_at: Instant::now(),
+					attachments: images,
+				});
+				flush_pending_quic_attachments(app);
+			}
+			// Only remove temp share copies AFTER the images were safely queued in RAM.
+			for path in image_paths {
+				let _ = std::fs::remove_file(path);
+			}
 			if let Some(prev) = prev_focus {
 				app.session.focus(prev);
 			}
 			let host_name = app.phone_ui.overlay.configured_host.clone();
-			let msg = format!("Вкладка {label} создана на {host_name} ✓");
+			let msg = if img_count > 0 {
+				format!("Вкладка {label} ({img_count} фото) создана на {host_name} ✓")
+			} else {
+				format!("Вкладка {label} создана на {host_name} ✓")
+			};
 			app.phone_ui.overlay.active_turn = None;
 			app.phone_ui.overlay.last_busy = false;
 			device_bridge::overlay_update_status(&msg, "", false, true);

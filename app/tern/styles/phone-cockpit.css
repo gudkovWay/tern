@@ -120,6 +120,83 @@
 		color: var(--bad-ink, var(--err));
 	}
 
+	.ck-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		padding: 2px 16px 8px;
+	}
+
+	.ck-chip {
+		height: 34px;
+		padding: 0 12px;
+		border: 0;
+		border-radius: 999px;
+		background-color: var(--fill-2);
+		box-shadow: inset 0 0 0 1px var(--l1);
+		color: var(--t1);
+		font: 500 13px/1 var(--sans);
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		&:active {
+			background-color: var(--fill-4);
+		}
+		&.on {
+			background-color: color-mix(in srgb, #ff8f71 22%, var(--fill-3));
+			box-shadow: inset 0 0 0 1px color-mix(in srgb, #ff8f71 70%, transparent);
+			color: #fff;
+		}
+		&.primary {
+			background-color: #ff8f71;
+			box-shadow: none;
+			color: #15171e;
+			font-weight: 600;
+		}
+	}
+
+	.ck-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 999px;
+		display: inline-block;
+		background-color: var(--ok, #4ade80);
+		&.busy {
+			background-color: #60a5fa;
+		}
+	}
+
+	.ck-steer-card {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		margin: 4px 16px 10px;
+		padding: 12px;
+		border-radius: 16px;
+		background-color: var(--bg-1);
+		box-shadow: inset 0 0 0 1px var(--l1);
+	}
+
+	.ck-steer-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		font: 600 13px/1.2 var(--sans);
+		color: var(--t1);
+	}
+
+	.ck-steer-sub {
+		font: 400 12px/1.2 var(--sans);
+		color: var(--t3);
+	}
+
+	.ck-steer-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+
 	/* ---------- EmberSpotlightStage + TactileDialCode (Companion 6-digit Pairing Vault) */
 	.ck-vault-stage {
 		position: relative;

@@ -63,11 +63,41 @@ enum Reply {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AgentKind {
-	#[default]
 	Omp,
+	#[default]
 	Agy,
 	Carly,
 }
+
+/// One quick-launch directory chip (`~`, Fish MRU, or discovered primary repo; never `.worktrees/*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct QuickDirOption {
+	pub path:  String,
+	pub label: String,
+	pub kind:  String,
+}
+
+/// One 1-tap mobile steering preset (`> A/B/C` quote-replies and short steers; never `Always Allow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SteerChip {
+	label:   &'static str,
+	payload: &'static str,
+	primary: bool,
+}
+
+const QUOTE_STEER_CHIPS: &[SteerChip] = &[
+	SteerChip { label: "> A", payload: "> A", primary: false },
+	SteerChip { label: "> B", payload: "> B", primary: false },
+	SteerChip { label: "> C", payload: "> C", primary: false },
+	SteerChip { label: "> C · этот делай", payload: "> C\nэтот делай", primary: true },
+];
+
+const SHORT_STEER_CHIPS: &[SteerChip] = &[
+	SteerChip { label: "Финализируй", payload: "финализируй", primary: false },
+	SteerChip { label: "Ребейз", payload: "сделай ребейз на актуальную базу", primary: false },
+	SteerChip { label: "Тесты", payload: "прогони тесты и проверь результат", primary: false },
+	SteerChip { label: "Смержил", payload: "смержил", primary: false },
+];
 
 /// The command a mobile chat block runs for ACP agent `id`.
 ///
@@ -77,11 +107,109 @@ pub(super) fn acp_command(id: &str) -> String {
 	stencil_i18n::tr!("cli.agents.tern_acp", id = stencil_i18n::Arg::display(&id))
 }
 
+/// Returns whether `path` refers to the user's home directory (`~`, `known_home`,
+/// or a standard two-segment Linux/macOS home `/home/<user>` / `/Users/<user>`).
+pub(super) fn is_home_dir(path: &std::path::Path, known_home: Option<&str>) -> bool {
+	let raw = path.to_string_lossy();
+	let norm = raw.trim_end_matches('/');
+	if norm == "~" {
+		return true;
+	}
+	if let Some(home) = known_home
+		&& !home.is_empty()
+		&& norm == home.trim_end_matches('/')
+	{
+		return true;
+	}
+	for prefix in ["/home/", "/Users/"] {
+		if let Some(rest) = norm.strip_prefix(prefix)
+			&& !rest.is_empty()
+			&& !rest.contains('/')
+		{
+			return true;
+		}
+	}
+	false
+}
+
+/// Returns whether `path` points inside a `.worktrees` directory that should be
+/// hidden from primary launch chips.
+pub(super) fn is_worktree_path(path: &str) -> bool {
+	path.contains("/.worktrees/") || path.ends_with("/.worktrees")
+}
+
+/// Best-effort remote Desktop `$HOME` inference from cached workspace targets,
+/// live session panes on the active host, or local `$HOME` on desktop.
+pub(super) fn infer_host_home(app: &Tern) -> Option<PathBuf> {
+	if let Some(home) = app
+		.phone_ui
+		.cockpit
+		.quick_dirs
+		.iter()
+		.find(|d| d.kind == "home" || d.label == "~")
+	{
+		return Some(PathBuf::from(&home.path));
+	}
+	for pane in &app.session.panes {
+		let s = pane.dir.path.to_string_lossy();
+		for prefix in ["/home/", "/Users/"] {
+			if let Some(rest) = s.strip_prefix(prefix)
+				&& let Some(user) = rest.split('/').next()
+				&& !user.is_empty()
+			{
+				return Some(PathBuf::from(format!("{prefix}{user}")));
+			}
+		}
+	}
+	#[cfg(not(target_os = "android"))]
+	if let Some(home) = std::env::var_os("HOME") {
+		return Some(PathBuf::from(home));
+	}
+	None
+}
+
+pub(super) fn short_dir_label(path: &str, known_home: Option<&str>) -> String {
+	if is_home_dir(std::path::Path::new(path), known_home) {
+		return String::from("~");
+	}
+	let norm = path.trim_end_matches('/');
+	norm.rsplit('/')
+		.next()
+		.filter(|s| !s.is_empty())
+		.unwrap_or("~")
+		.to_owned()
+}
+
+/// Builds the exact shell/agent command for `agent` in `cwd`, passing
+/// `--allow-home` for `omp` when launched in `~` so `omp` never jumps to `/tmp`.
+pub(super) fn agent_command_for_dir(
+	agent_id: &str,
+	cwd: &std::path::Path,
+	known_home: Option<&str>,
+) -> String {
+	match agent_id {
+		"omp" => {
+			if is_home_dir(cwd, known_home) {
+				String::from("omp --allow-home")
+			} else {
+				String::from("omp")
+			}
+		},
+		"carly" => String::from("carly"),
+		_ => acp_command("agy"),
+	}
+}
+
 impl AgentKind {
+	#[cfg(test)]
 	fn command(self) -> String {
+		self.command_for_dir(std::path::Path::new("/tmp/project"), None)
+	}
+
+	fn command_for_dir(self, cwd: &std::path::Path, known_home: Option<&str>) -> String {
 		match self {
-			Self::Omp => String::from("omp"),
-			Self::Agy => acp_command("agy"),
+			Self::Omp => agent_command_for_dir("omp", cwd, known_home),
+			Self::Agy => agent_command_for_dir("agy", cwd, known_home),
 			Self::Carly => String::from("carly"),
 		}
 	}
@@ -104,12 +232,18 @@ pub struct Cockpit {
 	health:                 Option<Result<HealthResp, String>>,
 	projects:               Vec<ProjectInfo>,
 	projects_err:           Option<String>,
+	quick_dirs:             Vec<QuickDirOption>,
 	// Stable selection by identity (never fragile usize indices)
 	selected_repo_id:       Option<String>,
 	selected_worktree_path: Option<String>,
+	selected_cwd:           Option<String>,
+	selected_target_pane:   Option<u64>,
+	placement_in_tab:       bool,
 	agent:                  AgentKind,
 	prompt_draft:           String,
 	prompt_node:            Option<NodeId>,
+	steer_draft:            String,
+	steer_input_node:       Option<NodeId>,
 	status_line:            Option<String>,
 	// Setup form nodes
 	pair_stage_node:        Option<NodeId>,
@@ -131,6 +265,7 @@ pub struct Cockpit {
 	active_pipeline:        Option<PipelineDetailResp>,
 	// Live page slots for safe in-place refresh (setup page is never wiped mid-edit)
 	session_page:           Option<NodeId>,
+	steer_page:             Option<NodeId>,
 	gitlab_page:            Option<NodeId>,
 	mr_page:                Option<NodeId>,
 	pipeline_page:          Option<NodeId>,
@@ -162,13 +297,20 @@ impl Cockpit {
 		})
 	}
 
+	pub(super) fn cached_quick_dirs(&self) -> &[QuickDirOption] {
+		&self.quick_dirs
+	}
+
 	pub(super) fn voice_context(&self, node: NodeId) -> Option<companion::RewriteContext> {
 		if self.prompt_node != Some(node) {
 			return None;
 		}
 		Some(companion::RewriteContext {
 			repo:             self.selected_repo_id.clone(),
-			cwd:              self.selected_worktree_path.clone(),
+			cwd:              self
+				.selected_cwd
+				.clone()
+				.or_else(|| self.selected_worktree_path.clone()),
 			branch:           None,
 			harness:          Some(self.agent.label().to_lowercase()),
 			pane_title:       None,
@@ -192,6 +334,10 @@ pub fn open_url(app: &mut Tern, url: &str) -> bool {
 	}
 	if base == "tern://voice" {
 		open_new_agent(app, true);
+		return true;
+	}
+	if base == "tern://steer" {
+		open_steer(app);
 		return true;
 	}
 	if base == "tern://gitlab" {
@@ -235,10 +381,33 @@ pub fn open(app: &mut Tern, start_voice: bool) {
 
 /// Opens the native **Новый агент** sheet (`+ → Agent` or Quick Settings Tile).
 pub fn open_new_agent(app: &mut Tern, auto_voice: bool) {
+	open_new_agent_at(app, None, false, auto_voice);
+}
+
+/// Opens the native **Новый агент** sheet pre-configured with the folder `dir`
+/// (including `~`) and `NewTab` / `Split` (`in_tab`) choice from `+ → Agent`.
+pub fn open_new_agent_at(
+	app: &mut Tern,
+	dir: Option<PathBuf>,
+	in_tab: bool,
+	auto_voice: bool,
+) {
 	if !phone::on(app) {
 		return;
 	}
 	begin_sheet_session(app);
+	app.phone_ui.cockpit.placement_in_tab = in_tab;
+	app.phone_ui.cockpit.selected_target_pane = None;
+	if let Some(d) = dir.filter(|p| !p.as_os_str().is_empty()) {
+		let s = d.to_string_lossy().into_owned();
+		app.phone_ui.cockpit.selected_cwd = Some(s);
+	} else if app.phone_ui.cockpit.selected_cwd.is_none() {
+		let fallback = infer_host_home(app).unwrap_or_else(|| app.session.start_dir());
+		if !fallback.as_os_str().is_empty() {
+			app.phone_ui.cockpit.selected_cwd = Some(fallback.to_string_lossy().into_owned());
+		}
+	}
+	rebuild_quick_dirs_from_session(app);
 	refresh_projects(app);
 	let host_label = current_host_label(app);
 	phone_sheet::open(
@@ -259,6 +428,31 @@ pub fn open_new_agent(app: &mut Tern, auto_voice: bool) {
 	if auto_voice && let Some(node) = app.phone_ui.cockpit.prompt_node {
 		phone_voice::toggle_for_input(app, node);
 	}
+}
+
+/// Opens the 1-tap mobile Steering sheet (`> A`, `> B`, `> C`, short steers)
+/// for the focused (or chosen) Desktop agent pane. Never offers `Always Allow`.
+pub fn open_steer(app: &mut Tern) {
+	if !phone::on(app) {
+		return;
+	}
+	begin_sheet_session(app);
+	let host_label = current_host_label(app);
+	phone_sheet::open(
+		app,
+		Spec::new("Быстрый ответ агенту")
+			.sub(host_label)
+			.class("ck-sheet")
+			.skins(&[SHEET])
+			.at(Detent::Medium),
+		|app, parts| {
+			app.phone_ui.cockpit.steer_page = Some(parts.page);
+			render_steer_page(app, parts.page);
+			phone_sheet::on_leave(app, |app| {
+				on_sheet_closed(app);
+			});
+		},
+	);
 }
 
 /// Opens the native **GitLab · MR и релиз** sheet directly (from `+` or Git).
@@ -341,6 +535,7 @@ fn begin_sheet_session(app: &mut Tern) {
 	if app.phone_ui.cockpit.host != Some(host) {
 		// Switching hosts clears cached host-specific projects/MRs immediately.
 		app.phone_ui.cockpit.projects.clear();
+		app.phone_ui.cockpit.quick_dirs.clear();
 		app.phone_ui.cockpit.mrs.clear();
 		app.phone_ui.cockpit.active_mr = None;
 		app.phone_ui.cockpit.active_diff = None;
@@ -348,6 +543,8 @@ fn begin_sheet_session(app: &mut Tern) {
 		app.phone_ui.cockpit.active_pipeline = None;
 		app.phone_ui.cockpit.selected_repo_id = None;
 		app.phone_ui.cockpit.selected_worktree_path = None;
+		app.phone_ui.cockpit.selected_cwd = None;
+		app.phone_ui.cockpit.selected_target_pane = None;
 		app.phone_ui.cockpit.gitlab_repo = None;
 	}
 	app.phone_ui.cockpit.open = true;
@@ -359,10 +556,12 @@ fn on_sheet_closed(app: &mut Tern) {
 	let ck = &mut app.phone_ui.cockpit;
 	ck.open = false;
 	ck.session_page = None;
+	ck.steer_page = None;
 	ck.gitlab_page = None;
 	ck.mr_page = None;
 	ck.pipeline_page = None;
 	ck.prompt_node = None;
+	ck.steer_input_node = None;
 	ck.pair_stage_node = None;
 	ck.pair_dial_node = None;
 	ck.pair_slots = [None; 6];
@@ -520,6 +719,7 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 					app.phone_ui.cockpit.projects = list;
 					app.phone_ui.cockpit.projects_err = None;
 					reconcile_selection(app);
+					rebuild_quick_dirs_from_session(app);
 					if app.phone_ui.cockpit.gitlab_page.is_some() {
 						ensure_default_gitlab_repo(app);
 					}
@@ -754,6 +954,9 @@ fn ensure_default_gitlab_repo(app: &mut Tern) {
 fn redraw_active(app: &mut Tern) {
 	if let Some(p) = app.phone_ui.cockpit.session_page {
 		render_new_session(app, p);
+	}
+	if let Some(p) = app.phone_ui.cockpit.steer_page {
+		render_steer_page(app, p);
 	}
 	if let Some(p) = app.phone_ui.cockpit.gitlab_page {
 		render_gitlab(app, p);
@@ -1291,22 +1494,247 @@ fn selected_worktree(ck: &Cockpit) -> Option<&WorktreeInfo> {
 	proj.worktrees.iter().find(|w| w.path == path)
 }
 
-fn selected_project_labels(ck: &Cockpit) -> (String, String) {
-	let Some(proj) = selected_project(ck) else {
-		return (String::from("Выбери проект"), String::from("—"));
+/// Merges `~` (home workbench), live Desktop session dirs, and companion projects
+/// into deduplicated quick-launch directory chips, strictly excluding `.worktrees/*`.
+fn rebuild_quick_dirs_from_session(app: &mut Tern) {
+	let home = infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
+	let mut out: Vec<QuickDirOption> = Vec::new();
+	let mut push_unique = |path: String, label: String, kind: &str| {
+		let norm = path.trim_end_matches('/').to_owned();
+		if norm.is_empty() || is_worktree_path(&norm) {
+			return;
+		}
+		if out.iter().any(|d| d.path.trim_end_matches('/') == norm) {
+			return;
+		}
+		out.push(QuickDirOption { path: norm, label, kind: kind.to_owned() });
 	};
-	let wt = selected_worktree(ck).map_or_else(
-		|| String::from("Выбери worktree"),
-		|w| {
-			let br = w.branch.as_deref().unwrap_or("detached");
-			if w.dirty {
-				format!("{br} ●")
+
+	if let Some(h) = home.clone() {
+		push_unique(h, String::from("~"), "home");
+	}
+	// Preserve any previously fetched dynamic workspace targets first (MRU order).
+	let existing: Vec<QuickDirOption> = app.phone_ui.cockpit.quick_dirs.clone();
+	for d in existing {
+		push_unique(d.path, d.label, &d.kind);
+	}
+	// Add non-worktree directories of live open Desktop panes.
+	for pane in &app.session.panes {
+		let p = pane.dir.path.to_string_lossy().into_owned();
+		let lbl = short_dir_label(&p, home.as_deref());
+		push_unique(p, lbl, "session");
+	}
+	// Add primary checkouts from companion projects (never `.worktrees/*`).
+	let projs: Vec<(String, String)> = app
+		.phone_ui
+		.cockpit
+		.projects
+		.iter()
+		.map(|p| (p.path.clone(), p.id.clone()))
+		.collect();
+	for (path, id) in projs {
+		push_unique(path, id, "repo");
+	}
+	app.phone_ui.cockpit.quick_dirs = out;
+}
+
+struct LivePaneSummary {
+	id:          u64,
+	label:       String,
+	cwd:         String,
+	cwd_label:   String,
+	busy:        bool,
+	attaches:    bool,
+	split_count: usize,
+}
+
+fn live_desktop_panes(app: &Tern) -> Vec<LivePaneSummary> {
+	let home = infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
+	let s = &app.session;
+	let mut out = Vec::new();
+	for tab in &s.tabs {
+		if tab.space != s.space {
+			continue;
+		}
+		let leaves = tab.root.leaves();
+		let split_count = leaves.len();
+		for pane_id in leaves {
+			let Some(p) = s.pane(pane_id) else {
+				continue;
+			};
+			let cwd = p.dir.path.to_string_lossy().into_owned();
+			let cwd_label = short_dir_label(&cwd, home.as_deref());
+			let label = if split_count > 1 {
+				format!("{} ({split_count} panes)", p.label())
 			} else {
-				br.to_owned()
-			}
-		},
+				p.label()
+			};
+			out.push(LivePaneSummary {
+				id: pane_id,
+				label,
+				cwd,
+				cwd_label,
+				busy: p.busy() || p.working() || p.agent.pending,
+				attaches: p.is_agent() || super::surface::attaches(p),
+				split_count,
+			});
+		}
+	}
+	out
+}
+
+fn send_steer_to_pane(app: &mut Tern, pane_id: u64, text: &str, submit: bool) {
+	let trimmed = text.trim();
+	if trimmed.is_empty() {
+		return;
+	}
+	if app.session.pane(pane_id).is_none() {
+		toast_level(&mut app.ui, ToastLevel::Error, "Вкладка закрыта", "Выбери активного агента");
+		return;
+	}
+	if app.session.focus_id() != Some(pane_id) {
+		app.session.focus(pane_id);
+	}
+	let inserted = super::composer::insert_in_pane(app, pane_id, trimmed);
+	if !inserted {
+		app.paste_into(pane_id, trimmed, Vec::new());
+	}
+	if submit {
+		let _ = super::composer::send_submit_enter(app, pane_id);
+	}
+	touch::haptic(app, Haptic::Success);
+	app.render();
+	toast_level(
+		&mut app.ui,
+		ToastLevel::Info,
+		if submit { "Отправлено агенту ✓" } else { "Вставлено в черновик" },
+		trimmed,
 	);
-	(format!("{} ({})", proj.id, proj.forge), wt)
+}
+
+fn mount_steer_card(app: &mut Tern, page: NodeId, target_pane: u64, pane_label: &str, busy: bool) {
+	let draft = app.phone_ui.cockpit.steer_draft.clone();
+	let mut steer_in = NodeId::default();
+	let status_badge = if busy { "● работает" } else { "○ ждёт ответ" };
+	let ui = &mut app.ui;
+	let mut quote_box = NodeId::default();
+	let mut short_box = NodeId::default();
+
+	ui!(retain ui, page =>
+		<div class="ck-steer-card">
+			<div class="ck-steer-head">
+				<span>{format!("Ответ в «{pane_label}»")}</span>
+				<span class="ck-steer-sub">{status_badge}</span>
+			</div>
+			<div ref={&mut quote_box} class="ck-steer-chips"/>
+			<div ref={&mut short_box} class="ck-steer-chips"/>
+			<input ref={&mut steer_in} class="ck-input" type="text"
+				placeholder="Короткий steer или > цитата…" autocomplete="off"/>
+			<div class="ck-bar">
+				<button class="ck-btn tp-press" type="button"
+					on:click={move |doc, _| super::defer(doc, move |app| {
+						let txt = app.phone_ui.cockpit.steer_input_node
+							.filter(|&n| app.ui.contains(n))
+							.map(|n| app.ui.input_value(n).to_owned())
+							.unwrap_or_default();
+						app.phone_ui.cockpit.steer_draft.clear();
+						phone_sheet::close(app);
+						send_steer_to_pane(app, target_pane, &txt, false);
+					})}>"В черновик"</button>
+				<button class="ck-btn tp-press" type="button"
+					on:click={move |doc, _| super::defer(doc, move |app| {
+						let txt = app.phone_ui.cockpit.steer_input_node
+							.filter(|&n| app.ui.contains(n))
+							.map(|n| app.ui.input_value(n).to_owned())
+							.unwrap_or_default();
+						app.phone_ui.cockpit.steer_draft.clear();
+						phone_sheet::close(app);
+						send_steer_to_pane(app, target_pane, &txt, true);
+					})}>"Отправить"</button>
+			</div>
+		</div>
+	);
+	for chip in QUOTE_STEER_CHIPS {
+		let payload = chip.payload;
+		let label = chip.label;
+		let is_primary = chip.primary;
+		ui!(retain ui, quote_box =>
+			<button class="ck-chip tp-press" class:primary={is_primary} type="button"
+				on:click={move |doc, _| super::defer(doc, move |app| {
+					phone_sheet::close(app);
+					send_steer_to_pane(app, target_pane, payload, true);
+				})}>{label}</button>
+		);
+	}
+	for chip in SHORT_STEER_CHIPS {
+		let payload = chip.payload;
+		let label = chip.label;
+		ui!(retain ui, short_box =>
+			<button class="ck-chip tp-press" type="button"
+				on:click={move |doc, _| super::defer(doc, move |app| {
+					phone_sheet::close(app);
+					send_steer_to_pane(app, target_pane, payload, true);
+				})}>{label}</button>
+		);
+	}
+	ui.set_input_value(steer_in, &draft);
+	app.phone_ui.cockpit.steer_input_node = Some(steer_in);
+}
+
+fn render_steer_page(app: &mut Tern, page: NodeId) {
+	if let Some(node) = app.phone_ui.cockpit.steer_input_node
+		&& app.ui.contains(node)
+	{
+		app.phone_ui.cockpit.steer_draft = app.ui.input_value(node).to_owned();
+	}
+	clear_children(app, page);
+
+	let panes = live_desktop_panes(app);
+	let focused_id = app.session.focus_id();
+	let chosen = app
+		.phone_ui
+		.cockpit
+		.selected_target_pane
+		.and_then(|id| panes.iter().find(|p| p.id == id))
+		.or_else(|| focused_id.and_then(|id| panes.iter().find(|p| p.id == id && p.attaches)))
+		.or_else(|| panes.iter().find(|p| p.attaches))
+		.or_else(|| panes.first());
+
+	if let Some(target) = chosen {
+		let tid = target.id;
+		let label = target.label.clone();
+		let busy = target.busy;
+		mount_steer_card(app, page, tid, &label, busy);
+	} else {
+		ui!(retain &mut app.ui, page => <div class="ck-note">"Нет открытых агентских вкладок на ПК."</div>);
+	}
+
+	if panes.len() > 1 {
+		let ui = &mut app.ui;
+		phone_sheet::section(ui, page, "Открытые вкладки на ПК");
+		let group = phone_sheet::group(ui, page, "Открытые вкладки");
+		let active_id = chosen.map(|p| p.id);
+		for p in panes {
+			let pid = p.id;
+			let val = format!(
+				"{} · {}{}",
+				p.cwd_label,
+				if p.busy { "● занят" } else { "○ свободен" },
+				if active_id == Some(pid) { " · ✓" } else { "" },
+			);
+			Row::new(p.label)
+				.icon(if p.attaches { Icon::TileAgent } else { Icon::TileShell })
+				.value(val)
+				.on_click(move |doc| {
+					super::defer(doc, move |app| {
+						app.phone_ui.cockpit.selected_target_pane = Some(pid);
+						touch::haptic(app, Haptic::Selection);
+						redraw_active(app);
+					});
+				})
+				.mount(ui, group);
+		}
+	}
 }
 
 fn render_new_session(app: &mut Tern, page: NodeId) {
@@ -1316,54 +1744,179 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 		app.phone_ui.cockpit.prompt_draft = app.ui.input_value(node).to_owned();
 	}
 	clear_children(app, page);
+	rebuild_quick_dirs_from_session(app);
 
-	let (proj_label, wt_label) = selected_project_labels(&app.phone_ui.cockpit);
+	let home = infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
+	let quick_dirs = app.phone_ui.cockpit.quick_dirs.clone();
+	let live_panes = live_desktop_panes(app);
+	let selected_cwd = app
+		.phone_ui
+		.cockpit
+		.selected_cwd
+		.clone()
+		.or_else(|| selected_worktree(&app.phone_ui.cockpit).map(|w| w.path.clone()))
+		.or_else(|| home.clone())
+		.unwrap_or_else(|| app.session.start_dir().to_string_lossy().into_owned());
+	let selected_cwd_label = short_dir_label(&selected_cwd, home.as_deref());
+	let in_tab = app.phone_ui.cockpit.placement_in_tab;
+	let selected_pane = app.phone_ui.cockpit.selected_target_pane;
 	let agent = app.phone_ui.cockpit.agent;
 	let draft = app.phone_ui.cockpit.prompt_draft.clone();
 	let projects_err = app.phone_ui.cockpit.projects_err.clone();
 
 	let ui = &mut app.ui;
 	if agent != AgentKind::Carly {
+		// 1-tap dynamic chips (+ Таб в ~, + Сплит, + p2p-frontend, + appeal-decision, ...)
+		let mut chip_strip = NodeId::default();
+		ui!(retain ui, page => <div ref={&mut chip_strip} class="ck-chips"/>);
+
+		if let Some(home_path) = home.clone() {
+			let home_on = !in_tab && selected_pane.is_none()
+				&& selected_cwd.trim_end_matches('/') == home_path.trim_end_matches('/');
+			let hp = home_path;
+			ui!(retain ui, chip_strip =>
+				<button class="ck-chip tp-press" class:on={home_on} type="button"
+					on:click={move |doc, _| {
+						let hp = hp.clone();
+						super::defer(doc, move |app| {
+							app.phone_ui.cockpit.selected_cwd = Some(hp);
+							app.phone_ui.cockpit.selected_target_pane = None;
+							app.phone_ui.cockpit.placement_in_tab = false;
+							touch::haptic(app, Haptic::Selection);
+							redraw_active(app);
+						});
+					}}>"+ Таб в ~"</button>
+			);
+		}
+		ui!(retain ui, chip_strip =>
+			<button class="ck-chip tp-press" class:on={in_tab && selected_pane.is_none()} type="button"
+				on:click={|doc, _| super::defer(doc, |app| {
+					app.phone_ui.cockpit.placement_in_tab = true;
+					app.phone_ui.cockpit.selected_target_pane = None;
+					touch::haptic(app, Haptic::Selection);
+					redraw_active(app);
+				})}>"+ Сплит"</button>
+		);
+		for d in quick_dirs.iter().filter(|d| d.label != "~").take(5) {
+			let path = d.path.clone();
+			let label = format!("+ {}", d.label);
+			let is_on = !in_tab && selected_pane.is_none()
+				&& selected_cwd.trim_end_matches('/') == path.trim_end_matches('/');
+			ui!(retain ui, chip_strip =>
+				<button class="ck-chip tp-press" class:on={is_on} type="button"
+					on:click={move |doc, _| {
+						let path = path.clone();
+						super::defer(doc, move |app| {
+							app.phone_ui.cockpit.selected_cwd = Some(path);
+							app.phone_ui.cockpit.selected_target_pane = None;
+							app.phone_ui.cockpit.placement_in_tab = false;
+							touch::haptic(app, Haptic::Selection);
+							redraw_active(app);
+						});
+					}}>{label}</button>
+			);
+		}
+
+		// Placement + Folder rows
 		let group = phone_sheet::group(ui, page, "Куда запустить");
-		Row::new("Проект")
+		Row::new("Папка на ПК")
 			.icon(Icon::Folder)
-			.value(proj_label)
+			.value(selected_cwd_label.clone())
 			.chevron()
 			.on_click(|doc| {
-				super::defer(doc, push_project_picker);
+				super::defer(doc, push_dir_picker);
 			})
 			.mount(ui, group);
 
-		Row::new("Worktree / ветка")
-			.icon(Icon::Branch)
-			.value(wt_label)
-			.chevron()
-			.on_click(|doc| {
-				super::defer(doc, push_worktree_picker);
-			})
-			.mount(ui, group);
+		ui!(retain ui, page =>
+			<div class="ck-pad">
+				<div class="ck-seg" role="radiogroup" aria-label="Размещение">
+					<button class="ck-seg-btn tp-press" class:on={!in_tab && selected_pane.is_none()} type="button"
+						on:click={|doc, _| super::defer(doc, |app| {
+							app.phone_ui.cockpit.placement_in_tab = false;
+							app.phone_ui.cockpit.selected_target_pane = None;
+							touch::haptic(app, Haptic::Selection);
+							redraw_active(app);
+						})}>"Новый таб"</button>
+					<button class="ck-seg-btn tp-press" class:on={in_tab && selected_pane.is_none()} type="button"
+						on:click={|doc, _| super::defer(doc, |app| {
+							app.phone_ui.cockpit.placement_in_tab = true;
+							app.phone_ui.cockpit.selected_target_pane = None;
+							touch::haptic(app, Haptic::Selection);
+							redraw_active(app);
+						})}>"Сплит рядом"</button>
+				</div>
+			</div>
+		);
+
+		if !live_panes.is_empty() {
+			phone_sheet::section(ui, page, "Открытые вкладки на ПК");
+			let panes_group = phone_sheet::group(ui, page, "Открытые вкладки на ПК");
+			for p in live_panes.iter().take(6) {
+				let pid = p.id;
+				let pcwd = p.cwd.clone();
+				let pcwd_lbl = p.cwd_label.clone();
+				let busy = p.busy;
+				let attaches = p.attaches;
+				let is_sel = selected_pane == Some(pid);
+				let status = if busy {
+					format!("{} · ● занят", p.cwd_label)
+				} else if is_sel {
+					format!("{} · ○ свободен · ✓", p.cwd_label)
+				} else {
+					format!("{} · ○ свободен", p.cwd_label)
+				};
+				Row::new(p.label.clone())
+					.icon(if attaches { Icon::TileAgent } else { Icon::TileShell })
+					.value(status)
+					.on_click(move |doc| {
+						let pcwd = pcwd.clone();
+						let pcwd_lbl = pcwd_lbl.clone();
+						super::defer(doc, move |app| {
+							if busy || !attaches {
+								// Busy-safe: never interrupt a working pane — launch fresh tab in its dir.
+								app.phone_ui.cockpit.selected_cwd = Some(pcwd);
+								app.phone_ui.cockpit.selected_target_pane = None;
+								app.phone_ui.cockpit.placement_in_tab = false;
+								toast_level(
+									&mut app.ui,
+									ToastLevel::Info,
+									"Вкладка занята",
+									&format!("Выбран безопасный новый таб в {pcwd_lbl}"),
+								);
+							} else {
+								app.phone_ui.cockpit.selected_target_pane = Some(pid);
+								app.phone_ui.cockpit.selected_cwd = Some(pcwd);
+							}
+							touch::haptic(app, Haptic::Selection);
+							redraw_active(app);
+						});
+					})
+					.mount(ui, panes_group);
+			}
+		}
 	}
 
 	let mut prompt_in = NodeId::default();
-	let omp_on = agent == AgentKind::Omp;
 	let agy_on = agent == AgentKind::Agy;
+	let omp_on = agent == AgentKind::Omp;
 	let carly_on = agent == AgentKind::Carly;
 
 	ui!(retain ui, page =>
 		<div class="ck-pad">
 			<div class="ck-seg" role="radiogroup" aria-label="Агент">
-				<button class="ck-seg-btn tp-press" class:on={omp_on} type="button"
-					on:click={|doc, _| super::defer(doc, |app| {
-						app.phone_ui.cockpit.agent = AgentKind::Omp;
-						touch::haptic(app, Haptic::Selection);
-						redraw_active(app);
-					})}>"omp"</button>
 				<button class="ck-seg-btn tp-press" class:on={agy_on} type="button"
 					on:click={|doc, _| super::defer(doc, |app| {
 						app.phone_ui.cockpit.agent = AgentKind::Agy;
 						touch::haptic(app, Haptic::Selection);
 						redraw_active(app);
 					})}>"agy"</button>
+				<button class="ck-seg-btn tp-press" class:on={omp_on} type="button"
+					on:click={|doc, _| super::defer(doc, |app| {
+						app.phone_ui.cockpit.agent = AgentKind::Omp;
+						touch::haptic(app, Haptic::Selection);
+						redraw_active(app);
+					})}>"omp"</button>
 				<button class="ck-seg-btn tp-press" class:on={carly_on} type="button"
 					on:click={|doc, _| super::defer(doc, |app| {
 						app.phone_ui.cockpit.agent = AgentKind::Carly;
@@ -1398,86 +1951,65 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 	ui.set_input_value(prompt_in, &draft);
 	app.phone_ui.cockpit.prompt_node = Some(prompt_in);
 
+	// 1-tap Quote-Reply steering strip for the focused agent pane (zero Always Allow).
+	if let Some(focus_pane) = live_panes
+		.iter()
+		.find(|p| Some(p.id) == app.session.focus_id() && p.attaches)
+		.or_else(|| live_panes.iter().find(|p| p.attaches))
+	{
+		let pid = focus_pane.id;
+		let lbl = focus_pane.label.clone();
+		let busy = focus_pane.busy;
+		mount_steer_card(app, page, pid, &lbl, busy);
+	}
+
 	if let Some(err) = projects_err {
 		ui!(retain &mut app.ui, page => <div class="ck-note err">{err}</div>);
 	}
 
 	let launch_label = if agent == AgentKind::Carly {
 		String::from("Открыть в Carly (черновик)")
+	} else if selected_pane.is_some() {
+		format!("Отправить в выбранный чат ({selected_cwd_label})")
+	} else if in_tab {
+		format!("Открыть сплит {} в {selected_cwd_label}", agent.label())
 	} else {
-		format!("Запустить {} на ПК", agent.label())
+		format!("Открыть таб {} в {selected_cwd_label}", agent.label())
 	};
 	phone_sheet::primary(&mut app.ui, page, &launch_label, |doc| {
 		super::defer(doc, launch_agent_session);
 	});
 }
 
-fn push_project_picker(app: &mut Tern) {
-	let projects = app.phone_ui.cockpit.projects.clone();
-	let chosen = app.phone_ui.cockpit.selected_repo_id.clone();
-	phone_sheet::push(app, "Выбери проект", move |app, page| {
+fn push_dir_picker(app: &mut Tern) {
+	rebuild_quick_dirs_from_session(app);
+	let dirs = app.phone_ui.cockpit.quick_dirs.clone();
+	let chosen = app.phone_ui.cockpit.selected_cwd.clone();
+	phone_sheet::push(app, "Выбери папку на ПК", move |app, page| {
 		let ui = &mut app.ui;
-		if projects.is_empty() {
-			ui!(retain ui, page => <div class="ck-note">"Проекты загружаются… (если токен не задан, открой Настройки → Companion)"</div>);
+		if dirs.is_empty() {
+			ui!(retain ui, page => <div class="ck-note">"Папки загружаются…"</div>);
 			return;
 		}
-		let group = phone_sheet::group(ui, page, "Репозитории");
-		for proj in projects {
-			let id = proj.id.clone();
-			let first_wt = proj.worktrees.first().map(|w| w.path.clone());
-			let is_chosen = chosen.as_deref() == Some(id.as_str());
-			Row::new(id.clone())
+		let group = phone_sheet::group(ui, page, "Директории и репозитории");
+		for d in dirs {
+			let path = d.path.clone();
+			let is_chosen = chosen
+				.as_deref()
+				.is_some_and(|c| c.trim_end_matches('/') == path.trim_end_matches('/'));
+			let val = if is_chosen {
+				format!("{} · ✓", d.path)
+			} else {
+				d.path.clone()
+			};
+			Row::new(d.label)
 				.icon(Icon::Folder)
-				.value(if is_chosen {
-					format!("{} · ✓", proj.forge)
-				} else {
-					format!("{} · {} wt", proj.forge, proj.worktrees.len())
-				})
-				.on_click(move |doc| {
-					let id = id.clone();
-					let first_wt = first_wt.clone();
-					super::defer(doc, move |app| {
-						app.phone_ui.cockpit.selected_repo_id = Some(id);
-						app.phone_ui.cockpit.selected_worktree_path = first_wt;
-						touch::haptic(app, Haptic::Selection);
-						phone_sheet::pop(app);
-						redraw_active(app);
-					});
-				})
-				.mount(ui, group);
-		}
-	});
-}
-
-fn push_worktree_picker(app: &mut Tern) {
-	let wts = selected_project(&app.phone_ui.cockpit)
-		.map(|p| p.worktrees.clone())
-		.unwrap_or_default();
-	let chosen = app.phone_ui.cockpit.selected_worktree_path.clone();
-	phone_sheet::push(app, "Выбери worktree", move |app, page| {
-		let ui = &mut app.ui;
-		if wts.is_empty() {
-			ui!(retain ui, page => <div class="ck-note">"Нет worktrees для этого проекта."</div>);
-			return;
-		}
-		let group = phone_sheet::group(ui, page, "Worktrees");
-		for wt in wts {
-			let br = wt.branch.as_deref().unwrap_or("detached").to_owned();
-			let wt_path = wt.path.clone();
-			let is_chosen = chosen.as_deref() == Some(wt_path.as_str());
-			let val = format!(
-				"{}{}{}",
-				short_sha(&wt.head_sha),
-				if wt.dirty { " · dirty" } else { "" },
-				if is_chosen { " · ✓" } else { "" },
-			);
-			Row::new(br)
-				.icon(Icon::Branch)
 				.value(val)
 				.on_click(move |doc| {
-					let path = wt_path.clone();
+					let path = path.clone();
 					super::defer(doc, move |app| {
-						app.phone_ui.cockpit.selected_worktree_path = Some(path);
+						app.phone_ui.cockpit.selected_cwd = Some(path);
+						app.phone_ui.cockpit.selected_target_pane = None;
 						touch::haptic(app, Haptic::Selection);
 						phone_sheet::pop(app);
 						redraw_active(app);
@@ -1504,32 +2036,51 @@ fn launch_agent_session(app: &mut Tern) {
 		return;
 	}
 
-	// Refuse silent fallback if user had selected a repo whose worktree disappeared.
-	let cwd = if let Some(wt) = selected_worktree(&app.phone_ui.cockpit) {
-		PathBuf::from(&wt.path)
-	} else if let Some(proj) = selected_project(&app.phone_ui.cockpit) {
-		if !proj.worktrees.is_empty() {
-			toast_level(
-				&mut app.ui,
-				ToastLevel::Error,
-				"Выбери worktree",
-				"Укажи ветку перед запуском агента",
-			);
-			return;
-		}
-		PathBuf::from(&proj.path)
+	let known_home = infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
+	let target_pane = app.phone_ui.cockpit.selected_target_pane;
+	let placement = if app.phone_ui.cockpit.placement_in_tab {
+		AgentPlacement::Split
 	} else {
-		app.session.start_dir()
+		AgentPlacement::NewTab
 	};
 
-	let cmd = agent.command();
+	// Delivery-time busy re-evaluation if targeting an existing idle pane.
+	if let Some(pane_id) = target_pane
+		&& let Some(pane) = app.session.pane(pane_id)
+		&& !pane.busy()
+		&& !pane.working()
+		&& !pane.agent.pending
+		&& (pane.is_agent() || super::surface::attaches(pane))
+	{
+		phone_sheet::close(app);
+		app.phone_ui.cockpit.prompt_draft.clear();
+		if prompt.is_empty() {
+			app.session.focus(pane_id);
+			touch::haptic(app, Haptic::Selection);
+			app.render();
+		} else {
+			send_steer_to_pane(app, pane_id, &prompt, true);
+		}
+		return;
+	}
+
+	let cwd = app
+		.phone_ui
+		.cockpit
+		.selected_cwd
+		.as_deref()
+		.filter(|s| !s.trim().is_empty())
+		.map(PathBuf::from)
+		.or_else(|| selected_worktree(&app.phone_ui.cockpit).map(|w| PathBuf::from(&w.path)))
+		.or_else(|| known_home.as_deref().map(PathBuf::from))
+		.unwrap_or_else(|| app.session.start_dir());
+
+	let cmd = agent.command_for_dir(&cwd, known_home.as_deref());
 	phone_sheet::close(app);
 	touch::haptic(app, Haptic::Success);
 
 	if prompt.is_empty() {
-		let _ = app
-			.session
-			.new_agent(cwd, cmd, Some(AgentPlacement::NewTab));
+		let _ = app.session.new_agent(cwd, cmd, Some(placement));
 		app.render();
 		return;
 	}
@@ -1538,7 +2089,7 @@ fn launch_agent_session(app: &mut Tern) {
 		cwd,
 		Some(cmd),
 		prompt,
-		Some(AgentPlacement::NewTab),
+		Some(placement),
 		false,
 	) {
 		Ok(_) => {
@@ -1906,6 +2457,19 @@ fn render_mr_detail(app: &mut Tern, page: NodeId) {
 			},
 		);
 	} else {
+		// Quick quote-reply steering for the focused agent pane right above the
+		// hardware-gated Merge CTA (Always Allow stays strictly PC-only).
+		let live_panes = live_desktop_panes(app);
+		if let Some(agent_pane) = live_panes
+			.iter()
+			.find(|p| Some(p.id) == app.session.focus_id() && p.attaches)
+			.or_else(|| live_panes.iter().find(|p| p.attaches))
+		{
+			let pid = agent_pane.id;
+			let lbl = agent_pane.label.clone();
+			let busy = agent_pane.busy;
+			mount_steer_card(app, page, pid, &lbl, busy);
+		}
 		let mr_for_merge = mr.clone();
 		let merge_label = format!("Смержить !{} в {} (Биометрия)", mr.iid, mr.target_branch);
 		phone_sheet::primary(&mut app.ui, page, &merge_label, move |doc| {
@@ -2195,14 +2759,51 @@ pub(super) fn platform_sign_blocking(
 
 #[cfg(test)]
 mod agent_command_tests {
+	use std::path::Path;
+
 	use super::*;
 
 	#[test]
-	fn agy_launches_tern_acp_chat() {
+	fn agy_is_default_and_omp_uses_allow_home_in_home_dir() {
+		assert_eq!(AgentKind::default(), AgentKind::Agy);
 		assert_eq!(AgentKind::Agy.command(), acp_command("agy"));
 		assert!(AgentKind::Agy.command().starts_with("tern acp "));
 		assert_ne!(AgentKind::Agy.command(), "agy");
 		assert_eq!(AgentKind::Omp.command(), "omp");
+		assert_eq!(
+			AgentKind::Omp.command_for_dir(Path::new("/home/q"), Some("/home/q")),
+			"omp --allow-home"
+		);
+		assert_eq!(
+			AgentKind::Omp.command_for_dir(Path::new("~"), None),
+			"omp --allow-home"
+		);
+		assert_eq!(
+			AgentKind::Omp.command_for_dir(Path::new("/home/q/dev/work/p2p-frontend"), Some("/home/q")),
+			"omp"
+		);
+	}
+
+	#[test]
+	fn worktree_paths_are_excluded_from_quick_dirs() {
+		assert!(is_worktree_path("/home/q/dev/qol/workflow/tern/.worktrees/feat-x"));
+		assert!(is_worktree_path("/home/q/dev/work/p2p-frontend/.worktrees"));
+		assert!(!is_worktree_path("/home/q/dev/work/p2p-frontend"));
+		assert!(!is_worktree_path("/home/q"));
+		assert_eq!(short_dir_label("/home/q", Some("/home/q")), "~");
+		assert_eq!(short_dir_label("/home/q/dev/work/p2p-frontend", Some("/home/q")), "p2p-frontend");
+	}
+
+	#[test]
+	fn steer_chips_provide_quote_replies_and_never_offer_always_allow() {
+		assert!(QUOTE_STEER_CHIPS.iter().any(|c| c.label == "> A" && c.payload == "> A"));
+		assert!(QUOTE_STEER_CHIPS.iter().any(|c| c.label == "> B" && c.payload == "> B"));
+		assert!(QUOTE_STEER_CHIPS.iter().any(|c| c.label == "> C" && c.payload == "> C"));
+		for chip in QUOTE_STEER_CHIPS.iter().chain(SHORT_STEER_CHIPS.iter()) {
+			let l = chip.label.to_ascii_lowercase();
+			let p = chip.payload.to_ascii_lowercase();
+			assert!(!l.contains("always") && !p.contains("always"));
+		}
 	}
 }
 
@@ -2254,7 +2855,8 @@ mod setup_toggle_tests {
 	#[test]
 	fn set_row_value_updates_mounted_row_in_place() {
 		let mut ui = Document::new();
-		let group = phone_sheet::group(&mut ui, ui.body(), "Overlay");
+		let body = ui.body();
+		let group = phone_sheet::group(&mut ui, body, "Overlay");
 		let row = Row::new("Плавающий кружок Carly")
 			.value(setup_overlay_label(false, false))
 			.mount(&mut ui, group);

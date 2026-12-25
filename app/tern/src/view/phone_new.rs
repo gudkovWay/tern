@@ -321,14 +321,24 @@ fn choose_place(app: &mut Tern, in_tab: bool) {
 	scope_bar(app);
 }
 
-/// Pushes the folder picker: where the focused pane is and the folders
-/// above it, then the other folders this session's panes are in.
+/// Pushes the folder picker: the host's `~`, where the focused pane is and
+/// the folders above it, then the other non-worktree folders this session's
+/// panes are in.
 fn pick_folder(app: &mut Tern) {
 	let here = app.session.start_dir();
-	let mut dirs: Vec<PathBuf> = here.ancestors().take(5).map(PathBuf::from).collect();
+	let mut dirs: Vec<PathBuf> = Vec::new();
+	if let Some(home) = super::phone_cockpit::infer_host_home(app) {
+		dirs.push(home);
+	}
+	for anc in here.ancestors().take(5).map(PathBuf::from) {
+		if !dirs.contains(&anc) && (!is_worktree_noise(&anc) || anc == here) {
+			dirs.push(anc);
+		}
+	}
 	for pane in &app.session.panes {
-		if !dirs.contains(&pane.dir.path) {
-			dirs.push(pane.dir.path.clone());
+		let p = &pane.dir.path;
+		if !p.as_os_str().is_empty() && !dirs.contains(p) && !is_worktree_noise(p) {
+			dirs.push(p.clone());
 		}
 	}
 	let chosen = folder(app);
@@ -355,6 +365,11 @@ fn pick_folder(app: &mut Tern) {
 	});
 }
 
+fn is_worktree_noise(path: &std::path::Path) -> bool {
+	let s = path.to_string_lossy();
+	s.contains("/.worktrees/") || s.ends_with("/.worktrees")
+}
+
 /// Creates `kind` where the choices say; the sheet drops first.
 fn create(app: &mut Tern, kind: Kind) {
 	let in_tab = app.phone_ui.bar.new.in_tab;
@@ -366,8 +381,7 @@ fn create(app: &mut Tern, kind: Kind) {
 		Kind::Agent => {
 			#[cfg(native)]
 			{
-				let _ = (dir, in_tab);
-				super::phone_cockpit::open_new_agent(app, false);
+				super::phone_cockpit::open_new_agent_at(app, dir, in_tab, false);
 			}
 			#[cfg(not(native))]
 			{
