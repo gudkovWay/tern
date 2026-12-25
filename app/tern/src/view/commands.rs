@@ -66,6 +66,12 @@ pub enum Command {
 	/// Open Instant Recall ("Что мелькнуло?") showing recent 60s ephemeral memory (`Alt+R`).
 	#[key(text = "Recall · Что мелькнуло?", icon = Icon::Eye)]
 	InstantRecall,
+	/// Stage the active Telegram/phone handoff bundle as an editable draft (`Alt+I`).
+	#[key(text = "Handoff · Вставить черновик", icon = Icon::Sparkle)]
+	StageHandoff,
+	/// Stage and immediately run the active Telegram/phone handoff bundle (`Alt+Shift+I`).
+	#[key(text = "Handoff · Запустить сразу", icon = Icon::Send)]
+	RunHandoff,
 	/// Start a new conversation with Carly (she saves what matters from the
 	/// last one first).
 	#[key(label = "core.commands.carly_new_conversation", icon = Icon::Sparkle)]
@@ -1687,6 +1693,7 @@ impl Command {
 			#[cfg(not(native))]
 			Self::EnhancePrompt => false,
 			Self::InstantRecall => cfg!(native),
+			Self::StageHandoff | Self::RunHandoff => super::recall::has_pending_handoff(app),
 			Self::InlineAiEdit | Self::TriggerEditPrediction => super::file::inline_ai::available(app),
 			Self::ToggleEditPredictions => true,
 			Self::MacosPermissions => cfg!(target_os = "macos"),
@@ -2027,6 +2034,14 @@ impl Command {
 			},
 			Self::InstantRecall => {
 				super::recall::toggle(app);
+				return;
+			},
+			Self::StageHandoff => {
+				super::recall::stage_active_handoff(app, true);
+				return;
+			},
+			Self::RunHandoff => {
+				super::recall::stage_active_handoff(app, false);
 				return;
 			},
 			Self::CarlyNewConversation => {

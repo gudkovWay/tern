@@ -12,6 +12,7 @@ mod cli;
 mod cloud;
 mod cross_session;
 mod daemon;
+mod desktop_handoff;
 mod dock_ask;
 mod draft;
 mod files_width;

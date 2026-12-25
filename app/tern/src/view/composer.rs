@@ -1036,6 +1036,9 @@ fn edit(app: &mut Tern, op: EditOp<'_>) -> Option<bool> {
 	{
 		system.set_clipboard(view.clipboard(copied, term.screen().surfaces()));
 	}
+	if changes_text(op) {
+		super::recall::typed(app, id);
+	}
 	keep_draft(app, id, wake);
 	publish(app);
 	// The edit changed what the composer takes (typing goes over a new

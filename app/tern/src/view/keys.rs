@@ -692,6 +692,8 @@ fn applies_at(app: &Tern, here: &Here, action: &Action) -> bool {
 		// Only in a chat composer or open Carly input; elsewhere Alt+E stays the terminal's.
 		Action::Run(Command::EnhancePrompt) => Command::EnhancePrompt.available(app),
 		Action::Run(Command::InstantRecall) => Command::InstantRecall.available(app),
+		Action::Run(Command::StageHandoff) => Command::StageHandoff.available(app),
+		Action::Run(Command::RunHandoff) => Command::RunHandoff.available(app),
 		// In a chat with a glance; elsewhere ⌘. stays the view's or the
 		// program's.
 		Action::Run(Command::FocusGlance) => super::surface::has_glance(app),
@@ -1441,6 +1443,7 @@ fn dismiss_chrome(app: &mut Tern) -> bool {
 		|| git_escape(app)
 		|| close_find(app)
 		|| super::tabbar::escape_chrome(app)
+		|| super::recall::escape_inline_handoff(app)
 }
 
 /// Esc with the find bar open (and its field unfocused): closes it.

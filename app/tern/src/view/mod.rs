@@ -51,7 +51,7 @@ pub mod annotate;
 pub mod app;
 pub mod ask;
 mod asleep;
-mod attach;
+pub mod attach;
 pub mod attention;
 pub mod automation;
 pub mod banners;
@@ -74,7 +74,7 @@ pub mod cloud_env;
 mod colors;
 pub mod commands;
 #[cfg(native)]
-pub(crate) mod companion;
+pub mod companion;
 pub mod complete;
 mod composer;
 pub mod crumbs;
@@ -110,7 +110,7 @@ pub mod hangs;
 pub mod hosts;
 pub mod hud;
 pub mod inbox;
-pub(crate) mod keymap;
+pub mod keymap;
 pub(crate) mod keys;
 pub mod lightbox;
 pub mod link;
@@ -1068,6 +1068,7 @@ impl Tern {
 		palette::install(&mut app);
 		needs::install(&mut app);
 		banners::install(&mut app);
+		recall::install(&mut app);
 		inbox::install(&mut app);
 		notices::install(&mut app);
 		#[cfg(native)]
@@ -1743,6 +1744,16 @@ pub(crate) fn grid_sending(app: &mut Tern, id: u64, input: Sending<'_>) {
 	needs::attend(app, id);
 	summon::sending(app, id, input);
 	composer::sending(app, id, input);
+	match input {
+		Sending::Text(s) if !s.is_empty() => recall::typed(app, id),
+		Sending::Key(stencil_term::Key::Char(_), mods, _)
+			if !mods.contains(stencil_term::Mods::ALT)
+				&& !mods.contains(stencil_term::Mods::CTRL) =>
+		{
+			recall::typed(app, id);
+		},
+		_ => {},
+	}
 }
 
 fn grid_select(doc: &mut Document, root: NodeId, anchor: usize, focus: usize) -> bool {
@@ -1767,6 +1778,7 @@ fn grid_typed(app: &mut Tern, id: u64) {
 	summon::typed(app);
 	pip::typed(app, id);
 	park::dodge(app);
+	recall::typed(app, id);
 }
 
 /// A `file://` link, or a target that is a path (`./README.md`,
