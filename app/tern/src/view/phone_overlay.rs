@@ -23,8 +23,8 @@ use super::Tern;
 #[cfg(target_os = "android")]
 use super::{
 	companion::{
-		self, Credentials, Endpoint, HandoffPushReq, RewriteContext, RewriteMode, RewriteResp,
-		RingEntry, SttResp,
+		self, Credentials, Endpoint, HandoffPushReq, PostHandoffReq, RewriteContext, RewriteMode,
+		RewriteResp, RingEntry, SttResp, WorkspaceTargets,
 	},
 	phone_cockpit,
 	phone_voice,
@@ -59,6 +59,9 @@ enum OverlayReply {
 		idempotency_key: String,
 		res:             Result<String, String>,
 	},
+	Targets {
+		res: Result<WorkspaceTargets, String>,
+	},
 	Recall {
 		req_id: i64,
 		res:    Result<Vec<RingEntry>, String>,
@@ -76,6 +79,8 @@ pub struct OverlayState {
 	last_host_connected:     bool,
 	#[cfg(target_os = "android")]
 	last_host_incarnation:   u64,
+	#[cfg(target_os = "android")]
+	last_targets_fetch:      Option<Instant>,
 	#[cfg(target_os = "android")]
 	pending_quic_images:     Vec<PendingQuicAttachment>,
 	#[cfg(target_os = "android")]
@@ -235,14 +240,36 @@ fn sync_live_targets_and_reconnect(app: &mut Tern) {
 	}
 
 	let (connected, incarnation) = current_host_link_stamp(app);
-	if connected
+	let reconnected = connected
 		&& (!app.phone_ui.overlay.last_host_connected
-			|| incarnation != app.phone_ui.overlay.last_host_incarnation)
-	{
+			|| incarnation != app.phone_ui.overlay.last_host_incarnation);
+	if reconnected {
 		device_bridge::outbox_notify_quic_reconnected();
 	}
 	app.phone_ui.overlay.last_host_connected = connected;
 	app.phone_ui.overlay.last_host_incarnation = incarnation;
+
+	// Refresh GET /v1/workspace/targets on connect or every 60s so the floating
+	// overlay pill always has fresh `~` + Fish MRU dirs (zero static personal.yaml).
+	let stale_targets = app
+		.phone_ui
+		.overlay
+		.last_targets_fetch
+		.is_none_or(|t| t.elapsed().as_secs() >= 60);
+	if connected && (reconnected || stale_targets) {
+		app.phone_ui.overlay.last_targets_fetch = Some(Instant::now());
+		if let Ok((endpoint, bearer)) = resolve_companion(app)
+			&& let Some(tx) = ensure_channel(app)
+		{
+			let wake = app.session.waker();
+			let _ = stencil_thread::Builder::new("tern-overlay-targets", stencil_thread::Qos::Background)
+				.spawn(move || {
+					let res = companion::fetch_workspace_targets(&endpoint, &bearer);
+					let _ = tx.send(OverlayReply::Targets { res });
+					wake.wake();
+				});
+		}
+	}
 
 	let home = phone_cockpit::infer_host_home(app).map(|p| p.to_string_lossy().into_owned());
 	let mut panes = Vec::new();
@@ -412,6 +439,11 @@ fn drain_replies(app: &mut Tern) {
 				Err(err) => {
 					device_bridge::overlay_deliver_outbox_result(req_id, &idempotency_key, false, &err);
 				},
+			},
+			OverlayReply::Targets { res } => {
+				if let Ok(targets) = res {
+					phone_cockpit::apply_workspace_targets(app, targets);
+				}
 			},
 			OverlayReply::Recall { req_id, res } => match res {
 				Ok(entries) => {
@@ -696,7 +728,8 @@ fn drain_outbox_requests(app: &mut Tern) {
 			}
 		}
 
-		// 3. Companion handoff push (re-tried automatically via OutboxStore on failure).
+		// 3. Multimodal Companion v2 handoff (POST /v1/handoff + binary attachments,
+		//    idempotency-deduplicated; automatically retried via OutboxStore on failure).
 		let (endpoint, bearer) = match resolve_companion(app) {
 			Ok(v) => v,
 			Err(err) => {
@@ -723,21 +756,63 @@ fn drain_outbox_requests(app: &mut Tern) {
 		let text = req.text.trim().chars().take(4000).collect::<String>();
 		let url = (!req.url.trim().is_empty()).then(|| req.url.trim().to_owned());
 		let prompt = (!req.prompt.trim().is_empty()).then(|| req.prompt.trim().to_owned());
+		let target_mode = (!req.target_mode.trim().is_empty())
+			.then(|| req.target_mode.trim().to_owned());
+		let target_pane_id = (req.target_pane_id != 0).then(|| req.target_pane_id.to_string());
+		let target_cwd = (!req.target_cwd.trim().is_empty())
+			.then(|| req.target_cwd.trim().to_owned());
+		let agent = if req.agent.eq_ignore_ascii_case("omp") {
+			String::from("omp")
+		} else {
+			String::from("agy")
+		};
+		let auto_submit = req.auto_submit;
+		let attachments = req.attachments;
 		let wake = app.session.waker();
 		let _ = stencil_thread::Builder::new("tern-overlay-outbox", stencil_thread::Qos::User)
 			.spawn(move || {
-				let payload = HandoffPushReq {
-					target:        "desktop",
-					kind:          &kind,
-					title:         &title,
-					text:          &text,
-					url:           url.as_deref(),
-					prompt:        prompt.as_deref(),
-					repo:          None,
-					source_device: Some("android"),
+				let payload = PostHandoffReq {
+					target:          Some(String::from("desktop")),
+					kind:            Some(kind),
+					title:           Some(title),
+					text:            Some(text),
+					url,
+					prompt,
+					repo:            None,
+					source_device:   Some(String::from("android")),
+					idempotency_key: Some(idem.clone()),
+					source:          Some(String::from("android")),
+					target_mode,
+					target_pane_id,
+					target_cwd,
+					agent:           Some(agent),
+					auto_submit:     Some(auto_submit),
+					origin:          None,
+					locked_numbers:  Vec::new(),
 				};
-				let res = companion::handoff_push(&endpoint, &bearer, &payload)
-					.map(|_| String::from("Доставлено ✓"));
+				let res = (|| -> Result<String, String> {
+					let resp = companion::post_handoff(&endpoint, &bearer, &payload)?;
+					let existing_count = resp.item.attachments.len();
+					let total_atts = attachments.len();
+					for (idx, att) in attachments.iter().enumerate() {
+						if resp.deduplicated && idx < existing_count {
+							continue;
+						}
+						companion::upload_handoff_attachment(
+							&endpoint,
+							&bearer,
+							&resp.item.id,
+							&att.name,
+							&att.mime,
+							&att.bytes,
+						)?;
+					}
+					if total_atts > 0 {
+						Ok(format!("Доставлено · {total_atts} фото ✓"))
+					} else {
+						Ok(String::from("Доставлено ✓"))
+					}
+				})();
 				let _ = tx.send(OverlayReply::Outbox {
 					req_id,
 					idempotency_key: idem,

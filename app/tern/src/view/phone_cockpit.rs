@@ -49,6 +49,7 @@ pub(super) const SHEET: stencil_ui::Sheet =
 enum Reply {
 	Health { host: HostId, res: Result<HealthResp, String> },
 	Projects { host: HostId, seq: u64, res: Result<Vec<ProjectInfo>, String> },
+	WorkspaceTargets { host: HostId, seq: u64, res: Result<companion::WorkspaceTargets, String> },
 	Registered { host: HostId, res: Result<String, String> },
 	PairClaimed { host: HostId, res: Result<companion::PairClaimResp, String> },
 	BiometricTest(Result<usize, String>),
@@ -229,10 +230,12 @@ pub struct Cockpit {
 	open:                   bool,
 	host:                   Option<HostId>,
 	projects_gen:           u64,
+	targets_gen:            u64,
 	health:                 Option<Result<HealthResp, String>>,
 	projects:               Vec<ProjectInfo>,
 	projects_err:           Option<String>,
 	quick_dirs:             Vec<QuickDirOption>,
+	remote_open_tabs:       Vec<companion::OpenTabTarget>,
 	// Stable selection by identity (never fragile usize indices)
 	selected_repo_id:       Option<String>,
 	selected_worktree_path: Option<String>,
@@ -408,6 +411,7 @@ pub fn open_new_agent_at(
 		}
 	}
 	rebuild_quick_dirs_from_session(app);
+	refresh_workspace_targets(app);
 	refresh_projects(app);
 	let host_label = current_host_label(app);
 	phone_sheet::open(
@@ -536,6 +540,7 @@ fn begin_sheet_session(app: &mut Tern) {
 		// Switching hosts clears cached host-specific projects/MRs immediately.
 		app.phone_ui.cockpit.projects.clear();
 		app.phone_ui.cockpit.quick_dirs.clear();
+		app.phone_ui.cockpit.remote_open_tabs.clear();
 		app.phone_ui.cockpit.mrs.clear();
 		app.phone_ui.cockpit.active_mr = None;
 		app.phone_ui.cockpit.active_diff = None;
@@ -689,6 +694,47 @@ fn refresh_projects(app: &mut Tern) {
 	});
 }
 
+fn refresh_workspace_targets(app: &mut Tern) {
+	let host = active_host(app);
+	let Ok(endpoint) = resolve_endpoint(app) else {
+		return;
+	};
+	let creds = creds_for_active_host(app);
+	if creds.bearer.is_empty() {
+		return;
+	}
+	app.phone_ui.cockpit.targets_gen = app.phone_ui.cockpit.targets_gen.wrapping_add(1);
+	let seq = app.phone_ui.cockpit.targets_gen;
+	let bearer = creds.bearer;
+	spawn_job(app, "tern-ck-targets", move || Reply::WorkspaceTargets {
+		host,
+		seq,
+		res: companion::fetch_workspace_targets(&endpoint, &bearer),
+	});
+}
+
+pub(super) fn apply_workspace_targets(app: &mut Tern, targets: companion::WorkspaceTargets) {
+	let mut merged = Vec::new();
+	for d in targets.quick_dirs {
+		let norm = d.path.trim_end_matches('/').to_owned();
+		if norm.is_empty() || is_worktree_path(&norm) {
+			continue;
+		}
+		if merged.iter().any(|x: &QuickDirOption| x.path == norm) {
+			continue;
+		}
+		let label = if d.label.trim().is_empty() {
+			short_dir_label(&norm, None)
+		} else {
+			d.label.trim().to_owned()
+		};
+		merged.push(QuickDirOption { path: norm, label, kind: d.kind });
+	}
+	app.phone_ui.cockpit.quick_dirs = merged;
+	app.phone_ui.cockpit.remote_open_tabs = targets.open_tabs;
+	rebuild_quick_dirs_from_session(app);
+}
+
 fn drain_replies(app: &mut Tern) {
 	let mut received = Vec::new();
 	if let Some(rx) = &app.phone_ui.cockpit.rx {
@@ -727,6 +773,13 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				Err(err) => {
 					app.phone_ui.cockpit.projects_err = Some(err);
 				},
+			}
+		},
+		Reply::WorkspaceTargets { host, seq, res }
+			if host == cur_host && seq == app.phone_ui.cockpit.targets_gen =>
+		{
+			if let Ok(targets) = res {
+				apply_workspace_targets(app, targets);
 			}
 		},
 		Reply::Registered { host, res } if host == cur_host => match res {
