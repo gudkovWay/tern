@@ -65,6 +65,48 @@ pub struct OverlayHandoffReq {
 	pub prompt: String,
 }
 
+/// One binary attachment delivered in memory from the encrypted Android outbox.
+#[derive(Clone, Debug)]
+pub struct OverlayAttachment {
+	/// Sanitized display filename.
+	pub name:  String,
+	/// MIME content type (`image/png`, `image/jpeg`, etc.).
+	pub mime:  String,
+	/// Raw attachment bytes (<= 8 MiB).
+	pub bytes: Vec<u8>,
+}
+
+/// Encrypted outbox handoff / multimodal desktop-route item delivered over JNI.
+#[derive(Clone, Debug)]
+pub struct OverlayOutboxReq {
+	/// Monotonic request identifier.
+	pub req_id:          i64,
+	/// UUID idempotency key for server-side deduplication and outbox ACK shredding.
+	pub idempotency_key: String,
+	/// Handoff kind (`open_and_analyze`, `agent_spawn`, `recall`, etc.).
+	pub kind:            String,
+	/// Short display title.
+	pub title:           String,
+	/// Body text or shared snippet.
+	pub text:            String,
+	/// Optional extracted URL.
+	pub url:             String,
+	/// Optional prompt instruction.
+	pub prompt:          String,
+	/// Target placement (`auto`, `pane`, `new_tab`, `split`).
+	pub target_mode:     String,
+	/// Target open pane id (`0` if none).
+	pub target_pane_id:  u64,
+	/// Target working directory (`""` if auto).
+	pub target_cwd:      String,
+	/// Requested agent kind (`agy`, `omp`).
+	pub agent:           String,
+	/// Whether to submit automatically after staging.
+	pub auto_submit:     bool,
+	/// Up to 4 decrypted binary image attachments.
+	pub attachments:     Vec<OverlayAttachment>,
+}
+
 /// On-demand 60s recall fetch request from the overlay (zero idle polling).
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayRecallReq {
@@ -151,6 +193,7 @@ static OVERLAY_ACTIONS: Mutex<VecDeque<OverlayAction>> = Mutex::new(VecDeque::ne
 static OVERLAY_VOICE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 static OVERLAY_ENHANCE: Mutex<VecDeque<OverlayEnhanceReq>> = Mutex::new(VecDeque::new());
 static OVERLAY_HANDOFF: Mutex<VecDeque<OverlayHandoffReq>> = Mutex::new(VecDeque::new());
+static OVERLAY_OUTBOX: Mutex<VecDeque<OverlayOutboxReq>> = Mutex::new(VecDeque::new());
 static OVERLAY_RECALL: Mutex<VecDeque<OverlayRecallReq>> = Mutex::new(VecDeque::new());
 static DICTATION_PENDING: AtomicBool = AtomicBool::new(false);
 static DICTATION_EVENTS: Mutex<VecDeque<DictationEvent>> = Mutex::new(VecDeque::new());
@@ -195,6 +238,11 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 					jni_str!("nativeOverlayHandoff"),
 					jni_str!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
 					native_overlay_handoff as *mut c_void,
+				),
+				NativeMethod::from_raw_parts(
+					jni_str!("nativeOverlayOutboxItem"),
+					jni_str!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;Z[Ljava/lang/String;[Ljava/lang/String;[[B)V"),
+					native_overlay_outbox_item as *mut c_void,
 				),
 				NativeMethod::from_raw_parts(
 					jni_str!("nativeOverlayRecallFetch"),
@@ -357,6 +405,93 @@ extern "system" fn native_overlay_handoff<'local>(
 	}
 }
 
+extern "system" fn native_overlay_outbox_item<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	req_id: i64,
+	idempotency_key: JString<'local>,
+	kind: JString<'local>,
+	title: JString<'local>,
+	text: JString<'local>,
+	url: JString<'local>,
+	prompt: JString<'local>,
+	target_mode: JString<'local>,
+	target_pane_id: i64,
+	target_cwd: JString<'local>,
+	agent: JString<'local>,
+	auto_submit: bool,
+	att_names: JObjectArray<'local, JString<'local>>,
+	att_mimes: JObjectArray<'local, JString<'local>>,
+	att_bytes: JObjectArray<'local, JByteArray<'local>>,
+) {
+	let parsed = env.with_env(|env| -> jni::errors::Result<OverlayOutboxReq> {
+		let read = |env: &mut jni::Env<'_>, s: &JString<'_>| -> jni::errors::Result<String> {
+			if s.is_null() {
+				Ok(String::new())
+			} else {
+				Ok(s.mutf8_chars(env)?.to_str().into_owned())
+			}
+		};
+		let mut attachments = Vec::new();
+		if !att_bytes.is_null() {
+			let len = att_bytes.len(env)?.min(4);
+			for idx in 0..len {
+				let raw_arr = att_bytes.get_element(env, idx)?;
+				if raw_arr.is_null() {
+					continue;
+				}
+				let bytes = env.convert_byte_array(raw_arr)?;
+				if bytes.is_empty() {
+					continue;
+				}
+				let name = if !att_names.is_null() && idx < att_names.len(env)? {
+					let elem = att_names.get_element(env, idx)?;
+					if elem.is_null() {
+						format!("image_{idx}.png")
+					} else {
+						elem.mutf8_chars(env)?.to_str().into_owned()
+					}
+				} else {
+					format!("image_{idx}.png")
+				};
+				let mime = if !att_mimes.is_null() && idx < att_mimes.len(env)? {
+					let elem = att_mimes.get_element(env, idx)?;
+					if elem.is_null() {
+						String::from("image/png")
+					} else {
+						elem.mutf8_chars(env)?.to_str().into_owned()
+					}
+				} else {
+					String::from("image/png")
+				};
+				attachments.push(OverlayAttachment { name, mime, bytes });
+			}
+		}
+		Ok(OverlayOutboxReq {
+			req_id,
+			idempotency_key: read(env, &idempotency_key)?,
+			kind: read(env, &kind)?,
+			title: read(env, &title)?,
+			text: read(env, &text)?,
+			url: read(env, &url)?,
+			prompt: read(env, &prompt)?,
+			target_mode: read(env, &target_mode)?,
+			target_pane_id: target_pane_id.max(0).cast_unsigned(),
+			target_cwd: read(env, &target_cwd)?,
+			agent: read(env, &agent)?,
+			auto_submit,
+			attachments,
+		})
+	});
+	if let jni::Outcome::Ok(req) = parsed.into_outcome() {
+		OVERLAY_OUTBOX.lock().push_back(req);
+		OVERLAY_PENDING.store(true, Ordering::Release);
+		if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
+			bridge.waker.wake();
+		}
+	}
+}
+
 extern "system" fn native_overlay_recall_fetch(
 	_env: EnvUnowned<'_>,
 	_class: JClass<'_>,
@@ -374,6 +509,7 @@ fn update_overlay_pending_flag() {
 		|| !OVERLAY_VOICE.lock().is_empty()
 		|| !OVERLAY_ENHANCE.lock().is_empty()
 		|| !OVERLAY_HANDOFF.lock().is_empty()
+		|| !OVERLAY_OUTBOX.lock().is_empty()
 		|| !OVERLAY_RECALL.lock().is_empty();
 	OVERLAY_PENDING.store(any, Ordering::Release);
 }
@@ -594,6 +730,14 @@ pub fn take_overlay_handoff_reqs() -> Vec<OverlayHandoffReq> {
 	out
 }
 
+/// Drains pending encrypted outbox delivery requests submitted over JNI.
+pub fn take_overlay_outbox_reqs() -> Vec<OverlayOutboxReq> {
+	let _ = ensure_registered();
+	let out: Vec<_> = OVERLAY_OUTBOX.lock().drain(..).collect();
+	update_overlay_pending_flag();
+	out
+}
+
 /// Drains pending on-demand recall fetch requests from the overlay.
 pub fn take_overlay_recall_reqs() -> Vec<OverlayRecallReq> {
 	let _ = ensure_registered();
@@ -749,6 +893,60 @@ pub fn overlay_deliver_handoff_result(req_id: i64, ok: bool, message: &str) {
 				JValue::Bool(ok),
 				JValue::Object(&j_msg),
 			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Delivers encrypted outbox send outcome back to Android so `OutboxStore`
+/// shreds the ciphertext on ACK or schedules a network-constrained retry.
+pub fn overlay_deliver_outbox_result(
+	req_id: i64,
+	idempotency_key: &str,
+	ok: bool,
+	message: &str,
+) {
+	let _ = with_activity(|env, activity| {
+		let j_key = env.new_string(idempotency_key)?;
+		let j_msg = env.new_string(message)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayDeliverOutboxResult"),
+			jni_sig!("(JLjava/lang/String;ZLjava/lang/String;)V"),
+			&[
+				JValue::Long(req_id),
+				JValue::Object(&j_key),
+				JValue::Bool(ok),
+				JValue::Object(&j_msg),
+			],
+		)?;
+		Ok(())
+	});
+}
+
+/// Syncs live desktop open tabs (with busy/idle flags) and quick dirs to the overlay.
+pub fn overlay_update_targets(targets_json: &str) {
+	let _ = ensure_registered();
+	let _ = with_activity(|env, activity| {
+		let j_json = env.new_string(targets_json)?;
+		env.call_method(
+			activity,
+			jni_str!("overlayUpdateTargets"),
+			jni_sig!("(Ljava/lang/String;)V"),
+			&[JValue::Object(&j_json)],
+		)?;
+		Ok(())
+	});
+}
+
+/// Notifies Android's encrypted `OutboxStore` that the QUIC host link reconnected.
+pub fn outbox_notify_quic_reconnected() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("outboxNotifyQuicReconnected"),
+			jni_sig!("()V"),
+			&[],
 		)?;
 		Ok(())
 	});

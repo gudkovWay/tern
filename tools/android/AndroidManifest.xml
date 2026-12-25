@@ -173,6 +173,11 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+        <!-- Network-constrained outbox flush service surviving OEM background freeze. -->
+        <service
+            android:name="so.stencil.platform.OutboxFlushJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- 1-Tap Desktop Handoff Share Target ("На комп · Открыть в Tern") -->
         <activity-alias
             android:name="so.stencil.platform.QuickShareDesktopAlias"
@@ -182,7 +187,22 @@
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
             </intent-filter>
         </activity-alias>
         <!-- A notification's buttons answer it without opening Tern; only

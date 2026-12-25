@@ -60,9 +60,13 @@ python3 tools/android/notification-resources.py "$work/res"
 	lib/platform/src/android/java/so/stencil/platform/PushPayload.java \
 	lib/platform/src/android/java/so/stencil/platform/PushStore.java \
 	lib/platform/src/android/java/so/stencil/platform/LiveUpdateState.java \
+	lib/platform/src/android/java/so/stencil/platform/OutboxCryptoStore.java \
 	tools/android/tests/PushPayloadTest.java \
-	tools/android/tests/LiveUpdateStateTest.java
+	tools/android/tests/LiveUpdateStateTest.java \
+	tools/android/tests/OutboxStoreTest.java
 "$java" -classpath "$work/classes" so.stencil.platform.PushPayloadTest \
 	tools/android/tests/sealed-v1.json "$work/store"
 "$java" -classpath "$work/classes:$json" so.stencil.platform.LiveUpdateStateTest \
 	tools/android/tests/activity-v1.json "$work/store" "$work/res"
+"$java" -classpath "$work/classes:$json" so.stencil.platform.OutboxStoreTest \
+	"$work/outbox"

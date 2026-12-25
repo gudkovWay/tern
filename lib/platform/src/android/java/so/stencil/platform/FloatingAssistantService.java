@@ -78,6 +78,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Floating cloud mascot and compact bottom glass overlay card drawn over other
@@ -160,6 +162,42 @@ public final class FloatingAssistantService extends Service {
     private static volatile OverlayActionsHelper.SpotlightSpec lastSpotlight = null;
     private static volatile boolean lastBusy = false;
     private static volatile boolean lastUnread = false;
+    private static volatile String lastOutboxStatus = "";
+    private static volatile boolean lastOutboxDelivered = false;
+    private static volatile List<DesktopPaneTarget> livePaneTargets = new ArrayList<>();
+    private static volatile List<QuickDirTarget> liveDirTargets = new ArrayList<>();
+    private static volatile boolean hostTransportConnected = true;
+
+    private static final class DesktopPaneTarget {
+        final long id;
+        final String label;
+        final String cwd;
+        final boolean busy;
+        final boolean attaches;
+        final String agent;
+        final int splitCount;
+
+        DesktopPaneTarget(long id, String label, String cwd, boolean busy, boolean attaches,
+                String agent, int splitCount) {
+            this.id = id;
+            this.label = label;
+            this.cwd = cwd;
+            this.busy = busy;
+            this.attaches = attaches;
+            this.agent = agent;
+            this.splitCount = splitCount;
+        }
+    }
+
+    private static final class QuickDirTarget {
+        final String path;
+        final String label;
+
+        QuickDirTarget(String path, String label) {
+            this.path = path;
+            this.label = label;
+        }
+    }
 
     private WindowManager wm;
     private BroadcastReceiver screenOffReceiver;
@@ -212,9 +250,14 @@ public final class FloatingAssistantService extends Service {
     private TextView replyView;
     private TextView statusLineView;
     private LinearLayout sharePreviewBox;
+    private HorizontalScrollView shareThumbsScroll;
+    private LinearLayout shareThumbsRow;
     private ImageView shareThumbView;
     private TextView shareTitleView;
     private TextView shareSubView;
+    private HorizontalScrollView targetChipsScroll;
+    private LinearLayout targetChipsRow;
+    private TextView outboxStatusView;
     private LinearLayout actionChipsRow;
 
     // Single unified bottom composer capsule (text mode <-> voice recording <-> transcribing)
@@ -238,6 +281,11 @@ public final class FloatingAssistantService extends Service {
     private TextView transcribingLabel;
 
     private int selectedMode = 0;
+    private String selectedTargetMode = "new_tab";
+    private long selectedTargetPaneId = 0L;
+    private String selectedTargetCwd = "";
+    private String selectedTargetLabel = "";
+    private boolean userPickedTarget = false;
     private boolean modeMenuOpen = false;
     private boolean cardVisible = false;
     private boolean voiceRecording = false;
@@ -376,14 +424,77 @@ public final class FloatingAssistantService extends Service {
             lastSpotlight = null;
             lastBusy = false;
             lastUnread = false;
+            livePaneTargets = new ArrayList<>();
+            liveDirTargets = new ArrayList<>();
             FloatingAssistantService svc = instance;
             if (svc != null) {
                 MAIN.post(svc::handleLocked);
             }
             return;
         }
+        OutboxStore.requestFlush(context, "overlay_unlocked");
         if (isEnabled(context) && canDrawOverlays(context)) {
             startOverlay(context);
+        }
+    }
+
+    static void updateTargets(String targetsJson) {
+        if (appLocked) {
+            return;
+        }
+        List<DesktopPaneTarget> panes = new ArrayList<>();
+        List<QuickDirTarget> dirs = new ArrayList<>();
+        boolean connected = true;
+        if (!TextUtils.isEmpty(targetsJson)) {
+            try {
+                JSONObject root = new JSONObject(targetsJson);
+                connected = root.optBoolean("connected", true);
+                JSONArray paneArr = root.optJSONArray("panes");
+                if (paneArr != null) {
+                    int n = Math.min(paneArr.length(), 10);
+                    for (int i = 0; i < n; i++) {
+                        JSONObject p = paneArr.optJSONObject(i);
+                        if (p == null) {
+                            continue;
+                        }
+                        panes.add(new DesktopPaneTarget(
+                                p.optLong("id", 0L),
+                                p.optString("label", ""),
+                                p.optString("cwd", ""),
+                                p.optBoolean("busy", false),
+                                p.optBoolean("attaches", false),
+                                p.optString("agent", ""),
+                                p.optInt("splitCount", 1)));
+                    }
+                }
+                JSONArray dirArr = root.optJSONArray("dirs");
+                if (dirArr != null) {
+                    int n = Math.min(dirArr.length(), 8);
+                    for (int i = 0; i < n; i++) {
+                        JSONObject d = dirArr.optJSONObject(i);
+                        if (d == null) {
+                            continue;
+                        }
+                        String path = d.optString("path", "");
+                        String label = d.optString("label", "");
+                        if (!path.isEmpty() && !label.isEmpty()) {
+                            dirs.add(new QuickDirTarget(path, label));
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "failed to parse live desktop targets", e);
+            }
+        }
+        livePaneTargets = panes;
+        liveDirTargets = dirs;
+        hostTransportConnected = connected;
+        FloatingAssistantService svc = instance;
+        if (svc != null) {
+            MAIN.post(() -> {
+                svc.ensureBusySafeDefaultTarget();
+                svc.refreshTargetChips();
+            });
         }
     }
 
@@ -518,16 +629,41 @@ public final class FloatingAssistantService extends Service {
 
     static void handoffToDesktop(
             Context context, String kind, String title, String text, String url, String prompt) {
-        if (appLocked) {
+        handoffToDesktopWithAttachments(
+                context, kind, title, text, url, prompt, "auto", 0L, "", "", false, null, false);
+    }
+
+    static void handoffToDesktopWithAttachments(
+            Context context,
+            String kind,
+            String title,
+            String text,
+            String url,
+            String prompt,
+            String targetMode,
+            long targetPaneId,
+            String targetCwd,
+            String agent,
+            boolean autoSubmit,
+            List<String> imagePaths,
+            boolean deleteSourceFiles) {
+        if (appLocked || context == null) {
             return;
         }
-        long reqId = NEXT_REQ_ID.getAndIncrement();
-        boolean dispatched = StencilActivity.deliverOverlayHandoff(reqId, kind, title, text, url, prompt);
-        if (!dispatched && context != null) {
-            Context appCtx = context.getApplicationContext();
-            MAIN.post(() -> Toast.makeText(
-                    appCtx, "Открой основное приложение один раз", Toast.LENGTH_SHORT).show());
-        }
+        OutboxStore.enqueueAndSend(
+                context,
+                kind,
+                title,
+                text,
+                url,
+                prompt,
+                targetMode,
+                targetPaneId,
+                targetCwd,
+                agent,
+                autoSubmit,
+                imagePaths,
+                deleteSourceFiles);
     }
 
     static void onScreenCaptureAvailabilityChanged() {
@@ -630,6 +766,14 @@ public final class FloatingAssistantService extends Service {
         registerScreenOff();
         registerUserPresent();
         registerCaptureStateReceiver();
+        OutboxStore.setStatusListener((status, delivered, pendingItems, pendingPhotos) -> {
+            lastOutboxStatus = status != null ? status : "";
+            lastOutboxDelivered = delivered;
+            if (!TextUtils.isEmpty(lastOutboxStatus) && (delivered || pendingItems > 0)) {
+                Toast.makeText(getApplicationContext(), lastOutboxStatus, Toast.LENGTH_SHORT).show();
+            }
+            refreshOutboxStatusUi();
+        });
         ScreenCaptureService.ping(this);
         scheduleCaptureAutoRecover();
     }
@@ -666,8 +810,12 @@ public final class FloatingAssistantService extends Service {
             if (imgs != null) {
                 pendingImagePaths.addAll(imgs);
             }
+            userPickedTarget = false;
+            ensureBusySafeDefaultTarget();
             showCard();
             refreshSharePreview();
+            refreshTargetChips();
+            refreshOutboxStatusUi();
             refreshComposerVisibility();
         }
         return START_NOT_STICKY;
@@ -715,12 +863,13 @@ public final class FloatingAssistantService extends Service {
             @Override
             public void onReceive(Context context, Intent intent) {
                 if (intent != null && Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                    LiveUpdate.onScreenOff(FloatingAssistantService.this);
                     boolean lockAfter = StencilActivity.isAppLockEnabledStatic(context);
                     if (lockAfter) {
                         appLocked = true;
                     }
                     // Unconditionally tear down ALL overlays, cancel animators, stop
-                    // recording/FGS, and zero PCM/draft/recall memory on screen off.
+                    // recording/FGS, and zero PCM/draft/recall/target memory on screen off.
                     MAIN.post(FloatingAssistantService.this::handleLocked);
                 }
             }
@@ -742,6 +891,9 @@ public final class FloatingAssistantService extends Service {
             public void onReceive(Context context, Intent intent) {
                 if (intent != null && Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
                     MAIN.post(() -> {
+                        if (!appLocked) {
+                            OutboxStore.requestFlush(FloatingAssistantService.this, "user_present");
+                        }
                         if (!appLocked && isEnabled(FloatingAssistantService.this)
                                 && canDrawOverlays(FloatingAssistantService.this)
                                 && !hostForeground) {
@@ -809,6 +961,12 @@ public final class FloatingAssistantService extends Service {
         pendingSharedText = "";
         pendingSpotlight = null;
         lastSpotlight = null;
+        livePaneTargets = new ArrayList<>();
+        liveDirTargets = new ArrayList<>();
+        selectedTargetPaneId = 0L;
+        selectedTargetCwd = "";
+        selectedTargetLabel = "";
+        userPickedTarget = false;
         deletePendingTempFiles();
         pendingImagePaths.clear();
         pendingIsScreenshot = false;
@@ -2064,6 +2222,8 @@ public final class FloatingAssistantService extends Service {
             refreshHeaderAndMenu();
             refreshStatusUi();
             refreshSharePreview();
+            refreshTargetChips();
+            refreshOutboxStatusUi();
             refreshActionChips();
             refreshComposerVisibility();
             return;
@@ -2171,6 +2331,8 @@ public final class FloatingAssistantService extends Service {
             refreshHeaderAndMenu();
             refreshStatusUi();
             refreshSharePreview();
+            refreshTargetChips();
+            refreshOutboxStatusUi();
             refreshActionChips();
             refreshComposerVisibility();
         } catch (Exception e) {
@@ -2469,15 +2631,18 @@ public final class FloatingAssistantService extends Service {
         });
         root.addView(replyScroll, repLp);
 
-        // ── 4. Share Attachment Preview (real thumbnail + link, GONE when empty)
+        // ── 4. Share Attachment Preview (up to 4 thumbnails + link, GONE when empty)
         sharePreviewBox = new LinearLayout(this);
-        sharePreviewBox.setOrientation(LinearLayout.HORIZONTAL);
-        sharePreviewBox.setGravity(Gravity.CENTER_VERTICAL);
+        sharePreviewBox.setOrientation(LinearLayout.VERTICAL);
         sharePreviewBox.setPadding(dp(8), dp(8), dp(6), dp(8));
         GradientDrawable shBg = new GradientDrawable();
         shBg.setCornerRadius(dpf(16));
         shBg.setColor(COL_SUB_SURFACE);
         sharePreviewBox.setBackground(shBg);
+
+        LinearLayout shTopRow = new LinearLayout(this);
+        shTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        shTopRow.setGravity(Gravity.CENTER_VERTICAL);
 
         shareThumbView = new ImageView(this);
         shareThumbView.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -2488,7 +2653,7 @@ public final class FloatingAssistantService extends Service {
         shareThumbView.setBackground(thumbOutline);
         LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(dp(50), dp(50));
         thLp.rightMargin = dp(10);
-        sharePreviewBox.addView(shareThumbView, thLp);
+        shTopRow.addView(shareThumbView, thLp);
 
         LinearLayout shMeta = new LinearLayout(this);
         shMeta.setOrientation(LinearLayout.VERTICAL);
@@ -2511,7 +2676,7 @@ public final class FloatingAssistantService extends Service {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = dp(3);
         shMeta.addView(shareSubView, subLp);
-        sharePreviewBox.addView(shMeta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        shTopRow.addView(shMeta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         FrameLayout clearShareHit = new FrameLayout(this);
         GlyphView clearX = new GlyphView(this, GlyphView.KIND_CLOSE, COL_TEXT_SECONDARY, dp(12));
@@ -2522,15 +2687,52 @@ public final class FloatingAssistantService extends Service {
             pendingImagePaths.clear();
             pendingIsScreenshot = false;
             refreshSharePreview();
+            refreshTargetChips();
             refreshComposerVisibility();
         });
-        sharePreviewBox.addView(clearShareHit, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        shTopRow.addView(clearShareHit, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        sharePreviewBox.addView(shTopRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        shareThumbsScroll = new HorizontalScrollView(this);
+        shareThumbsScroll.setHorizontalScrollBarEnabled(false);
+        shareThumbsRow = new LinearLayout(this);
+        shareThumbsRow.setOrientation(LinearLayout.HORIZONTAL);
+        shareThumbsRow.setGravity(Gravity.CENTER_VERTICAL);
+        shareThumbsScroll.addView(shareThumbsRow);
+        LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stripLp.topMargin = dp(8);
+        shareThumbsScroll.setVisibility(View.GONE);
+        sharePreviewBox.addView(shareThumbsScroll, stripLp);
 
         LinearLayout.LayoutParams shBoxLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         shBoxLp.bottomMargin = dp(8);
         sharePreviewBox.setVisibility(View.GONE);
         root.addView(sharePreviewBox, shBoxLp);
+
+        // ── 4a. Live Desktop Target Chips (busy-safe default + live tabs + dirs)
+        targetChipsScroll = new HorizontalScrollView(this);
+        targetChipsScroll.setHorizontalScrollBarEnabled(false);
+        targetChipsRow = new LinearLayout(this);
+        targetChipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        targetChipsRow.setGravity(Gravity.CENTER_VERTICAL);
+        targetChipsRow.setPadding(dp(2), 0, dp(2), dp(8));
+        targetChipsScroll.addView(targetChipsRow);
+        targetChipsScroll.setVisibility(View.GONE);
+        root.addView(targetChipsScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ── 4a2. Outbox Delivery Status Pill ("В очереди · 3 фото сохранены" -> "Доставлено ✓")
+        outboxStatusView = new TextView(this);
+        outboxStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        outboxStatusView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        outboxStatusView.setIncludeFontPadding(false);
+        outboxStatusView.setPadding(dp(10), dp(4), dp(10), dp(6));
+        outboxStatusView.setVisibility(View.GONE);
+        root.addView(outboxStatusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // ── 4b. Calm Quick-Action Chips Row ("Суть" / "На комп" / "Ответить" / "Показать")
         actionChipsRow = new LinearLayout(this);
@@ -2786,6 +2988,7 @@ public final class FloatingAssistantService extends Service {
                         selectedMode = idx;
                         modeMenuOpen = false;
                         refreshHeaderAndMenu();
+                        refreshTargetChips();
                     });
                     modeMenuBox.addView(row);
                 }
@@ -2994,6 +3197,196 @@ public final class FloatingAssistantService extends Service {
         refreshComposerVisibility();
     }
 
+    private void ensureBusySafeDefaultTarget() {
+        if (userPickedTarget) {
+            if ("pane".equals(selectedTargetMode) && selectedTargetPaneId != 0L) {
+                for (DesktopPaneTarget p : livePaneTargets) {
+                    if (p.id == selectedTargetPaneId && p.busy) {
+                        selectedTargetMode = "new_tab";
+                        selectedTargetPaneId = 0L;
+                        selectedTargetCwd = p.cwd;
+                        selectedTargetLabel = "+ Таб · " + shortDirLabel(p.cwd);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        String defaultCwd = "";
+        String defaultLabel = "~";
+        for (DesktopPaneTarget p : livePaneTargets) {
+            if (!p.cwd.isEmpty()) {
+                defaultCwd = p.cwd;
+                defaultLabel = shortDirLabel(p.cwd);
+                break;
+            }
+        }
+        if (defaultCwd.isEmpty() && !liveDirTargets.isEmpty()) {
+            QuickDirTarget first = liveDirTargets.get(0);
+            defaultCwd = first.path;
+            defaultLabel = first.label;
+        }
+        selectedTargetMode = "new_tab";
+        selectedTargetPaneId = 0L;
+        selectedTargetCwd = defaultCwd;
+        selectedTargetLabel = "+ Таб · " + defaultLabel;
+    }
+
+    private static String shortDirLabel(String cwd) {
+        if (TextUtils.isEmpty(cwd)) {
+            return "~";
+        }
+        String trimmed = cwd.endsWith("/") && cwd.length() > 1
+                ? cwd.substring(0, cwd.length() - 1) : cwd;
+        if ("~".equals(trimmed) || trimmed.matches("^/home/[^/]+$")) {
+            return "~";
+        }
+        int slash = trimmed.lastIndexOf('/');
+        return slash >= 0 && slash + 1 < trimmed.length()
+                ? trimmed.substring(slash + 1) : trimmed;
+    }
+
+    private void refreshTargetChips() {
+        if (targetChipsScroll == null || targetChipsRow == null) {
+            return;
+        }
+        targetChipsRow.removeAllViews();
+        boolean showTargets = (selectedMode != 0)
+                || !pendingImagePaths.isEmpty()
+                || !TextUtils.isEmpty(pendingSharedText);
+        if (!showTargets || (livePaneTargets.isEmpty() && liveDirTargets.isEmpty())) {
+            targetChipsScroll.setVisibility(View.GONE);
+            return;
+        }
+        ensureBusySafeDefaultTarget();
+
+        String baseCwd = !selectedTargetCwd.isEmpty()
+                ? selectedTargetCwd
+                : (!liveDirTargets.isEmpty() ? liveDirTargets.get(0).path : "");
+        String baseDirLabel = shortDirLabel(baseCwd);
+
+        boolean newTabSel = "new_tab".equals(selectedTargetMode) && baseCwd.equals(selectedTargetCwd);
+        addTargetChip("+ Таб · " + baseDirLabel, newTabSel, false, () -> {
+            userPickedTarget = true;
+            selectedTargetMode = "new_tab";
+            selectedTargetPaneId = 0L;
+            selectedTargetCwd = baseCwd;
+            selectedTargetLabel = "+ Таб · " + baseDirLabel;
+            refreshTargetChips();
+        });
+
+        boolean splitSel = "split".equals(selectedTargetMode);
+        addTargetChip("+ Сплит", splitSel, false, () -> {
+            userPickedTarget = true;
+            selectedTargetMode = "split";
+            selectedTargetPaneId = 0L;
+            selectedTargetCwd = baseCwd;
+            selectedTargetLabel = "+ Сплит · " + baseDirLabel;
+            refreshTargetChips();
+        });
+
+        for (DesktopPaneTarget p : livePaneTargets) {
+            String dot = p.busy ? "● " : "○ ";
+            String title = dot + (!p.label.isEmpty() ? p.label : shortDirLabel(p.cwd));
+            if (p.splitCount > 1 && !title.contains("pane")) {
+                title = title + " · " + p.splitCount;
+            }
+            boolean isSel = "pane".equals(selectedTargetMode) && selectedTargetPaneId == p.id;
+            addTargetChip(title, isSel, p.busy, () -> {
+                userPickedTarget = true;
+                if (p.busy || !p.attaches) {
+                    selectedTargetMode = "new_tab";
+                    selectedTargetPaneId = 0L;
+                    selectedTargetCwd = p.cwd;
+                    selectedTargetLabel = "+ Таб · " + shortDirLabel(p.cwd);
+                    Toast.makeText(
+                            this,
+                            "Вкладка занята — откроется новый таб в " + shortDirLabel(p.cwd),
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    selectedTargetMode = "pane";
+                    selectedTargetPaneId = p.id;
+                    selectedTargetCwd = p.cwd;
+                    selectedTargetLabel = p.label;
+                }
+                refreshTargetChips();
+            });
+        }
+
+        for (QuickDirTarget d : liveDirTargets) {
+            if (d.path.equals(baseCwd)) {
+                continue;
+            }
+            boolean isSel = "new_tab".equals(selectedTargetMode) && d.path.equals(selectedTargetCwd);
+            addTargetChip("+ " + d.label, isSel, false, () -> {
+                userPickedTarget = true;
+                selectedTargetMode = "new_tab";
+                selectedTargetPaneId = 0L;
+                selectedTargetCwd = d.path;
+                selectedTargetLabel = "+ Таб · " + d.label;
+                refreshTargetChips();
+            });
+        }
+
+        targetChipsScroll.setVisibility(View.VISIBLE);
+    }
+
+    private void addTargetChip(String label, boolean selected, boolean busyDot, Runnable onClick) {
+        TextView chip = new TextView(this);
+        chip.setText(label);
+        chip.setGravity(Gravity.CENTER);
+        chip.setIncludeFontPadding(false);
+        chip.setSingleLine(true);
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        chip.setTextColor(selected ? COL_SEND_INK : (busyDot ? COL_TEXT_SECONDARY : COL_TEXT_PRIMARY));
+        chip.setPadding(dp(11), dp(6), dp(11), dp(6));
+        chip.setMinimumHeight(dp(32));
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dpf(16));
+        if (selected) {
+            bg.setColor(COL_ACCENT);
+        } else {
+            bg.setColor(COL_SUB_SURFACE);
+            bg.setStroke(Math.max(1, dp(1)), busyDot ? COL_BUSY_BLUE_BORDER : COL_HAIRLINE_CARD);
+        }
+        chip.setBackground(bg);
+        chip.setOnClickListener(v -> onClick.run());
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (targetChipsRow.getChildCount() > 0) {
+            lp.leftMargin = dp(6);
+        }
+        targetChipsRow.addView(chip, lp);
+    }
+
+    private void refreshOutboxStatusUi() {
+        if (outboxStatusView == null) {
+            return;
+        }
+        OutboxCryptoStore.PendingSummary sum = OutboxStore.pendingSummary(this);
+        if (!sum.isEmpty()) {
+            outboxStatusView.setText(sum.formatQueuedStatus());
+            outboxStatusView.setTextColor(COL_ACCENT);
+            outboxStatusView.setVisibility(View.VISIBLE);
+        } else if (lastOutboxDelivered && !TextUtils.isEmpty(lastOutboxStatus)) {
+            outboxStatusView.setText(lastOutboxStatus);
+            outboxStatusView.setTextColor(COL_DONE_BLUE);
+            outboxStatusView.setVisibility(View.VISIBLE);
+        } else {
+            outboxStatusView.setVisibility(View.GONE);
+        }
+    }
+
+    private String selectedAgentId() {
+        if (selectedMode > 0 && selectedMode < modeIds.length) {
+            return modeIds[selectedMode];
+        }
+        return modeIds.length > 2 ? modeIds[2] : "";
+    }
+
     private void triggerHandoffFromCard() {
         if (appLocked) {
             return;
@@ -3001,11 +3394,43 @@ public final class FloatingAssistantService extends Service {
         String draft = promptInput != null ? promptInput.getText().toString().trim() : "";
         OverlayActionsHelper.HandoffPayload payload = OverlayActionsHelper.buildHandoffPayload(
                 pendingSharedText, draft, lastReply, "");
-        if (TextUtils.isEmpty(payload.text) && TextUtils.isEmpty(payload.url)) {
-            Toast.makeText(this, "Добавь текст или ссылку", Toast.LENGTH_SHORT).show();
+        if (TextUtils.isEmpty(payload.text) && TextUtils.isEmpty(payload.url)
+                && pendingImagePaths.isEmpty()) {
+            Toast.makeText(this, "Добавь текст, ссылку или фото", Toast.LENGTH_SHORT).show();
             return;
         }
-        handoffToDesktop(this, "open_and_analyze", payload.title, payload.text, payload.url, draft);
+        ensureBusySafeDefaultTarget();
+        String agent = selectedAgentId();
+        String title = payload.title;
+        if ((TextUtils.isEmpty(title) || "С телефона".equals(title)) && !pendingImagePaths.isEmpty()) {
+            title = pendingImagePaths.size() == 1
+                    ? "Фото с телефона"
+                    : ("Фото с телефона (" + pendingImagePaths.size() + ")");
+        }
+        ArrayList<String> imgs = new ArrayList<>(pendingImagePaths);
+        handoffToDesktopWithAttachments(
+                this,
+                "open_and_analyze",
+                title,
+                payload.text,
+                payload.url,
+                draft,
+                selectedTargetMode,
+                selectedTargetPaneId,
+                selectedTargetCwd,
+                agent,
+                false,
+                imgs,
+                true);
+
+        setPromptProgrammatically("");
+        pendingSharedText = "";
+        pendingImagePaths.clear();
+        pendingIsScreenshot = false;
+        refreshSharePreview();
+        refreshTargetChips();
+        refreshOutboxStatusUi();
+        refreshComposerVisibility();
     }
 
     private void refreshStatusUi() {
@@ -3058,15 +3483,50 @@ public final class FloatingAssistantService extends Service {
         boolean hasImgs = !pendingImagePaths.isEmpty();
         if (!hasText && !hasImgs) {
             sharePreviewBox.setVisibility(View.GONE);
+            if (shareThumbsScroll != null) {
+                shareThumbsScroll.setVisibility(View.GONE);
+            }
             return;
         }
         if (hasImgs) {
-            Bitmap thumb = decodeThumb(pendingImagePaths.get(0), dp(50));
-            if (thumb != null) {
-                shareThumbView.setImageBitmap(thumb);
-                shareThumbView.setVisibility(View.VISIBLE);
+            if (pendingImagePaths.size() == 1) {
+                Bitmap thumb = decodeThumb(pendingImagePaths.get(0), dp(50));
+                if (thumb != null) {
+                    shareThumbView.setImageBitmap(thumb);
+                    shareThumbView.setVisibility(View.VISIBLE);
+                } else {
+                    shareThumbView.setVisibility(View.GONE);
+                }
+                if (shareThumbsScroll != null) {
+                    shareThumbsScroll.setVisibility(View.GONE);
+                }
             } else {
                 shareThumbView.setVisibility(View.GONE);
+                if (shareThumbsRow != null && shareThumbsScroll != null) {
+                    shareThumbsRow.removeAllViews();
+                    int limit = Math.min(pendingImagePaths.size(), OutboxCryptoStore.MAX_ATTACHMENTS);
+                    for (int i = 0; i < limit; i++) {
+                        Bitmap bm = decodeThumb(pendingImagePaths.get(i), dp(52));
+                        if (bm == null) {
+                            continue;
+                        }
+                        ImageView iv = new ImageView(this);
+                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        iv.setClipToOutline(true);
+                        GradientDrawable bg = new GradientDrawable();
+                        bg.setCornerRadius(dpf(10));
+                        bg.setColor(0xFF282C36);
+                        iv.setBackground(bg);
+                        iv.setImageBitmap(bm);
+                        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(52), dp(52));
+                        if (i > 0) {
+                            ilp.leftMargin = dp(6);
+                        }
+                        shareThumbsRow.addView(iv, ilp);
+                    }
+                    shareThumbsScroll.setVisibility(
+                            shareThumbsRow.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+                }
             }
             if (pendingIsScreenshot && pendingImagePaths.size() == 1) {
                 shareTitleView.setText("Снимок экрана");
@@ -3075,14 +3535,17 @@ public final class FloatingAssistantService extends Service {
                         : "Отправится с запросом");
             } else {
                 shareTitleView.setText(pendingImagePaths.size() == 1
-                        ? "Изображение"
-                        : ("Изображения (" + pendingImagePaths.size() + ")"));
+                        ? "1 фото · готово к отправке"
+                        : (pendingImagePaths.size() + " фото · готовы к отправке"));
                 shareSubView.setText(hasText
                         ? pendingSharedText.replace('\n', ' ').trim()
-                        : "Готово к отправке");
+                        : "Все снимки сохранятся при отправке");
             }
         } else {
             shareThumbView.setVisibility(View.GONE);
+            if (shareThumbsScroll != null) {
+                shareThumbsScroll.setVisibility(View.GONE);
+            }
             String clean = pendingSharedText.replace('\n', ' ').trim();
             shareTitleView.setText(clean);
             shareSubView.setText(clean.startsWith("http") ? "Ссылка из Share" : "Фрагмент из Share");
@@ -3500,6 +3963,56 @@ public final class FloatingAssistantService extends Service {
         String sharedText = pendingSharedText;
         String[] imgs = pendingImagePaths.toArray(new String[0]);
 
+        if (selectedMode != 0) {
+            ensureBusySafeDefaultTarget();
+            OverlayActionsHelper.HandoffPayload payload = OverlayActionsHelper.buildHandoffPayload(
+                    sharedText, prompt, "", "");
+            String agent = selectedAgentId();
+            ArrayList<String> imgList = new ArrayList<>(pendingImagePaths);
+            handoffToDesktopWithAttachments(
+                    this,
+                    "agent_spawn",
+                    payload.title,
+                    payload.text,
+                    payload.url,
+                    prompt,
+                    selectedTargetMode,
+                    selectedTargetPaneId,
+                    selectedTargetCwd,
+                    agent,
+                    true,
+                    imgList,
+                    true);
+
+            enhanceUndoAvailable = false;
+            preEnhanceDraft = "";
+            enhancing = false;
+            activeEnhanceReqId = 0L;
+            pendingSpotlight = null;
+            lastSpotlight = null;
+            if (spotlightController != null) {
+                spotlightController.dismissImmediate();
+            }
+            setPromptProgrammatically("");
+            pendingSharedText = "";
+            pendingImagePaths.clear();
+            pendingIsScreenshot = false;
+            refreshSharePreview();
+            refreshTargetChips();
+            refreshOutboxStatusUi();
+            refreshComposerVisibility();
+
+            lastBusy = false;
+            lastReply = "";
+            lastStatus = !hostTransportConnected
+                    ? (imgList.isEmpty()
+                            ? "В очереди · ждёт связь"
+                            : ("В очереди · " + imgList.size() + " фото сохранены"))
+                    : ("Отправляю в " + modeLabels[selectedMode] + "…");
+            refreshStatusUi();
+            return;
+        }
+
         try {
             StencilActivity.deliverOverlayAction(reqId, mode, prompt, sharedText, imgs);
         } catch (Throwable t) {
@@ -3526,11 +4039,12 @@ public final class FloatingAssistantService extends Service {
         pendingImagePaths.clear();
         pendingIsScreenshot = false;
         refreshSharePreview();
+        refreshTargetChips();
         refreshComposerVisibility();
 
         lastBusy = true;
         lastReply = "";
-        lastStatus = selectedMode == 0 ? "Думаю…" : ("Запускаю " + modeLabels[selectedMode] + "…");
+        lastStatus = "Думаю…";
         refreshStatusUi();
     }
 

@@ -250,6 +250,22 @@ public final class StencilActivity extends NativeActivity {
             long reqId, String text, String mode, String recentSummary);
     private static native void nativeOverlayHandoff(
             long reqId, String kind, String title, String text, String url, String prompt);
+    private static native void nativeOverlayOutboxItem(
+            long reqId,
+            String idempotencyKey,
+            String kind,
+            String title,
+            String text,
+            String url,
+            String prompt,
+            String targetMode,
+            long targetPaneId,
+            String targetCwd,
+            String agent,
+            boolean autoSubmit,
+            String[] attNames,
+            String[] attMimes,
+            byte[][] attBytes);
     private static native void nativeOverlayRecallFetch(long reqId);
     private static native void nativeDictationEvent(
             long captureId, int kind, String message, byte[] pcm);
@@ -316,6 +332,46 @@ public final class StencilActivity extends NativeActivity {
             return true;
         } catch (UnsatisfiedLinkError e) {
             Log.w(TAG, "nativeOverlayHandoff not bound", e);
+            return false;
+        }
+    }
+
+    static boolean deliverOverlayOutboxItem(
+            long reqId,
+            String idempotencyKey,
+            String kind,
+            String title,
+            String text,
+            String url,
+            String prompt,
+            String targetMode,
+            long targetPaneId,
+            String targetCwd,
+            String agent,
+            boolean autoSubmit,
+            String[] attNames,
+            String[] attMimes,
+            byte[][] attBytes) {
+        try {
+            nativeOverlayOutboxItem(
+                    reqId,
+                    idempotencyKey != null ? idempotencyKey : "",
+                    kind != null ? kind : "open_and_analyze",
+                    title != null ? title : "",
+                    text != null ? text : "",
+                    url != null ? url : "",
+                    prompt != null ? prompt : "",
+                    targetMode != null ? targetMode : "auto",
+                    targetPaneId,
+                    targetCwd != null ? targetCwd : "",
+                    agent != null ? agent : "agy",
+                    autoSubmit,
+                    attNames != null ? attNames : new String[0],
+                    attMimes != null ? attMimes : new String[0],
+                    attBytes != null ? attBytes : new byte[0][]);
+            return true;
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOverlayOutboxItem not bound", e);
             return false;
         }
     }
@@ -427,6 +483,19 @@ public final class StencilActivity extends NativeActivity {
 
     public void overlayDeliverHandoffResult(long reqId, boolean ok, String message) {
         FloatingAssistantService.deliverHandoffResult(this, reqId, ok, message);
+    }
+
+    public void overlayDeliverOutboxResult(
+            long reqId, String idempotencyKey, boolean ok, String message) {
+        OutboxStore.onDeliveryResult(this, reqId, idempotencyKey, ok, message);
+    }
+
+    public void overlayUpdateTargets(String targetsJson) {
+        FloatingAssistantService.updateTargets(targetsJson);
+    }
+
+    public void outboxNotifyQuicReconnected() {
+        OutboxStore.requestFlush(this, "quic_reconnect");
     }
 
     public void overlayDeliverRecallEntries(long reqId, String entriesJson, String error) {
@@ -635,10 +704,14 @@ public final class StencilActivity extends NativeActivity {
                 }
                 String action = intent.getAction();
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    LiveUpdate.onScreenOff(StencilActivity.this);
                     if (appLockEnabled && BiometricSigner.canAuthenticateApp(StencilActivity.this)) {
                         lockApp(true);
                     }
                 } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                    if (!appLocked) {
+                        OutboxStore.requestFlush(StencilActivity.this, "user_present");
+                    }
                     if (resumed && appLocked && autoPromptPending && !promptInFlight) {
                         scheduleAutoPromptUnlock();
                     }
@@ -716,6 +789,8 @@ public final class StencilActivity extends NativeActivity {
         appLocked = false;
         applySecureWindowFlag(false);
         FloatingAssistantService.onAppLockChanged(this, false);
+        LiveUpdate.consumeRefreshAfterUnlock();
+        OutboxStore.requestFlush(this, "app_unlocked");
         if (lockDialog != null && lockDialog.isShowing()) {
             try {
                 lockDialog.dismiss();
