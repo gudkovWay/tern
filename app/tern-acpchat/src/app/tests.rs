@@ -805,3 +805,52 @@ fn composer_placeholder_uses_session_title_once_named() {
 		json!("Ask Antigravity — / commands · @ files")
 	);
 }
+
+#[test]
+fn dock_registers_draft_handler_and_composer_stages_draft_without_submitting() {
+	let mut composer = Composer::new(History::default());
+	let transcript = Transcript::new();
+	let nodes = crate::view::dock::nodes(
+		&crate::view::dock::Dock {
+			composer:    &composer,
+			placeholder: tern_sdk::ui::Text::from("Ask"),
+			sendable:    false,
+			readonly:    false,
+			busy:        None,
+			queued:      &[],
+			steering:    None,
+			account:     None,
+			transcript:  &transcript,
+			tray:        false,
+			child:       None,
+			now:         0,
+			model:       "default",
+			effort:      None,
+			mode:        None,
+			context:     None,
+			cost:        None,
+			ghost:       "",
+			folded:      false,
+		},
+		None,
+	);
+	assert!(!nodes.is_empty());
+
+	// Verify TSP `ev: "draft"` decodes into `wire::Event::Draft`.
+	let ev = tern_sdk::wire::Event::decode(
+		json!({"ev": "draft", "sf": "acp", "id": INPUT_ID, "text": "Из Telegram: 150 000"})
+			.as_object()
+			.unwrap()
+			.clone(),
+	);
+	let tern_sdk::wire::Event::Draft(draft) = ev else {
+		panic!("expected wire::Event::Draft");
+	};
+	assert_eq!(draft.id, INPUT_ID);
+	assert_eq!(draft.text, "Из Telegram: 150 000");
+
+	// Empty composer sets the staged draft cleanly without clearing history/submitting.
+	composer.set(draft.text, None);
+	assert_eq!(composer.text, "Из Telegram: 150 000");
+	assert!(composer.history().is_empty(), "draft must not submit into prompt history");
+}

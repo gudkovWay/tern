@@ -52,6 +52,8 @@ pub enum Action {
 	Undo,
 	/// Tern submitted this text through the composer (`send`).
 	Send(String),
+	/// Tern staged this unsent draft text into the composer (`draft`, focus-independent).
+	Draft(String),
 	/// The Send button.
 	Submit,
 	/// Stop the turn.
@@ -479,7 +481,8 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 		.prop("maxLines", 18)
 		.on_edit(|e| msg(Action::Edit(e.clone())))
 		.on_undo(msg(Action::Undo))
-		.on_send(|text| msg(Action::Send(text.to_owned())));
+		.on_send(|text| msg(Action::Send(text.to_owned())))
+		.on_draft(|text| msg(Action::Draft(text.to_owned())));
 	if !cx.ghost.is_empty() {
 		editor = editor.ghost(cx.ghost);
 	}

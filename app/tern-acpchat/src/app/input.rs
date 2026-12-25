@@ -417,6 +417,15 @@ impl App {
 				}
 				self.submit(ui, &text, Delivery::Interrupt);
 			},
+			dock::Action::Draft(text) => {
+				if self.draft.composer.text.is_empty() {
+					self.draft.composer.set(text, None);
+				} else if !text.is_empty() {
+					let end = self.draft.composer.text.encode_utf16().count();
+					let sep = if self.draft.composer.text.ends_with('\n') { "" } else { "\n\n" };
+					self.draft.composer.splice(end, end, &format!("{sep}{text}"));
+				}
+			},
 			dock::Action::Submit => {
 				let text = self.draft.composer.take();
 				self.submit(ui, &text, Delivery::Interrupt);

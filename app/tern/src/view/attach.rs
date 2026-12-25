@@ -118,12 +118,19 @@ pub fn shared(app: &mut Tern, pane: u64, paths: &[PathBuf]) {
 }
 
 /// A photo selection is an ordered series of pastes, not alternative
-/// clipboard flavors of one image. A file selection stays a single drop.
+/// clipboard flavors of one image. A multi-file selection that consists
+/// entirely of raster pictures (e.g. 3 shared PNG screenshots) also goes
+/// through per-image OSC 5522 `paste_into` so every picture mounts as a
+/// native visual annotatable composer chip; non-image multi-file drops stay
+/// a single file drop.
 fn attach(app: &mut Tern, pane: u64, source: PickSource, paths: &[PathBuf], blobs: &[Blob]) {
 	if paths.is_empty() && blobs.is_empty() {
 		return;
 	}
-	if source == PickSource::Files && paths.len() + blobs.len() > 1 {
+	if source == PickSource::Files
+		&& paths.len() + blobs.len() > 1
+		&& !all_pictures(paths, blobs)
+	{
 		return files(app, pane, paths, blobs);
 	}
 	let mut attached = false;
@@ -194,6 +201,41 @@ fn failed(app: &mut Tern, name: &str, why: &str) {
 	super::touch::haptic(app, Haptic::Error);
 }
 
+/// Whether every item in `(paths, blobs)` sniffs as a supported raster
+/// picture (reading only the header bytes of each file).
+fn all_pictures(paths: &[PathBuf], blobs: &[Blob]) -> bool {
+	if paths.is_empty() && blobs.is_empty() {
+		return false;
+	}
+	if blobs.iter().any(|blob| sniff_picture(&blob.bytes).is_none()) {
+		return false;
+	}
+	#[cfg(native)]
+	{
+		paths.iter().all(|path| is_picture_at(path))
+	}
+	#[cfg(not(native))]
+	{
+		paths.is_empty()
+	}
+}
+
+/// Checks only the first [`PICTURE_HEAD`] bytes of `path` to determine whether
+/// it is a supported raster picture.
+#[cfg(native)]
+fn is_picture_at(path: &Path) -> bool {
+	let Ok(mut file) = File::open(path) else {
+		return false;
+	};
+	let mut head = Vec::new();
+	file
+		.by_ref()
+		.take(PICTURE_HEAD as u64)
+		.read_to_end(&mut head)
+		.is_ok()
+		&& sniff_picture(&head).is_some()
+}
+
 /// The picture in the file at `path`, as [`mime_of`] its first bytes tell
 /// (its type and bytes); `None` for any other file, which is not read
 /// further.
@@ -234,5 +276,26 @@ mod tests {
 		assert_eq!(picture_at(&shot).unwrap(), Some(("image/png", png)));
 		assert_eq!(picture_at(&notes).unwrap(), None, "a text named .png is a file");
 		assert!(picture_at(&dir.path().join("gone")).is_err());
+	}
+
+	#[test]
+	fn multi_image_share_uses_per_image_picture_detection() {
+		let dir = tempfile::tempdir().expect("a temporary directory");
+		let mut png = Vec::new();
+		stencil_image::encode_png(2, 2, &[stencil_color::Rgba8::new(9, 8, 7, 255); 4], &mut png)
+			.expect("a PNG");
+		let imgs: Vec<_> = (1..=3)
+			.map(|i| {
+				let p = dir.path().join(format!("shot-{i}.png"));
+				std::fs::write(&p, &png).unwrap();
+				p
+			})
+			.collect();
+		assert!(super::all_pictures(&imgs, &[]), "3 PNGs should attach as visual chips");
+		let txt = dir.path().join("readme.txt");
+		std::fs::write(&txt, b"hello world plain text file").unwrap();
+		let mut mixed = imgs;
+		mixed.push(txt);
+		assert!(!super::all_pictures(&mixed, &[]), "mixed image+text falls back to file drop");
 	}
 }

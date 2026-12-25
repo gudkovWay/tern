@@ -285,6 +285,8 @@ pub mod feature {
 	pub const UNDO: &str = "undo";
 	/// Program: submits text from `send` events.
 	pub const SEND: &str = "send";
+	/// Program: stages unsent draft text from `draft` events (focus-independent).
+	pub const DRAFT: &str = "draft";
 
 	/// Terminal: the `b` verb and the `blobs` query.
 	pub const BLOBS: &str = "blobs";
@@ -1372,6 +1374,18 @@ event_struct!(
 );
 
 event_struct!(
+	/// `draft`: stage unsent draft text into a composer without submitting.
+	DraftText {
+		/// The surface.
+		sf: Option<String>,
+		/// The field.
+		id: String,
+		/// The draft text.
+		text: String,
+	}
+);
+
+event_struct!(
 	/// `error`: a rejected op, message, stylesheet or element.
 	ErrorEvent {
 		/// The surface, when the message named one.
@@ -1442,6 +1456,8 @@ pub enum Event {
 	Undo(Undo),
 	/// `send`.
 	Send(SendText),
+	/// `draft`.
+	Draft(DraftText),
 	/// `error`.
 	Error(ErrorEvent),
 	/// `gone`.
@@ -1479,6 +1495,7 @@ impl Event {
 			"edit" => typed(map).map_or_else(Self::Unknown, Self::Edit),
 			"undo" => typed(map).map_or_else(Self::Unknown, Self::Undo),
 			"send" => typed(map).map_or_else(Self::Unknown, Self::Send),
+			"draft" => typed(map).map_or_else(Self::Unknown, Self::Draft),
 			"error" => typed(map).map_or_else(Self::Unknown, Self::Error),
 			"gone" => typed(map).map_or_else(Self::Unknown, Self::Gone),
 			_ => Self::Unknown(map),
@@ -1507,6 +1524,7 @@ impl Event {
 			Self::Edit(e) => &e.raw,
 			Self::Undo(e) => &e.raw,
 			Self::Send(e) => &e.raw,
+			Self::Draft(e) => &e.raw,
 			Self::Error(e) => &e.raw,
 			Self::Gone(e) => &e.raw,
 			Self::Unknown(e) => e,
@@ -1545,6 +1563,15 @@ mod tests {
 
 	#[test]
 	fn toggles_carry_open_and_item_without_collapsed() {
+		let Event::Draft(d) = decode(
+			json!({"ev": "draft", "sf": "acp", "id": "dock.composer.editor.line.input", "text": "hello draft"}),
+		) else {
+			panic!("not a draft");
+		};
+		assert_eq!(d.sf.as_deref(), Some("acp"));
+		assert_eq!(d.id, "dock.composer.editor.line.input");
+		assert_eq!(d.text, "hello draft");
+
 		let Event::Toggle(t) =
 			decode(json!({"ev": "toggle", "id": "main.mb", "item": "file", "open": true}))
 		else {

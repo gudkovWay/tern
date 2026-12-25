@@ -774,6 +774,7 @@ fn the_hello_names_the_program_and_its_features_while_it_listens_and_across_a_sn
 		edit:       true,
 		undo:       true,
 		send:       true,
+		draft:      false,
 		live_audio: false,
 		hibernate:  false,
 	};
@@ -791,6 +792,54 @@ fn the_hello_names_the_program_and_its_features_while_it_listens_and_across_a_sn
 	s.feed(&msg("o", &json!({"id": "s2"})));
 	assert_eq!(s.surfaces().app(), None, "a program that never said hello is nameless");
 	assert_eq!(s.surfaces().features(), ProgramFeatures::default(), "nor does it apply edits");
+}
+
+#[test]
+fn draft_surface_event_requires_draft_feature_and_live_editable_node() {
+	let mut s = screen(80, 24, 100, 1 << 20);
+	s.feed(&msg(
+		"q",
+		&json!({"q": "hello", "v": [1], "app": "chat", "features": ["edit", "send", "draft"]}),
+	));
+	s.feed(&msg("o", &json!({"id": "s1", "mode": "inline", "chat": true})));
+	s.feed(&msg(
+		"f",
+		&json!({
+			"sf": "s1", "s": 1, "ops": [
+				["add", "ed", "s1", null, {"id": "ed", "k": "editor", "p": {"sendable": false}}],
+				["add", "ro", "s1", null, {"id": "ro", "k": "editor", "p": {"readonly": true}}]
+			]
+		}),
+	));
+	let _ = s.take_replies();
+	assert!(s.surfaces().features().draft);
+
+	// Draft succeeds on a live editable editor even before `sendable: true`.
+	s.surface_event(&json!({"ev": "draft", "sf": "s1", "id": "ed", "text": "staged text"}));
+	let out = s.take_surface_input();
+	assert!(
+		String::from_utf8_lossy(&out).contains("\"ev\":\"draft\""),
+		"draft event should be forwarded: {:?}",
+		String::from_utf8_lossy(&out)
+	);
+
+	// Readonly editor is rejected.
+	s.surface_event(&json!({"ev": "draft", "sf": "s1", "id": "ro", "text": "nope"}));
+	assert!(s.take_surface_input().is_empty(), "readonly editor must reject draft");
+
+	// Missing `draft` feature is rejected.
+	let mut no_draft = screen(80, 24, 100, 1 << 20);
+	no_draft.feed(&msg(
+		"q",
+		&json!({"q": "hello", "v": [1], "app": "chat", "features": ["edit", "send"]}),
+	));
+	no_draft.feed(&msg("o", &json!({"id": "s1", "mode": "inline", "chat": true})));
+	no_draft.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [["add", "ed", "s1", null, {"id": "ed", "k": "editor", "p": {}}]]}),
+	));
+	no_draft.surface_event(&json!({"ev": "draft", "sf": "s1", "id": "ed", "text": "nope"}));
+	assert!(no_draft.take_surface_input().is_empty());
 }
 
 #[test]

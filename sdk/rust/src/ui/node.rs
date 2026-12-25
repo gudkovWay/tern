@@ -543,6 +543,17 @@ where
 	})
 }
 
+/// The handler of a `draft` event, from its text.
+pub fn draft_handler<M, F>(f: F) -> Handler<M>
+where
+	F: Fn(&str) -> M + Send + Sync + 'static,
+{
+	Arc::new(move |e| match e {
+		Event::Draft(d) => Some(f(&d.text)),
+		_ => None,
+	})
+}
+
 /// The props every node takes, except `title`, `max` and `actions`.
 macro_rules! base_methods {
 	() => {
@@ -947,6 +958,15 @@ macro_rules! event_methods {
 				.inner_mut()
 				.handlers
 				.push(($crate::ui::node::Trigger::Event("send"), $crate::ui::node::send_handler(f)));
+			self
+		}
+
+		/// Maps `draft` events (the unsent draft text to stage) to a message.
+		pub fn on_draft(mut self, f: impl Fn(&str) -> M + Send + Sync + 'static) -> Self {
+			$crate::ui::node::AsNode::as_node(&mut self)
+				.inner_mut()
+				.handlers
+				.push(($crate::ui::node::Trigger::Event("draft"), $crate::ui::node::draft_handler(f)));
 			self
 		}
 	};

@@ -493,7 +493,9 @@ impl Screen {
 	/// requires the advertised capability, string text and a live editable
 	/// target whose owner explicitly reports `sendable:true`.
 	pub fn surface_event(&mut self, event: &Value) {
-		if event.get("ev").and_then(Value::as_str) == Some("send") {
+		let ev = event.get("ev").and_then(Value::as_str);
+		if matches!(ev, Some("send" | "draft")) {
+			let is_send = ev == Some("send");
 			let Some(surface) = event
 				.get("sf")
 				.and_then(Value::as_str)
@@ -502,7 +504,12 @@ impl Screen {
 			else {
 				return;
 			};
-			if !self.tsp.surfaces.features().send
+			let cap_ok = if is_send {
+				self.tsp.surfaces.features().send
+			} else {
+				self.tsp.surfaces.features().draft
+			};
+			if !cap_ok
 				|| surface.state() != SurfaceState::Live
 				|| event.get("text").and_then(Value::as_str).is_none()
 				|| event
@@ -514,7 +521,8 @@ impl Screen {
 							|| node.props().get("readonly").and_then(Value::as_bool) == Some(true)
 							|| node.props().get("disabled").and_then(Value::as_bool) == Some(true)
 							|| node.props().get("hidden").and_then(Value::as_bool) == Some(true)
-							|| node.props().get("sendable").and_then(Value::as_bool) != Some(true)
+							|| (is_send
+								&& node.props().get("sendable").and_then(Value::as_bool) != Some(true))
 					}) {
 				return;
 			}

@@ -964,6 +964,29 @@ pub struct PaneCommands {
 	pub(super) handles: shell_events::HandleTracker,
 }
 
+/// Telegram / external chat origin attached to an agent pane so `tern-objects`
+/// (`incident-thread@1`) can link the spawned/staged session's conversation ID
+/// back to the originating chat even when launched in `~`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentOrigin {
+	/// Originating Telegram chat / peer ID.
+	pub tg_chat_id:       String,
+	/// Captured Telegram message IDs.
+	pub tg_msg_ids:       Vec<i64>,
+	/// Optional `tg://` deep link back to the thread.
+	pub tg_link:          Option<String>,
+	/// Optional human-readable chat title.
+	pub peer_name:        Option<String>,
+	/// Optional handoff bundle identifier.
+	pub bundle_id:        Option<String>,
+	/// Optional repository label or basename.
+	pub repo:             Option<String>,
+	/// Directory the session was staged/launched in.
+	pub cwd:              PathBuf,
+	/// Session/conversation ID already recorded in `tern-objects` for this pane.
+	pub recorded_session: Option<String>,
+}
+
 /// A pane's agent: what an agent block runs and the prompt handed to it.
 pub struct AgentTurn {
 	/// What an agent block runs through the login shell; `None` for a
@@ -974,6 +997,16 @@ pub struct AgentTurn {
 	pub pending:            bool,
 	/// A window-owned agent prompt, handed to its program once input is ready.
 	pub prompt:             Option<String>,
+	/// Local image/file paths queued to stage into the agent's composer once
+	/// its surface and OSC 5522 paste mode are live.
+	pub attachments:        Vec<PathBuf>,
+	/// When true, stage `prompt` and `attachments` into the composer as an
+	/// unsent editable draft via focus-independent TSP `ev: "draft"` / `"edit"`
+	/// instead of submitting a turn.
+	pub draft_only:         bool,
+	/// Optional originating chat/bundle metadata for best-effort `tern-objects`
+	/// `incident-thread@1` binding once the pane reports its session ID.
+	pub origin:             Option<AgentOrigin>,
 	/// Why a queued prompt cannot be delivered; reported by agent list/wait.
 	pub error:              Option<String>,
 	/// Carly prompted the agent's turn, queued or under way. A user prompt or
@@ -1101,6 +1134,9 @@ impl Pane {
 				command,
 				pending: false,
 				prompt: None,
+				attachments: Vec::new(),
+				draft_only: false,
+				origin: None,
 				error: None,
 				carly_turn: false,
 				launching: false,
@@ -1228,6 +1264,12 @@ impl Pane {
 	/// user. A sleeping pane's does not.
 	pub fn working(&self) -> bool {
 		!self.hibernated && self.state().is_some_and(State::under_way)
+	}
+
+	/// Active chat session handle (`omp` or `tern acp <agent>:<id>`) reported
+	/// by this pane via OSC 1337, if any.
+	pub const fn session_handle(&self) -> Option<&shell_events::SessionHandle> {
+		self.commands.handles.handle.as_ref()
 	}
 
 	/// Whether it works: while the running command reports its status (omp

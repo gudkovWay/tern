@@ -103,7 +103,8 @@ fn chat(launch: Launch) -> Exit {
 		.version(version)
 		.feature(feature::EDIT)
 		.feature(feature::UNDO)
-		.feature(feature::SEND);
+		.feature(feature::SEND)
+		.feature(feature::DRAFT);
 	let surface = SurfaceOptions::inline()
 		.id(SURFACE)
 		.role("omp.session")
