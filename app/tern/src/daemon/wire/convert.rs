@@ -749,6 +749,7 @@ impl From<&PaneInfo> for pb::PaneInfo {
 			hibernated:       pane.hibernated,
 			keep_awake:       pane.keep_awake,
 			can_sleep:        pane.can_sleep,
+			agent_kind:       pane.agent_kind.clone(),
 		}
 	}
 }
@@ -777,6 +778,7 @@ impl TryFrom<pb::PaneInfo> for PaneInfo {
 			hibernated:       pb.hibernated,
 			keep_awake:       pb.keep_awake,
 			can_sleep:        pb.can_sleep,
+			agent_kind:       pb.agent_kind,
 		})
 	}
 }

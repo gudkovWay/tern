@@ -2139,6 +2139,7 @@ mod tests {
 			hibernated: false,
 			keep_awake: false,
 			can_sleep: false,
+			agent_kind: file.map(|_| String::from("omp")),
 		}
 	}
 

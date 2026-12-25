@@ -229,9 +229,51 @@ impl Pane {
 		matches!(self.sleep, Sleep::Waking(_))
 	}
 
+	/// Detects the coding agent running in this pane (`"agy"`, `"omp"`, etc.),
+	/// even when `agents.auto_acp: true` runs `tern-acpchat` inside a login shell.
+	pub(super) fn detect_agent_kind(&self) -> Option<String> {
+		if let Some(h) = self.frozen() {
+			return h
+				.meta
+				.acp_session
+				.as_deref()
+				.and_then(|s| s.split_once(':'))
+				.and_then(|(agent, _)| super::super::normalize_agent_kind(agent))
+				.or_else(|| h.meta.omp_session_file.as_ref().map(|_| String::from("omp")))
+				.or_else(|| super::super::agent_kind_from_argv(&self.program, &self.args));
+		}
+		let screen = self.term.screen();
+		screen
+			.surfaces()
+			.app()
+			.and_then(super::super::normalize_agent_kind)
+			.or_else(|| match &self.handles.handle {
+				Some(Handle::Omp(_)) => Some(String::from("omp")),
+				Some(Handle::Acp(session)) => session
+					.split_once(':')
+					.and_then(|(agent, _)| super::super::normalize_agent_kind(agent)),
+				None => None,
+			})
+			.or_else(|| {
+				let records = screen.status();
+				records
+					.current()
+					.and_then(|cur| records.app(cur))
+					.and_then(super::super::normalize_agent_kind)
+			})
+			.or_else(|| {
+				self
+					.running
+					.as_ref()
+					.and_then(|(line, _)| super::super::agent_kind_from_command(line))
+			})
+			.or_else(|| super::super::agent_kind_from_argv(&self.program, &self.args))
+	}
+
 	/// What [`Request::Inspect`] tells about it.
 	pub(super) fn info(&self, pane: u64, can_sleep: bool) -> PaneInfo {
 		let hibernated = self.is_hibernated() || self.is_waking();
+		let agent_kind = self.detect_agent_kind();
 		if let Some(h) = self.frozen() {
 			return PaneInfo {
 				pane,
@@ -253,6 +295,7 @@ impl Pane {
 				hibernated,
 				can_sleep,
 				keep_awake: self.keep_awake,
+				agent_kind,
 			};
 		}
 		let screen = self.term.screen();
@@ -282,6 +325,7 @@ impl Pane {
 			hibernated,
 			can_sleep,
 			keep_awake: self.keep_awake,
+			agent_kind,
 		}
 	}
 
@@ -361,5 +405,94 @@ impl Daemon {
 		self.windows.checkouts.remove(&pane);
 		self.prompts.close(pane);
 		dropped
+	}
+}
+
+#[cfg(test)]
+mod agent_kind_tests {
+	use super::*;
+
+	struct DummyLink;
+
+	impl stencil_term::Link for DummyLink {
+		fn write(&mut self, _: &[u8]) {}
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+		fn exit_status(&mut self) -> Option<i32> {
+			None
+		}
+		fn clear(&mut self) {}
+	}
+
+	fn mock_fish_pane() -> Pane {
+		let screen = stencil_term::Screen::with_config(
+			80,
+			24,
+			stencil_term::Config { surfaces: true, ..stencil_term::Config::default() },
+		);
+		let inbox = Inbox::new();
+		let term = Terminal::remote(screen, DummyLink, &inbox);
+		Pane {
+			term,
+			open: true,
+			exited: None,
+			identity: Identity::local(),
+			cwd: PathBuf::from("/home/q"),
+			program: String::from("/bin/fish"),
+			pixels: (0, 0),
+			args: vec![String::from("-l")],
+			keep_open: false,
+			prompt: None,
+			wrote_at: Instant::now(),
+			last_input_at: Instant::now(),
+			window: String::new(),
+			handles: HandleTracker::new(),
+			resume: Vec::new(),
+			resume_file: None,
+			typed: None,
+			plugin: None,
+			inbox: Some(inbox),
+			running: None,
+			cut_off: None,
+			moved_to: None,
+			tmux: FollowedTmux::default(),
+			password: None,
+			shadow: None,
+			cc: None,
+			limits: None,
+			seq: 0,
+			sent: Replay::default(),
+			attention: Attention::new(),
+			state_dirty: false,
+			persisted: false,
+			sleep: Sleep::Awake,
+			keep_awake: false,
+			instance: 1,
+			last_cpu: None,
+		}
+	}
+
+	#[test]
+	fn auto_acp_inside_fish_reports_agy_agent_kind() {
+		let mut pane = mock_fish_pane();
+		assert_eq!(pane.info(1, false).agent_kind, None, "bare /bin/fish -l is null");
+
+		// Simulate `agents.auto_acp: true` launching `tern-acpchat` for `agy` inside `/bin/fish -l`.
+		pane.term.screen_mut().feed(
+			b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"agy\",\"features\":[\"edit\",\"undo\",\"send\",\"draft\"]}\x1b\\",
+		);
+		pane.term.screen_mut().feed(
+			b"\x1b_tsp;o;{\"id\":\"acp\",\"mode\":\"inline\",\"role\":\"omp.session\",\"chat\":true}\x1b\\",
+		);
+		assert_eq!(
+			pane.info(1, false).agent_kind.as_deref(),
+			Some("agy"),
+			"auto_acp tern-acpchat inside /bin/fish -l must report agent_kind=\"agy\""
+		);
+
+		// Simulate omp session handle on a separate pane.
+		let mut omp_pane = mock_fish_pane();
+		omp_pane.handles.handle = Some(Handle::Omp(String::from("/tmp/s.jsonl")));
+		assert_eq!(omp_pane.info(2, false).agent_kind.as_deref(), Some("omp"));
 	}
 }

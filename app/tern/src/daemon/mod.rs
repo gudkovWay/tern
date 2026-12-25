@@ -1025,6 +1025,85 @@ pub fn main() -> ExitCode {
 	}
 }
 
+/// Normalizes a reported agent / TSP `hello` app name into a canonical
+/// `agent_kind` (`"agy"`, `"omp"`, etc.), returning `None` for shells or
+/// ordinary non-agent programs.
+pub(crate) fn normalize_agent_kind(raw: &str) -> Option<String> {
+	let trimmed = raw.trim().to_ascii_lowercase();
+	match trimmed.as_str() {
+		"agy" | "antigravity" => Some(String::from("agy")),
+		"omp" => Some(String::from("omp")),
+		"claude" | "codex" | "gemini" | "hermes" | "copilot" | "cursor" | "cursor-agent"
+		| "opencode" | "goose" | "aider" | "amp" => Some(trimmed),
+		_ => None,
+	}
+}
+
+/// Detects a coding agent kind from a shell command line (`tern acp agy`,
+/// `tern acp --typed=agy`, `omp --allow-home`, `agy`, etc.).
+pub(crate) fn agent_kind_from_command(line: &str) -> Option<String> {
+	let tokens = tern_lens::command::words(line);
+	if let Some(kind) = agent_kind_from_tokens(&tokens) {
+		return Some(kind);
+	}
+	match crate::program::Program::of_line(line) {
+		crate::program::Program::Antigravity => Some(String::from("agy")),
+		crate::program::Program::Omp => Some(String::from("omp")),
+		crate::program::Program::Claude => Some(String::from("claude")),
+		crate::program::Program::Codex => Some(String::from("codex")),
+		crate::program::Program::Hermes => Some(String::from("hermes")),
+		crate::program::Program::Gemini => Some(String::from("gemini")),
+		crate::program::Program::Copilot => Some(String::from("copilot")),
+		crate::program::Program::CursorAgent => Some(String::from("cursor-agent")),
+		crate::program::Program::Opencode => Some(String::from("opencode")),
+		_ => None,
+	}
+}
+
+/// Detects a coding agent kind from a spawned process `(program, args)` pair
+/// (including login-shell `-c "<command>"` wrappers).
+pub(crate) fn agent_kind_from_argv(program: &str, args: &[String]) -> Option<String> {
+	if let Some(pos) = args.iter().position(|a| a == "-c")
+		&& let Some(cmd) = args.get(pos + 1)
+		&& let Some(kind) = agent_kind_from_command(cmd)
+	{
+		return Some(kind);
+	}
+	let mut full = Vec::with_capacity(args.len() + 1);
+	full.push(program.to_owned());
+	full.extend(args.iter().cloned());
+	agent_kind_from_tokens(&full)
+}
+
+fn agent_kind_from_tokens(tokens: &[String]) -> Option<String> {
+	let mut i = 0;
+	while i < tokens.len() {
+		let tok = tokens[i].as_str();
+		if tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+			i += 1;
+			continue;
+		}
+		break;
+	}
+	let first = tokens.get(i)?.as_str();
+	let base = std::path::Path::new(first)
+		.file_name()
+		.and_then(|s| s.to_str())
+		.unwrap_or(first);
+	if base == "tern" && tokens.get(i + 1).map(String::as_str) == Some("acp") {
+		for arg in tokens.iter().skip(i + 2) {
+			if let Some(typed) = arg.strip_prefix("--typed=") {
+				return normalize_agent_kind(typed);
+			}
+			if !arg.starts_with('-') {
+				return normalize_agent_kind(arg);
+			}
+		}
+		return None;
+	}
+	normalize_agent_kind(base)
+}
+
 /// `tern daemon --login`: starts this executable's daemon on `socket`
 /// detached ([`client::start_daemon`]) unless one answers there already.
 ///

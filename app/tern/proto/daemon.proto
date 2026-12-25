@@ -1249,6 +1249,8 @@ message PaneInfo {
   bool keep_awake = 18;
   // The daemon can stop and resume this program (level 84).
   bool can_sleep = 19;
+  // Detected coding agent kind ("agy", "omp", etc.), even under auto_acp inside a login shell.
+  optional string agent_kind = 20;
 }
 
 // One process of a pane.

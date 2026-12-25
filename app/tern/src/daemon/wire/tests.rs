@@ -788,6 +788,7 @@ fn every_message_round_trips_through_a_frame() {
 					hibernated:       true,
 					keep_awake:       true,
 					can_sleep:        true,
+					agent_kind:       Some(String::from("omp")),
 				}],
 				clients:  vec![
 					ClientInfo {
@@ -1723,7 +1724,7 @@ fn hibernation_state_round_trips_and_older_panes_read_awake() {
 		..pb::PaneInfo::default()
 	};
 	let info = PaneInfo::try_from(info).expect("an older pane");
-	assert!(!info.hibernated && !info.keep_awake && !info.can_sleep);
+	assert!(!info.hibernated && !info.keep_awake && !info.can_sleep && info.agent_kind.is_none());
 }
 
 #[test]

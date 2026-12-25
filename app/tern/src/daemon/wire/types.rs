@@ -548,6 +548,9 @@ pub struct PaneInfo {
 	pub keep_awake:       bool,
 	/// The daemon can stop and resume its program ([`HIBERNATE_LEVEL`]).
 	pub can_sleep:        bool,
+	/// Detected coding agent kind (`"agy"`, `"omp"`, etc., or `None` for non-agents),
+	/// including `tern-acpchat` launched via `auto_acp` inside a login shell.
+	pub agent_kind:       Option<String>,
 }
 
 /// One chunk matching a [`Request::SurfaceSearch`].

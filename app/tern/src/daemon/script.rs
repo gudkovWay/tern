@@ -235,6 +235,11 @@ pub struct Block {
 	pub args:           Vec<String>,
 	/// The command line its login shell runs (`None`: the shell itself).
 	pub command:        Option<String>,
+	/// Detected coding agent kind (`"agy"`, `"omp"`, or `None` for non-agents),
+	/// including `tern-acpchat` running via `auto_acp` inside a login shell.
+	pub agent_kind:     Option<String>,
+	/// Number of split panes in this block's tab (1 for detached or lone panes).
+	pub split_count:    usize,
 	/// A browser block's address.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub browser:        Option<String>,
@@ -389,12 +394,14 @@ pub struct TabView {
 	/// The session's shown tab.
 	pub shown:  bool,
 	/// Zoomed on its focused block.
-	pub zoomed: bool,
+	pub zoomed:      bool,
+	/// Number of split panes in this tab's split tree.
+	pub split_count: usize,
 	/// Its blocks in reading order, each block's pictures in picture right
 	/// after it.
-	pub blocks: Vec<Block>,
+	pub blocks:      Vec<Block>,
 	/// Its split tree.
-	pub splits: Node,
+	pub splits:      Node,
 }
 
 /// A session and its tabs.
@@ -663,16 +670,18 @@ impl Script {
 					.enumerate()
 					.map(|(n, at)| {
 						let tab = &s.tabs[at];
+						let split_count = tab.root.leaves().len();
 						TabView {
 							id:     tab.id,
 							number: n + 1,
 							name:   tab.name.clone(),
 							shown:  Some(at) == shown,
 							zoomed: tab.zoomed,
+							split_count,
 							blocks: tab
 								.blocks()
 								.into_iter()
-								.map(|id| self.block(id, Some(tab.focus)))
+								.map(|id| self.block(id, Some(tab.focus), split_count))
 								.collect(),
 							splits: tab.root.clone(),
 						}
@@ -684,7 +693,7 @@ impl Script {
 			.panes
 			.iter()
 			.filter(|p| s.tab_of(p.pane).is_none())
-			.map(|p| self.block(p.pane, None))
+			.map(|p| self.block(p.pane, None, 1))
 			.collect();
 		Tree { sessions, detached }
 	}
@@ -712,11 +721,22 @@ impl Script {
 		}
 	}
 
-	/// Block `id` (`focus`: its tab's focused block).
-	fn block(&self, id: u64, focus: Option<u64>) -> Block {
+	/// Block `id` (`focus`: its tab's focused block, `split_count`: panes in its tab).
+	fn block(&self, id: u64, focus: Option<u64>, split_count: usize) -> Block {
 		let saved = self.structure.panes.iter().find(|p| p.id == id);
 		let info = self.panes.iter().find(|p| p.pane == id);
 		let pip = self.structure.tabs.iter().find_map(|t| t.pip(id));
+		let agent_kind = info
+			.and_then(|p| p.agent_kind.clone())
+			.or_else(|| {
+				info.and_then(|p| p.omp_session_file.as_ref().map(|_| String::from("omp")))
+			})
+			.or_else(|| {
+				saved
+					.and_then(|p| p.command.as_deref())
+					.and_then(super::agent_kind_from_command)
+			})
+			.or_else(|| info.and_then(|p| super::agent_kind_from_argv(&p.program, &p.args)));
 		Block {
 			id,
 			// A note is called by its title (it has no file name).
@@ -729,12 +749,14 @@ impl Script {
 				})
 				.unwrap_or_default(),
 			cwd: info.map_or_else(
-				|| saved.map_or_default(|p| p.cwd.to_string_lossy().into_owned()),
+				|| saved.map_or_else(String::new, |p| p.cwd.to_string_lossy().into_owned()),
 				|p| p.cwd.clone(),
 			),
 			program: info.map_or_default(|p| p.program.clone()),
 			args: info.map_or_default(|p| p.args.clone()),
 			command: saved.and_then(|p| p.command.clone()),
+			agent_kind,
+			split_count,
 			browser: saved.and_then(|p| p.browser.clone()),
 			file: saved.and_then(|p| p.file.as_ref()).map(|f| f.path.clone()),
 			procs: saved.is_some_and(|p| p.procs.is_some()),
@@ -855,7 +877,11 @@ impl Script {
 		ids.extend(loose);
 		ids.into_iter()
 			.map(|id| {
-				let block = self.block(id, None);
+				let splits = self
+					.structure
+					.tab_of(id)
+					.map_or(1, |t| self.structure.tabs[t].root.leaves().len());
+				let block = self.block(id, None, splits);
 				let mut names: Vec<String> = Vec::new();
 				if let Some(word) = block
 					.command
@@ -982,7 +1008,7 @@ impl Script {
 
 	/// Block `pane`'s directory, for blocks started beside it.
 	fn cwd_of(&self, pane: u64) -> String {
-		self.block(pane, None).cwd
+		self.block(pane, None, 1).cwd
 	}
 
 	/// Edits the structure with `edit` and publishes it, after checking the
@@ -3725,5 +3751,85 @@ mod tests {
 			(&serde_json::json!(40), &serde_json::json!("")),
 			(&serde_json::json!(41), &serde_json::json!("2"))
 		]);
+	}
+
+	#[test]
+	fn inspect_json_exposes_agent_kind_and_split_count() {
+		assert_eq!(crate::daemon::normalize_agent_kind("agy").as_deref(), Some("agy"));
+		assert_eq!(crate::daemon::normalize_agent_kind("Antigravity").as_deref(), Some("agy"));
+		assert_eq!(crate::daemon::normalize_agent_kind("omp").as_deref(), Some("omp"));
+		assert_eq!(crate::daemon::normalize_agent_kind("fish"), None);
+		assert_eq!(crate::daemon::agent_kind_from_command("tern acp agy").as_deref(), Some("agy"));
+		assert_eq!(
+			crate::daemon::agent_kind_from_command("tern acp --typed=agy").as_deref(),
+			Some("agy")
+		);
+		assert_eq!(crate::daemon::agent_kind_from_command("omp --allow-home").as_deref(), Some("omp"));
+		assert_eq!(crate::daemon::agent_kind_from_command("/bin/fish -l"), None);
+		assert_eq!(
+			crate::daemon::agent_kind_from_argv("/bin/fish", &[
+				String::from("-l"),
+				String::from("-c"),
+				String::from("tern acp agy")
+			])
+			.as_deref(),
+			Some("agy")
+		);
+
+		let split = Node::Split(crate::layout::Split {
+			id:    1,
+			axis:  crate::layout::Axis::Row,
+			ratio: 0.5,
+			a:     Box::new(Node::Leaf(10)),
+			b:     Box::new(Node::Leaf(11)),
+		});
+		let block = |id, agent_kind: Option<&str>| Block {
+			id,
+			title: String::from("pane"),
+			cwd: String::from("/home/q"),
+			program: String::from("/bin/fish"),
+			args: vec![String::from("-l")],
+			command: None,
+			agent_kind: agent_kind.map(str::to_owned),
+			split_count: split.leaves().len(),
+			browser: None,
+			file: None,
+			procs: false,
+			git: None,
+			sqlite: None,
+			notebook: None,
+			board: None,
+			canvas: None,
+			screen: None,
+			profile: None,
+			carly: false,
+			chooser: false,
+			workplane: false,
+			cols: 120,
+			rows: 36,
+			exited: None,
+			keep_open: false,
+			hibernated: false,
+			keep_awake: false,
+			end_on_success: false,
+			focused: id == 10,
+			live: true,
+			pip: None,
+		};
+		let tab = TabView {
+			id:          1,
+			number:      1,
+			name:        None,
+			shown:       true,
+			zoomed:      false,
+			split_count: split.leaves().len(),
+			blocks:      vec![block(10, Some("agy")), block(11, None)],
+			splits:      split,
+		};
+		let json = serde_json::to_value(&tab).expect("tab json");
+		assert_eq!(json["split_count"], 2);
+		assert_eq!(json["blocks"][0]["agent_kind"], "agy");
+		assert_eq!(json["blocks"][0]["split_count"], 2);
+		assert!(json["blocks"][1]["agent_kind"].is_null());
 	}
 }
