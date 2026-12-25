@@ -7,6 +7,7 @@
 //! Matches `tern-companion`'s `API.md` v1.
 
 use std::{
+	collections::BTreeMap,
 	fmt::Write as _,
 	io::{self, Read as _, Write as _},
 	net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -29,7 +30,10 @@ pub const SECRET_BEARER: &str = "tern-companion-token";
 pub const SECRET_DEVICE_ID: &str = "tern-companion-device-id";
 
 const IO_TIMEOUT: Duration = Duration::from_secs(45);
-const MAX_RESP_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum allowed response payload size (8 MiB), matching `tern-companion`'s
+/// per-attachment upload ceiling.
+pub const MAX_RESP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// How the client reaches `127.0.0.1:7390` on the target host.
 #[derive(Clone, Debug)]
@@ -1069,39 +1073,172 @@ pub fn ring_purge(endpoint: &Endpoint, bearer: &str) -> Result<RingPurgeResp, St
 
 // ── Phone ↔ PC Handoff (/v1/handoff*) ────────────────────────────────────────
 
-/// One queued Phone ↔ PC handoff item.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandoffItem {
-	/// Unique item ID.
-	pub id:            String,
-	/// Target device (`"desktop"` or `"phone"`).
-	#[serde(default)]
-	pub target:        String,
-	/// Kind (`"open_and_analyze"`, `"recall"`, `"note"`, `"url"`).
-	#[serde(default)]
-	pub kind:          String,
-	/// Short display title.
-	#[serde(default)]
-	pub title:         String,
-	/// Body text or snippet.
-	#[serde(default)]
-	pub text:          String,
-	/// Optional web URL to open.
-	#[serde(default)]
-	pub url:           Option<String>,
-	/// Optional prompt draft for Carly/agent.
-	#[serde(default)]
-	pub prompt:        Option<String>,
-	/// Optional repository hint.
-	#[serde(default)]
-	pub repo:          Option<String>,
-	/// Optional originating device name.
-	#[serde(default)]
-	pub source_device: Option<String>,
+/// Deserializes a JSON string, integer, or null into a `String` so callers
+/// accepting either `"12345"` or `-10012345` for Telegram chat / pane / tab IDs
+/// decode uniformly.
+fn de_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum StringOrInt {
+		Str(String),
+		Int(i64),
+		Uint(u64),
+	}
+	match Option::<StringOrInt>::deserialize(deserializer)? {
+		Some(StringOrInt::Str(s)) => Ok(s),
+		Some(StringOrInt::Int(v)) => Ok(v.to_string()),
+		Some(StringOrInt::Uint(v)) => Ok(v.to_string()),
+		None => Ok(String::new()),
+	}
 }
 
-/// Request payload for `POST /v1/handoff`.
+/// Sanitizes an attachment filename for HTTP `X-Filename` headers and local
+/// staging: removes path separators, control bytes, and Unicode BiDi controls.
+pub fn sanitize_attachment_name(name: &str) -> String {
+	let leaf = name
+		.rsplit(['/', '\\'])
+		.next()
+		.unwrap_or_default()
+		.trim();
+	let cleaned: String = leaf
+		.chars()
+		.filter(|&c| {
+			!c.is_control()
+				&& !matches!(
+					c,
+					'/' | '\\'
+						| '\u{061C}'
+						| '\u{200E}'
+						| '\u{200F}'
+						| '\u{202A}'..='\u{202E}'
+						| '\u{2066}'..='\u{2069}'
+				)
+		})
+		.take(160)
+		.collect();
+	let trimmed = cleaned.trim_matches('.');
+	if trimmed.is_empty() {
+		String::from("attachment.bin")
+	} else {
+		trimmed.to_owned()
+	}
+}
+
+/// Telegram / external chat origin attached to a multimodal handoff bundle.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffOrigin {
+	/// Originating Telegram chat / peer ID (serialized as string, accepts int/str).
+	#[serde(default, alias = "tgChatId", deserialize_with = "de_string_or_int")]
+	pub tg_chat_id: String,
+	/// Captured Telegram message IDs in selection order.
+	#[serde(default, alias = "tgMsgIds")]
+	pub tg_msg_ids: Vec<i64>,
+	/// Optional `tg://` deep link back to the originating chat/message.
+	#[serde(default, alias = "tgLink", skip_serializing_if = "Option::is_none")]
+	pub tg_link:    Option<String>,
+	/// Human-readable chat or peer title (e.g. `"Tech Malaky"`).
+	#[serde(default, alias = "peerName", skip_serializing_if = "Option::is_none")]
+	pub peer_name:  Option<String>,
+	/// Whether content arrived from an external/untrusted chat peer.
+	#[serde(default)]
+	pub tainted:    bool,
+	/// Optional stable bundle ID linking return drafts via `tern-objects`.
+	#[serde(default, alias = "bundleId", skip_serializing_if = "Option::is_none")]
+	pub bundle_id:  Option<String>,
+}
+
+/// Metadata describing one binary attachment uploaded to `tern-companion` tmpfs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+	/// Zero-based index within the handoff item's attachment list.
+	#[serde(default)]
+	pub index:  usize,
+	/// Sanitized filename (e.g. `"screenshot-1.png"`).
+	#[serde(default)]
+	pub name:   String,
+	/// MIME content type (e.g. `"image/png"`).
+	#[serde(default)]
+	pub mime:   String,
+	/// Exact byte length of the stored attachment.
+	#[serde(default)]
+	pub bytes:  usize,
+	/// Lowercase 64-char SHA-256 hex digest.
+	#[serde(default)]
+	pub sha256: String,
+}
+
+/// One queued Phone / AyuGram ↔ PC handoff item.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct HandoffItem {
+	/// Unique item ID.
+	#[serde(default)]
+	pub id:              String,
+	/// Target device (`"desktop"` or `"phone"`).
+	#[serde(default)]
+	pub target:          String,
+	/// Kind (`"open_and_analyze"`, `"recall"`, `"note"`, `"url"`).
+	#[serde(default)]
+	pub kind:            String,
+	/// Short display title.
+	#[serde(default)]
+	pub title:           String,
+	/// Body text or snippet.
+	#[serde(default)]
+	pub text:            String,
+	/// Optional web URL to open.
+	#[serde(default)]
+	pub url:             Option<String>,
+	/// Optional prompt draft for Carly/agent.
+	#[serde(default)]
+	pub prompt:          Option<String>,
+	/// Optional repository hint.
+	#[serde(default)]
+	pub repo:            Option<String>,
+	/// Optional originating device name (legacy camelCase wire field).
+	#[serde(default, rename = "sourceDevice", alias = "source_device")]
+	pub source_device:   Option<String>,
+	/// Optional client-supplied idempotency key for retry deduplication.
+	#[serde(default, alias = "idempotencyKey")]
+	pub idempotency_key: Option<String>,
+	/// Optional originating producer (`"ayugram" | "android" | "desktop"`).
+	#[serde(default)]
+	pub source:          Option<String>,
+	/// Requested placement mode (`"auto" | "pane" | "new_tab" | "split"`).
+	#[serde(default, alias = "targetMode")]
+	pub target_mode:     Option<String>,
+	/// Optional preferred open pane ID (re-checked for busy-safety on delivery).
+	#[serde(default, alias = "targetPaneId")]
+	pub target_pane_id:  Option<String>,
+	/// Optional preferred working directory path.
+	#[serde(default, alias = "targetCwd")]
+	pub target_cwd:      Option<String>,
+	/// Preferred coding agent (`"agy" | "omp"`, defaults to `"agy"`).
+	#[serde(default)]
+	pub agent:           Option<String>,
+	/// Whether the sender requested auto-submit (Desktop defaults to draft-only).
+	#[serde(default, alias = "autoSubmit")]
+	pub auto_submit:     bool,
+	/// Optional originating chat/bundle provenance for return-draft binding.
+	#[serde(default)]
+	pub origin:          Option<HandoffOrigin>,
+	/// Numeric literals locked for integrity verification (e.g. `["184 639", "150 000"]`).
+	#[serde(default, alias = "lockedNumbers")]
+	pub locked_numbers:  Vec<String>,
+	/// Binary attachments stored on `tern-companion` tmpfs for this item.
+	#[serde(default)]
+	pub attachments:     Vec<AttachmentMeta>,
+	/// Creation timestamp in Unix milliseconds.
+	#[serde(default, rename = "createdAtMs", alias = "created_at_ms")]
+	pub created_at_ms:   u64,
+	/// Server-reported age in seconds when peeked.
+	#[serde(default, rename = "ageSec", alias = "age_sec")]
+	pub age_sec:         u64,
+}
+
+/// Legacy request payload for `POST /v1/handoff` (kept for backwards compatibility).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffPushReq<'a> {
@@ -1127,16 +1264,101 @@ pub struct HandoffPushReq<'a> {
 	pub source_device: Option<&'a str>,
 }
 
-/// Response from `POST /v1/handoff`.
+/// Full v2 request payload for `POST /v1/handoff` with idempotency, routing,
+/// and Telegram/mobile origin metadata.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PostHandoffReq {
+	/// Target device (`"desktop"` or `"phone"`, server defaults `"desktop"`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub target:          Option<String>,
+	/// Kind (`"open_and_analyze"`, `"recall"`, `"note"`, `"url"`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub kind:            Option<String>,
+	/// Short title.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub title:           Option<String>,
+	/// Main text body.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub text:            Option<String>,
+	/// Optional URL.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub url:             Option<String>,
+	/// Optional prompt text.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub prompt:          Option<String>,
+	/// Optional repository hint.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub repo:            Option<String>,
+	/// Optional originating device label.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub source_device:   Option<String>,
+	/// Client-supplied idempotency key (15-min server dedup window).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub idempotency_key: Option<String>,
+	/// Producer identifier (`"ayugram" | "android" | "desktop"`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub source:          Option<String>,
+	/// Placement mode (`"auto" | "pane" | "new_tab" | "split"`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub target_mode:     Option<String>,
+	/// Optional target pane ID.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub target_pane_id:  Option<String>,
+	/// Optional target working directory.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub target_cwd:      Option<String>,
+	/// Preferred agent (`"agy" | "omp"`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub agent:           Option<String>,
+	/// Whether auto-submit was requested.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub auto_submit:     Option<bool>,
+	/// Optional chat/bundle origin.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub origin:          Option<HandoffOrigin>,
+	/// Numeric literals locked for integrity checks.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub locked_numbers:  Vec<String>,
+}
+
+/// Response from legacy `POST /v1/handoff` (`handoff_push`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffPushResp {
 	/// Confirmation flag.
 	#[serde(default)]
-	pub ok: bool,
+	pub ok:           bool,
 	/// Assigned handoff ID.
 	#[serde(default)]
-	pub id: String,
+	pub id:           String,
+	/// True when an existing item was returned via `idempotency_key`.
+	#[serde(default)]
+	pub deduplicated: bool,
+}
+
+/// Full v2 response from `POST /v1/handoff` (`post_handoff`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PostHandoffResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:           bool,
+	/// True when `idempotency_key` matched an existing item within the TTL.
+	#[serde(default)]
+	pub deduplicated: bool,
+	/// Flattened handoff item view returned by the companion server.
+	#[serde(flatten)]
+	pub item:         HandoffItem,
+}
+
+/// Response from `POST /v1/handoff/{id}/attachments`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct AttachmentUploadResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:   bool,
+	/// Metadata of the stored binary attachment.
+	#[serde(flatten)]
+	pub meta: AttachmentMeta,
 }
 
 /// Response from `GET /v1/handoff/pending`.
@@ -1151,7 +1373,84 @@ pub struct HandoffPendingResp {
 	pub items: Vec<HandoffItem>,
 }
 
-/// Enqueues a Phone ↔ PC handoff item (`POST /v1/handoff`).
+/// One live open tab/pane reported by `GET /v1/workspace/targets`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTabTarget {
+	/// Tab identifier.
+	#[serde(default, alias = "tabId", deserialize_with = "de_string_or_int")]
+	pub tab_id:      String,
+	/// Pane/block identifier.
+	#[serde(default, alias = "paneId", deserialize_with = "de_string_or_int")]
+	pub pane_id:     String,
+	/// Current working directory of the pane.
+	#[serde(default)]
+	pub cwd:         String,
+	/// Pane/tab display title.
+	#[serde(default)]
+	pub title:       String,
+	/// True when the pane reports active work (`working` / `blocked`).
+	#[serde(default)]
+	pub working:     bool,
+	/// True when the pane hosts a coding agent (`agy`, `omp`, etc.).
+	#[serde(default, alias = "isAgent")]
+	pub is_agent:    bool,
+	/// Detected agent kind (`"agy"`, `"omp"`, or `None` for non-agents).
+	#[serde(default, alias = "agentKind")]
+	pub agent_kind:  Option<String>,
+	/// Number of split panes in this tab.
+	#[serde(default, alias = "splitCount")]
+	pub split_count: usize,
+}
+
+/// One quick-launch directory entry reported by `GET /v1/workspace/targets`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickDirTarget {
+	/// Absolute directory path on the host.
+	#[serde(default)]
+	pub path:      String,
+	/// Compact human-readable label (e.g. `"~"`, `"p2p-frontend"`).
+	#[serde(default)]
+	pub label:     String,
+	/// Origin kind (`"home"`, `"fish_mru"`, `"work"`, `"personal"`, etc.).
+	#[serde(default)]
+	pub kind:      String,
+	/// Recency/priority ranking score.
+	#[serde(default, alias = "mruScore")]
+	pub mru_score: i64,
+}
+
+/// Live dynamic workspace targets returned by `GET /v1/workspace/targets`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTargets {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:            bool,
+	/// Open desktop tabs/panes from `tern inspect --json`.
+	#[serde(default, alias = "openTabs")]
+	pub open_tabs:     Vec<OpenTabTarget>,
+	/// Ranked quick-launch directories (`~`, Fish MRU, auto-discovered repos).
+	#[serde(default, alias = "quickDirs")]
+	pub quick_dirs:    Vec<QuickDirTarget>,
+	/// Learned `tg_chat_id -> cwd` affinity map.
+	#[serde(default, alias = "chatAffinity")]
+	pub chat_affinity: BTreeMap<String, String>,
+}
+
+/// Response from `POST /v1/workspace/affinity`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct WorkspaceAffinityResp {
+	/// Confirmation flag.
+	#[serde(default)]
+	pub ok:         bool,
+	/// Recorded Telegram chat ID.
+	#[serde(default, alias = "tgChatId", deserialize_with = "de_string_or_int")]
+	pub tg_chat_id: String,
+	/// Recorded working directory path.
+	#[serde(default)]
+	pub cwd:        String,
+}
+
+/// Enqueues a legacy Phone ↔ PC handoff item (`POST /v1/handoff`).
 ///
 /// # Errors
 /// Returns an error on transport, auth, or JSON failure.
@@ -1173,6 +1472,84 @@ pub fn handoff_push(
 	serde_json::from_slice(&body).map_err(|e| format!("invalid handoff push JSON: {e}"))
 }
 
+/// Enqueues a multimodal v2 handoff item (`POST /v1/handoff`) with optional
+/// `idempotency_key`, routing hints, and `origin`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn post_handoff(
+	endpoint: &Endpoint,
+	bearer: &str,
+	req: &PostHandoffReq,
+) -> Result<PostHandoffResp, String> {
+	let raw = serde_json::to_vec(req).map_err(|e| format!("encode post handoff: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/handoff",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid post handoff JSON: {e}"))
+}
+
+/// Uploads one raw binary attachment to `POST /v1/handoff/{id}/attachments`.
+///
+/// # Errors
+/// Returns an error if `bytes` exceeds [`MAX_RESP_BYTES`] (8 MiB), or on
+/// transport, auth, or JSON failure.
+pub fn upload_handoff_attachment(
+	endpoint: &Endpoint,
+	bearer: &str,
+	id: &str,
+	name: &str,
+	mime: &str,
+	bytes: &[u8],
+) -> Result<AttachmentMeta, String> {
+	if bytes.len() > MAX_RESP_BYTES {
+		return Err(format!(
+			"attachment exceeds 8 MiB limit ({} bytes)",
+			bytes.len()
+		));
+	}
+	let path = format!("/v1/handoff/{}/attachments", encode_query(id));
+	let safe_name = sanitize_attachment_name(name);
+	let clean_mime = mime.trim();
+	let ct = if clean_mime.is_empty() || clean_mime.contains(['\r', '\n', '\0']) {
+		"application/octet-stream"
+	} else {
+		clean_mime
+	};
+	let extra = [("X-Filename", safe_name.as_str())];
+	let body = request_with_headers(
+		endpoint,
+		"POST",
+		&path,
+		Some(bearer),
+		None,
+		Some(ct),
+		&extra,
+		bytes,
+	)?;
+	let resp: AttachmentUploadResp =
+		serde_json::from_slice(&body).map_err(|e| format!("invalid attachment upload JSON: {e}"))?;
+	Ok(resp.meta)
+}
+
+/// Non-destructive peek of pending handoff items (`GET /v1/handoff/pending`).
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn fetch_pending_handoffs(
+	endpoint: &Endpoint,
+	bearer: &str,
+	target: &str,
+) -> Result<Vec<HandoffItem>, String> {
+	handoff_pending(endpoint, bearer, target).map(|resp| resp.items)
+}
+
 /// Fetches unacknowledged handoff items for `target` (`"desktop"` or `"phone"`).
 ///
 /// # Errors
@@ -1182,9 +1559,22 @@ pub fn handoff_pending(
 	bearer: &str,
 	target: &str,
 ) -> Result<HandoffPendingResp, String> {
-	let path = format!("/v1/handoff/pending?target={}", encode_query(target));
+	let path = if target.trim().is_empty() {
+		String::from("/v1/handoff/pending")
+	} else {
+		format!("/v1/handoff/pending?target={}", encode_query(target))
+	};
 	let body = request(endpoint, "GET", &path, Some(bearer), None, None, &[])?;
 	serde_json::from_slice(&body).map_err(|e| format!("invalid handoff pending JSON: {e}"))
+}
+
+/// Acknowledges a handoff item by ID (`POST /v1/handoff/{id}/ack`), clearing
+/// its server queue slot and tmpfs attachments.
+///
+/// # Errors
+/// Returns an error on transport or auth failure.
+pub fn ack_handoff(endpoint: &Endpoint, bearer: &str, id: &str) -> Result<(), String> {
+	handoff_ack(endpoint, bearer, id)
 }
 
 /// Acknowledges a handoff item by ID (`POST /v1/handoff/{id}/ack`).
@@ -1203,6 +1593,73 @@ pub fn handoff_ack(endpoint: &Endpoint, bearer: &str, id: &str) -> Result<(), St
 		b"{}",
 	)?;
 	Ok(())
+}
+
+/// Downloads raw bytes for attachment `idx` of handoff `id`
+/// (`GET /v1/handoff/{id}/attachments/{idx}`), enforcing [`MAX_RESP_BYTES`]
+/// (8 MiB).
+///
+/// # Errors
+/// Returns an error if the payload exceeds 8 MiB or on transport/auth failure.
+pub fn download_handoff_attachment(
+	endpoint: &Endpoint,
+	bearer: &str,
+	id: &str,
+	idx: usize,
+) -> Result<Vec<u8>, String> {
+	let path = format!("/v1/handoff/{}/attachments/{idx}", encode_query(id));
+	request(endpoint, "GET", &path, Some(bearer), None, None, &[])
+}
+
+/// Fetches live open tabs, quick directories (`~`, Fish MRU, discovered repos),
+/// and learned chat-to-cwd affinity from `GET /v1/workspace/targets`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn fetch_workspace_targets(
+	endpoint: &Endpoint,
+	bearer: &str,
+) -> Result<WorkspaceTargets, String> {
+	let body = request(
+		endpoint,
+		"GET",
+		"/v1/workspace/targets",
+		Some(bearer),
+		None,
+		None,
+		&[],
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid workspace targets JSON: {e}"))
+}
+
+/// Records learned `(tg_chat_id -> cwd)` workspace affinity via
+/// `POST /v1/workspace/affinity`.
+///
+/// # Errors
+/// Returns an error on transport, auth, or JSON failure.
+pub fn post_workspace_affinity(
+	endpoint: &Endpoint,
+	bearer: &str,
+	tg_chat_id: &str,
+	cwd: &str,
+) -> Result<WorkspaceAffinityResp, String> {
+	#[derive(Serialize)]
+	struct Body<'a> {
+		tg_chat_id: &'a str,
+		cwd:        &'a str,
+	}
+	let raw = serde_json::to_vec(&Body { tg_chat_id, cwd })
+		.map_err(|e| format!("encode workspace affinity: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/workspace/affinity",
+		Some(bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	serde_json::from_slice(&body).map_err(|e| format!("invalid workspace affinity JSON: {e}"))
 }
 
 // ── Ghost Co-Pilot Desktop Agent Glance (/v1/agent/glance*) ──────────────────
@@ -1818,6 +2275,29 @@ fn request(
 	content_type: Option<&str>,
 	body: &[u8],
 ) -> Result<Vec<u8>, String> {
+	request_with_headers(
+		endpoint,
+		method,
+		path,
+		bearer,
+		pairing_token,
+		content_type,
+		&[],
+		body,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_with_headers(
+	endpoint: &Endpoint,
+	method: &str,
+	path: &str,
+	bearer: Option<&str>,
+	pairing_token: Option<&str>,
+	content_type: Option<&str>,
+	extra_headers: &[(&str, &str)],
+	body: &[u8],
+) -> Result<Vec<u8>, String> {
 	let mut stream = connect(endpoint)?;
 	let mut head = String::with_capacity(256);
 	let _ = write!(
@@ -1837,6 +2317,11 @@ fn request(
 	if let Some(ct) = content_type {
 		let _ = write!(head, "Content-Type: {ct}\r\n");
 	}
+	for (k, v) in extra_headers {
+		if !k.contains(['\r', '\n', ':']) && !v.contains(['\r', '\n', '\0']) {
+			let _ = write!(head, "{k}: {v}\r\n");
+		}
+	}
 	if !body.is_empty() || method == "POST" {
 		let _ = write!(head, "Content-Length: {}\r\n", body.len());
 	}
@@ -1852,13 +2337,14 @@ fn request(
 	}
 	stream.flush().map_err(|e| format!("flush request: {e}"))?;
 
+	let max_wire = MAX_RESP_BYTES + MAX_HEADER_BYTES;
 	let mut raw = Vec::with_capacity(4096);
 	let mut buf = [0u8; 8192];
 	loop {
 		match stream.read(&mut buf) {
 			Ok(0) => break,
 			Ok(n) => {
-				if raw.len() + n > MAX_RESP_BYTES {
+				if raw.len() + n > max_wire {
 					return Err(String::from("companion response exceeded 8 MiB limit"));
 				}
 				raw.extend_from_slice(&buf[..n]);
@@ -1938,6 +2424,9 @@ fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
 	} else {
 		payload.to_vec()
 	};
+	if body.len() > MAX_RESP_BYTES {
+		return Err(String::from("companion response exceeded 8 MiB limit"));
+	}
 	if (200..300).contains(&status) {
 		Ok(body)
 	} else {
@@ -2141,5 +2630,113 @@ mod system_tests {
 		assert!(glance.glance.takeover_requested);
 		assert_eq!(glance.glance.nudge.as_deref(), Some("Нажми кнопку ниже"));
 		assert_eq!(encode_query("feat/skydive tern"), "feat%2Fskydive%20tern");
+	}
+
+	#[test]
+	fn parses_closed_loop_handoff_and_workspace_contracts() {
+		let pending: HandoffPendingResp = serde_json::from_str(
+			r#"{
+				"ok": true,
+				"items": [{
+					"id": "ho-42",
+					"target": "desktop",
+					"kind": "open_and_analyze",
+					"title": "Tech Malaky · 15 сообщ.",
+					"text": "150 000 != 185 000",
+					"repo": "p2p-frontend",
+					"sourceDevice": "owl",
+					"createdAtMs": 1798200000000,
+					"ageSec": 4,
+					"idempotency_key": "idem-99",
+					"source": "ayugram",
+					"target_mode": "auto",
+					"target_cwd": "/home/q/dev/work/psc/frontend/p2p-frontend",
+					"agent": "agy",
+					"auto_submit": false,
+					"locked_numbers": ["184 639", "150 000"],
+					"origin": {
+						"tg_chat_id": -1001987654321,
+						"tg_msg_ids": [101, 102, 103],
+						"tg_link": "tg://openmessage?chat_id=1987654321&message_id=103",
+						"peer_name": "Tech Malaky",
+						"tainted": true,
+						"bundle_id": "bnd-123"
+					},
+					"attachments": [
+						{"index": 0, "name": "card.png", "mime": "image/png", "bytes": 42000, "sha256": "deadbeef"}
+					]
+				}]
+			}"#,
+		)
+		.expect("handoff v2");
+		assert_eq!(pending.items.len(), 1);
+		let item = &pending.items[0];
+		assert_eq!(item.id, "ho-42");
+		assert_eq!(item.source.as_deref(), Some("ayugram"));
+		assert_eq!(item.idempotency_key.as_deref(), Some("idem-99"));
+		assert_eq!(item.locked_numbers, vec!["184 639", "150 000"]);
+		assert_eq!(item.attachments.len(), 1);
+		assert_eq!(item.attachments[0].mime, "image/png");
+		let origin = item.origin.as_ref().expect("origin");
+		assert_eq!(origin.tg_chat_id, "-1001987654321");
+		assert_eq!(origin.tg_msg_ids, vec![101, 102, 103]);
+		assert!(origin.tainted);
+		assert_eq!(origin.bundle_id.as_deref(), Some("bnd-123"));
+
+		let post_resp: PostHandoffResp = serde_json::from_str(
+			r#"{"ok":true,"deduplicated":true,"id":"ho-42","target":"desktop","kind":"open_and_analyze","title":"t","text":"body","attachments":[]}"#,
+		)
+		.expect("post resp");
+		assert!(post_resp.ok);
+		assert!(post_resp.deduplicated);
+		assert_eq!(post_resp.item.id, "ho-42");
+
+		let upload_resp: AttachmentUploadResp = serde_json::from_str(
+			r#"{"ok":true,"index":0,"name":"shot.png","mime":"image/png","bytes":128,"sha256":"0000"}"#,
+		)
+		.expect("upload resp");
+		assert!(upload_resp.ok);
+		assert_eq!(upload_resp.meta.name, "shot.png");
+
+		let targets: WorkspaceTargets = serde_json::from_str(
+			r#"{
+				"ok": true,
+				"open_tabs": [
+					{"tab_id":"10","pane_id":"20","cwd":"/home/q","title":"~ · 2 panes","working":true,"is_agent":true,"agent_kind":"agy","split_count":2}
+				],
+				"quick_dirs": [
+					{"path":"/home/q","label":"~","kind":"home","mru_score":100}
+				],
+				"chat_affinity": {"-1001987654321":"/home/q/dev/work/psc/frontend/p2p-frontend"}
+			}"#,
+		)
+		.expect("workspace targets");
+		assert_eq!(targets.open_tabs.len(), 1);
+		assert_eq!(targets.open_tabs[0].agent_kind.as_deref(), Some("agy"));
+		assert_eq!(targets.open_tabs[0].split_count, 2);
+		assert_eq!(targets.quick_dirs[0].label, "~");
+		assert_eq!(
+			targets.chat_affinity.get("-1001987654321").map(String::as_str),
+			Some("/home/q/dev/work/psc/frontend/p2p-frontend")
+		);
+
+		let aff: WorkspaceAffinityResp = serde_json::from_str(
+			r#"{"ok":true,"tg_chat_id":"-1001","cwd":"/home/q"}"#,
+		)
+		.expect("affinity resp");
+		assert!(aff.ok);
+		assert_eq!(aff.tg_chat_id, "-1001");
+
+		assert_eq!(sanitize_attachment_name("../../evil/\u{202E}gpj.exe\r\n"), "gpj.exe");
+		assert_eq!(sanitize_attachment_name("..."), "attachment.bin");
+
+		// 8 MiB payload cap enforced in parse_http_response.
+		let mut over = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+		over.resize(over.len() + MAX_RESP_BYTES + 1, b'a');
+		assert!(parse_http_response(&over).is_err());
+
+		let mut exact = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+		exact.resize(exact.len() + MAX_RESP_BYTES, b'b');
+		assert_eq!(parse_http_response(&exact).expect("exact 8 MiB ok").len(), MAX_RESP_BYTES);
 	}
 }
