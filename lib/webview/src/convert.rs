@@ -43,6 +43,7 @@ pub fn web_event(event: platform::WebViewEvent) -> WebIn {
 		E::Icon(url) => WebEvent::Icon(url),
 		E::Scrolled { y, down } => WebEvent::Scrolled { y, down },
 		E::Painted => WebEvent::Painted,
+		E::PointerMove(pos) => WebEvent::PointerMove(stencil_ui::gfx::Vec2::new(pos.x, pos.y)),
 		E::Snapshot(still) => return WebIn::Still(still),
 		E::Frame(frame) => return WebIn::Frame(frame),
 		E::Answer { call, result } => return WebIn::Report(WebReport::Answer { call, result }),

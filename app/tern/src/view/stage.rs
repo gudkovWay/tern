@@ -90,7 +90,7 @@ use stencil_ui::{
 	retention::{Recording, Styling},
 	ui,
 };
-use stencil_webview::WebEvent;
+use stencil_webview::{WebDocument as _, WebEvent};
 use tern_icons::Icon;
 use tern_plugins::replica::slots::{Slot, register, resolve};
 
@@ -1669,25 +1669,7 @@ fn mount_pane(app: &mut Tern, id: u64) {
 			return;
 		}
 		let pos = (ev.x.round() as i32, ev.y.round() as i32);
-		super::defer_tracked(doc, move |app| {
-			let moved = app.stage.hover_pos != Some(pos);
-			app.stage.hover_pos = Some(pos);
-			if !moved || !app.session.settings.focus_follows_mouse {
-				return;
-			}
-			if app.session.focus_id() == Some(id)
-				|| app.stage.mouse_down
-				|| app.stage.dividing()
-				|| app.stage.pressed.is_some()
-				|| app.ui.top_layer().is_some()
-				|| super::palette::is_open(app)
-				|| super::lightbox::is_open(app)
-				|| super::carly::is_open(app)
-			{
-				return;
-			}
-			claim(app, id);
-		});
+		super::defer_tracked(doc, move |app| hover_focus(app, id, pos));
 	});
 	// Only focus still there claims: a FocusIn queued before a later focus
 	// change (stage::sync following the session) would claim back a pane
@@ -1705,8 +1687,24 @@ fn mount_pane(app: &mut Tern, id: u64) {
 		}
 	});
 	doc.on_capture_event(inner, EventKind::Native, move |doc, ev| {
-		if matches!(WebEvent::of(ev), Some(WebEvent::Focus(true))) {
-			super::defer_tracked(doc, move |app| claim(app, id));
+		match WebEvent::of(ev) {
+			Some(WebEvent::Focus(true)) => {
+				let target = ev.target;
+				super::defer_tracked(doc, move |app| {
+					if app.ui.web_slot(target).is_some_and(|s| s.focused) {
+						claim(app, id);
+					}
+				});
+			},
+			#[cfg(desktop)]
+			Some(WebEvent::PointerMove(at)) => {
+				if doc.top_layer().is_some() {
+					return;
+				}
+				let pos = (at.x.round() as i32, at.y.round() as i32);
+				super::defer_tracked(doc, move |app| hover_focus(app, id, pos));
+			},
+			_ => {},
 		}
 	});
 	super::files::drag::attach_pane_body(ui, inner, id);
@@ -1993,6 +1991,37 @@ fn claim(app: &mut Tern, id: u64) {
 		app.session.focus(id);
 		app.render();
 	}
+}
+
+/// Desktop focus-follows-mouse: focuses pane `id` when the mouse cursor moves
+/// to a new viewport pixel inside it (whether over DOM chrome/terminals or over
+/// an embedded native web view), without stealing focus during drags, presses,
+/// or overlays.
+#[cfg(desktop)]
+fn hover_focus(app: &mut Tern, id: u64, pos: (i32, i32)) {
+	let moved = app.stage.hover_pos != Some(pos);
+	app.stage.hover_pos = Some(pos);
+	if !moved || !app.session.settings.focus_follows_mouse {
+		return;
+	}
+	if app.ui.input().pressed().is_none() {
+		app.stage.pressed = None;
+	}
+	if app.session.focus_id() == Some(id)
+		|| app.stage.mouse_down
+		|| app.ui.input().pressed().is_some()
+		|| app.stage.dividing()
+		|| app.pane_drag.dragging().is_some()
+		|| app.ui.top_layer().is_some()
+		|| super::palette::is_open(app)
+		|| super::lightbox::is_open(app)
+		|| super::carly::is_open(app)
+		|| super::quicklook::is_open(app)
+		|| super::menus::is_open(app)
+	{
+		return;
+	}
+	claim(app, id);
 }
 
 /// The live press's fate that [`head_press`] decides after dispatch: a
@@ -4703,7 +4732,10 @@ pub fn focus_grid(app: &mut Tern) {
 				grid.focus(doc);
 			}
 		});
-	} else if ui.focused().is_some_and(|f| ui.has_class(f, "tv-input")) {
+	} else if ui.focused().is_some_and(|f| {
+		ui.has_class(f, "tv-input")
+			|| ui.closest(f, ".tn-pane").is_some_and(|pane| Some(pane) != mine)
+	}) {
 		ui.blur();
 	}
 }

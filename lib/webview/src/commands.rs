@@ -119,6 +119,13 @@ fn parse_webview(args: &[Token]) -> Result<(String, WebEvent), String> {
 			Args { head: "webview painted", args: value }.arity(0)?;
 			WebEvent::Painted
 		},
+		"pointer-move" => {
+			let args = Args { head: "webview pointer-move", args: value };
+			args.arity(2)?;
+			let x = args.num(0, "X")? as f32;
+			let y = args.num(1, "Y")? as f32;
+			WebEvent::PointerMove(stencil_ui::gfx::Vec2::new(x, y))
+		},
 		_ => return Err(stencil_i18n::tr!("error.usage").into_owned()),
 	};
 	Ok((selector.text.clone(), event))
@@ -324,8 +331,13 @@ mod tests {
 			read("webview .page scrolled 0 up"),
 			page(WebEvent::Scrolled { y: 0.0, down: false })
 		);
+		assert_eq!(
+			read("webview .page pointer-move 900 350"),
+			page(WebEvent::PointerMove(stencil_ui::gfx::Vec2::new(900.0, 350.0)))
+		);
 		let error = |line| read(line).unwrap_err();
 		assert!(read("webview .page").is_err());
+		assert!(read("webview .page pointer-move 900").is_err());
 		assert!(read("webview .page reload").is_err());
 		assert_eq!(error("webview .page title a b"), "webview title: expected one \"TEXT\"");
 		assert_eq!(error("webview .page loading 2"), "webview loading: P must be in [0, 1], got 2");

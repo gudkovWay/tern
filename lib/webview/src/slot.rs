@@ -79,7 +79,7 @@ use stencil_math::{Corners, Mat4};
 pub use stencil_platform::WebNeeds;
 use stencil_ui::{
 	Document, Event, ImageKey, NativeHole, NativeLayer, NativeView, NodeId,
-	gfx::{Rect, Size},
+	gfx::{Rect, Size, Vec2},
 };
 
 /// A history or loading command for a web view ([`WebDocument::web_nav`]).
@@ -164,6 +164,9 @@ pub enum WebEvent {
 	/// native view: once per committed navigation. Hosts that cannot tell
 	/// (the web, headless, Linux) never report it.
 	Painted,
+	/// The mouse pointer entered or moved over an interactive page, in window
+	/// points, with no mouse button held.
+	PointerMove(Vec2),
 }
 
 impl WebEvent {

@@ -315,6 +315,11 @@ pub enum WebViewEvent {
 	/// native view: once per committed navigation. Hosts that cannot tell
 	/// never report it.
 	Painted,
+	/// The mouse pointer entered or moved over an interactive page, in window
+	/// points, with no mouse button held: lets host-level hover tracking
+	/// (such as focus-follows-mouse across split panes) observe cursor motion
+	/// consumed by the page's native surface.
+	PointerMove(crate::Vec2),
 	/// The still [`Host::webview_snapshot`](crate::Host::webview_snapshot)
 	/// asked for.
 	Snapshot(WebViewSnapshot),

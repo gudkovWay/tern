@@ -360,7 +360,8 @@ impl Page {
 			| WebEvent::Snapshot { .. }
 			| WebEvent::Inspector(_)
 			| WebEvent::Scrolled { .. }
-			| WebEvent::Painted => {},
+			| WebEvent::Painted
+			| WebEvent::PointerMove(_) => {},
 		}
 		*self != before
 	}
@@ -2788,6 +2789,7 @@ fn reported(doc: &mut Document, root: NodeId, key: u64, ev: &Event) {
 			with_tab(doc, root, key, |_, tab, _, _| tab.scroll_y = *y);
 			page_event(doc, root, key, event);
 		},
+		WebEvent::PointerMove(_) => return,
 		WebEvent::Gone(_) => {
 			with_tab(doc, root, key, |ui, tab, _, frozen| {
 				tab.end_preview(ui, frozen);

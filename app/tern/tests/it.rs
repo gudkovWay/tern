@@ -16,6 +16,7 @@ mod desktop_handoff;
 mod dock_ask;
 mod draft;
 mod files_width;
+mod focus_follows_mouse;
 mod mission_blocks;
 mod monochrome;
 mod pane_resize;

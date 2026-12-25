@@ -135,6 +135,9 @@ pub struct WebViews {
 	events:     Queue,
 	/// The view under the pointer.
 	over:       Cell<Option<Over>>,
+	/// Last hovered `(view, x, y)` in rounded window points reported to the app
+	/// so repeated moves on the same pixel do not flood the event queue.
+	hover_pos:  Cell<Option<(WebViewId, i32, i32)>>,
 	/// Mouse buttons held over a page.
 	buttons:    Cell<Buttons>,
 	/// Previous press into a page, for click counting.
@@ -157,6 +160,24 @@ impl WebViews {
 	/// Queues `event` about `id` for the next turn of the loop.
 	fn report(&self, id: WebViewId, event: WebViewEvent) {
 		self.events.borrow_mut().push((id, event));
+	}
+
+	/// Queues a coalesced [`WebViewEvent::PointerMove`] for hover over `id` at
+	/// `pos` (window points) when the hovered view or rounded pixel changed.
+	fn report_hover(&self, id: WebViewId, pos: DVec2) {
+		let key = (id, pos.x.round() as i32, pos.y.round() as i32);
+		if self.hover_pos.replace(Some(key)) == Some(key) {
+			return;
+		}
+		let at = pos.as_vec2();
+		let mut events = self.events.borrow_mut();
+		if let Some((last_id, WebViewEvent::PointerMove(last_pos))) = events.last_mut()
+			&& *last_id == id
+		{
+			*last_pos = at;
+			return;
+		}
+		events.push((id, WebViewEvent::PointerMove(at)));
 	}
 
 	/// Adds a web view loading `url` at `rect` (points) to `win`, its data
@@ -522,6 +543,9 @@ impl WebViews {
 		if self.over.get().is_some_and(|o| o.view == id) {
 			self.over.set(None);
 		}
+		if self.hover_pos.get().is_some_and(|(v, ..)| v == id) {
+			self.hover_pos.set(None);
+		}
 		tracing::debug!(id = id.0, "web view closed");
 		close(&web);
 	}
@@ -537,6 +561,7 @@ impl WebViews {
 		}
 		self.focused.set(None);
 		self.over.set(None);
+		self.hover_pos.set(None);
 		self.events.borrow_mut().clear();
 	}
 
@@ -820,6 +845,7 @@ impl WebViews {
 
 	/// The pointer left the strip it was over.
 	pub fn pointer_leave(&self, win: &Win) {
+		self.hover_pos.set(None);
 		let Some(over) = self.over.take() else {
 			return;
 		};
@@ -852,6 +878,9 @@ impl WebViews {
 				web.with_page(|page| {
 					page.input(&Input::Motion { x: at.x, y: at.y, buttons, held });
 				});
+				if buttons == 0 && win.shared.seat.buttons.get() == 0 {
+					self.report_hover(over.view, over.pos);
+				}
 			},
 			None => win.pointer_motion(over.pos),
 		}
@@ -1211,4 +1240,48 @@ fn side_button(code: u32) -> bool {
 /// The web surface `surface` belongs to, if it is one.
 pub fn surface_of(surface: &wayland_client::protocol::wl_surface::WlSurface) -> Option<WebSurface> {
 	surface.data::<WebSurface>().copied()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::Vec2;
+
+	#[test]
+	fn report_hover_deduplicates_same_pixel_and_coalesces_consecutive_moves() {
+		let views = WebViews::default();
+		let first = WebViewId::next();
+		let second = WebViewId::next();
+
+		views.report_hover(first, DVec2::new(900.2, 500.1));
+		views.report_hover(first, DVec2::new(900.4, 499.8));
+		assert_eq!(*views.events.borrow(), vec![(
+			first,
+			WebViewEvent::PointerMove(Vec2::new(900.2, 500.1))
+		)]);
+
+		// Moving to a new pixel on the same view coalesces into the queued move.
+		views.report_hover(first, DVec2::new(912.0, 504.0));
+		assert_eq!(*views.events.borrow(), vec![(
+			first,
+			WebViewEvent::PointerMove(Vec2::new(912.0, 504.0))
+		)]);
+
+		// Moving onto another view pushes a distinct event.
+		views.report_hover(second, DVec2::new(912.0, 504.0));
+		assert_eq!(*views.events.borrow(), vec![
+			(first, WebViewEvent::PointerMove(Vec2::new(912.0, 504.0))),
+			(second, WebViewEvent::PointerMove(Vec2::new(912.0, 504.0))),
+		]);
+
+		// Clearing hover_pos (as pointer_leave does) lets re-entry at the same
+		// pixel report again.
+		views.events.borrow_mut().clear();
+		views.hover_pos.set(None);
+		views.report_hover(second, DVec2::new(912.0, 504.0));
+		assert_eq!(*views.events.borrow(), vec![(
+			second,
+			WebViewEvent::PointerMove(Vec2::new(912.0, 504.0))
+		)]);
+	}
 }
