@@ -1,5 +1,6 @@
 package so.stencil.platform;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -11,8 +12,11 @@ import android.os.Build;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A host's live update: one ongoing notification per grant, tagged
@@ -87,7 +91,79 @@ final class LiveUpdate {
     // post's timeout for an update that has not ended.
     private static final long LIVE = -1;
 
+    /** Non-PII counters kept in RAM so screen-off can redact active updates immediately. */
+    private static final class RedactedSnapshot {
+        final LiveUpdateState.Phase phase;
+        final long workingCount;
+        final long waitingCount;
+        final long since;
+        final boolean running;
+
+        RedactedSnapshot(LiveUpdateState.Phase phase, long workingCount, long waitingCount,
+                long since, boolean running) {
+            this.phase = phase;
+            this.workingCount = workingCount;
+            this.waitingCount = waitingCount;
+            this.since = since;
+            this.running = running;
+        }
+    }
+
+    private static final Map<String, RedactedSnapshot> ACTIVE_SNAPSHOTS = new HashMap<>();
+    private static final Set<String> REDACTED_GRANTS = new HashSet<>();
+    private static boolean refreshNeededAfterUnlock = false;
+
     private LiveUpdate() {}
+
+    /** Returns true when the Android keyguard or app biometric lock is engaged. */
+    static boolean isDeviceLocked(Context context) {
+        if (FloatingAssistantService.isLocked()) {
+            return true;
+        }
+        if (context == null) {
+            return true;
+        }
+        KeyguardManager km = context.getSystemService(KeyguardManager.class);
+        return km != null && (km.isDeviceLocked() || km.isKeyguardLocked());
+    }
+
+    /**
+     * Enforces strict Zero-PII lockscreen hygiene on {@code ACTION_SCREEN_OFF}:
+     * wipes any detailed active notification text from the shade and replaces it
+     * with generic non-PII counters until the device is unlocked and fresh state
+     * is re-fetched over the host transport.
+     */
+    static synchronized void onScreenOff(Context context) {
+        if (context == null) {
+            return;
+        }
+        refreshNeededAfterUnlock = true;
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        for (StatusBarNotification posted : manager.getActiveNotifications()) {
+            String tag = posted.getTag();
+            if (tag == null || !tag.endsWith(".activity")) {
+                continue;
+            }
+            REDACTED_GRANTS.add(tag.substring(0, tag.length() - ".activity".length()));
+            RedactedSnapshot snap = ACTIVE_SNAPSHOTS.get(tag);
+            if (snap == null) {
+                snap = new RedactedSnapshot(LiveUpdateState.Phase.WORKING, 1L, 0L,
+                        posted.getNotification().when / 1000L, true);
+            }
+            Notification redacted = buildZeroPiiNotification(context, tag, snap, false, LIVE);
+            manager.notify(tag, 0, redacted);
+        }
+    }
+
+    /** Returns true once after screen-off redaction so native code re-fetches full live state. */
+    static synchronized boolean consumeRefreshAfterUnlock() {
+        boolean needed = refreshNeededAfterUnlock;
+        refreshNeededAfterUnlock = false;
+        return needed;
+    }
 
     /**
      * Whether a live update would show: the user allows the app's notifications
@@ -117,8 +193,10 @@ final class LiveUpdate {
         if (state == null) {
             return MALFORMED;
         }
-        if (newer(store, grant, state)) {
-            post(context, grant, state, alert, LIVE, labels);
+        boolean locked = isDeviceLocked(context);
+        boolean reshowAfterUnlock = !locked && REDACTED_GRANTS.remove(grant);
+        if (newer(store, grant, state) || reshowAfterUnlock) {
+            post(context, grant, state, alert && !reshowAfterUnlock, LIVE, labels);
         }
         return SHOWN;
     }
@@ -134,11 +212,13 @@ final class LiveUpdate {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         String id = LiveUpdateState.id(grant);
         if (seconds <= 0) {
+            ACTIVE_SNAPSHOTS.remove(id);
             manager.cancel(id, 0);
             return;
         }
         Notification shown = shown(manager, id);
         if (shown == null) {
+            ACTIVE_SNAPSHOTS.remove(id);
             return;
         }
         PushStore store = StencilActivity.pushStore(context);
@@ -148,10 +228,33 @@ final class LiveUpdate {
             post(context, grant, state, false, seconds * 1000, labels);
             return;
         }
+        if (isDeviceLocked(context)) {
+            RedactedSnapshot snap = ACTIVE_SNAPSHOTS.get(id);
+            if (snap == null) {
+                snap = new RedactedSnapshot(LiveUpdateState.Phase.FINISHED, 0L, 0L,
+                        shown.when / 1000L, false);
+            } else {
+                snap = new RedactedSnapshot(LiveUpdateState.Phase.FINISHED, 0L, 0L,
+                        snap.since, false);
+            }
+            ACTIVE_SNAPSHOTS.remove(id);
+            manager.notify(id, 0, buildZeroPiiNotification(context, id, snap, false, seconds * 1000));
+            return;
+        }
+        ACTIVE_SNAPSHOTS.remove(id);
         // The same words, as an update that ended: nothing counts, runs or asks.
+        Notification publicNotif = buildZeroPiiNotification(
+                context,
+                id,
+                new RedactedSnapshot(LiveUpdateState.Phase.FINISHED, 0L, 0L,
+                        shown.when / 1000L, false),
+                false,
+                seconds * 1000);
         manager.notify(id, 0, builder(context, id, shown.extras.getCharSequence(
                 Notification.EXTRA_TITLE), shown.extras.getCharSequence(Notification.EXTRA_TEXT),
                 shown.extras.getCharSequence(Notification.EXTRA_SUB_TEXT), shown.when)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotif)
                 .setOnlyAlertOnce(true)
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 .setTimeoutAfter(seconds * 1000)
@@ -209,6 +312,7 @@ final class LiveUpdate {
         String id = LiveUpdateState.id(grant);
         long seconds = seconds(data.get("dismiss_s"));
         if (seconds <= 0) {
+            ACTIVE_SNAPSHOTS.remove(id);
             manager.cancel(id, 0);
         } else if (shown(manager, id) != null) {
             post(context, grant, state, alert, seconds * 1000, labels);
@@ -290,8 +394,29 @@ final class LiveUpdate {
         manager.createNotificationChannel(channel);
         String id = LiveUpdateState.id(grant);
         boolean running = timeout == LIVE && state.running();
+        RedactedSnapshot snap = new RedactedSnapshot(
+                state.phase, state.workingCount, state.waitingCount, state.since, running);
+        if (timeout == LIVE) {
+            ACTIVE_SNAPSHOTS.put(id, snap);
+        } else {
+            ACTIVE_SNAPSHOTS.remove(id);
+        }
+
+        // Strict Zero-PII Lockscreen: always build a generic public version with
+        // counters only (zero repo/host names, zero MR/issue IDs, zero SHAs, zero chat).
+        Notification publicNotif = buildZeroPiiNotification(context, id, snap, false, timeout);
+        if (isDeviceLocked(context)) {
+            REDACTED_GRANTS.add(grant);
+            refreshNeededAfterUnlock = true;
+            manager.notify(id, 0, buildZeroPiiNotification(context, id, snap, alert, timeout));
+            return;
+        }
+        REDACTED_GRANTS.remove(grant);
+
         Notification.Builder builder =
                 builder(context, id, state.title, state.text, state.host, state.since * 1000)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotif)
                 .setUsesChronometer(running)
                 .setOngoing(running)
                 .setOnlyAlertOnce(!alert);
@@ -323,6 +448,32 @@ final class LiveUpdate {
             Promoted.request(builder, state, labels);
         }
         manager.notify(id, 0, builder.build());
+    }
+
+    /**
+     * Builds a strictly Zero-PII notification carrying ONLY generic status counts
+     * (never host/repo names, MR/issue IDs, commit SHAs, prompt text, or actions).
+     */
+    private static Notification buildZeroPiiNotification(
+            Context context, String id, RedactedSnapshot snap, boolean alert, long timeout) {
+        String title = LiveUpdateState.lockscreenTitle();
+        String text = LiveUpdateState.lockscreenText(
+                snap.phase, snap.workingCount, snap.waitingCount);
+        Notification.Builder builder = builder(context, id, title, text, null, snap.since * 1000)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setUsesChronometer(snap.running)
+                .setOngoing(snap.running)
+                .setOnlyAlertOnce(!alert);
+        if (!alert) {
+            builder.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
+        }
+        if (timeout != LIVE) {
+            builder.setTimeoutAfter(timeout);
+        }
+        if (snap.running && Build.VERSION.SDK_INT >= PROMOTED_SDK) {
+            Promoted.requestRedacted(builder, snap.phase);
+        }
+        return builder.build();
     }
 
     /**
@@ -406,6 +557,17 @@ final class LiveUpdate {
                 } else {
                     style.setProgressIndeterminate(true);
                 }
+                builder.setStyle(style);
+            }
+        }
+
+        /** Lockscreen-safe promotion using generic chip and neutral indeterminate progress. */
+        static void requestRedacted(Notification.Builder builder, LiveUpdateState.Phase phase) {
+            builder.getExtras().putBoolean(REQUEST_PROMOTED, true);
+            builder.setShortCriticalText(LiveUpdateState.lockscreenShortChip(phase));
+            if (phase == LiveUpdateState.Phase.WORKING) {
+                Notification.ProgressStyle style = new Notification.ProgressStyle();
+                style.setProgressIndeterminate(true);
                 builder.setStyle(style);
             }
         }

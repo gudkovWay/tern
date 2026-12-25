@@ -68,6 +68,7 @@ public final class LiveUpdateStateTest {
         v2FinishedTurnReceipt(keys);
         v2CompactFormatters();
         v2RejectsUnknownVersionsAndMalformedFields(keys);
+        zeroPiiLockscreenNeverLeaksSensitiveFields(keys);
         System.out.println("Android live update checks passed");
     }
 
@@ -597,6 +598,44 @@ public final class LiveUpdateStateTest {
             check(read(keys, payload) == null,
                     "malformed or unsupported v2 payload was accepted: " + payload);
         }
+    }
+
+    private static void zeroPiiLockscreenNeverLeaksSensitiveFields(PushStore keys) throws Exception {
+        long expires = NOW + 600;
+        String sensitive = "{\"v\":2,\"host\":\"prod-workstation\",\"title\":\"p2p-frontend !691 FRONT-1234\","
+                + "\"label\":\"agy · p2p-frontend\",\"message\":\"Merge deadbeef into dev for Payscrow?\","
+                + "\"state\":\"waiting\",\"working\":2,\"waiting\":1,"
+                + "\"since\":1794330000,\"seq\":240,"
+                + "\"agents\":[{\"app\":\"agy\",\"vendor\":\"google\",\"model\":\"Gemini\","
+                + "\"state\":\"waiting\",\"step\":\"editing appeal_card.vue\"}],"
+                + "\"ask\":{\"id\":\"ask-99\",\"kind\":\"permission\","
+                + "\"text\":\"Deploy FRONT-1234 deadbeef to prod?\",\"short\":\"!691?\","
+                + "\"detail\":\"p2p-frontend secret token\",\"expires\":" + expires + "}}";
+        LiveUpdateState state = read(keys, sensitive);
+        check(state != null, "sensitive state should parse");
+        check(state.workingCount == 2L && state.waitingCount == 1L,
+                "counts should be preserved on LiveUpdateState");
+
+        String lockTitle = LiveUpdateState.lockscreenTitle();
+        String lockText = state.lockscreenText();
+        String lockChip = state.lockscreenShortChip();
+        String combined = lockTitle + " " + lockText + " " + lockChip;
+
+        String[] forbidden = {
+            "p2p-frontend", "!691", "FRONT-1234", "deadbeef", "Payscrow",
+            "appeal_card", "devbox", "prod-workstation", "secret", "Gemini",
+        };
+        for (String pii : forbidden) {
+            check(!combined.contains(pii),
+                    "Zero-PII lockscreen leaked '" + pii + "' in: " + combined);
+        }
+        check("1 ждёт ответа · 2 работают".equals(lockText),
+                "unexpected waiting+working lockscreen counter: " + lockText);
+        check("Ждёт".equals(lockChip), "unexpected lockscreen chip: " + lockChip);
+
+        String fin = LiveUpdateState.lockscreenText(LiveUpdateState.Phase.FINISHED, 0L, 1L);
+        check("1 готов · 1 ждёт ответа".equals(fin),
+                "unexpected finished+waiting lockscreen counter: " + fin);
     }
 
     /** A store in {@code dir} that holds the vector's key for the grant and for OTHER. */

@@ -186,6 +186,10 @@ final class LiveUpdateState {
 
     /** What the host's most urgent agent does. */
     final Phase phase;
+    /** Number of working agents reported by the sealed payload (non-negative). */
+    final long workingCount;
+    /** Number of waiting agents reported by the sealed payload (non-negative). */
+    final long waitingCount;
     /** The state's number among the grant's: a view never goes back to a lower one. */
     final long seq;
     /** When the phase began, in Unix seconds: where the timer counts from. */
@@ -210,10 +214,12 @@ final class LiveUpdateState {
     /** Compact status-bar chip text when waiting with a non-empty ask short label; else null. */
     final String shortChip;
 
-    private LiveUpdateState(Phase phase, long seq, long since, String title, String text,
-            String host, String ask, List<Agent> agents, Ask askInfo, Done done,
-            String shortChip) {
+    private LiveUpdateState(Phase phase, long workingCount, long waitingCount, long seq, long since,
+            String title, String text, String host, String ask, List<Agent> agents, Ask askInfo,
+            Done done, String shortChip) {
         this.phase = phase;
+        this.workingCount = Math.max(0L, workingCount);
+        this.waitingCount = Math.max(0L, waitingCount);
         this.seq = seq;
         this.since = since;
         this.title = title;
@@ -224,6 +230,90 @@ final class LiveUpdateState {
         this.askInfo = askInfo;
         this.done = done;
         this.shortChip = shortChip;
+    }
+
+    /**
+     * Strict Zero-PII lockscreen title: never exposes host names, repository names,
+     * MR/issue identifiers, SHAs, or chat content.
+     */
+    static String lockscreenTitle() {
+        return "Активность";
+    }
+
+    /**
+     * Strict Zero-PII lockscreen summary built solely from {@code phase},
+     * {@code workingCount}, and {@code waitingCount}.
+     */
+    static String lockscreenText(Phase phase, long workingCount, long waitingCount) {
+        long working = Math.max(0L, workingCount);
+        long waiting = Math.max(0L, waitingCount);
+        switch (phase) {
+            case FINISHED:
+                if (waiting > 0L) {
+                    return "1 готов · " + formatWaitingRu(waiting);
+                }
+                if (working > 0L) {
+                    return "1 готов · " + formatWorkingRu(working);
+                }
+                return "1 готов";
+            case WAITING: {
+                long wait = Math.max(1L, waiting);
+                if (working > 0L) {
+                    return formatWaitingRu(wait) + " · " + formatWorkingRu(working);
+                }
+                return formatWaitingRu(wait);
+            }
+            case FAILED:
+                if (waiting > 0L) {
+                    return "1 требует внимания · " + formatWaitingRu(waiting);
+                }
+                return "1 требует внимания";
+            case WORKING:
+            default: {
+                long work = Math.max(1L, working);
+                if (waiting > 0L) {
+                    return formatWaitingRu(waiting) + " · " + formatWorkingRu(work);
+                }
+                return formatWorkingRu(work);
+            }
+        }
+    }
+
+    /** Strict Zero-PII status-bar chip text while the device is locked. */
+    static String lockscreenShortChip(Phase phase) {
+        switch (phase) {
+            case WAITING:
+                return "Ждёт";
+            case FINISHED:
+                return "Готово";
+            case FAILED:
+                return "Ошибка";
+            case WORKING:
+            default:
+                return "Работает";
+        }
+    }
+
+    String lockscreenText() {
+        return lockscreenText(phase, workingCount, waitingCount);
+    }
+
+    String lockscreenShortChip() {
+        return lockscreenShortChip(phase);
+    }
+
+    private static String formatWaitingRu(long count) {
+        long mod100 = count % 100L;
+        long mod10 = count % 10L;
+        boolean singular = mod10 == 1L && mod100 != 11L;
+        return count + (singular ? " ждёт ответа" : " ждут ответа");
+    }
+
+    private static String formatWorkingRu(long count) {
+        long mod100 = count % 100L;
+        long mod10 = count % 10L;
+        boolean singular = mod10 == 1L && mod100 != 11L;
+        return count + (singular ? " работает" : " работают");
     }
 
     /** The id of {@code grant}'s live update. */
@@ -436,8 +526,8 @@ final class LiveUpdateState {
             resolvedText = message;
         }
 
-        return new LiveUpdateState(phase, seq, since, resolvedTitle, resolvedText, host, ask,
-                agents, askInfo, done, shortChip);
+        return new LiveUpdateState(phase, working, waiting, seq, since, resolvedTitle, resolvedText,
+                host, ask, agents, askInfo, done, shortChip);
     }
 
     private static List<Agent> parseAgents(JSONObject root) throws JSONException {
