@@ -300,6 +300,7 @@ impl Cockpit {
 		})
 	}
 
+	#[cfg(target_os = "android")]
 	pub(super) fn cached_quick_dirs(&self) -> &[QuickDirOption] {
 		&self.quick_dirs
 	}
@@ -1592,13 +1593,12 @@ fn rebuild_quick_dirs_from_session(app: &mut Tern) {
 }
 
 struct LivePaneSummary {
-	id:          u64,
-	label:       String,
-	cwd:         String,
-	cwd_label:   String,
-	busy:        bool,
-	attaches:    bool,
-	split_count: usize,
+	id:        u64,
+	label:     String,
+	cwd:       String,
+	cwd_label: String,
+	busy:      bool,
+	attaches:  bool,
 }
 
 fn live_desktop_panes(app: &Tern) -> Vec<LivePaneSummary> {
@@ -1629,7 +1629,6 @@ fn live_desktop_panes(app: &Tern) -> Vec<LivePaneSummary> {
 				cwd_label,
 				busy: p.busy() || p.working() || p.agent.pending,
 				attaches: p.is_agent() || super::surface::attaches(p),
-				split_count,
 			});
 		}
 	}

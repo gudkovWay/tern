@@ -275,6 +275,9 @@ fn sync_live_targets_and_reconnect(app: &mut Tern) {
 	let mut panes = Vec::new();
 	let mut dirs: Vec<WireDir> = Vec::new();
 	let mut push_dir = |path: String, label: String| {
+		if dirs.len() >= 8 {
+			return;
+		}
 		let norm = path.trim_end_matches('/').to_owned();
 		if norm.is_empty() || phone_cockpit::is_worktree_path(&norm) {
 			return;
@@ -324,10 +327,8 @@ fn sync_live_targets_and_reconnect(app: &mut Tern) {
 	}
 	for q in app.phone_ui.cockpit.cached_quick_dirs() {
 		push_dir(q.path.clone(), q.label.clone());
-		if dirs.len() >= 8 {
-			break;
-		}
 	}
+	drop(push_dir);
 
 	let payload = WireTargets { connected, panes, dirs };
 	let Ok(json) = serde_json::to_string(&payload) else {

@@ -148,8 +148,19 @@ pub fn agent_command_for(agent: &str, cwd: &Path) -> String {
 	let clean = agent.trim().to_ascii_lowercase();
 	match clean.as_str() {
 		"omp" => normalize_omp_home_command("omp", cwd),
-		"" | "agy" | "antigravity" => crate::agents::acp_command("agy"),
-		other => crate::agents::acp_command(other),
+		"" | "agy" | "antigravity" => acp_command_line("agy"),
+		other => acp_command_line(other),
+	}
+}
+
+fn acp_command_line(id: &str) -> String {
+	#[cfg(desktop)]
+	{
+		crate::agents::acp_command(id)
+	}
+	#[cfg(not(desktop))]
+	{
+		stencil_i18n::tr!("cli.agents.tern_acp", id = stencil_i18n::Arg::display(&id))
 	}
 }
 
