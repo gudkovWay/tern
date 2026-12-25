@@ -232,3 +232,734 @@ const _: () = assert!(size_of::<Comp>() == 192);
 const _: () = assert!(size_of::<Globals>() == 32);
 const _: () = assert!(size_of::<FParams>() == 256);
 const _: () = assert!(size_of::<TurbulenceParams>() == 4480);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod layout_tests {
+	use std::{
+		collections::BTreeSet,
+		mem::{offset_of, size_of},
+	};
+
+	use naga::{
+		AddressSpace, ArraySize, Handle, Module, Scalar, Type, TypeInner, VectorSize,
+		front::wgsl,
+		valid::{Capabilities, ValidationFlags, Validator},
+	};
+
+	use super::{Comp, FParams, Globals, Prim, TurbulenceParams};
+	use crate::limits;
+
+	const F32: Scalar = Scalar::F32;
+	const U32: Scalar = Scalar::U32;
+	const I32: Scalar = Scalar::I32;
+
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum WgslType {
+		Scalar(Scalar),
+		Vector { size: u8, scalar: Scalar },
+		Matrix { columns: u8, rows: u8, scalar: Scalar },
+		Array { elem: Box<Self>, len: u32, stride: u32 },
+	}
+
+	impl WgslType {
+		const fn f32() -> Self {
+			Self::Scalar(F32)
+		}
+
+		const fn u32() -> Self {
+			Self::Scalar(U32)
+		}
+
+		const fn i32() -> Self {
+			Self::Scalar(I32)
+		}
+
+		const fn vec2f() -> Self {
+			Self::Vector { size: 2, scalar: F32 }
+		}
+
+		const fn vec4f() -> Self {
+			Self::Vector { size: 4, scalar: F32 }
+		}
+
+		const fn vec4u() -> Self {
+			Self::Vector { size: 4, scalar: U32 }
+		}
+
+		const fn mat4x4f() -> Self {
+			Self::Matrix { columns: 4, rows: 4, scalar: F32 }
+		}
+
+		fn array(elem: Self, len: u32, stride: u32) -> Self {
+			Self::Array { elem: Box::new(elem), len, stride }
+		}
+	}
+
+	struct FieldSpec {
+		name:   &'static str,
+		offset: usize,
+		size:   usize,
+		ty:     WgslType,
+	}
+
+	const fn vector_len(size: VectorSize) -> u8 {
+		match size {
+			VectorSize::Bi => 2,
+			VectorSize::Tri => 3,
+			VectorSize::Quad => 4,
+		}
+	}
+
+	fn parse_and_validate(name: &str, src: &str) -> Module {
+		let module = wgsl::parse_str(src)
+			.unwrap_or_else(|e| panic!("{name}: WGSL parse failed:\n{}", e.emit_to_string(src)));
+		Validator::new(ValidationFlags::all(), Capabilities::default())
+			.validate(&module)
+			.unwrap_or_else(|e| panic!("{name}: WGSL validation failed:\n{}", e.emit_to_string(src)));
+		module
+	}
+
+	fn describe_type(module: &Module, handle: Handle<Type>) -> Result<(WgslType, usize), String> {
+		let inner = &module.types[handle].inner;
+		let byte_size = inner.size(module.to_ctx()) as usize;
+		let described = match *inner {
+			TypeInner::Scalar(scalar) => WgslType::Scalar(scalar),
+			TypeInner::Vector { size, scalar } => WgslType::Vector { size: vector_len(size), scalar },
+			TypeInner::Matrix { columns, rows, scalar } => {
+				WgslType::Matrix { columns: vector_len(columns), rows: vector_len(rows), scalar }
+			},
+			TypeInner::Array { base, size: ArraySize::Constant(len), stride } => {
+				let (elem, _) = describe_type(module, base)?;
+				WgslType::Array { elem: Box::new(elem), len: len.get(), stride }
+			},
+			ref other => return Err(format!("unsupported WGSL field type: {other:?}")),
+		};
+		Ok((described, byte_size))
+	}
+
+	fn find_struct<'a>(
+		module: &'a Module,
+		name: &str,
+	) -> Result<(Handle<Type>, &'a [naga::StructMember], u32), String> {
+		for (handle, ty) in module.types.iter() {
+			if ty.name.as_deref() == Some(name)
+				&& let TypeInner::Struct { members, span } = &ty.inner
+			{
+				return Ok((handle, members.as_slice(), *span));
+			}
+		}
+		Err(format!("struct `{name}` not found in WGSL module"))
+	}
+
+	fn find_storage_array_stride(module: &Module, struct_handle: Handle<Type>) -> Option<u32> {
+		for (_, global) in module.global_variables.iter() {
+			if !matches!(global.space, AddressSpace::Storage { .. }) {
+				continue;
+			}
+			if let TypeInner::Array { base, stride, .. } = module.types[global.ty].inner
+				&& base == struct_handle
+			{
+				return Some(stride);
+			}
+		}
+		None
+	}
+
+	fn check_struct_layout(
+		shader: &str,
+		module: &Module,
+		wgsl_struct: &str,
+		expected: &[FieldSpec],
+		rust_size: usize,
+		expected_storage_stride: Option<usize>,
+	) -> Result<(), String> {
+		let (struct_handle, members, span) = find_struct(module, wgsl_struct)?;
+		if span as usize != rust_size {
+			return Err(format!(
+				"{shader} `{wgsl_struct}` size mismatch: WGSL span = {span}, Rust size = {rust_size}"
+			));
+		}
+		if let Some(expected_stride) = expected_storage_stride {
+			let actual_stride = find_storage_array_stride(module, struct_handle).ok_or_else(|| {
+				format!("{shader} `{wgsl_struct}`: no `var<storage>` array binding found")
+			})?;
+			if actual_stride as usize != expected_stride {
+				return Err(format!(
+					"{shader} `{wgsl_struct}` storage array stride mismatch: WGSL = {actual_stride}, \
+					 Rust = {expected_stride}"
+				));
+			}
+		}
+		if members.len() != expected.len() {
+			return Err(format!(
+				"{shader} `{wgsl_struct}` member count mismatch: WGSL = {}, Rust = {}",
+				members.len(),
+				expected.len()
+			));
+		}
+		for (index, (member, spec)) in members.iter().zip(expected).enumerate() {
+			let wgsl_name = member.name.as_deref().unwrap_or("<unnamed>");
+			if wgsl_name != spec.name {
+				return Err(format!(
+					"{shader} `{wgsl_struct}` member #{index} name/order mismatch: WGSL = \
+					 `{wgsl_name}`, Rust = `{}`",
+					spec.name
+				));
+			}
+			if member.offset as usize != spec.offset {
+				return Err(format!(
+					"{shader} `{wgsl_struct}.{wgsl_name}` offset mismatch: WGSL = {}, Rust = {}",
+					member.offset, spec.offset
+				));
+			}
+			let (wgsl_ty, wgsl_size) = describe_type(module, member.ty)?;
+			if wgsl_size != spec.size {
+				return Err(format!(
+					"{shader} `{wgsl_struct}.{wgsl_name}` size mismatch: WGSL = {wgsl_size}, Rust = {}",
+					spec.size
+				));
+			}
+			if wgsl_ty != spec.ty {
+				return Err(format!(
+					"{shader} `{wgsl_struct}.{wgsl_name}` type mismatch: WGSL = {wgsl_ty:?}, Rust = \
+					 {:?}",
+					spec.ty
+				));
+			}
+		}
+		Ok(())
+	}
+
+	fn host_bound_struct_names(module: &Module) -> BTreeSet<String> {
+		let mut names = BTreeSet::new();
+		for (_, global) in module.global_variables.iter() {
+			if !matches!(global.space, AddressSpace::Uniform | AddressSpace::Storage { .. }) {
+				continue;
+			}
+			let mut cursor = global.ty;
+			while let TypeInner::Array { base, .. } = module.types[cursor].inner {
+				cursor = base;
+			}
+			if matches!(module.types[cursor].inner, TypeInner::Struct { .. })
+				&& let Some(name) = &module.types[cursor].name
+			{
+				names.insert(name.clone());
+			}
+		}
+		names
+	}
+
+	fn prim_module() -> Module {
+		let caps = limits::wgsl();
+		let src = format!(
+			"{caps}{}\n{}\n{}\n{}\n{}\n{}",
+			include_str!("shaders/shape_math.wgsl"),
+			include_str!("shaders/shape_data.wgsl"),
+			include_str!("shaders/common.wgsl"),
+			include_str!("shaders/prim.wgsl"),
+			include_str!("shaders/prim_paint.wgsl"),
+			include_str!("shaders/path_stored.wgsl"),
+		)
+		.replace("SAMPLING", "center");
+		parse_and_validate("prim", &src)
+	}
+
+	fn composite_module() -> Module {
+		let caps = limits::wgsl();
+		let src = format!(
+			"{caps}{}\n{}\n{}\n{}\n{}\n{}",
+			include_str!("shaders/shape_math.wgsl"),
+			include_str!("shaders/shape_data.wgsl"),
+			include_str!("shaders/common.wgsl"),
+			include_str!("shaders/blend.wgsl"),
+			include_str!("shaders/composite.wgsl"),
+			include_str!("shaders/path_stored.wgsl"),
+		)
+		.replace("SAMPLING", "center");
+		parse_and_validate("composite", &src)
+	}
+
+	fn filter_module() -> Module {
+		let caps = limits::wgsl();
+		let src = format!(
+			"{caps}{}\n{}",
+			include_str!("shaders/filter_common.wgsl"),
+			include_str!("shaders/filter.wgsl"),
+		);
+		parse_and_validate("filter", &src)
+	}
+
+	fn filter_graph_module() -> Module {
+		let caps = limits::wgsl();
+		let src = format!(
+			"{caps}{}\n{}\n{}\n{}\n{}",
+			include_str!("shaders/filter_common.wgsl"),
+			include_str!("shaders/blend.wgsl"),
+			include_str!("shaders/turbulence_common.wgsl"),
+			include_str!("shaders/filter_graph.wgsl"),
+			include_str!("shaders/filter_graph_spatial.wgsl"),
+		);
+		parse_and_validate("filter_graph", &src)
+	}
+
+	fn turbulence_module() -> Module {
+		let caps = limits::wgsl();
+		let src = format!(
+			"{caps}{}\n{}",
+			include_str!("shaders/turbulence.wgsl"),
+			include_str!("shaders/turbulence_common.wgsl"),
+		);
+		parse_and_validate("turbulence", &src)
+	}
+
+	fn glass_module() -> Module {
+		let caps = limits::wgsl();
+		let src = format!(
+			"{caps}{}\n{}\n{}\n{}\n{}\n{}",
+			include_str!("shaders/shape_math.wgsl"),
+			include_str!("shaders/shape_data.wgsl"),
+			include_str!("shaders/filter_common.wgsl"),
+			include_str!("shaders/filter_spatial.wgsl"),
+			include_str!("shaders/glass.wgsl"),
+			include_str!("shaders/filter_custom.wgsl"),
+		);
+		parse_and_validate("glass", &src)
+	}
+
+	#[test]
+	fn common_wgsl_layouts_match_rust() {
+		let module = prim_module();
+
+		let globals_fields = [
+			FieldSpec {
+				name:   "origin",
+				offset: offset_of!(Globals, origin),
+				size:   size_of::<stencil_math::Vec2>(),
+				ty:     WgslType::vec2f(),
+			},
+			FieldSpec {
+				name:   "size",
+				offset: offset_of!(Globals, size),
+				size:   size_of::<stencil_math::Size>(),
+				ty:     WgslType::vec2f(),
+			},
+			FieldSpec {
+				name:   "scale",
+				offset: offset_of!(Globals, scale),
+				size:   size_of::<f32>(),
+				ty:     WgslType::f32(),
+			},
+			FieldSpec {
+				name:   "edge",
+				offset: offset_of!(Globals, edge),
+				size:   size_of::<f32>(),
+				ty:     WgslType::f32(),
+			},
+			FieldSpec {
+				name:   "viewport",
+				offset: offset_of!(Globals, viewport),
+				size:   size_of::<stencil_math::Vec2>(),
+				ty:     WgslType::vec2f(),
+			},
+		];
+		check_struct_layout(
+			"common.wgsl",
+			&module,
+			"Globals",
+			&globals_fields,
+			size_of::<Globals>(),
+			None,
+		)
+		.unwrap();
+
+		let prim_fields = [
+			FieldSpec {
+				name:   "quad",
+				offset: offset_of!(Prim, quad),
+				size:   size_of::<stencil_math::Rect>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "rect",
+				offset: offset_of!(Prim, rect),
+				size:   size_of::<stencil_math::Rect>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "r0",
+				offset: offset_of!(Prim, r0),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "r1",
+				offset: offset_of!(Prim, r1),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "p0",
+				offset: offset_of!(Prim, p0),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "p1",
+				offset: offset_of!(Prim, p1),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "color",
+				offset: offset_of!(Prim, color),
+				size:   size_of::<stencil_color::PremulRgba>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "kind",
+				offset: offset_of!(Prim, kind),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "paint",
+				offset: offset_of!(Prim, paint),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "clip",
+				offset: offset_of!(Prim, clip),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "extra",
+				offset: offset_of!(Prim, extra),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+		];
+		check_struct_layout(
+			"common.wgsl",
+			&module,
+			"Prim",
+			&prim_fields,
+			size_of::<Prim>(),
+			Some(size_of::<Prim>()),
+		)
+		.unwrap();
+
+		let comp_fields = [
+			FieldSpec {
+				name:   "m",
+				offset: offset_of!(Comp, m),
+				size:   size_of::<stencil_math::Mat4>(),
+				ty:     WgslType::mat4x4f(),
+			},
+			FieldSpec {
+				name:   "quad",
+				offset: offset_of!(Comp, quad),
+				size:   size_of::<stencil_math::Rect>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "src",
+				offset: offset_of!(Comp, src),
+				size:   size_of::<stencil_math::Rect>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "shape",
+				offset: offset_of!(Comp, shape),
+				size:   size_of::<stencil_math::Rect>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "sr0",
+				offset: offset_of!(Comp, sr0),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "sr1",
+				offset: offset_of!(Comp, sr1),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "mask",
+				offset: offset_of!(Comp, mask),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "params",
+				offset: offset_of!(Comp, params),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "extra",
+				offset: offset_of!(Comp, extra),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+		];
+		check_struct_layout(
+			"common.wgsl",
+			&module,
+			"Comp",
+			&comp_fields,
+			size_of::<Comp>(),
+			Some(size_of::<Comp>()),
+		)
+		.unwrap();
+	}
+
+	#[test]
+	fn filter_common_wgsl_layout_matches_rust() {
+		let module = filter_module();
+		let fields = [
+			FieldSpec {
+				name:   "mode",
+				offset: offset_of!(FParams, mode),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "n",
+				offset: offset_of!(FParams, n),
+				size:   size_of::<i32>(),
+				ty:     WgslType::i32(),
+			},
+			FieldSpec {
+				name:   "flags",
+				offset: offset_of!(FParams, flags),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "row",
+				offset: offset_of!(FParams, row),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "v",
+				offset: offset_of!(FParams, v),
+				size:   size_of::<[[f32; 4]; 15]>(),
+				ty:     WgslType::array(WgslType::vec4f(), 15, size_of::<[f32; 4]>() as u32),
+			},
+		];
+		check_struct_layout(
+			"filter_common.wgsl",
+			&module,
+			"FParams",
+			&fields,
+			size_of::<FParams>(),
+			None,
+		)
+		.unwrap();
+	}
+
+	#[test]
+	fn turbulence_wgsl_layout_matches_rust() {
+		assert_eq!(size_of::<[u32; 3]>(), 3 * size_of::<u32>());
+		let module = turbulence_module();
+		let pad_offset = offset_of!(TurbulenceParams, pad);
+		let fields = [
+			FieldSpec {
+				name:   "offset",
+				offset: offset_of!(TurbulenceParams, offset),
+				size:   size_of::<stencil_math::Vec2>(),
+				ty:     WgslType::vec2f(),
+			},
+			FieldSpec {
+				name:   "scale",
+				offset: offset_of!(TurbulenceParams, scale),
+				size:   size_of::<f32>(),
+				ty:     WgslType::f32(),
+			},
+			FieldSpec {
+				name:   "octaves",
+				offset: offset_of!(TurbulenceParams, octaves),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "freq",
+				offset: offset_of!(TurbulenceParams, freq),
+				size:   size_of::<stencil_math::Vec2>(),
+				ty:     WgslType::vec2f(),
+			},
+			FieldSpec {
+				name:   "stitch",
+				offset: offset_of!(TurbulenceParams, stitch),
+				size:   size_of::<stencil_math::Vec2>(),
+				ty:     WgslType::vec2f(),
+			},
+			FieldSpec {
+				name:   "flags",
+				offset: offset_of!(TurbulenceParams, flags),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			// Uniform address space forbids array<u32, 3> (4-byte stride), so
+			// WGSL spells out the three u32 padding lanes mirroring `pad: [u32;
+			// 3]`.
+			FieldSpec {
+				name:   "pad0",
+				offset: pad_offset,
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "pad1",
+				offset: pad_offset + size_of::<u32>(),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "pad2",
+				offset: pad_offset + 2 * size_of::<u32>(),
+				size:   size_of::<u32>(),
+				ty:     WgslType::u32(),
+			},
+			FieldSpec {
+				name:   "matrix",
+				offset: offset_of!(TurbulenceParams, matrix),
+				size:   size_of::<[[f32; 4]; 4]>(),
+				ty:     WgslType::mat4x4f(),
+			},
+			FieldSpec {
+				name:   "bias",
+				offset: offset_of!(TurbulenceParams, bias),
+				size:   size_of::<[f32; 4]>(),
+				ty:     WgslType::vec4f(),
+			},
+			FieldSpec {
+				name:   "selector",
+				offset: offset_of!(TurbulenceParams, selector),
+				size:   size_of::<[[u32; 4]; 16]>(),
+				ty:     WgslType::array(WgslType::vec4u(), 16, size_of::<[u32; 4]>() as u32),
+			},
+			FieldSpec {
+				name:   "gradients",
+				offset: offset_of!(TurbulenceParams, gradients),
+				size:   size_of::<[[u32; 4]; 256]>(),
+				ty:     WgslType::array(WgslType::vec4u(), 256, size_of::<[u32; 4]>() as u32),
+			},
+		];
+		check_struct_layout(
+			"turbulence.wgsl",
+			&module,
+			"Turbulence",
+			&fields,
+			size_of::<TurbulenceParams>(),
+			None,
+		)
+		.unwrap();
+	}
+
+	#[test]
+	fn every_host_bound_wgsl_struct_is_verified() {
+		let mut discovered = BTreeSet::new();
+		for module in [
+			prim_module(),
+			composite_module(),
+			filter_module(),
+			filter_graph_module(),
+			turbulence_module(),
+			glass_module(),
+		] {
+			discovered.extend(host_bound_struct_names(&module));
+		}
+		let verified = BTreeSet::from([
+			"Comp".to_owned(),
+			"FParams".to_owned(),
+			"Globals".to_owned(),
+			"Prim".to_owned(),
+			"Turbulence".to_owned(),
+		]);
+		assert_eq!(
+			discovered, verified,
+			"new or renamed host-bound WGSL struct must be reflected in gpu_types::layout_tests"
+		);
+	}
+
+	#[test]
+	fn layout_reflection_catches_drift() {
+		let module = parse_and_validate(
+			"synthetic",
+			r"
+			struct Sample {
+				a: u32,
+				b: vec2f,
+			}
+			@group(0) @binding(0) var<storage, read> items: array<Sample>;
+			@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+				return vec4f(items[i].b, f32(items[i].a), 1.0);
+			}
+			",
+		);
+		let exact = [FieldSpec { name: "a", offset: 0, size: 4, ty: WgslType::u32() }, FieldSpec {
+			name:   "b",
+			offset: 8,
+			size:   8,
+			ty:     WgslType::vec2f(),
+		}];
+		check_struct_layout("synthetic", &module, "Sample", &exact, 16, Some(16)).unwrap();
+
+		// Offset drift (missing 4-byte WGSL alignment padding before vec2f).
+		let wrong_offset =
+			[FieldSpec { name: "a", offset: 0, size: 4, ty: WgslType::u32() }, FieldSpec {
+				name:   "b",
+				offset: 4,
+				size:   8,
+				ty:     WgslType::vec2f(),
+			}];
+		let err = check_struct_layout("synthetic", &module, "Sample", &wrong_offset, 16, Some(16))
+			.unwrap_err();
+		assert!(err.contains("offset mismatch"), "unexpected error: {err}");
+
+		// Scalar type drift (i32 vs u32).
+		let wrong_type =
+			[FieldSpec { name: "a", offset: 0, size: 4, ty: WgslType::i32() }, FieldSpec {
+				name:   "b",
+				offset: 8,
+				size:   8,
+				ty:     WgslType::vec2f(),
+			}];
+		let err = check_struct_layout("synthetic", &module, "Sample", &wrong_type, 16, Some(16))
+			.unwrap_err();
+		assert!(err.contains("type mismatch"), "unexpected error: {err}");
+
+		// Member name / order drift.
+		let wrong_name =
+			[FieldSpec { name: "x", offset: 0, size: 4, ty: WgslType::u32() }, FieldSpec {
+				name:   "b",
+				offset: 8,
+				size:   8,
+				ty:     WgslType::vec2f(),
+			}];
+		let err = check_struct_layout("synthetic", &module, "Sample", &wrong_name, 16, Some(16))
+			.unwrap_err();
+		assert!(err.contains("name/order mismatch"), "unexpected error: {err}");
+
+		// Total struct size drift.
+		let err =
+			check_struct_layout("synthetic", &module, "Sample", &exact, 12, Some(16)).unwrap_err();
+		assert!(err.contains("size mismatch"), "unexpected error: {err}");
+
+		// Storage array stride drift.
+		let err =
+			check_struct_layout("synthetic", &module, "Sample", &exact, 16, Some(24)).unwrap_err();
+		assert!(err.contains("stride mismatch"), "unexpected error: {err}");
+
+		// Member count drift.
+		let err = check_struct_layout("synthetic", &module, "Sample", &exact[..1], 16, Some(16))
+			.unwrap_err();
+		assert!(err.contains("member count mismatch"), "unexpected error: {err}");
+	}
+}
