@@ -21,6 +21,7 @@ use std::env;
 
 /// Declares the four aliases to `check-cfg` and sets those the target has.
 pub fn emit() {
+	println!("cargo::rerun-if-changed=build.rs");
 	println!("cargo::rustc-check-cfg=cfg(wasm, native, hosts, desktop)");
 	let wasm = is_wasm();
 	let hosts = is_hosts();
