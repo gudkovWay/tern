@@ -1254,6 +1254,23 @@ codegen-units = 16
 [profile.release.package.tern]
 rustflags = ["-Zthreads=8"]
 
+# Fast local release builds (desktop `wt ship` and local Android iteration):
+# inherits `release` so hot render/text/layout engines and third-party
+# dependencies keep opt-level 3, while turning ThinLTO off and raising
+# codegen-units to 256 for fast incremental rebuilds. `tern` itself builds at
+# opt-level 1 with the parallel frontend (-Zthreads=8); `release`, `ci`,
+# `ship`, and `release-profiling` stay untouched.
+[profile.local-release]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+strip = "symbols"
+
+[profile.local-release.package.tern]
+opt-level = 1
+codegen-units = 256
+rustflags = ["-Zthreads=8"]
+
 # What CI ships (tools/build/package-tern.sh): `release` with panic and
 # #[track_caller] locations redacted by -Zlocation-detail=none. stencil_shipping
 # removes automatic tracing source metadata, the developer fixture-root lookup and
