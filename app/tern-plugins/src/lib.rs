@@ -137,6 +137,7 @@ mod tests {
 			"function annotations(self, pane: number | string): { StoredNote }",
 			"ranges: { NoteRange } | { SourceRange },",
 			"pane: number?,",
+			"no_focus: boolean,",
 			"export type StoredNote = {",
 			"(name: \"window_start\", fn: (cx: WindowCx) -> ())",
 			"(name: \"annotation\", fn: (ev: AnnotationEvent, cx: WindowCx) -> boolean?)",

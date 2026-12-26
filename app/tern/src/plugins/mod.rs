@@ -578,17 +578,23 @@ impl Origin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRequest {
 	/// The path.
-	pub path:   String,
+	pub path:     String,
 	/// The line to reveal (1-based).
-	pub line:   Option<u32>,
+	pub line:     Option<u32>,
 	/// The column on it (1-based).
-	pub col:    Option<u32>,
+	pub col:      Option<u32>,
 	/// The host the file lives on (its name).
-	pub host:   String,
+	pub host:     String,
 	/// Where it opens (`default|beside|below|split|tab|replace|over|preview`).
-	pub how:    String,
+	pub how:      String,
 	/// What asked for it.
-	pub origin: Origin,
+	pub origin:   Origin,
+	/// The pane that asked for the open (`$TERN_PANE` for `tern open`, else
+	/// the focused pane; `None` when unknown).
+	pub pane:     Option<u64>,
+	/// True when the open must not move focus (`tern open --no-focus` or
+	/// `--preview`).
+	pub no_focus: bool,
 }
 
 /// The modifiers held over a clicked link.

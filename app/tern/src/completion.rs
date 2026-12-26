@@ -205,6 +205,7 @@ const COMMANDS: &[Cmd] = &[
 			valued("--split", "in a new block on this side", Arg::Words(SIDES)),
 			flag("--tab", "in a new tab"),
 			flag("--preview", "in the tab's preview block, keeping the focus"),
+			flag("--no-focus", "leave the current block focused"),
 			flag("--wait", "return once every block it opened closes"),
 		],
 		rest: Some(Arg::Path),

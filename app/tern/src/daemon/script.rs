@@ -1604,8 +1604,8 @@ impl Script {
 	/// beside block `near` (else the focused block of the tab shown; with
 	/// no tab, in a tab of their own): the first where `place` says, the
 	/// rest stacked after it. The first takes focus and every window shows
-	/// it, unless it is a preview. Returns the blocks, in the order of
-	/// `files`.
+	/// it, unless it is a preview or `no_focus` is set. Returns the blocks,
+	/// in the order of `files`.
 	///
 	/// # Errors
 	/// When `--preview` names several files, or the daemon does not answer.
@@ -1614,12 +1614,13 @@ impl Script {
 		files: &[Target],
 		place: open::Place,
 		near: Option<u64>,
+		no_focus: bool,
 	) -> io::Result<Vec<u64>> {
 		if place == open::Place::Preview && files.len() > 1 {
 			return Err(invalid("a preview shows one file"));
 		}
 		let settings = crate::settings::Settings::load();
-		self.commit(&[], |s| s.place_files(files, place, near, &settings))
+		self.commit(&[], |s| s.place_files(files, place, near, no_focus, &settings))
 	}
 
 	/// Puts `files` in file blocks in the structure as [`Script::open`]
@@ -1632,6 +1633,7 @@ impl Script {
 		files: &[Target],
 		place: open::Place,
 		near: Option<u64>,
+		no_focus: bool,
 		settings: &crate::settings::Settings,
 	) -> io::Result<Vec<u64>> {
 		use open::Place as P;
@@ -1755,6 +1757,7 @@ impl Script {
 			blocks.push(id);
 		}
 		if place != P::Preview
+			&& !no_focus
 			&& let Some(&first) = blocks.first()
 		{
 			self.structure.focus(first);

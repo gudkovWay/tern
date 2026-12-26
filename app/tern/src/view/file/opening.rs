@@ -11,7 +11,21 @@ use super::*;
 /// drop, a link, the system, `tern open`, a menu): the plugins'
 /// `tern.route.open` handlers decide first (a plugin block, a URL, another
 /// path, or nothing more), else [`open`].
-pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Opened {
+pub fn open_from(app: &mut Tern, open: Open, origin: plugins::Origin) -> Opened {
+	let pane = app.session.focus_id();
+	let no_focus = open.how == Where::Preview;
+	open_from_with(app, open, origin, pane, no_focus)
+}
+
+/// [`open_from`] with an explicit originating `pane` (`$TERN_PANE` for
+/// `tern open`) and `no_focus` flag exposed to `tern.route.open` handlers.
+pub(in crate::view) fn open_from_with(
+	app: &mut Tern,
+	mut open: Open,
+	origin: plugins::Origin,
+	pane: Option<u64>,
+	no_focus: bool,
+) -> Opened {
 	open.file.path = resolve(app, &open.file);
 	let request = OpenRequest {
 		path: open.file.path.to_string_lossy().into_owned(),
@@ -23,6 +37,8 @@ pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Ope
 			.map_or_default(|h| h.name.clone()),
 		how: String::from(how_name(open.how)),
 		origin,
+		pane,
+		no_focus,
 	};
 	match plugins::route_open(app, &request) {
 		None => {},

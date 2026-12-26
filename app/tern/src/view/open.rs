@@ -185,11 +185,11 @@ fn open(app: &mut Tern, request: &Request, host: HostId) -> Result<Vec<Watch>, S
 		return Err(tr!("stage.open.a_preview_shows_one_file").into_owned());
 	}
 	let near = request.pane.filter(|&p| app.session.pane(p).is_some());
-	// A preview keeps the focus where the user has it: the asking pane is
-	// focused only to place the block beside it, in its own tab and session.
-	let kept = (request.place == Place::Preview)
-		.then(|| app.session.focus_id())
-		.flatten();
+	let keep_focus = request.place == Place::Preview || request.no_focus;
+	// A preview or `--no-focus` keeps the focus where the user has it: the
+	// asking pane is focused only to place the block beside it, in its own
+	// tab and session.
+	let kept = keep_focus.then(|| app.session.focus_id()).flatten();
 	let mut blocks: Vec<Watch> = Vec::with_capacity(request.files.len());
 	for target in &request.files {
 		let file = FileRef { host, path: target.path.clone().into() };
@@ -206,11 +206,17 @@ fn open(app: &mut Tern, request: &Request, host: HostId) -> Result<Vec<Watch>, S
 			app.session.focus(beside);
 		}
 		let open = Open { file, line: target.line, col: target.col, how };
-		match file::open_from(app, open, Origin::Cli) {
+		match file::open_from_with(app, open, Origin::Cli, near, keep_focus) {
 			file::Opened::Block(id) => blocks.push(Watch::new(id, &target.path)),
 			// A plugin's route took it: nothing more for Tern to open.
 			file::Opened::Routed => {},
 			file::Opened::Failed => {
+				if let Some(kept) = kept
+					&& app.session.focus_id() != Some(kept)
+				{
+					app.session.focus(kept);
+					app.render();
+				}
 				return Err(tr!(
 					"stage.open.cannot_open_in_a_file_block",
 					target_path = stencil_i18n::Arg::display(&target.path),
@@ -218,7 +224,7 @@ fn open(app: &mut Tern, request: &Request, host: HostId) -> Result<Vec<Watch>, S
 			},
 		}
 	}
-	if request.place != Place::Preview
+	if !keep_focus
 		&& let Some(first) = blocks.first()
 	{
 		app.session.focus(first.block);
@@ -316,23 +322,11 @@ mod tests {
 		(app, routed, plain, [files, plugin])
 	}
 
-	/// `tern open` of `paths` through the window's own socket, as the
+	/// `tern open` of `request` through the window's own socket, as the
 	/// command runs it, the window answering; what the command gets.
-	fn tern_open(app: &mut Tern, paths: &[&PathBuf], wait: bool) -> io::Result<Opened> {
+	fn send_request(app: &mut Tern, request: Request) -> io::Result<Opened> {
 		let listener = Listener::start(stencil_thread::Wake::Noop).expect("listener");
 		let socket = listener.socket().to_path_buf();
-		let request = Request {
-			files: paths
-				.iter()
-				.map(|p| Target { path: p.to_string_lossy().into_owned(), line: None, col: None })
-				.collect(),
-			place: Place::Default,
-			pane: None,
-			wait,
-			database: None,
-			crash: None,
-			transfer: None,
-		};
 		let command = stencil_thread::Builder::new("test-tern-open", stencil_thread::Qos::User)
 			.spawn(move || cli::in_window(&socket, &request))
 			.expect("spawn");
@@ -349,6 +343,24 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(5));
 		}
 		command.join().expect("the command")
+	}
+
+	/// `tern open` of `paths` through the window's own socket, as the
+	/// command runs it, the window answering; what the command gets.
+	fn tern_open(app: &mut Tern, paths: &[&PathBuf], wait: bool) -> io::Result<Opened> {
+		send_request(app, Request {
+			files: paths
+				.iter()
+				.map(|p| Target { path: p.to_string_lossy().into_owned(), line: None, col: None })
+				.collect(),
+			place: Place::Default,
+			pane: None,
+			wait,
+			no_focus: false,
+			database: None,
+			crash: None,
+			transfer: None,
+		})
 	}
 
 	/// A `tern open` a plugin's route handles opens nothing more and
@@ -378,5 +390,121 @@ mod tests {
 
 		let waited = tern_open(&mut app, &[&routed], true).expect("a handled --wait returns");
 		assert_eq!(waited, Opened { blocks: Vec::new(), discarded: false });
+	}
+
+	/// `tern open --no-focus` leaves the currently focused pane focused across
+	/// default beside, `--split right|down`, `--tab`, reusing an existing
+	/// block, and routed plugin blocks, while exposing `req.pane` and
+	/// `req.no_focus` to `tern.route.open`.
+	#[test]
+	fn no_focus_preserves_focus_and_exposes_open_request_fields_to_routes() {
+		let files = tempfile::tempdir().expect("tmp");
+		let plugin = tempfile::tempdir().expect("tmp");
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, files.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+
+		let dir = files.path().canonicalize().expect("dir");
+		let origin = app.session.focus_id().expect("initial focused pane");
+		let make_req = |path: &PathBuf, place: Place, pane: Option<u64>, no_focus: bool| Request {
+			files: vec![Target {
+				path: path.to_string_lossy().into_owned(),
+				line: None,
+				col:  None,
+			}],
+			place,
+			pane,
+			wait: false,
+			no_focus,
+			database: None,
+			crash: None,
+			transfer: None,
+		};
+
+		let a = dir.join("a.txt");
+		let b = dir.join("b.txt");
+		let c = dir.join("c.txt");
+		let d = dir.join("d.txt");
+		let canvas = dir.join("canvas-route");
+		let handled = dir.join("handled-route");
+		for f in [&a, &b, &c, &d, &canvas, &handled] {
+			std::fs::write(f, "content\n").expect("write");
+		}
+
+		let route_plugin = r#"
+			local tern = require("tern")
+			tern.route.open(function(req)
+				if string.find(req.path, "canvas%-route$") then
+					return {
+						block = "tern.canvas",
+						args = { tostring(req.pane), tostring(req.no_focus) },
+					}
+				end
+				if string.find(req.path, "handled%-route$") then
+					if req.pane ~= nil and req.no_focus == true then
+						return { handled = true }
+					end
+				end
+				return nil
+			end)
+		"#;
+		crate::plugins::load_entry(&mut app, plugin.path(), "probe", route_plugin);
+
+		// 1. Default beside with --no-focus
+		let opened_a = send_request(&mut app, make_req(&a, Place::Default, Some(origin), true))
+			.expect("open default");
+		assert_eq!(opened_a.blocks.len(), 1);
+		assert_ne!(opened_a.blocks[0], origin);
+		assert_eq!(app.session.focus_id(), Some(origin), "default beside keeps focus");
+
+		// 2. Reusing an already-open file block with --no-focus
+		let reused_a = send_request(&mut app, make_req(&a, Place::Default, Some(origin), true))
+			.expect("reuse default");
+		assert_eq!(reused_a.blocks, opened_a.blocks);
+		assert_eq!(app.session.focus_id(), Some(origin), "reusing existing block keeps focus");
+
+		// 3. --split right with --no-focus (from another pane while focus stays on origin)
+		let other_pane = opened_a.blocks[0];
+		let opened_b = send_request(&mut app, make_req(&b, Place::Right, Some(other_pane), true))
+			.expect("open split right");
+		assert_eq!(opened_b.blocks.len(), 1);
+		assert_eq!(app.session.focus_id(), Some(origin), "split right keeps focus on origin");
+
+		// 4. --split down with --no-focus
+		let opened_c = send_request(&mut app, make_req(&c, Place::Down, Some(origin), true))
+			.expect("open split down");
+		assert_eq!(opened_c.blocks.len(), 1);
+		assert_eq!(app.session.focus_id(), Some(origin), "split down keeps focus");
+
+		// 5. --tab with --no-focus (opens in a new tab, stays on original tab & pane)
+		let origin_tab = app.session.tab_of(origin);
+		let opened_d = send_request(&mut app, make_req(&d, Place::Tab, Some(origin), true))
+			.expect("open tab");
+		assert_eq!(opened_d.blocks.len(), 1);
+		assert_ne!(app.session.tab_of(opened_d.blocks[0]), origin_tab);
+		assert_eq!(app.session.focus_id(), Some(origin), "tab open keeps focus on origin");
+
+		// 6. Routed to a plugin block (`tern.canvas`) with --no-focus; verifies
+		// `req.pane` and `req.no_focus` delivered to `tern.route.open`.
+		let opened_canvas =
+			send_request(&mut app, make_req(&canvas, Place::Right, Some(other_pane), true))
+				.expect("open routed plugin block");
+		assert_eq!(opened_canvas.blocks.len(), 1);
+		let plugin_pane = app
+			.session
+			.pane(opened_canvas.blocks[0])
+			.and_then(|p| p.plugin.as_ref())
+			.expect("routed plugin block opened");
+		let other_lua = crate::plugins::ops::lua_id(other_pane).to_string();
+		assert_eq!(plugin_pane.args, vec![other_lua, String::from("true")]);
+		assert_eq!(app.session.focus_id(), Some(origin), "routed plugin block keeps focus");
+
+		// 7. Handled by route (`{ handled = true }`) from another pane with --no-focus
+		let opened_handled =
+			send_request(&mut app, make_req(&handled, Place::Right, Some(other_pane), true))
+				.expect("open handled route");
+		assert!(opened_handled.blocks.is_empty());
+		assert_eq!(app.session.focus_id(), Some(origin), "handled route keeps focus");
 	}
 }

@@ -1,5 +1,5 @@
-//! `tern open [--wait] PATH[:LINE[:COL]]…`: files in file blocks of the
-//! running Tern, so `EDITOR='tern open --wait'` edits a `git commit`
+//! `tern open [--no-focus] [--wait] PATH[:LINE[:COL]]…`: files in file blocks
+//! of the running Tern, so `EDITOR='tern open --wait'` edits a `git commit`
 //! message in a block beside the shell that asked.
 //!
 //! Where a request goes: a pane of a window that runs its programs itself
@@ -177,6 +177,10 @@ pub struct Request {
 	/// Answer again once every block closed.
 	#[serde(default)]
 	pub wait:     bool,
+	/// Leave the currently focused pane focused instead of moving focus to
+	/// what opened (`--no-focus`).
+	#[serde(default)]
+	pub no_focus: bool,
 	/// A database `tern db` opens (`files` is empty then).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub database: Option<Database>,
@@ -562,9 +566,10 @@ pub fn open(
 	files: &[Target],
 	place: Place,
 	wait: bool,
+	no_focus: bool,
 	window: Option<&str>,
 ) -> io::Result<Opened> {
-	let _span = tracing::debug_span!("open_files", count = files.len(), wait).entered();
+	let _span = tracing::debug_span!("open_files", count = files.len(), wait, no_focus).entered();
 	let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
 	if let Some(socket) = set(WINDOW_SOCKET_ENV) {
 		let pane = set(WINDOW_PANE_ENV).and_then(|p| p.to_str()?.parse().ok());
@@ -573,6 +578,7 @@ pub fn open(
 			place,
 			pane,
 			wait,
+			no_focus,
 			database: None,
 			crash: None,
 			transfer: None,
@@ -585,6 +591,7 @@ pub fn open(
 		place,
 		pane: near,
 		wait,
+		no_focus,
 		database: None,
 		crash: None,
 		transfer: None,
@@ -592,7 +599,7 @@ pub fn open(
 	if let Some(opened) = relayed(&script, &request)? {
 		return Ok(opened);
 	}
-	in_daemon(script, near, files, place, wait)
+	in_daemon(script, near, files, place, wait, no_focus)
 }
 
 /// Crashes the surface view of the pane this process runs in.
@@ -634,6 +641,7 @@ pub fn crash_pane() -> io::Result<()> {
 		place:    Place::Default,
 		pane:     Some(pane),
 		wait:     false,
+		no_focus: false,
 		database: None,
 		crash:    Some(stencil_i18n::tr!("daemon.open.developer_triggered_pane_crash").into_owned()),
 		transfer: None,
@@ -711,6 +719,7 @@ pub fn transfer(transfer: Transfer) -> io::Result<Vec<String>> {
 		place: Place::Default,
 		pane,
 		wait: false,
+		no_focus: false,
 		database: None,
 		crash: None,
 		transfer: Some(transfer.clone()),
@@ -770,6 +779,7 @@ pub fn open_database(db: &Database, place: Place, window: Option<&str>) -> io::R
 			place,
 			pane,
 			wait: false,
+			no_focus: false,
 			database: Some(db.clone()),
 			crash: None,
 			transfer: None,
@@ -886,8 +896,9 @@ fn in_daemon(
 	files: &[Target],
 	place: Place,
 	wait: bool,
+	no_focus: bool,
 ) -> io::Result<Opened> {
-	let blocks = script.open(files, place, near)?;
+	let blocks = script.open(files, place, near, no_focus)?;
 	let launched = !script.viewed();
 	if launched {
 		let dir = files
@@ -987,6 +998,7 @@ mod tests {
 			place:    Place::Default,
 			pane:     Some(4),
 			wait:     false,
+			no_focus: false,
 			database: None,
 			crash:    None,
 			transfer: Some(Transfer::Download {
@@ -1003,6 +1015,24 @@ mod tests {
 		let upload = serde_json::from_value::<Request>(upload).expect("decoded");
 		assert_eq!(upload.transfer, Some(Transfer::Upload { dir: String::from("/srv") }));
 		assert!(upload.files.is_empty());
+		assert!(!upload.no_focus, "omitted no_focus defaults to false");
+	}
+
+	#[test]
+	fn a_no_focus_request_round_trips_as_json() {
+		let request = Request {
+			files:    vec![Target { path: String::from("/tmp/post.html"), line: None, col: None }],
+			place:    Place::Right,
+			pane:     Some(7),
+			wait:     false,
+			no_focus: true,
+			database: None,
+			crash:    None,
+			transfer: None,
+		};
+		let json = serde_json::to_value(&request).expect("encoded");
+		assert_eq!(json["no_focus"], serde_json::json!(true));
+		assert_eq!(serde_json::from_value::<Request>(json).expect("decoded"), request);
 	}
 
 	#[tokio::test]

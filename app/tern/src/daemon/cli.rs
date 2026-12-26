@@ -94,7 +94,7 @@ pub(crate) const SYNTAX: [(&str, &str); 51] = [
 	("capture", "tern capture BLOCK [--html|--ansi] [--scrollback] [--surfaces]"),
 	("process", "tern process BLOCK [--json]"),
 	("events", "tern events [--filter KIND,...]           "),
-	("open", "tern open [--split right|down|--tab|--preview] [--wait] PATH[:LINE[:COL]]..."),
+	("open", "tern open [--split right|down|--tab|--preview] [--no-focus] [--wait] PATH[:LINE[:COL]]..."),
 	(
 		"db",
 		"tern db PATH|--project FILE [--read-only] [--sql FILE]... [--table T] [--import-csv \
@@ -931,7 +931,7 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			Ok(ExitCode::SUCCESS)
 		},
 		("open", _) => {
-			args.allow(&["--wait", "--split", "--tab", "--preview"])?;
+			args.allow(&["--wait", "--split", "--tab", "--preview", "--no-focus"])?;
 			let place = match (args.value("--split"), args.has("--tab"), args.has("--preview")) {
 				(None, false, false) => Place::Default,
 				(Some("right"), false, false) => Place::Right,
@@ -961,7 +961,13 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 				return Err(Fail::Usage(stencil_i18n::tr!("daemon.cli.open_takes_file").into_owned()));
 			}
 			args.check_window()?;
-			let opened = open::open(&files, place, args.has("--wait"), args.value("--window"))?;
+			let opened = open::open(
+				&files,
+				place,
+				args.has("--wait"),
+				args.has("--no-focus"),
+				args.value("--window"),
+			)?;
 			if json {
 				print_json(&opened)?;
 			}
@@ -2191,5 +2197,17 @@ mod tests {
 		assert!(launch.keep_open);
 		assert!(Args::parse(strings(&["x", "--until"])).is_err(), "a valued flag needs its value");
 		assert!(args.allow(&["--cwd"]).is_err(), "--keep-open is not allowed there");
+	}
+
+	#[test]
+	fn open_accepts_no_focus_and_usage_documents_it() {
+		let args = Args::parse(strings(&["--no-focus", "--split", "right", "post.html"]))
+			.expect("parse");
+		args.allow(&["--wait", "--split", "--tab", "--preview", "--no-focus"])
+			.expect("allowed");
+		assert!(args.has("--no-focus"));
+		assert_eq!(args.value("--split"), Some("right"));
+		assert_eq!(args.words, ["post.html"]);
+		assert!(usage("open").contains("--no-focus"));
 	}
 }

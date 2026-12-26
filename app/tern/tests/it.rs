@@ -19,6 +19,7 @@ mod files_width;
 mod focus_follows_mouse;
 mod mission_blocks;
 mod monochrome;
+mod open_no_focus;
 mod pane_resize;
 mod park_dodge;
 mod pdf_view;

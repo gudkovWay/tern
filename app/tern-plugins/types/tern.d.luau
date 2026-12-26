@@ -1909,6 +1909,10 @@ export type OpenRequest = {
 	how: How,
 	--- What asked for it.
 	origin: Origin,
+	--- Pane that asked for the open (`$TERN_PANE` for `tern open`, else the focused pane; nil when unknown).
+	pane: number?,
+	--- True when the open must not move focus (`tern open --no-focus` or `--preview`).
+	no_focus: boolean,
 }
 
 --- Window only: a link click that `tern.route.link` may claim.

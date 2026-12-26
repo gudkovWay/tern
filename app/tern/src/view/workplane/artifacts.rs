@@ -459,6 +459,8 @@ fn hang_entry(app: &mut Tern, sheet: u64, path: PathBuf, entry: &Entry) -> Optio
 				host,
 				how: String::from("pip"),
 				origin: Origin::System,
+				pane: None,
+				no_focus: false,
 			};
 			match plugins::route_open(app, &request) {
 				Some(Decision::Block { kind, args }) => {

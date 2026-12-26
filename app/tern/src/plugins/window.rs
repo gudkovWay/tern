@@ -2206,6 +2206,8 @@ pub fn route_open(app: &mut Tern, req: &OpenRequest) -> Option<Decision> {
 			t.set("host", req.host.as_str())?;
 			t.set("how", req.how.as_str())?;
 			t.set("origin", req.origin.name())?;
+			t.set("pane", req.pane.map(lua_id))?;
+			t.set("no_focus", req.no_focus)?;
 			Ok(t)
 		},
 	)
