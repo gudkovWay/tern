@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Builds Tern for Android and packages target/android/Tern.apk.
 #
-#   tools/android/build.sh [--release | --profile NAME] [--debuggable]
-#                          [--target TRIPLE] [-- CARGO_ARGS...]
+#   tools/android/build.sh [--release | --profile NAME] [--java-only | --reuse-so]
+#                          [--debuggable] [--target TRIPLE] [-- CARGO_ARGS...]
 #
 # --target picks the ABI: aarch64-linux-android (the default; phones and the
 # Apple Silicon emulator, lib/arm64-v8a) or x86_64-linux-android (Chromebooks
 # and the x86_64 emulator, lib/x86_64). cargo builds
 # tern's library as a cdylib (its `android_main` is the activity's
 # entry point) with the NDK's clang (tools/android/env.sh), in the dev
-# profile, --release's or the one named (releases build `ci`,
-# tools/build/package-tern.sh), handing it CARGO_ARGS. aapt2 links the
+# profile, --release's, --profile local-release, or any named profile (releases
+# build `ci`, tools/build/package-tern.sh), handing it CARGO_ARGS. --java-only
+# (alias --reuse-so) skips rustup/cargo and reuses the existing unstripped
+# libtern.so for the active target and profile after verifying its ELF machine,
+# failing closed if missing. aapt2 links the
 # manifest and the launcher and notification icons against the platform's
 # android.jar, the stripped library goes in as lib/ABI/libtern.so beside
-# the NDK's libc++_shared.so (profiles but dev strip its symbol table too,
+# the NDK's libc++_shared.so (all profiles strip the packaged symbol table,
 # keeping the dynamic symbols the loader needs; the unstripped library stays
 # at target/TRIPLE/PROFILE/libtern.so for
 # llvm-symbolizer). javac builds stencil-platform's Java (the NativeActivity
@@ -59,6 +62,7 @@ profile=debug
 flags=()
 cargo_args=()
 debuggable=()
+java_only=0
 target=aarch64-linux-android
 while (($#)); do
 	case $1 in
@@ -72,6 +76,7 @@ while (($#)); do
 		[[ $profile == dev ]] && profile=debug
 		shift
 		;;
+	--java-only | --reuse-so) java_only=1 ;;
 	--debuggable) debuggable=(--debug-mode) ;;
 	--target)
 		target=${2:-}
@@ -86,8 +91,14 @@ while (($#)); do
 	esac
 	shift
 done
+if (( java_only )) && (( ${#cargo_args[@]} > 0 )); then
+	echo "build.sh: --java-only/--reuse-so cannot be combined with Cargo arguments after --" >&2
+	exit 2
+fi
+# Always strip the packaged library's full symbol table (keeping dynamic symbols
+# for the Android loader); the unstripped library stays on disk at
+# target/$target/$profile/libtern.so for llvm-symbolizer.
 strip=--strip-all
-[[ $profile == debug ]] && strip=--strip-debug
 if [[ -n ${TERN_ANDROID_KEYSTORE:-} ]]; then
 	: "${TERN_ANDROID_KEYSTORE_PASSWORD:?is unset: TERN_ANDROID_KEYSTORE needs its password}"
 	export TERN_ANDROID_KEYSTORE_PASSWORD
@@ -132,18 +143,38 @@ for file in "${notices[@]}"; do
 done
 
 case $target in
-aarch64-linux-android) abi=arm64-v8a ;;
-x86_64-linux-android) abi=x86_64 ;;
+aarch64-linux-android) abi=arm64-v8a expected_elf_machine=AArch64 ;;
+x86_64-linux-android) abi=x86_64 expected_elf_machine=X86-64 ;;
 *)
 	echo "build.sh: --target is aarch64-linux-android or x86_64-linux-android, not '$target'" >&2
 	exit 2
 	;;
 esac
-rustup target add "$target" >/dev/null
-# Only this build links the library as a shared object: desktop builds of
-# tern keep it an rlib.
-cargo rustc -p tern --lib --crate-type cdylib --target "$target" ${flags[@]+"${flags[@]}"} \
-	${cargo_args[@]+"${cargo_args[@]}"} -- -C link-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384
+so_path="${CARGO_TARGET_DIR:-target}/$target/$profile/libtern.so"
+if (( java_only )); then
+	if [[ ! -f $so_path || ! -s $so_path ]]; then
+		echo "build.sh: --java-only requires an existing non-empty $so_path (profile=$profile, target=$target, abi=$abi)" >&2
+		exit 1
+	fi
+	elf_machine=$("$ANDROID_NDK_TOOLCHAIN/bin/llvm-readelf" -h "$so_path" 2>/dev/null |
+		awk -F: '/Machine:/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')
+	if [[ $elf_machine != *"$expected_elf_machine"* ]]; then
+		echo "build.sh: $so_path ELF machine '${elf_machine:-unknown}' does not match target $target (expected $expected_elf_machine)" >&2
+		exit 1
+	fi
+	so_bytes=$(wc -c <"$so_path")
+	echo "build.sh: --java-only reusing $so_path ($so_bytes bytes, profile=$profile, abi=$abi, machine=$elf_machine)" >&2
+else
+	rustup target add "$target" >/dev/null
+	android_link_args=(-C "link-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384")
+	if (( ANDROID_API >= 28 )); then
+		android_link_args+=(-C "link-arg=-Wl,--pack-dyn-relocs=android+relr")
+	fi
+	# Only this build links the library as a shared object: desktop builds of
+	# tern keep it an rlib.
+	cargo rustc -p tern --lib --crate-type cdylib --target "$target" ${flags[@]+"${flags[@]}"} \
+		${cargo_args[@]+"${cargo_args[@]}"} -- "${android_link_args[@]}"
+fi
 
 tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
 platform=$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -1)
@@ -335,7 +366,28 @@ cp "${notices[@]}" "$work/assets/"
 # aapt2 also writes R.java for each AAR package that reads resources there.
 mkdir -p "$work/gen"
 link=(--java "$work/gen" --custom-package so.stencil.platform)
-tools/android/file-media.sh "$work/gen"
+# Cache FileMediaCatalog.java keyed by the content SHA-256 of stencil-filetype
+# and tools/android/file-media.sh so Java-only and unchanged builds skip `cargo run`.
+filetype_hash=$(
+	{
+		printf '%s\n' "tools/android/file-media.sh"
+		shasum -a 256 "tools/android/file-media.sh"
+		while IFS= read -r f; do
+			printf '%s\n' "$f"
+			shasum -a 256 "$f"
+		done < <(find lib/filetype -type f -not -path '*/.*' | LC_ALL=C sort)
+	} | shasum -a 256 | awk '{print $1}'
+)
+catalog_cache=$deps/FileMediaCatalog-$filetype_hash.java
+if [[ -f $catalog_cache && -s $catalog_cache ]]; then
+	mkdir -p "$work/gen/so/stencil/platform"
+	cp "$catalog_cache" "$work/gen/so/stencil/platform/FileMediaCatalog.java"
+else
+	tools/android/file-media.sh "$work/gen"
+	tmp_catalog=$deps/.FileMediaCatalog-$filetype_hash.java.$$
+	cp "$work/gen/so/stencil/platform/FileMediaCatalog.java" "$tmp_catalog"
+	mv -f "$tmp_catalog" "$catalog_cache"
+fi
 java_roots=(lib/platform/src/android/java "$work/gen")
 classpath=()
 if [[ -n $push_strings ]]; then
@@ -363,11 +415,35 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$platform/android.jar:
 jar cf "$work/stencil-platform.jar" -C "$work/java" .
 
 mkdir -p "$work/apk/lib/$abi"
-java -cp "$deps/$r8" com.android.tools.r8.D8 --release --min-api "$ANDROID_API" --lib "$platform/android.jar" \
-	--output "$work/apk" "$work/stencil-platform.jar" "$work/verifier/classes.jar" "$deps/$kotlin" \
-	${push_jars[@]+"${push_jars[@]}"}
+# Cache pre-dexed third-party jars (verifier, kotlin-stdlib, and any push jars)
+# in target/android/deps/ keyed by SHA-256 so iterative builds only dex
+# stencil-platform.jar and merge.
+dex_inputs=("$work/verifier/classes.jar" "$deps/$kotlin")
+if [[ -n $push_strings ]]; then
+	dex_inputs+=("${push_jars[@]}")
+fi
+dex_key=$(
+	{
+		printf 'api=%s\n' "$ANDROID_API"
+		shasum -a 256 "$deps/$r8" "$platform/android.jar" "${dex_inputs[@]}" | awk '{print $1}'
+	} | shasum -a 256 | awk '{print $1}'
+)
+deps_dex=$deps/deps-$dex_key.dex.zip
+if [[ ! -f $deps_dex || ! -s $deps_dex ]]; then
+	tmp_deps_dex=$deps/.deps-$dex_key.$$.dex.zip
+	java -cp "$deps/$r8" com.android.tools.r8.D8 --release --min-api "$ANDROID_API" \
+		--lib "$platform/android.jar" --output "$tmp_deps_dex" "${dex_inputs[@]}"
+	mv -f "$tmp_deps_dex" "$deps_dex"
+fi
+d8_classpath=()
+for jar_path in "${dex_inputs[@]}"; do
+	d8_classpath+=(--classpath "$jar_path")
+done
+java -cp "$deps/$r8" com.android.tools.r8.D8 --release --min-api "$ANDROID_API" \
+	--lib "$platform/android.jar" "${d8_classpath[@]}" \
+	--output "$work/apk" "$work/stencil-platform.jar" "$deps_dex"
 "$ANDROID_NDK_TOOLCHAIN/bin/llvm-strip" "$strip" \
-	-o "$work/apk/lib/$abi/libtern.so" "${CARGO_TARGET_DIR:-target}/$target/$profile/libtern.so"
+	-o "$work/apk/lib/$abi/libtern.so" "$so_path"
 # The C++ runtime the C++ dependencies (Luau, SQLite's tooling) link to.
 cp "$ANDROID_NDK_TOOLCHAIN/sysroot/usr/lib/$target/libc++_shared.so" "$work/apk/lib/$abi/"
 # zipalign cannot fix a misaligned ELF (including a prebuilt library from the NDK).
