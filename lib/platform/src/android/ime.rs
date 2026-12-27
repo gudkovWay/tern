@@ -21,7 +21,7 @@ use jni::{
 	Env, EnvUnowned, JavaVM, NativeMethod,
 	errors::ThrowRuntimeExAndDefault,
 	jni_sig, jni_str,
-	objects::{JClass, JObject, JObjectArray, JString, JValue},
+	objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue},
 	sys::{jboolean, jint, jlong},
 };
 
@@ -59,6 +59,10 @@ pub(super) enum Edit {
 	/// `anchor..focus` of the field it last got, before the text or
 	/// composition that replaces it.
 	Select { anchor: usize, focus: usize },
+	/// Rich content (an image) committed by the input method
+	/// (`InputConnection.commitContent`), with its sniffed MIME type and raw
+	/// bytes.
+	Content { mime: String, bytes: Vec<u8> },
 }
 
 /// An operation from one particular input connection.
@@ -202,6 +206,11 @@ impl Ime {
 						jni_str!("nativeEdit"),
 						jni_str!("(JJILjava/lang/String;II)V"),
 						native_edit as *mut c_void,
+					),
+					NativeMethod::from_raw_parts(
+						jni_str!("nativeCommitContent"),
+						jni_str!("(JLjava/lang/String;[B)V"),
+						native_commit_content as *mut c_void,
 					),
 					NativeMethod::from_raw_parts(
 						jni_str!("nativeInsets"),
@@ -458,6 +467,37 @@ extern "system" fn native_edit<'local>(
 		if bridge
 			.sender
 			.send(Pending { generation, seq, edit })
+			.is_ok()
+		{
+			bridge.wake.wake();
+		}
+		Ok(())
+	})
+	.resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// Called only by `StencilActivity.nativeCommitContent` from its background
+/// reader thread after `InputConnection.commitContent` reads an image.
+extern "system" fn native_commit_content<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	generation: jlong,
+	mime: JString<'local>,
+	bytes: JByteArray<'local>,
+) {
+	env.with_env(|env| -> jni::errors::Result<()> {
+		let Some(bridge) = BRIDGE.get() else {
+			return Ok(());
+		};
+		let mime = mime.mutf8_chars(env)?.to_str().into_owned();
+		let bytes = env.convert_byte_array(&bytes)?;
+		if bytes.is_empty() {
+			return Ok(());
+		}
+		tracing::debug!(%mime, bytes = bytes.len(), "IME committed image");
+		if bridge
+			.sender
+			.send(Pending { generation, seq: 0, edit: Edit::Content { mime, bytes } })
 			.is_ok()
 		{
 			bridge.wake.wake();

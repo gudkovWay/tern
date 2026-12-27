@@ -1,6 +1,8 @@
 package so.stencil.platform;
 
+import android.content.ClipDescription;
 import android.content.Context;
+import android.net.Uri;
 import android.os.Looper;
 import android.view.KeyEvent;
 import android.view.View;
@@ -8,11 +10,14 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputContentInfo;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 
 /**
  * Keyboards' input connection calls, replayed into the activity's real
@@ -434,6 +439,56 @@ public final class ImeReplayTest {
         check("suggestion replaces the word", k, "hello world ", 11);
     }
 
+    /** EditorInfo advertises image MIME types and commitContent rejects invalid inputs. */
+    private static void contentMimeTypesAndRejections(boolean field) {
+        start(field, "");
+        EditorInfo info = new EditorInfo();
+        InputConnection ic = view.onCreateInputConnection(info);
+        if (ic == null) {
+            throw new AssertionError("contentMimeTypes: no input connection");
+        }
+        if (info.contentMimeTypes == null) {
+            throw new AssertionError("contentMimeTypes: null for non-secret editor");
+        }
+        HashSet<String> offered = new HashSet<>(Arrays.asList(info.contentMimeTypes));
+        for (String expected : new String[] {
+                "image/png", "image/jpeg", "image/webp", "image/gif", "image/*"}) {
+            if (!offered.contains(expected)) {
+                throw new AssertionError("contentMimeTypes: missing " + expected);
+            }
+        }
+        if (ic.commitContent(null, 0, null)) {
+            throw new AssertionError("commitContent accepted null");
+        }
+        InputContentInfo textContent = new InputContentInfo(
+                Uri.parse("content://example.provider/item/1"),
+                new ClipDescription("txt", new String[] {"text/plain"}));
+        if (ic.commitContent(textContent, 0, null)) {
+            throw new AssertionError("commitContent accepted non-image MIME type");
+        }
+
+        // Secret inputs must not advertise or accept committed images.
+        session++;
+        activity.setTextInput(session, true, false, false, true);
+        activity.setTextField(session, 0, field ? "" : null, 0, 0, false);
+        EditorInfo secretInfo = new EditorInfo();
+        InputConnection secretIc = view.onCreateInputConnection(secretInfo);
+        if (secretIc == null) {
+            throw new AssertionError("secret: no input connection");
+        }
+        if (secretInfo.contentMimeTypes != null && secretInfo.contentMimeTypes.length != 0) {
+            throw new AssertionError("secret editor advertised image contentMimeTypes");
+        }
+        InputContentInfo imageContent = new InputContentInfo(
+                Uri.parse("content://example.provider/img/1"),
+                new ClipDescription("img", new String[] {"image/png"}));
+        if (secretIc.commitContent(imageContent, 0, null)) {
+            throw new AssertionError("secret editor accepted commitContent");
+        }
+        System.out.println("ok " + (field ? "field" : "terminal")
+                + (lagged ? ", late reports" : "") + ": contentMimeTypes and commitContent guards");
+    }
+
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
         Looper.prepareMainLooper();
@@ -494,6 +549,7 @@ public final class ImeReplayTest {
                 () -> autocorrect(field),
                 () -> punctuationSwap(field),
                 () -> recompose(field),
+                () -> contentMimeTypesAndRejections(field),
                 () -> swiftKeyRecorded(field),
                 () -> {
                     if (!field) {

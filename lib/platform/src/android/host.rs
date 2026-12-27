@@ -405,6 +405,9 @@ impl Host {
 	/// distinct from an absent clip; unavailable or denied reads return
 	/// `None`, as does an item that is only a copied picture.
 	pub fn clipboard_text(&self) -> Option<String> {
+		if self.state.ime_paste.borrow().is_some() {
+			return None;
+		}
 		super::clipboard::text(&self.state.activity)
 	}
 
@@ -418,20 +421,27 @@ impl Host {
 	/// decoded as the image; an item that is only a picture has no text.
 	/// Other files and arbitrary provider-backed formats are not transferred.
 	pub fn clipboard(&self) -> ClipboardData {
+		if let Some(image) = self.state.ime_paste.borrow().as_ref() {
+			return image.read();
+		}
 		super::clipboard::read(&self.state.activity)
 	}
 
 	/// Every flavor on the clipboard but the image, left `None`: what a
 	/// paste that hands the picture on as it was copied reads
 	/// ([`Clipboard::data_undecoded`](crate::Clipboard::data_undecoded)).
-	///
-	/// Android: [`Self::clipboard`] with `image` dropped.
 	pub fn clipboard_undecoded(&self) -> ClipboardData {
-		ClipboardData { image: None, ..self.clipboard() }
+		if self.state.ime_paste.borrow().is_some() {
+			return ClipboardData::default();
+		}
+		super::clipboard::read_undecoded(&self.state.activity)
 	}
 
 	/// The actual primary clip's MIME types, including unsupported formats.
 	pub fn clipboard_types(&self) -> Vec<String> {
+		if let Some(image) = self.state.ime_paste.borrow().as_ref() {
+			return image.types();
+		}
 		super::clipboard::types(&self.state.activity)
 	}
 
@@ -440,6 +450,9 @@ impl Host {
 	/// (`image/png`, `image/jpeg`, `image/gif` or `image/webp`), in clipboard
 	/// MIME order. Unsupported or unreadable values are omitted.
 	pub fn clipboard_flavors(&self, types: &[&str]) -> Vec<(String, Vec<u8>)> {
+		if let Some(image) = self.state.ime_paste.borrow().as_ref() {
+			return image.flavors(types);
+		}
 		super::clipboard::flavors(&self.state.activity, types)
 	}
 

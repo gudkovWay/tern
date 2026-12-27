@@ -104,7 +104,7 @@ pub use host::{Host, Proxy};
 use jni::{JavaVM, jni_sig, jni_str, objects::JObject};
 
 use crate::{
-	App, AppPhase, DSize, DVec2, DialogResult, Event, PowerEvent, Vec2, WindowOptions,
+	App, AppPhase, DSize, DVec2, DialogResult, EditCommand, Event, PowerEvent, Vec2, WindowOptions,
 	conventions::Press, menu::Entry,
 };
 
@@ -255,6 +255,9 @@ pub(crate) struct State {
 	edge_touch:    RefCell<Option<input::EdgeTouch>>,
 	/// The Java input connection and its ordered edits.
 	ime:           ime::Ime,
+	/// Rich image committed via `InputConnection.commitContent`, exposed
+	/// through the clipboard methods for the duration of its `Paste` dispatch.
+	ime_paste:     RefCell<Option<clipboard::CommittedImage>>,
 	/// The system pickers' answers, as Java reports them.
 	picker:        picker::Picker,
 	/// How the share sheets ended, as Java reports them.
@@ -297,6 +300,7 @@ impl State {
 	fn new(activity: AndroidApp) -> Self {
 		Self {
 			ime: ime::Ime::new(&activity).expect("initialize Android's input connection"),
+			ime_paste: RefCell::new(None),
 			picker: picker::Picker::new(&activity).expect("take Android's picker answers"),
 			#[cfg(feature = "share")]
 			shares: share::Shares::new(&activity).expect("take Android's share sheet answers"),
@@ -879,6 +883,17 @@ impl Looper {
 				ime::Edit::Key(key) => {
 					let state = Rc::clone(&self.state);
 					input::virtual_key(&state, key, |event| self.dispatch(event));
+				},
+				ime::Edit::Content { mime, bytes } => {
+					if self.state.ime.composing.replace(false) {
+						self.dispatch(Event::Preedit { text: String::new(), cursor: None });
+					}
+					self
+						.state
+						.ime_paste
+						.replace(Some(clipboard::CommittedImage { mime, bytes }));
+					self.dispatch(Event::Command(EditCommand::Paste));
+					self.state.ime_paste.replace(None);
 				},
 			}
 		}

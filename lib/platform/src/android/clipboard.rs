@@ -30,6 +30,39 @@ use stencil_filetype::{
 
 use crate::{ClipboardData, Image};
 
+/// An image committed by the input method (`InputConnection.commitContent`),
+/// served through the clipboard methods for the duration of the synthetic
+/// [`crate::EditCommand::Paste`] dispatch so every paste consumer (chats,
+/// terminals, draft, Carly, canvas, Markdown) handles it through its normal
+/// paste path without touching the system clipboard.
+pub(super) struct CommittedImage {
+	pub(super) mime:  String,
+	pub(super) bytes: Vec<u8>,
+}
+
+impl CommittedImage {
+	/// Decoded pixels as [`ClipboardData`], for consumers that read
+	/// `Host::clipboard()`.
+	pub(super) fn read(&self) -> ClipboardData {
+		ClipboardData { image: decode(&self.bytes), ..ClipboardData::default() }
+	}
+
+	/// Advertised MIME type for `Host::clipboard_types()`.
+	pub(super) fn types(&self) -> Vec<String> {
+		vec![self.mime.clone()]
+	}
+
+	/// Raw image bytes when `requested` asks for `self.mime`, for
+	/// `Host::clipboard_flavors()`.
+	pub(super) fn flavors(&self, requested: &[&str]) -> Vec<(String, Vec<u8>)> {
+		if requested.contains(&self.mime.as_str()) {
+			vec![(self.mime.clone(), self.bytes.clone())]
+		} else {
+			Vec::new()
+		}
+	}
+}
+
 /// A picture the primary clip holds.
 struct Picture {
 	/// The place of its item in the clip.
@@ -98,15 +131,29 @@ pub(super) fn set_text(app: &AndroidApp, text: &str) {
 /// left out). Other representations are intentionally left empty; raw
 /// flavors are available through `flavors`.
 pub(super) fn read(app: &AndroidApp) -> ClipboardData {
+	read_inner(app, true)
+}
+
+/// Reads the first item's coerced text and HTML without decoding any copied
+/// picture.
+pub(super) fn read_undecoded(app: &AndroidApp) -> ClipboardData {
+	read_inner(app, false)
+}
+
+fn read_inner(app: &AndroidApp, decode_image: bool) -> ClipboardData {
 	access(app, "read", |env, activity, manager| {
 		let clip = primary_clip(env, manager)?;
 		let Some(item) = first_item(env, &clip)? else {
 			return Ok(ClipboardData::default());
 		};
 		let picture = clip_picture(env, activity, &clip);
-		let image = picture
-			.as_ref()
-			.and_then(|picture| picture_image(env, activity, &clip, picture));
+		let image = if decode_image {
+			picture
+				.as_ref()
+				.and_then(|picture| picture_image(env, activity, &clip, picture))
+		} else {
+			None
+		};
 		let first = picture.is_some_and(|picture| picture.index == 0);
 		Ok(ClipboardData {
 			text: item_text(env, activity, &item, first)?,

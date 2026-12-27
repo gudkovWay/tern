@@ -5,6 +5,9 @@ import android.text.InputType;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 /** Host regression for numbered IME edits reaching the activity's JNI boundary. */
 public final class StencilActivityDispatchTest {
@@ -31,6 +34,56 @@ public final class StencilActivityDispatchTest {
                 || (composing & variation) != InputType.TYPE_TEXT_VARIATION_NORMAL
                 || (composing & suggestions) == 0) {
             throw new AssertionError("Composing input is not plain text: " + composing);
+        }
+    }
+
+    /** Non-secret editors advertise image MIME types for IME commitContent; secrets advertise none. */
+    private static void checkContentMimeTypes() {
+        String[] types = StencilActivity.editorContentMimeTypes(false);
+        if (types == null) {
+            throw new AssertionError("Non-secret editor advertised null contentMimeTypes");
+        }
+        Set<String> set = new HashSet<>(Arrays.asList(types));
+        for (String expected : new String[] {
+                "image/png", "image/jpeg", "image/webp", "image/gif", "image/*"}) {
+            if (!set.contains(expected)) {
+                throw new AssertionError("Missing contentMimeType: " + expected);
+            }
+        }
+        if (StencilActivity.editorContentMimeTypes(true) != null) {
+            throw new AssertionError("Secret editor must not advertise image contentMimeTypes");
+        }
+        if (!StencilActivity.isImageMimeType("image/png")
+                || !StencilActivity.isImageMimeType("IMAGE/JPEG; charset=binary")
+                || !StencilActivity.isImageMimeType("image/*")
+                || StencilActivity.isImageMimeType(null)
+                || StencilActivity.isImageMimeType("")
+                || StencilActivity.isImageMimeType("image/")
+                || StencilActivity.isImageMimeType("text/plain")
+                || StencilActivity.isImageMimeType("application/pdf")) {
+            throw new AssertionError("Unexpected isImageMimeType classification");
+        }
+    }
+
+    /** Verifies nativeCommitContent reaches its exact unlinked JNI boundary. */
+    private static void checkCommitContentBoundary() throws Exception {
+        Method commit = ACTIVITY.getDeclaredMethod(
+                "nativeCommitContent", long.class, String.class, byte[].class);
+        commit.setAccessible(true);
+        try {
+            commit.invoke(null, 41L, "image/png", new byte[] {(byte) 0x89, 'P', 'N', 'G'});
+            throw new AssertionError("nativeCommitContent returned without reaching JNI boundary");
+        } catch (InvocationTargetException invocation) {
+            Throwable cause = invocation.getCause();
+            if (!(cause instanceof UnsatisfiedLinkError)) {
+                throw new AssertionError("nativeCommitContent did not reach JNI boundary", cause);
+            }
+            StackTraceElement[] trace = cause.getStackTrace();
+            if (trace.length == 0 || !trace[0].getClassName().equals(ACTIVITY.getName())
+                    || !trace[0].getMethodName().equals("nativeCommitContent")
+                    || !trace[0].isNativeMethod()) {
+                throw new AssertionError("nativeCommitContent reached the wrong JNI boundary", cause);
+            }
         }
     }
 
@@ -71,6 +124,8 @@ public final class StencilActivityDispatchTest {
             }
         }
         checkInputTypes();
+        checkContentMimeTypes();
+        checkCommitContentBoundary();
         System.out.println("Android IME dispatch regression passed");
     }
 }

@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
@@ -66,6 +67,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.SurroundingText;
 import android.view.inputmethod.TextAttribute;
@@ -84,6 +86,9 @@ import java.io.InputStream;
 import java.text.BreakIterator;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * NativeActivity's surface and input queue, with an editor only for IME input, the
@@ -120,6 +125,19 @@ public final class StencilActivity extends NativeActivity {
     private static final char PAD = ' ';
     // Most arrow presses one cursor move replays; a longer jump is one Home or End.
     private static final int MAX_CURSOR_KEYS = 64;
+    // Image MIME types advertised to IMEs (Gboard clipboard, stickers, GIFs) for commitContent.
+    private static final String[] IMAGE_MIME_TYPES = {
+            "image/png", "image/jpeg", "image/webp", "image/gif", "image/*"
+    };
+    // Cap IME committed image payloads at 32 MiB to prevent OOM from a broken provider.
+    private static final int MAX_COMMITTED_IMAGE_BYTES = 32 * 1024 * 1024;
+    // Reads IME committed images sequentially off the UI thread so rapid taps keep order.
+    private static final ExecutorService IME_CONTENT_EXECUTOR =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "stencil-ime-content");
+                t.setDaemon(true);
+                return t;
+            });
 
     // NativeActivity can initialize Rust inside super.onCreate, before editor exists.
     private long generation;
@@ -191,6 +209,8 @@ public final class StencilActivity extends NativeActivity {
 
     private static native void nativeEdit(
             long generation, long seq, int kind, String text, int start, int end);
+
+    private static native void nativeCommitContent(long generation, String mime, byte[] bytes);
 
     private static native void nativeInsets(
             boolean keyboardVisible,
@@ -1555,6 +1575,69 @@ public final class StencilActivity extends NativeActivity {
         return out.toByteArray();
     }
 
+    /** Reads at most {@code maxBytes} from {@code uri}; throws if the stream is larger. */
+    private static byte[] readAllBounded(ContentResolver resolver, Uri uri, int maxBytes)
+            throws IOException {
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) {
+                throw new IOException("no stream for " + uri);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[64 * 1024];
+            int total = 0;
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("committed content exceeds " + maxBytes + " bytes");
+                }
+                out.write(buffer, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    /**
+     * Reads an IME-committed image off the UI thread, transcoding formats native
+     * code does not sniff directly (HEIC, BMP, etc.), and hands it to native code.
+     */
+    private static void readCommittedContent(
+            ContentResolver resolver,
+            long targetSession,
+            InputContentInfo info,
+            Uri uri,
+            String fallbackMime,
+            boolean granted) {
+        try {
+            byte[] bytes = readAllBounded(resolver, uri, MAX_COMMITTED_IMAGE_BYTES);
+            if (bytes.length == 0) {
+                return;
+            }
+            String mime = nativePictureType(bytes);
+            if (mime == null) {
+                byte[] transcoded = transcodePicture(bytes);
+                if (transcoded == null || transcoded.length == 0) {
+                    Log.w(TAG, "cannot decode committed image: " + fallbackMime);
+                    return;
+                }
+                bytes = transcoded;
+                mime = nativePictureType(bytes);
+                if (mime == null) {
+                    mime = fallbackMime != null ? fallbackMime : "image/png";
+                }
+            }
+            nativeCommitContent(targetSession, mime, bytes);
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read committed content", e);
+        } finally {
+            if (granted) {
+                try {
+                    info.releasePermission();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+    }
+
     /** The item's name as its provider shows it, else {@code fallback}. */
     private static String displayName(ContentResolver resolver, Uri uri, String fallback) {
         try (Cursor cursor = resolver.query(
@@ -2419,6 +2502,7 @@ public final class StencilActivity extends NativeActivity {
                     | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
                     | (secretKeys ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+            info.contentMimeTypes = editorContentMimeTypes(secretKeys);
             info.initialCapsMode = 0;
             FieldMirror mirror = field != null && field.session == generation ? field : null;
             if (mirror == null) {
@@ -2564,6 +2648,74 @@ public final class StencilActivity extends NativeActivity {
             // BaseInputConnection supplies Enter down/up through our sendKeyEvent.
             return super.performEditorAction(actionCode);
         }
+
+        @Override
+        public boolean commitContent(InputContentInfo inputContentInfo, int flags, Bundle opts) {
+            if (!isActive() || secretKeys || inputContentInfo == null) {
+                return false;
+            }
+            Uri uri = inputContentInfo.getContentUri();
+            if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
+                return false;
+            }
+            ClipDescription description = inputContentInfo.getDescription();
+            String offeredMime = description != null ? pickImageMimeType(description) : "image/*";
+            if (offeredMime == null) {
+                return false;
+            }
+            boolean granted = (flags & InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0;
+            if (granted) {
+                try {
+                    inputContentInfo.requestPermission();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "cannot request permission for committed content", e);
+                    return false;
+                }
+            }
+            finishComposingText();
+            hideEditMenu();
+            final long targetSession = session;
+            final ContentResolver resolver = getContentResolver();
+            final String fallbackMime = offeredMime.endsWith("/*") ? null : offeredMime;
+            IME_CONTENT_EXECUTOR.execute(() -> readCommittedContent(
+                    resolver, targetSession, inputContentInfo, uri, fallbackMime, granted));
+            return true;
+        }
+    }
+
+    /** MIME types advertised in {@link EditorInfo#contentMimeTypes}: none for passwords. */
+    static String[] editorContentMimeTypes(boolean secret) {
+        return secret ? null : IMAGE_MIME_TYPES;
+    }
+
+    /** Whether {@code mime} names an image media type (pure Java for host JVM tests). */
+    static boolean isImageMimeType(String mime) {
+        if (mime == null) {
+            return false;
+        }
+        int semi = mime.indexOf(';');
+        String base = (semi >= 0 ? mime.substring(0, semi) : mime).trim().toLowerCase(Locale.ROOT);
+        return base.startsWith("image/") && base.length() > "image/".length();
+    }
+
+    /** First concrete image MIME type in {@code description}, else {@code image/*}, else null. */
+    static String pickImageMimeType(ClipDescription description) {
+        String wildcard = null;
+        int count = description.getMimeTypeCount();
+        for (int i = 0; i < count; i++) {
+            String mime = description.getMimeType(i);
+            if (!isImageMimeType(mime)) {
+                continue;
+            }
+            int semi = mime.indexOf(';');
+            String base = (semi >= 0 ? mime.substring(0, semi) : mime)
+                    .trim().toLowerCase(Locale.ROOT);
+            if (!base.endsWith("/*")) {
+                return base;
+            }
+            wildcard = base;
+        }
+        return wildcard;
     }
 
     /**
