@@ -11,6 +11,7 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
 import java.nio.charset.StandardCharsets;
+import java.security.InvalidKeyException;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
@@ -34,37 +35,24 @@ final class BiometricSigner {
      * Ensures the per-use ECDSA P-256 key exists in Android Keystore and returns
      * its X.509 SPKI DER public key encoded as standard Base64 without newlines.
      */
-    static String ensurePublicKeySpkiB64() throws Exception {
+    static synchronized String ensurePublicKeySpkiB64() throws Exception {
         KeyStore ks = KeyStore.getInstance(STORE);
         ks.load(null);
-        if (!ks.containsAlias(ALIAS)) {
-            generateKeyPair();
+        if (ks.isKeyEntry(ALIAS)) {
+            try {
+                // A certificate can outlive a key invalidated by an enrollment
+                // change. Only pairing may replace a permanently unusable key.
+                initSignature(ks);
+                PublicKey pub = ks.getCertificate(ALIAS).getPublicKey();
+                return Base64.encodeToString(pub.getEncoded(), Base64.NO_WRAP);
+            } catch (KeyPermanentlyInvalidatedException invalidated) {
+                Log.w(TAG, "replacing invalidated biometric key during pairing");
+            }
         }
-        KeyStore.Entry entry = ks.getEntry(ALIAS, null);
-        if (!(entry instanceof KeyStore.PrivateKeyEntry)) {
-            ks.deleteEntry(ALIAS);
-            generateKeyPair();
-            entry = ks.getEntry(ALIAS, null);
-        }
-        PublicKey pub = ((KeyStore.PrivateKeyEntry) entry).getCertificate().getPublicKey();
-        return Base64.encodeToString(pub.getEncoded(), Base64.NO_WRAP);
+        return Base64.encodeToString(generateKeyPair().getEncoded(), Base64.NO_WRAP);
     }
 
-    /**
-     * Deletes and regenerates the biometric key pair (for key rotation / recovery
-     * after biometric enrollment changes).
-     */
-    static String resetPublicKeySpkiB64() throws Exception {
-        KeyStore ks = KeyStore.getInstance(STORE);
-        ks.load(null);
-        if (ks.containsAlias(ALIAS)) {
-            ks.deleteEntry(ALIAS);
-        }
-        generateKeyPair();
-        return ensurePublicKeySpkiB64();
-    }
-
-    private static void generateKeyPair() throws Exception {
+    private static PublicKey generateKeyPair() throws Exception {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, STORE);
         KeyGenParameterSpec.Builder builder = new KeyGenParameterSpec.Builder(
                 ALIAS,
@@ -81,7 +69,7 @@ final class BiometricSigner {
             builder.setInvalidatedByBiometricEnrollment(true);
         }
         kpg.initialize(builder.build());
-        kpg.generateKeyPair();
+        return kpg.generateKeyPair().getPublic();
     }
 
     @SuppressWarnings("deprecation")
@@ -103,7 +91,9 @@ final class BiometricSigner {
             final String canonicalPayload) {
         activity.runOnUiThread(() -> {
             try {
-                Signature sig = initSignature();
+                KeyStore ks = KeyStore.getInstance(STORE);
+                ks.load(null);
+                Signature sig = initSignature(ks);
                 BiometricPrompt.Builder builder = new BiometricPrompt.Builder(activity)
                         .setTitle(title != null && !title.isEmpty() ? title : "Confirm action")
                         .setNegativeButton("Cancel", activity.getMainExecutor(), (dialog, which) ->
@@ -254,15 +244,11 @@ final class BiometricSigner {
         });
     }
 
-    private static Signature initSignature() throws Exception {
-        KeyStore ks = KeyStore.getInstance(STORE);
-        ks.load(null);
-        if (!ks.containsAlias(ALIAS)) {
-            generateKeyPair();
-        }
+    // Never create a key while signing: the PC trusts the one registered at pairing.
+    static Signature initSignature(KeyStore ks) throws Exception {
         PrivateKey key = (PrivateKey) ks.getKey(ALIAS, null);
         if (key == null) {
-            throw new IllegalStateException("keystore private key missing");
+            throw new InvalidKeyException("keystore private key missing");
         }
         Signature sig = Signature.getInstance("SHA256withECDSA");
         sig.initSign(key);

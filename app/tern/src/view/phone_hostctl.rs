@@ -518,7 +518,7 @@ fn start_biometric_power(app: &mut Tern, action: SystemPowerAction) {
 		redraw_confirm(app);
 		return;
 	};
-	let creds = creds_for_active_host(app);
+	let creds = phone_cockpit::paired_credentials(app, active_host(app));
 	if creds.bearer.is_empty() {
 		app.phone_ui.hostctl.confirm_phase = ConfirmPhase::Error;
 		app.phone_ui.hostctl.confirm_needs_setup = true;
@@ -728,36 +728,16 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				},
 				Err(err) => {
 					touch::haptic(app, Haptic::Error);
-					let needs_setup = error_needs_biometric_setup(&err);
+					let msg = phone_cockpit::signature_error(&err);
 					app.phone_ui.hostctl.confirm_phase = ConfirmPhase::Error;
-					app.phone_ui.hostctl.confirm_needs_setup = needs_setup;
-					app.phone_ui.hostctl.confirm_error = Some(err.clone());
-					if needs_setup {
-						toast_level(
-							&mut app.ui,
-							ToastLevel::Error,
-							"Биометрия не настроена",
-							"Привяжи ключ P-256 в «Companion и биометрия»",
-						);
-					} else {
-						toast_level(&mut app.ui, ToastLevel::Error, "Питание ПК", &err);
-					}
+					app.phone_ui.hostctl.confirm_needs_setup =
+						phone_cockpit::pairing_hint(&err).is_some();
+					app.phone_ui.hostctl.confirm_error = Some(msg.to_owned());
+					toast_level(&mut app.ui, ToastLevel::Error, "Питание ПК", msg);
 				},
 			}
 		},
 	}
-}
-
-fn error_needs_biometric_setup(err: &str) -> bool {
-	let lower = err.to_ascii_lowercase();
-	lower.contains("unknown_device")
-		|| lower.contains("invalid_signature")
-		|| lower.contains("unauthorized")
-		|| lower.contains("http 401")
-		|| lower.contains("keystore")
-		|| lower.contains("biometric")
-		|| lower.contains("enroll")
-		|| lower.contains("not registered")
 }
 
 // ── Rendering ────────────────────────────────────────────────────────────────
@@ -1335,7 +1315,7 @@ fn render_confirm(app: &mut Tern, page: NodeId) {
 	let resolved_msg = app.phone_ui.hostctl.confirm_resolved_msg.clone();
 	let err = app.phone_ui.hostctl.confirm_error.clone();
 	let needs_setup = app.phone_ui.hostctl.confirm_needs_setup;
-	let creds = creds_for_active_host(app);
+	let creds = phone_cockpit::paired_credentials(app, active_host(app));
 
 	let (action_label, desc, prompt, release, tone, icon, ic_tone) = match action {
 		SystemPowerAction::Poweroff => (
@@ -1701,8 +1681,18 @@ mod tests {
 		s.gpu_temp_c = Some(82.0);
 		assert_eq!(header_dot_tone(&s, true), "error");
 
-		assert!(error_needs_biometric_setup("HTTP 401: unknown_device"));
-		assert!(error_needs_biometric_setup("keystore private key missing"));
-		assert!(!error_needs_biometric_setup("connection timed out"));
+		for err in [
+			"HTTP 401: unknown_device",
+			"HTTP 401: invalid_signature",
+			"keystore private key missing",
+			"setup_failed: keystore private key missing",
+			"key_invalidated",
+		] {
+			assert!(phone_cockpit::pairing_hint(err).is_some(), "{err}");
+			assert!(phone_cockpit::signature_error(err).contains("код"), "{err}");
+		}
+		for err in ["connection timed out", "cancelled", "crypto_object_missing", "empty_signature"] {
+			assert!(phone_cockpit::pairing_hint(err).is_none(), "{err}");
+		}
 	}
 }

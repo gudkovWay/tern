@@ -47,19 +47,56 @@ pub(super) const SHEET: stencil_ui::Sheet =
 	stencil_ui::sheet!("../../styles/phone-cockpit.css", effects);
 
 enum Reply {
-	Health { host: HostId, res: Result<HealthResp, String> },
-	Projects { host: HostId, seq: u64, res: Result<Vec<ProjectInfo>, String> },
-	WorkspaceTargets { host: HostId, seq: u64, res: Result<companion::WorkspaceTargets, String> },
-	Registered { host: HostId, res: Result<String, String> },
-	PairClaimed { host: HostId, res: Result<companion::PairClaimResp, String> },
-	BiometricTest(Result<usize, String>),
-	Mrs { host: HostId, repo: String, res: Result<Vec<MrSummary>, String> },
-	Diff { repo: String, iid: u64, res: Result<MrDiffResp, String> },
+	Health {
+		host: HostId,
+		res:  Result<HealthResp, String>,
+	},
+	Projects {
+		host: HostId,
+		seq:  u64,
+		res:  Result<Vec<ProjectInfo>, String>,
+	},
+	WorkspaceTargets {
+		host: HostId,
+		seq:  u64,
+		res:  Result<companion::WorkspaceTargets, String>,
+	},
+	Registered {
+		host: HostId,
+		res:  Result<String, String>,
+	},
+	PairClaimed {
+		host: HostId,
+		res:  Result<companion::PairClaimResp, String>,
+	},
+	SignatureChecked {
+		host: HostId,
+		seq:  u64,
+		res:  Result<(), String>,
+	},
+	Mrs {
+		host: HostId,
+		repo: String,
+		res:  Result<Vec<MrSummary>, String>,
+	},
+	Diff {
+		repo: String,
+		iid:  u64,
+		res:  Result<MrDiffResp, String>,
+	},
 	Pushed(Result<companion::PushMrResp, String>),
-	Merged { repo: String, iid: u64, res: Result<MergeResp, String> },
+	Merged {
+		repo: String,
+		iid:  u64,
+		res:  Result<MergeResp, String>,
+	},
 	Tagged(Result<TagResp, String>),
 	Pipeline(Result<PipelineDetailResp, String>),
-	Played { repo: String, pipeline_id: u64, res: Result<companion::PlayJobResp, String> },
+	Played {
+		repo:        String,
+		pipeline_id: u64,
+		res:         Result<companion::PlayJobResp, String>,
+	},
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,6 +268,7 @@ pub struct Cockpit {
 	host:                   Option<HostId>,
 	projects_gen:           u64,
 	targets_gen:            u64,
+	signature_gen:          u64,
 	health:                 Option<Result<HealthResp, String>>,
 	projects:               Vec<ProjectInfo>,
 	projects_err:           Option<String>,
@@ -286,6 +324,11 @@ pub struct Cockpit {
 }
 
 impl Cockpit {
+	fn invalidate_signature(&mut self) {
+		self.signature_gen = self.signature_gen.wrapping_add(1);
+		self.status_line = None;
+	}
+
 	pub(super) fn repo_id_for_path(&self, path: &std::path::Path) -> Option<String> {
 		let norm = path.to_string_lossy();
 		let norm = norm.trim_end_matches('/');
@@ -539,6 +582,7 @@ fn begin_sheet_session(app: &mut Tern) {
 	let host = app.session.current_host();
 	if app.phone_ui.cockpit.host != Some(host) {
 		// Switching hosts clears cached host-specific projects/MRs immediately.
+		app.phone_ui.cockpit.invalidate_signature();
 		app.phone_ui.cockpit.projects.clear();
 		app.phone_ui.cockpit.quick_dirs.clear();
 		app.phone_ui.cockpit.remote_open_tabs.clear();
@@ -604,9 +648,19 @@ fn creds_for_active_host(app: &Tern) -> Credentials {
 	Credentials::load_for(&key)
 }
 
-fn save_creds_for_active_host(app: &Tern, creds: &Credentials) -> Result<(), String> {
+pub(super) fn paired_credentials(app: &Tern, host: HostId) -> Credentials {
+	Credentials::paired_for(&phone_voice::host_identity_key(app, host))
+}
+
+fn save_creds_for_active_host(app: &mut Tern, creds: &Credentials) -> Result<(), String> {
 	let host = active_host(app);
 	let key = phone_voice::host_identity_key(app, host);
+	app.phone_ui.cockpit.invalidate_signature();
+	set_pair_vault_state(app, "idle");
+	if let Some(node) = app.ui.get_element_by_id("ck-vault-status") {
+		app.ui
+			.set_text(node, "Проверь подпись на ПК после сохранения.");
+	}
 	creds.save_for(&key)
 }
 
@@ -839,21 +893,27 @@ fn handle_reply(app: &mut Tern, msg: Reply) {
 				toast_level(&mut app.ui, ToastLevel::Error, "Ошибка привязки", &err);
 			},
 		},
-		Reply::BiometricTest(Ok(sig_len)) => {
-			touch::haptic(app, Haptic::Success);
-			app.phone_ui.cockpit.status_line =
-				Some(format!("Отпечаток работает (P-256 · {sig_len} B)"));
-			toast_level(
-				&mut app.ui,
-				ToastLevel::Info,
-				"Отпечаток подтверждён",
-				&format!("Аппаратная подпись P-256 OK ({sig_len} B)"),
-			);
-		},
-		Reply::BiometricTest(Err(err)) => {
-			touch::haptic(app, Haptic::Error);
-			app.phone_ui.cockpit.status_line = Some(err.clone());
-			toast_level(&mut app.ui, ToastLevel::Error, "Тест биометрии", &err);
+		Reply::SignatureChecked { host, seq, res }
+			if host == cur_host && seq == app.phone_ui.cockpit.signature_gen =>
+		{
+			match res {
+				Ok(()) => {
+					touch::haptic(app, Haptic::Success);
+					set_pair_vault_state(app, "verified");
+					let msg = "ПК принял подпись P-256. Команды не выполнялись.";
+					app.phone_ui.cockpit.status_line = Some(msg.to_owned());
+					toast_level(&mut app.ui, ToastLevel::Info, "Подпись проверена", msg);
+				},
+				Err(err) => {
+					touch::haptic(app, Haptic::Error);
+					if pairing_hint(&err).is_some() {
+						set_pair_vault_state(app, "invalid");
+					}
+					let msg = signature_error(&err);
+					toast_level(&mut app.ui, ToastLevel::Error, "Проверка подписи", msg);
+					app.phone_ui.cockpit.status_line = Some(msg.to_owned());
+				},
+			}
 		},
 		Reply::Mrs { host, repo, res } if host == cur_host => match res {
 			Ok(list) => {
@@ -1006,6 +1066,11 @@ fn ensure_default_gitlab_repo(app: &mut Tern) {
 }
 
 fn redraw_active(app: &mut Tern) {
+	if let Some(status) = &app.phone_ui.cockpit.status_line
+		&& let Some(node) = app.ui.get_element_by_id("ck-vault-status")
+	{
+		app.ui.set_text(node, status);
+	}
 	if let Some(p) = app.phone_ui.cockpit.session_page {
 		render_new_session(app, p);
 	}
@@ -1080,7 +1145,7 @@ fn sync_setup_toggles(app: &mut Tern) {
 fn sync_setup_toggles(_app: &mut Tern) {}
 
 fn render_setup(app: &mut Tern, page: NodeId) {
-	let creds = creds_for_active_host(app);
+	let creds = paired_credentials(app, active_host(app));
 	let status = app
 		.phone_ui
 		.cockpit
@@ -1089,11 +1154,11 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 		.unwrap_or_else(|| {
 			if creds.bearer.is_empty() {
 				String::from(
-					"Запусти на ПК pairing и введи 6-значный код. Bearer токен и аппаратный ключ P-256 приедут по QUIC.",
+					"Введи шестизначный код Companion с ПК. Закрытый ключ останется на телефоне.",
 				)
 			} else {
 				format!(
-					"Подключено к '{}' · устройство '{}'.",
+					"Сохранена привязка к ПК «{}» · устройство «{}».",
 					current_host_label(app),
 					creds.device_id
 				)
@@ -1205,10 +1270,9 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 	let mut bearer_in = NodeId::default();
 	let mut pairing_in = NodeId::default();
 	let mut device_in = NodeId::default();
-	let initial_vault_state = if creds.bearer.is_empty() { "idle" } else { "verified" };
 
 	ui!(retain ui, page =>
-		<div ref={&mut vault_stage} class="ck-vault-stage" data-state={initial_vault_state}>
+		<div ref={&mut vault_stage} class="ck-vault-stage" data-state="idle">
 			<div class="ck-vault-glow" aria-hidden="true"/>
 			<div class="ck-vault-head">
 				<div class="ck-vault-dial-wrap" aria-hidden="true">
@@ -1218,7 +1282,7 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 					<div class="ck-vault-core"><i:key-round/></div>
 				</div>
 				<div class="ck-vault-title">"Привязка Companion · Vault"</div>
-				<div class="ck-vault-sub">{status}</div>
+				<div id="ck-vault-status" class="ck-vault-sub">{status}</div>
 			</div>
 			<div class="ck-dial-slots" role="group" aria-label="6-значный код привязки"
 				on:click={|doc, _| super::defer(doc, focus_pair_code_input)}>
@@ -1278,10 +1342,10 @@ fn render_setup(app: &mut Tern, page: NodeId) {
 		})
 		.mount(ui, group);
 
-	Row::new("Проверить отпечаток (тест P-256)")
+	Row::new("Проверить подпись на ПК")
 		.icon(Icon::Shield)
 		.on_click(|doc| {
-			super::defer(doc, test_biometric_prompt);
+			super::defer(doc, check_device_signature);
 		})
 		.mount(ui, group);
 
@@ -1451,19 +1515,66 @@ fn claim_pairing_code_direct(app: &mut Tern, code: String, device_override: Opti
 	});
 }
 
-fn test_biometric_prompt(app: &mut Tern) {
-	if let Err(err) = platform_ensure_biometric_key() {
-		toast_level(&mut app.ui, ToastLevel::Error, "Keystore ошибка", &err);
-		return;
+pub(super) fn pairing_hint(err: &str) -> Option<&'static str> {
+	match err {
+		"key_invalidated" => {
+			Some("Android отозвал ключ подписи. Привяжи телефон заново по коду с ПК.")
+		},
+		"keystore private key missing" | "setup_failed: keystore private key missing" => {
+			Some("На телефоне нет ключа подписи. Привяжи телефон заново по коду с ПК.")
+		},
+		"HTTP 401: invalid_signature" => {
+			Some("ПК не принял подпись телефона. Повтори привязку по новому коду с ПК.")
+		},
+		"HTTP 401: unknown_device" | "HTTP 401: unauthorized" => {
+			Some("ПК не распознал устройство. Повтори привязку Companion по коду с ПК.")
+		},
+		_ => None,
 	}
+}
+
+pub(super) fn signature_error(err: &str) -> &str {
+	match err {
+		"crypto_object_missing" | "empty_signature" => {
+			"Android не вернул подпись. Подтверди действие отпечатком ещё раз."
+		},
+		"cancelled" => "Подтверждение отменено.",
+		"HTTP 410: challenge_expired" => "Время подтверждения истекло. Повтори действие.",
+		_ => pairing_hint(err).unwrap_or(err),
+	}
+}
+
+fn check_device_signature(app: &mut Tern) {
+	let host = active_host(app);
+	app.phone_ui.cockpit.invalidate_signature();
+	let seq = app.phone_ui.cockpit.signature_gen;
+	set_pair_vault_state(app, "idle");
+
+	let creds = paired_credentials(app, host);
+	let endpoint = if creds.bearer.is_empty() {
+		Err(String::from("Телефон не привязан. Введи шестизначный код Companion с ПК."))
+	} else {
+		resolve_endpoint(app)
+	};
+	let endpoint = match endpoint {
+		Ok(ep) => ep,
+		Err(err) => {
+			// A tall modal can defer toasts until dismissal. Show preflight
+			// errors in the same place as the PC's response.
+			handle_reply(app, Reply::SignatureChecked { host, seq, res: Err(err) });
+			redraw_active(app);
+			return;
+		},
+	};
+	if let Some(node) = app.ui.get_element_by_id("ck-vault-status") {
+		app.ui.set_text(node, "Проверяю подпись на ПК…");
+	}
+	let title = format!("Проверить подпись · {}", current_host_label(app));
 	spawn_job(app, "tern-ck-bio-test", move || {
-		let res = platform_sign_blocking(
-			"Проверка отпечатка Tern",
-			"Тестовая аппаратная подпись ECDSA P-256",
-			"tern-biometric-selftest",
-		)
-		.map(|b64| b64.len());
-		Reply::BiometricTest(res)
+		let res = companion::check_device(&endpoint, &creds, |payload| {
+			platform_sign_blocking(&title, "Только проверка, без выключения ПК", payload)
+		});
+		Reply::SignatureChecked { host, seq, res }
 	});
 }
 
@@ -2862,6 +2973,48 @@ mod agent_command_tests {
 #[cfg(test)]
 mod pair_vault_tests {
 	use super::*;
+
+	#[test]
+	fn unpaired_signature_check_shows_recovery_inside_the_open_sheet() {
+		use crate::{session::Session, settings::Settings};
+
+		stencil_secrets::boot(stencil_window::Mode::Headless);
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let page = app.ui.body();
+		render_setup(&mut app, page);
+		let status = app.ui.get_element_by_id("ck-vault-status").expect("status");
+		let initial = app.ui.text_content(status);
+		check_device_signature(&mut app);
+		let message = app.ui.text_content(status);
+		assert_ne!(message, initial);
+		assert!(message.contains("не привязан") && message.contains("код Companion"));
+	}
+
+	#[test]
+	fn saving_another_device_clears_verification_and_ignores_the_previous_reply() {
+		use crate::{session::Session, settings::Settings};
+
+		stencil_secrets::boot(stencil_window::Mode::Headless);
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let host = active_host(&app);
+		let page = app.ui.body();
+		render_setup(&mut app, page);
+		let status = app.ui.get_element_by_id("ck-vault-status").expect("status");
+		let success = |seq| Reply::SignatureChecked { host, seq, res: Ok(()) };
+		let seq = app.phone_ui.cockpit.signature_gen;
+		handle_reply(&mut app, success(seq));
+		redraw_active(&mut app);
+		let verified = app.ui.text_content(status);
+		assert!(verified.contains("ПК принял подпись"));
+
+		let creds = Credentials { bearer: "test-token".into(), device_id: "other".into() };
+		save_creds_for_active_host(&mut app, &creds).expect("save");
+		assert_ne!(app.ui.text_content(status), verified);
+		handle_reply(&mut app, success(seq));
+		redraw_active(&mut app);
+		assert_ne!(app.ui.text_content(status), verified);
+		assert!(app.phone_ui.cockpit.status_line.is_none());
+	}
 
 	#[test]
 	fn extracts_six_alnum_tumbler_chars_and_rotates_dial() {

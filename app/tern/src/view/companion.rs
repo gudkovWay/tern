@@ -21,7 +21,7 @@ use crate::daemon::remote::PageProxy;
 
 /// Host-side loopback port of `tern-companion`.
 pub const COMPANION_PORT: u16 = 7390;
-/// 64-zero hex SHA used as `expectedHeadSha` for host power biometric challenges.
+/// Sentinel `expectedHeadSha` for device checks and host power actions.
 pub const SYSTEM_ZERO_SHA: &str =
 	"0000000000000000000000000000000000000000000000000000000000000000";
 /// Secret store key for the companion Bearer token.
@@ -72,6 +72,19 @@ impl Credentials {
 	/// Reads stored credentials scoped to `host_key` (falling back once to the
 	/// legacy global key if present for the already-paired primary host).
 	pub fn load_for(host_key: &str) -> Self {
+		Self::read_for(host_key, true)
+	}
+
+	/// A signature must use the enrollment of the selected PC, never a
+	/// global token or the desktop's loopback credentials.
+	pub(super) fn paired_for(host_key: &str) -> Self {
+		if host_key.is_empty() {
+			return Self::default();
+		}
+		Self::read_for(host_key, false)
+	}
+
+	fn read_for(host_key: &str, legacy: bool) -> Self {
 		let secrets = stencil_secrets::secrets();
 		let read_str = |k: &str| {
 			secrets
@@ -82,14 +95,20 @@ impl Credentials {
 				.map(|s| s.trim().to_owned())
 				.filter(|s| !s.is_empty())
 		};
-		let scoped_bearer = Self::scoped_key(SECRET_BEARER, host_key);
-		let scoped_device = Self::scoped_key(SECRET_DEVICE_ID, host_key);
+		let read = |base: &str| {
+			let scoped = Self::scoped_key(base, host_key);
+			read_str(&scoped).or_else(|| {
+				if legacy && scoped != base {
+					read_str(base)
+				} else {
+					None
+				}
+			})
+		};
 		#[allow(unused_mut)]
-		let mut bearer = read_str(&scoped_bearer)
-			.or_else(|| read_str(SECRET_BEARER))
-			.unwrap_or_default();
+		let mut bearer = read(SECRET_BEARER).unwrap_or_default();
 		#[cfg(desktop)]
-		if bearer.is_empty()
+		if legacy && bearer.is_empty()
 			&& let Some(home) = std::env::var_os("HOME")
 		{
 			let path = std::path::PathBuf::from(home).join(".config/tern-companion/token");
@@ -100,9 +119,7 @@ impl Credentials {
 				}
 			}
 		}
-		let device_id = read_str(&scoped_device)
-			.or_else(|| read_str(SECRET_DEVICE_ID))
-			.unwrap_or_else(|| String::from("poco"));
+		let device_id = read(SECRET_DEVICE_ID).unwrap_or_else(|| String::from("poco"));
 		Self { bearer, device_id }
 	}
 
@@ -1929,6 +1946,59 @@ pub fn challenge(
 	Ok(resp)
 }
 
+/// Verify a fresh signature against the PC's enrolled key. This action is
+/// separate from every mutation, even when testing a broken power pairing.
+pub(super) fn check_device(
+	endpoint: &Endpoint,
+	creds: &Credentials,
+	sign: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+	let device = &creds.device_id;
+	let ch = challenge(endpoint, &creds.bearer, device, "device_check", device, SYSTEM_ZERO_SHA)?;
+	let signature = sign(&ch.canonical_payload)?;
+	let raw = serde_json::to_vec(&DeviceProof {
+		device_id:         device,
+		nonce:             &ch.nonce,
+		expected_head_sha: SYSTEM_ZERO_SHA,
+		signature_der_b64: &signature,
+	})
+	.map_err(|e| format!("encode device check: {e}"))?;
+	let body = request(
+		endpoint,
+		"POST",
+		"/v1/auth/verify-device",
+		Some(&creds.bearer),
+		None,
+		Some("application/json"),
+		&raw,
+	)?;
+	check_device_reply(&body, device)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceProof<'a> {
+	device_id:         &'a str,
+	nonce:             &'a str,
+	expected_head_sha: &'a str,
+	signature_der_b64: &'a str,
+}
+
+fn check_device_reply(body: &[u8], device: &str) -> Result<(), String> {
+	#[derive(Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Verified<'a> {
+		ok:        bool,
+		device_id: &'a str,
+	}
+	let reply: Verified<'_> =
+		serde_json::from_slice(body).map_err(|e| format!("invalid device check JSON: {e}"))?;
+	if !reply.ok || reply.device_id != device {
+		return Err(String::from("device check mismatch"));
+	}
+	Ok(())
+}
+
 /// Lists GitLab MRs for `repo`.
 ///
 /// # Errors
@@ -2222,6 +2292,13 @@ pub fn system_noise_mode(
 	serde_json::from_slice(&body).map_err(|e| format!("invalid noise-mode JSON: {e}"))
 }
 
+#[derive(Serialize)]
+struct PowerRequest<'a> {
+	action: &'a str,
+	#[serde(flatten)]
+	proof:  DeviceProof<'a>,
+}
+
 /// Executes a biometric-signed host power action via `POST /v1/system/shutdown`.
 ///
 /// # Errors
@@ -2235,21 +2312,9 @@ pub fn system_shutdown(
 	expected_head_sha: &str,
 	signature_der_b64: &str,
 ) -> Result<SystemShutdownResp, String> {
-	#[derive(Serialize)]
-	#[serde(rename_all = "camelCase")]
-	struct Body<'a> {
-		action:            &'a str,
-		device_id:         &'a str,
-		nonce:             &'a str,
-		expected_head_sha: &'a str,
-		signature_der_b64: &'a str,
-	}
-	let raw = serde_json::to_vec(&Body {
+	let raw = serde_json::to_vec(&PowerRequest {
 		action: action.as_str(),
-		device_id,
-		nonce,
-		expected_head_sha,
-		signature_der_b64,
+		proof:  DeviceProof { device_id, nonce, expected_head_sha, signature_der_b64 },
 	})
 	.map_err(|e| format!("encode shutdown body: {e}"))?;
 	let body = request(
@@ -2261,7 +2326,12 @@ pub fn system_shutdown(
 		Some("application/json"),
 		&raw,
 	)?;
-	serde_json::from_slice(&body).map_err(|e| format!("invalid shutdown JSON: {e}"))
+	let reply: SystemShutdownResp =
+		serde_json::from_slice(&body).map_err(|e| format!("invalid shutdown JSON: {e}"))?;
+	if !reply.ok || reply.action != action.as_str() {
+		return Err(String::from("ПК не подтвердил запрошенную команду"));
+	}
+	Ok(reply)
 }
 
 /// Minimal HTTP/1.1 request over either a `PageProxy` (`CONNECT` tunnel) or
@@ -2472,6 +2542,48 @@ fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod system_tests {
 	use super::*;
+
+	#[test]
+	fn device_checks_never_borrow_a_different_hosts_legacy_token() {
+		stencil_secrets::boot(stencil_window::Mode::Headless);
+		let creds = Credentials { bearer: "test-token".into(), device_id: "phone-a".into() };
+		creds.save().expect("legacy token");
+		creds.save_for("pc-a").expect("paired host");
+		assert!(Credentials::paired_for("pc-b").bearer.is_empty());
+		assert!(Credentials::paired_for("").bearer.is_empty());
+		assert_eq!(Credentials::paired_for("pc-a").bearer, creds.bearer);
+		assert_eq!(Credentials::paired_for("pc-a").device_id, creds.device_id);
+	}
+
+	#[test]
+	fn a_device_check_has_no_power_action_and_the_signed_fields_stay_flat() {
+		let proof = DeviceProof {
+			device_id:         "phone",
+			nonce:             "once",
+			expected_head_sha: SYSTEM_ZERO_SHA,
+			signature_der_b64: "test",
+		};
+		let mut fields = serde_json::json!({
+			"deviceId": "phone", "nonce": "once", "expectedHeadSha": SYSTEM_ZERO_SHA,
+			"signatureDerB64": "test",
+		});
+		assert_eq!(serde_json::to_value(&proof).expect("check"), fields);
+		fields["action"] = serde_json::json!("poweroff");
+		let request = PowerRequest { action: SystemPowerAction::Poweroff.as_str(), proof };
+		assert_eq!(serde_json::to_value(request).expect("shutdown"), fields);
+	}
+
+	#[test]
+	fn device_check_requires_explicit_confirmation_for_the_paired_device() {
+		assert!(check_device_reply(br#"{"ok":true,"deviceId":"phone"}"#, "phone").is_ok());
+		for reply in [
+			r#"{"ok":false,"deviceId":"phone"}"#,
+			r#"{"ok":true,"deviceId":"other"}"#,
+			r#"{"ok":true}"#,
+		] {
+			assert!(check_device_reply(reply.as_bytes(), "phone").is_err(), "{reply}");
+		}
+	}
 
 	#[test]
 	fn parses_system_stats_contract() {
