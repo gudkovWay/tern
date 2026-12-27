@@ -26,6 +26,8 @@ work=$(mktemp -d)
 remote=/data/local/tmp/stencil-ime-test
 trap 'rm -rf "$work"; adb shell rm -rf "$remote" >/dev/null 2>&1 || true' EXIT
 
+mkdir -p "$work/res"
+cp -R app/tern/assets/icon/android/. "$work/res/"
 python3 tools/android/notification-resources.py "$work/res"
 cat >"$work/AndroidManifest.xml" <<'EOF'
 <manifest package="so.stencil.platform" />

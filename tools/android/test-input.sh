@@ -36,6 +36,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)
+mkdir -p "$work/res"
+cp -R app/tern/assets/icon/android/. "$work/res/"
 python3 tools/android/notification-resources.py "$work/res"
 cat >"$work/AndroidManifest.xml" <<'EOF'
 <manifest package="so.stencil.platform" />
