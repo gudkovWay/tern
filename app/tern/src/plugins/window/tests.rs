@@ -883,17 +883,22 @@ fn safe_window_apply_keeps_running_plugin_on_broken_candidate_and_records_window
 	.expect("v1");
 
 	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
-	let paths = Paths { plugins: plugins_dir.clone(), data: dir.path().join("data") };
-	app.plugins.registry.paths = Some(paths);
 	app.plugins.registry.live = true;
 
+	fn call(app: &mut Tern, request: WindowCall) -> WindowReply {
+		let json = serde_json::to_string(&request).unwrap();
+		serde_json::from_str(&handle_window_call(app, &json)).unwrap()
+	}
+	let apply = |app: &mut Tern, revision| {
+		call(app, WindowCall::Apply {
+			plugin: String::from("safe"),
+			revision,
+			dir: Some(pkg_dir.to_str().unwrap().to_owned()),
+			catalog: None,
+		})
+	};
 	let rev1 = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
-	let first = handle_window_call(&mut app, &WindowCall::Apply {
-		plugin:   String::from("safe"),
-		revision: rev1.clone(),
-		dir:      None,
-		catalog:  None,
-	});
+	let first = apply(&mut app, rev1);
 	assert!(matches!(first, WindowReply::Apply { status: FacetStatus::Active, .. }), "{first:?}");
 	let win = WinInput::of(&app.session);
 	assert_eq!(app.plugins.window_title(&win).as_deref(), Some("V1"));
@@ -906,12 +911,7 @@ fn safe_window_apply_keeps_running_plugin_on_broken_candidate_and_records_window
 	)
 	.expect("broken");
 	let rev_bad = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
-	let bad = handle_window_call(&mut app, &WindowCall::Apply {
-		plugin:   String::from("safe"),
-		revision: rev_bad.clone(),
-		dir:      None,
-		catalog:  None,
-	});
+	let bad = apply(&mut app, rev_bad.clone());
 	match bad {
 		WindowReply::Apply { status, diagnostics, .. } => {
 			assert_eq!(status, FacetStatus::Failed);
@@ -932,7 +932,7 @@ fn safe_window_apply_keeps_running_plugin_on_broken_candidate_and_records_window
 	);
 
 	// Errors query returns the recorded window diagnostic for that revision.
-	let errs = handle_window_call(&mut app, &WindowCall::Errors {
+	let errs = call(&mut app, WindowCall::Errors {
 		plugin:   Some(String::from("safe")),
 		revision: Some(rev_bad.clone()),
 	});
@@ -950,12 +950,7 @@ fn safe_window_apply_keeps_running_plugin_on_broken_candidate_and_records_window
 	)
 	.expect("v2");
 	let rev2 = tern_plugins::live::fingerprint_dir(&pkg_dir).unwrap().revision;
-	let good = handle_window_call(&mut app, &WindowCall::Apply {
-		plugin:   String::from("safe"),
-		revision: rev2,
-		dir:      None,
-		catalog:  None,
-	});
+	let good = apply(&mut app, rev2);
 	assert!(matches!(good, WindowReply::Apply { status: FacetStatus::Active, .. }), "{good:?}");
 	assert_eq!(app.plugins.window_title(&win).as_deref(), Some("V2"));
 }

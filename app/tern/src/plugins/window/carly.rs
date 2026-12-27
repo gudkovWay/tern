@@ -656,6 +656,9 @@ mod tests {
 				skip: 0,
 				vm: plugin,
 				dir: dir.0.clone(),
+				revision: String::new(),
+				window_entry: None,
+				diagnostics: Rc::clone(&app.plugins.registry.diagnostics),
 				handlers,
 				ui: Vec::new(),
 			});
