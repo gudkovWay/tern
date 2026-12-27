@@ -508,28 +508,34 @@ pub fn dismiss(st: &mut State, ui: &mut Document) -> bool {
 	!open.is_empty()
 }
 
-/// Bounds an open HUD popover by its pane.
-///
-/// Bounds an open HUD popover by the pane: it opens up from the pill and
-/// ends [`POP_MARGIN`] under the top of the layer region (which covers the
-/// pane), so a long list scrolls inside it instead of running off the pane
-/// (`--sf-ck-room`, which its CSS `max-height` reads).
+/// Keeps the HUD popover above its pill and within the pane. A long list
+/// scrolls inside it (`--sf-ck-room`, which its CSS `max-height` reads).
 pub fn fit(cx: &mut Cx<'_>, _node: &Node, m: &mut Mounted) {
 	let ui = &mut *cx.ui;
 	let Some(pop) = open_pop(ui, m) else {
 		return;
 	};
 	let (layer, pop_r) = (ui.rect_now(cx.st.regions[2]).raw(), ui.rect_now(pop).raw());
-	if layer.h <= 0.0 || pop_r.h <= 0.0 {
+	if layer.w <= 0.0 || layer.h <= 0.0 || pop_r.h <= 0.0 {
 		return;
 	}
-	let room = (cx.st.css(pop_r.y + pop_r.h - layer.y) - POP_MARGIN)
+	// The pill can sit well in from the right edge. Slide the popover before
+	// shrinking it. Use the CSS width, not an animated or capped box.
+	let hud = ui.rect_now(m.el).raw();
+	let width = cx.st.css(ui.node(pop).style().computed.px(P::Width, hud.w));
+	let span = (cx.st.css(layer.w) - 2.0 * POP_MARGIN).max(0.0);
+	let edge = cx.st.css(hud.right() - layer.x) - POP_MARGIN;
+	let right = edge - edge.clamp(width.min(span), span);
+	let room = (cx.st.css(pop_r.bottom() - layer.y) - POP_MARGIN)
 		.floor()
 		.max(0.0);
-	ui.style(pop).var("--sf-ck-room", Length::Px(room));
+	ui.style(pop)
+		.set(P::MaxWidth, span)
+		.set(P::Right, right)
+		.var("--sf-ck-room", Length::Px(room));
 }
 
-/// The least gap between a HUD popover and the pane's top (CSS px).
+/// The least gap between a HUD popover and the pane's top and sides (CSS px).
 const POP_MARGIN: f32 = 8.0;
 
 /// Draws the `full` list into `parent`.

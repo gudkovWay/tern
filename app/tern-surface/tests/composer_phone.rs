@@ -231,6 +231,40 @@ fn without_agents_the_hold_asks_for_paste() {
 	assert!(paste);
 }
 
+#[test]
+fn the_hud_todo_popover_fits_the_phone_and_tracks_resizes_while_open() {
+	let mut line = activity();
+	line["c"].as_array_mut().expect("activity children").push(json!({
+		"id": "todo", "k": "checklist", "p": {"mode": "hud", "role": "omp.hud.todo",
+			"phases": [{"id": "0", "title": "Plan", "items": [
+				{"id": "0.0", "text": "Finish the remaining shots and review the whole cut", "status": "active"},
+			]}]},
+	}));
+	let mut p = phone(vec![line]);
+	p.app.ui.set_viewport(400.0, 870.0, 3.0);
+	p.app.ui.set_style(p.host, "height:600px".to_owned());
+	focus(&mut p, false);
+	let todo = p.el("todo").expect("todo");
+	let pill = p.child(todo, "sf-ck-pill");
+	let at = p.middle(pill);
+	p.tap_at(at);
+	p.sync();
+	let pop = p.child(todo, "sf-ck-pop");
+	for width in [400.0, 320.0, 800.0] {
+		p.app.ui.set_viewport(width, 870.0, 3.0);
+		p.sync();
+		p.pass(400.0);
+		let r = p.app.ui.rect(pop).raw();
+		let b = p.app.ui.rect(pill).raw();
+		assert!(r.h > 0.0 && r.bottom() <= b.y, "open over its pill: {r:?} {b:?}");
+		assert!(r.x >= 7.5 && r.right() <= width - 7.5, "inside {width}: {r:?}");
+		assert!((r.w - (width - 16.0).min(360.0)).abs() < 0.5, "use the room: {r:?}");
+		if width > 400.0 {
+			assert!((r.right() - b.right()).abs() < 0.5, "back at the pill: {r:?} {b:?}");
+		}
+	}
+}
+
 /// Folded, omp's status shows in the pill, not over it: it stays there as
 /// omp updates it, the line it left takes no room, and it goes back over
 /// the composer once the composer opens again.
