@@ -142,6 +142,8 @@ fn main() {
 				images: None,
 				images_version: 0,
 				attach: false,
+				voice: false,
+				enhance: false,
 				draft_editor: false,
 				web: None,
 			};
