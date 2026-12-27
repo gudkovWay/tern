@@ -305,6 +305,15 @@ fn run_chat(
 	});
 	let mcp_servers = mcp_servers(settings, &agent.id);
 	let host_tools = host_tools(settings, &agent.id);
+	let forward = chat.forward;
+	#[cfg(target_os = "linux")]
+	let forward = {
+		let mut forward = forward;
+		if in_pane {
+			forward.env.extend(crate::agent_routes::agent_env(&agent.id));
+		}
+		forward
+	};
 	// The chat creates it when it first writes there.
 	let state_dir =
 		crate::daemon::state_dir().map_or_else(|| dirs.cache.join("state"), |dir| dir.join("acp"));
@@ -334,7 +343,7 @@ fn run_chat(
 		show_thinking: settings.show_claude_thinking,
 		host_tools,
 		state_dir,
-		forward: chat.forward,
+		forward,
 	})
 }
 
@@ -384,7 +393,11 @@ fn switch(target: Target) -> ExitCode {
 /// would have run without Tern's wrapper.
 fn passthrough(cli: &str, args: &[impl AsRef<OsStr>]) -> ExitCode {
 	match exec::command(cli) {
-		Ok(mut command) => exec::replace(command.args(args), cli),
+		Ok(mut command) => {
+			#[cfg(target_os = "linux")]
+			command.envs(crate::agent_routes::agent_env(cli));
+			exec::replace(command.args(args), cli)
+		},
 		Err(code) => code,
 	}
 }

@@ -187,6 +187,8 @@ impl Daemon {
 			reopens: None,
 		};
 		let identity = source.identity.clone();
+		#[cfg(target_os = "linux")]
+		crate::agent_routes::inherit(block, pane).map_err(ForkError::Failed)?;
 		self
 			.start(&spawn, identity, window.clone())
 			.map_err(ForkError::Failed)?;

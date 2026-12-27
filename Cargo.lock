@@ -9847,6 +9847,7 @@ dependencies = [
  "flate2",
  "flume",
  "getrandom 0.4.3",
+ "hmac 0.13.0",
  "jiff",
  "js-sys",
  "libc",

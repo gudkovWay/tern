@@ -500,6 +500,20 @@ fn launcher(shell: Flavor, exe: Option<&str>) -> String {
 	line
 }
 
+/// Route a native AGY block through the same typed entry as interactive
+/// shells, including its non-ACP passthrough. Never wrap a compound command.
+#[cfg(target_os = "linux")]
+pub(super) fn routed_agy(program: &str, args: &[String]) -> Option<Vec<String>> {
+	let shell = Flavor::of(program)?;
+	let at = args.iter().position(|a| a == "-c")? + 1;
+	if args.get(at)?.trim() != "agy" {
+		return None;
+	}
+	let mut own = args.to_vec();
+	own[at] = format!("{} --typed=agy", acp_launcher(shell));
+	Some(own)
+}
+
 /// `args` of shell `program` with their `tern acp` command run through
 /// [`acp_launcher`].
 ///
@@ -2488,6 +2502,13 @@ mod tests {
 		assert_eq!(launcher(Flavor::Posix, None), "tern acp");
 		// Only the `tern acp` Tern writes moves to it, in shells it quotes for.
 		let block = own(&["-l", "-c", "tern acp gemini"]);
+		#[cfg(target_os = "linux")]
+		{
+			let args = own(&["-l", "-c", "agy"]);
+			let routed = routed_agy("/usr/bin/fish", &args).unwrap();
+			assert!(routed[2].ends_with(" acp --typed=agy"));
+			assert!(routed_agy("/bin/bash", &own(&["-c", "agy && git status"])).is_none());
+		}
 		let ran = own_acp("/bin/zsh", &block).expect("runs this executable");
 		assert_eq!(ran, own(&["-l", "-c", &format!("{} gemini", acp_launcher(Flavor::Posix))]));
 		for command in ["tern acpx", "omp", "tern open", " tern acp"] {

@@ -55,6 +55,8 @@ pub mod account;
 pub mod acp;
 #[cfg(native)]
 pub mod activity;
+#[cfg(target_os = "linux")]
+mod agent_routes;
 pub mod agent_snapshot;
 #[cfg(desktop)]
 pub mod agents;

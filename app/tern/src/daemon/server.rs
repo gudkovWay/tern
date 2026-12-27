@@ -4160,8 +4160,18 @@ impl Daemon {
 		}
 		env.extend_from_slice(extra_env);
 		self.filter_spawn(&mut program, &mut args, &mut cwd, &mut env);
+		#[cfg(target_os = "linux")]
+		crate::agent_routes::pane_env(spawn.pane, &mut env);
 		// The pane keeps `args` as written: a restore reads them back.
 		let run = state::own_acp(&program, &args);
+		#[cfg(target_os = "linux")]
+		let run = run.or_else(|| {
+			if settings.agents.auto_acp == Some(false) && env.iter().any(|(k, _)| k == "OMP_HOST_SOCKET") {
+				state::routed_agy(&program, &args)
+			} else {
+				None
+			}
+		});
 		#[cfg(desktop)]
 		let run = run.or_else(|| state::omp_note(&program, &args));
 		let argv: Vec<&str> = run

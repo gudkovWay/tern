@@ -48,6 +48,8 @@ impl Daemon {
 			return self.start(spawn, identity, window);
 		};
 		// The plugins' `reopen` filters and its resume file name the new block.
+		#[cfg(target_os = "linux")]
+		crate::agent_routes::inherit(closed.pane, spawn.pane)?;
 		closed.pane = spawn.pane;
 		let restart = self.restart_plan(&closed, closed.command.is_some());
 		let agent = closed.args.iter().any(|a| a == "-c");
