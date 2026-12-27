@@ -1,0 +1,14 @@
+schema = 1
+id = "incy-us"
+name = "AI Routes"
+version = "0.3.0"
+description = "Per-pane agent routes, upstream checks and connection history."
+icon = "wifi"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "egress"
+title = "AI Routes"
+icon = "list"
+palette = true

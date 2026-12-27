@@ -722,6 +722,21 @@ tern.chrome.widget("trend", {
 "#;
 
 #[test]
+fn ai_routes_widget_registers_without_a_running_router() {
+	use tern::{plugins, session::Session, settings::Settings, view::Tern};
+
+	let dir = tempfile::tempdir().unwrap();
+	let source = checkout::crate_dir().join("../../sdk/plugins/examples/ai-routes");
+	copy_dir(&source, &dir.path().join("incy-us"));
+	plugins::use_dir(dir.path().to_path_buf());
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	plugins::reload(&mut app);
+	let view = app.plugins.widget("incy-us", "us", None).expect("AI Routes widget");
+	assert_eq!(view.text, "Routes …");
+	assert_eq!(view.card.len(), 1);
+}
+
+#[test]
 fn window_plugins_offer_widgets_that_render_for_the_bar() {
 	use tern::{
 		plugins::{self, WidgetDecl},
