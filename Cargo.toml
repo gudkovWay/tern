@@ -1196,7 +1196,8 @@ opt-level = 3
 
 # tern (~640k lines) is the last unit of every build and test run, and
 # the lib and its unit tests compile on one frontend thread each. The parallel
-# frontend checks it 2-2.5x faster (48 s -> 21 s with 8 threads under load).
+# frontend checks it faster while `-Zthreads=4` cuts peak RSS vs 8 threads on
+# 32 GiB hosts without hurting wall time.
 # It makes the .rmeta nondeterministic, which costs cache hits only for the
 # binaries and tests above it, and those rebuild whenever it changes anyway.
 # Its code is glue over the framework crates, where the hot loops live, so it
@@ -1204,7 +1205,7 @@ opt-level = 3
 # 12 s (the whole unit 158 s -> 62 s) and those tests run no slower.
 [profile.dev.package.tern]
 opt-level = 0
-rustflags = ["-Zthreads=8"]
+rustflags = ["-Zthreads=4"]
 
 # Keep codegen cheap in the app and plugin consumers while optimizing the
 # engines they call. Canvas recognition and Lens output parsing also benefit
@@ -1257,9 +1258,10 @@ rustflags = ["-Zthreads=8"]
 # Fast local release builds (desktop `wt ship` and local Android iteration):
 # inherits `release` so hot render/text/layout engines and third-party
 # dependencies keep opt-level 3, while turning ThinLTO off and raising
-# codegen-units to 256 for fast incremental rebuilds. `tern` itself builds at
-# opt-level 1 with the parallel frontend (-Zthreads=8); `release`, `ci`,
-# `ship`, and `release-profiling` stay untouched.
+# codegen-units to 256 for fast rebuilds. `tern` itself is glue over those
+# hot crates, so it builds at opt-level 0 with the parallel frontend
+# (-Zthreads=4); `release`, `ci`, `ship`, and `release-profiling` stay
+# untouched.
 [profile.local-release]
 inherits = "release"
 lto = "off"
@@ -1267,9 +1269,9 @@ codegen-units = 256
 strip = "symbols"
 
 [profile.local-release.package.tern]
-opt-level = 1
+opt-level = 0
 codegen-units = 256
-rustflags = ["-Zthreads=8"]
+rustflags = ["-Zthreads=4"]
 
 # What CI ships (tools/build/package-tern.sh): `release` with panic and
 # #[track_caller] locations redacted by -Zlocation-detail=none. stencil_shipping
