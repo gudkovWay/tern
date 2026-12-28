@@ -910,7 +910,8 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("alt+e", Action::Run(Command::EnhancePrompt)),
 	// 60-second ephemeral Instant Recall ("Что мелькнуло?").
 	("alt+r", Action::Run(Command::InstantRecall)),
-	// Universal collision-free handoff staging (draft / stage & run); active only while a handoff waits.
+	// Destination, draft and explicit run; only while a handoff waits.
+	("ctrl+alt+i", Action::Run(Command::PickHandoffTarget)),
 	("alt+i", Action::Run(Command::StageHandoff)),
 	("alt+shift+i", Action::Run(Command::RunHandoff)),
 	// Inline AI Edit: ⌘K is Tern's global Command Palette, so ⌘I / Ctrl+I
@@ -2652,7 +2653,9 @@ mod tests {
 			Action::Run(Command::KeepQuick) => return (&[Place::Terminal], true),
 			Action::Run(Command::ReopenNote) => return (ALL, true),
 			// Only while a pending handoff item waits in `#tn-handoff`.
-			Action::Run(Command::StageHandoff | Command::RunHandoff) => return (ALL, true),
+			Action::Run(Command::PickHandoffTarget | Command::StageHandoff | Command::RunHandoff) => {
+				return (ALL, true);
+			},
 			// Only while a composer holds a draft or the draft editor is
 			// open.
 			Action::Run(Command::EditDraft) => return (&[Place::Terminal], true),

@@ -66,8 +66,11 @@ pub enum Command {
 	/// Open Instant Recall ("Что мелькнуло?") showing recent 60s ephemeral memory (`Alt+R`).
 	#[key(text = "Recall · Что мелькнуло?", icon = Icon::Eye)]
 	InstantRecall,
+	/// Pick a chat or a launch location without submitting the pending handoff.
+	#[key(text = "Handoff · Выбрать чат или папку", icon = Icon::Message)]
+	PickHandoffTarget,
 	/// Stage the active Telegram/phone handoff bundle as an editable draft (`Alt+I`).
-	#[key(text = "Handoff · Вставить черновик", icon = Icon::Sparkle)]
+	#[key(text = "Handoff · Вставить черновик", icon = Icon::Clipboard)]
 	StageHandoff,
 	/// Stage and immediately run the active Telegram/phone handoff bundle (`Alt+Shift+I`).
 	#[key(text = "Handoff · Запустить сразу", icon = Icon::Send)]
@@ -1693,7 +1696,9 @@ impl Command {
 			#[cfg(not(native))]
 			Self::EnhancePrompt => false,
 			Self::InstantRecall => cfg!(native),
-			Self::StageHandoff | Self::RunHandoff => super::recall::has_pending_handoff(app),
+			Self::PickHandoffTarget | Self::StageHandoff | Self::RunHandoff => {
+				super::recall::has_pending_handoff(app)
+			},
 			Self::InlineAiEdit | Self::TriggerEditPrediction => super::file::inline_ai::available(app),
 			Self::ToggleEditPredictions => true,
 			Self::MacosPermissions => cfg!(target_os = "macos"),
@@ -2034,6 +2039,11 @@ impl Command {
 			},
 			Self::InstantRecall => {
 				super::recall::toggle(app);
+				return;
+			},
+			Self::PickHandoffTarget => {
+				#[cfg(desktop)]
+				super::recall::pick_handoff_target(app);
 				return;
 			},
 			Self::StageHandoff => {

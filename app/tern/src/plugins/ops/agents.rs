@@ -257,7 +257,8 @@ pub fn start_with_options(app: &mut Tern, opts: StartOptions) -> Result<u64, Str
 ///
 /// # Errors
 ///
-/// Pane missing, exited, failing, or already carrying queued work.
+/// Pane missing, exited, failing, already carrying queued work, or not
+/// ready now. A handoff to an existing chat must not outlive its editor.
 pub fn stage_into_existing_pane(
 	session: &mut Session,
 	id: u64,
@@ -292,20 +293,13 @@ pub fn stage_into_existing_pane(
 				.into_owned(),
 		);
 	}
+	let delivery = ready_for(pane, prompt.as_deref(), !attachments.is_empty(), draft_only)?
+		.ok_or_else(|| String::from("Поле ввода пока недоступно"))?;
 	if let Some(origin) = origin {
 		pane.agent.origin = Some(origin);
 	}
-	if let Some(delivery) = ready_for(pane, prompt.as_deref(), !attachments.is_empty(), draft_only)?
-	{
-		deliver_staged(pane, prompt.as_deref(), &attachments, delivery);
-		bind_origin_if_ready(pane);
-	} else {
-		pane.agent.prompt = prompt;
-		pane.agent.attachments = attachments;
-		pane.agent.draft_only = draft_only;
-		pane.agent.pending = !draft_only;
-		session.wake_pane(id);
-	}
+	deliver_staged(pane, prompt.as_deref(), &attachments, delivery);
+	bind_origin_if_ready(pane);
 	Ok(())
 }
 
@@ -620,8 +614,8 @@ fn type_prompt(pane: &mut Pane, prompt: &str, delivery: Delivery) {
 }
 
 /// Focus-independent staging of attachments (one OSC 5522 paste per raster
-/// picture so every PNG mounts as a visual composer chip) followed by either
-/// an unsent draft (`ev: "draft"` / `"edit"`) or a submission (`ev: "send"`).
+/// picture so every PNG mounts as a visual composer chip) and either an
+/// unsent draft (`ev: "draft"` / `"edit"`) or a submission (`ev: "send"`).
 fn deliver_staged(
 	pane: &mut Pane,
 	prompt: Option<&str>,
@@ -629,6 +623,11 @@ fn deliver_staged(
 	delivery: Delivery,
 ) {
 	let term = pane.term.as_mut().expect("ready agent");
+	// An edit refers to the editor length we observed. Pasting even the first
+	// image inserts a chip in omp's text and invalidates that length.
+	if let Delivery::NativeDraft(event) = &delivery {
+		term.respond(|screen| screen.surface_event(event));
+	}
 	#[cfg(native)]
 	{
 		let paste_events = term.screen().paste_events();
@@ -646,11 +645,7 @@ fn deliver_staged(
 	let _ = attachments;
 
 	match delivery {
-		Delivery::NativeDraft(event) => {
-			term.respond(|screen| screen.surface_event(&event));
-			pane.agent.pending = false;
-		},
-		Delivery::AttachmentsOnly => {
+		Delivery::NativeDraft(_) | Delivery::AttachmentsOnly => {
 			pane.agent.pending = false;
 		},
 		Delivery::PtyDraft => {

@@ -44,6 +44,52 @@
 			}
 		}
 	}
+	/* The handoff picker replaces the corner card, on the same baseline.
+	   Keep pane location and path on distinct lines even with identical titles. */
+	&.anchored.handoff .tn-pk {
+		top: auto;
+		left: auto;
+		right: 16px;
+		bottom: 36px;
+		width: min(470px, calc(100vw - 32px));
+		transform: none;
+		transform-origin: 100% 100%;
+		.ck-top {
+			height: 44px;
+			input {
+				font-size: 14px;
+				&::placeholder {
+					color: var(--t2);
+				}
+			}
+		}
+		.ck-foot {
+			display: none;
+		}
+		.ck-list {
+			max-height: min(380px, 52vh, calc(100vh - 100px));
+		}
+		.tn-pk-item {
+			height: 48px;
+			gap: 8px;
+			.ck-label {
+				font-weight: 500;
+				line-height: 18px;
+			}
+			.ck-sub {
+				display: block;
+				margin-left: 0;
+				font: 400 var(--fs-meta) / var(--lh-chrome) var(--sans);
+				color: var(--t2);
+				overflow: hidden;
+				text-overflow: ellipsis;
+				-stencil-ellipsis-at: path;
+			}
+		}
+		.tn-pk-check {
+			color: var(--t1);
+		}
+	}
 }
 .tn-pk-ic {
 	display: grid;

@@ -3619,7 +3619,7 @@ fn editing_id(surfaces: &stencil_term::Surfaces) -> Option<SurfaceId> {
 /// Whether the chat works on a turn: its dock holds the working row
 /// ([`part::Chat::Working`]), which the phone's back pill names the turn of
 /// ([`Grid::set_live`]).
-fn working(surface: &stencil_term::Surface) -> bool {
+pub(super) fn working(surface: &stencil_term::Surface) -> bool {
 	let doc = surface.doc();
 	let mut stack: Vec<_> = doc.get("dock").into_iter().collect();
 	while let Some(node) = stack.pop() {

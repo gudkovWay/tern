@@ -10,14 +10,13 @@
 //! - Unified non-modal `#tn-handoff` queue (`VecDeque` + lazy ACK only once
 //!   actually staged or explicitly dismissed):
 //!   - Never steals bare `Enter` or keyboard focus from busy panes.
-//!   - Floats in the corner with smart busy-safe targets + clickable chips
-//!     (`Новый таб: <repo>`, `~`, `Сплит`, open idle tab, quiet `omp` toggle,
-//!     default `agy`).
+//!   - Shows the destination before insertion. The native picker searches
+//!     open chats by folder, title or split position (`Ctrl+Alt+I`).
 //!   - Morphs inline above the composer when the user reflexively opens a
 //!     fresh empty tab/split (`Ctrl+A C` / `Ctrl+A \`) within 60 s of an
 //!     incoming handoff, disappearing automatically on the first manually typed
 //!     character.
-//!   - Universal collision-free hotkeys: `Alt+I` (stage editable draft + all
+//!   - `Alt+I` (stage editable draft + all
 //!     binary attachments) and `Alt+Shift+I` (stage & run immediately).
 
 #[cfg(desktop)]
@@ -54,6 +53,13 @@ use crate::{
 	session::{AgentOrigin, Pane},
 	settings::AgentPlacement,
 };
+
+#[cfg(desktop)]
+mod target;
+#[cfg(desktop)]
+use target::{HandoffTarget, chat_blocker, resolve_handoff_target};
+#[cfg(desktop)]
+pub(super) use target::{Destination, pick_handoff_target, select_destination};
 
 const SHEET: Sheet = sheet!("../../styles/recall.css");
 
@@ -103,19 +109,6 @@ impl HandoffAgent {
 }
 
 #[cfg(desktop)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HandoffTarget {
-	/// Attach directly into an open, verified-idle, empty agent pane.
-	Pane(u64),
-	/// Spawn a fresh tab (`Ctrl+A C` equivalent) in the chosen directory.
-	NewTab(PathBuf),
-	/// Spawn a right split (`Ctrl+A \` equivalent) in the chosen directory.
-	Split(PathBuf),
-	/// Replace a freshly opened lone idle shell tab in-place with an agent.
-	ReplaceFreshShell(PathBuf),
-}
-
-#[cfg(desktop)]
 #[derive(Clone, Debug)]
 struct QueuedHandoff {
 	item:            HandoffItem,
@@ -129,8 +122,7 @@ struct StagedPayload {
 	item_id:    String,
 	draft_only: bool,
 	target:     HandoffTarget,
-	agent:      HandoffAgent,
-	files:      Result<Vec<PathBuf>, String>,
+	focus:      Option<u64>,
 }
 
 #[cfg(native)]
@@ -145,7 +137,7 @@ enum Reply {
 		targets: Option<WorkspaceTargets>,
 	},
 	#[cfg(desktop)]
-	AttachmentsReady(StagedPayload),
+	AttachmentsReady(Result<Vec<PathBuf>, String>),
 }
 
 /// Instant Recall & Unified Morphing Handoff Receiver state mounted on [`Tern`].
@@ -176,13 +168,14 @@ pub struct Recall {
 	#[cfg(desktop)]
 	inline_active_key:   Option<(u64, Option<stencil_term::SurfaceId>)>,
 	#[cfg(desktop)]
-	staging_in_flight:   bool,
+	staging:             Option<StagedPayload>,
+	/// One physical press may consume at most one queue entry.
+	#[cfg(desktop)]
+	pub(super) handoff_key: Option<Key>,
 	#[cfg(desktop)]
 	handoff_in_flight:   bool,
 	#[cfg(desktop)]
 	handoff_timer:       Option<TimerId>,
-	#[cfg(desktop)]
-	last_handoff_render: String,
 	#[cfg(native)]
 	reply_timer:         Option<TimerId>,
 	#[cfg(native)]
@@ -234,7 +227,8 @@ pub fn mount(app: &mut Tern) {
 	);
 	let mut handoff_root = NodeId::default();
 	ui!(retain &mut app.ui, body =>
-		<div ref={&mut handoff_root} id="tn-handoff" role="status" aria-live="polite" hidden/>
+		<div ref={&mut handoff_root} id="tn-handoff" role="region" aria-label="Входящий пакет"
+			on:pointerdown={|_, ev| ev.keep_focus()} hidden/>
 	);
 	app.recall.root = root;
 	app.recall.card = card;
@@ -345,46 +339,58 @@ pub fn escape_inline_handoff(app: &mut Tern) -> bool {
 pub fn stage_active_handoff(app: &mut Tern, draft_only: bool) {
 	#[cfg(desktop)]
 	{
-		if app.recall.staging_in_flight || super::phone::on(app) {
+		if app.recall.staging.is_some() || super::phone::on(app) || super::picker::picking_handoff(app) {
 			return;
 		}
-		let Some(front) = app.recall.pending_handoffs.front().cloned() else {
+		let Some(front) = app.recall.pending_handoffs.front() else {
 			return;
 		};
-		let target = resolve_handoff_target(app, &front);
-		let agent = front.agent;
+		let target = resolve_handoff_target(app, front);
+		if target.blocker(app, &front.item).is_some()
+			|| (front.override_target.is_none() && is_suppressed_fresh_pane(app, front))
+		{
+			pick_handoff_target(app);
+			return;
+		}
+		let payload = StagedPayload {
+			item_id: front.item.id.clone(),
+			draft_only,
+			target,
+			focus: app.session.focus_id(),
+		};
 		if front.item.attachments.is_empty() {
-			execute_handoff_staging(app, front.item.id, draft_only, target, agent, Vec::new());
+			execute_handoff_staging(app, payload, Vec::new());
 			return;
 		}
-		// Download binary attachment handles off the UI thread (respecting 8 MiB cap).
-		let creds = Credentials::load_for("local");
-		if creds.bearer.is_empty() {
-			execute_handoff_staging(app, front.item.id, draft_only, target, agent, Vec::new());
+
+		// Freeze both the conversation and the attachment set for this attempt.
+		let bearer = (!app.session.ephemeral()).then(|| Credentials::load_for("local").bearer);
+		let Some(bearer) = bearer.filter(|s| !s.is_empty()) else {
+			handoff_error(app, "Нет подключения к Companion. Вложения остались в очереди");
 			return;
-		}
+		};
+		let attachments = front.item.attachments.clone();
+		let item_id = payload.item_id.clone();
 		ensure_channel(app);
 		let Some(tx) = app.recall.tx.clone() else {
 			return;
 		};
-		app.recall.staging_in_flight = true;
-		render_handoff(app);
 		let wake = app.session.waker();
-		let bearer = creds.bearer;
-		let item_id = front.item.id.clone();
-		let attachments = front.item.attachments.clone();
-		let _ = stencil_thread::Builder::new("tern-handoff-stage", stencil_thread::Qos::User)
+		if let Err(err) = stencil_thread::Builder::new("tern-handoff-stage", stencil_thread::Qos::User)
 			.spawn(move || {
 				let files = download_attachments_to_cache(&bearer, &item_id, &attachments);
-				let _ = tx.send(Reply::AttachmentsReady(StagedPayload {
-					item_id,
-					draft_only,
-					target,
-					agent,
-					files,
-				}));
+				let _ = tx.send(Reply::AttachmentsReady(files));
 				wake.wake();
-			});
+			})
+		{
+			handoff_error(app, &err.to_string());
+			return;
+		}
+		if let Some(front) = app.recall.pending_handoffs.front_mut() {
+			front.override_target = Some(payload.target.clone());
+		}
+		app.recall.staging = Some(payload);
+		render_handoff(app);
 	}
 	#[cfg(not(desktop))]
 	let _ = (app, draft_only);
@@ -447,6 +453,9 @@ pub fn close(app: &mut Tern) {
 pub fn window_focus(app: &mut Tern, focused: bool) {
 	#[cfg(desktop)]
 	{
+		if !focused {
+			app.recall.handoff_key = None;
+		}
 		if app.session.ephemeral() || super::phone::on(app) {
 			cancel_handoff_poll(app);
 			return;
@@ -835,7 +844,7 @@ fn schedule_reply_poll(app: &mut Tern) {
 			let need_more = app.recall.loading || {
 				#[cfg(desktop)]
 				{
-					app.recall.handoff_in_flight || app.recall.staging_in_flight
+					app.recall.handoff_in_flight || app.recall.staging.is_some()
 				}
 				#[cfg(not(desktop))]
 				{
@@ -1001,7 +1010,6 @@ fn drain_replies(app: &mut Tern) {
 					}
 				}
 				if enqueued {
-					app.recall.last_handoff_render.clear();
 					render_handoff(app);
 					if was_empty && !app.recall.pending_handoffs.is_empty() {
 						super::keys::publish(app);
@@ -1009,30 +1017,13 @@ fn drain_replies(app: &mut Tern) {
 				}
 			},
 			#[cfg(desktop)]
-			Reply::AttachmentsReady(payload) => {
-				app.recall.staging_in_flight = false;
-				match payload.files {
-					Ok(files) => {
-						execute_handoff_staging(
-							app,
-							payload.item_id,
-							payload.draft_only,
-							payload.target,
-							payload.agent,
-							files,
-						);
-					},
-					Err(err) => {
-						tracing::warn!(%err, "handoff attachment download failed");
-						stencil_kit::toast_level(
-							&mut app.ui,
-							stencil_kit::ToastLevel::Error,
-							"Не удалось загрузить вложения",
-							&err,
-						);
-						app.recall.last_handoff_render.clear();
-						render_handoff(app);
-					},
+			Reply::AttachmentsReady(result) => {
+				let Some(payload) = app.recall.staging.take() else {
+					continue;
+				};
+				match result {
+					Ok(files) => execute_handoff_staging(app, payload, files),
+					Err(err) => handoff_error(app, &err),
 				}
 			},
 		}
@@ -1041,13 +1032,17 @@ fn drain_replies(app: &mut Tern) {
 
 #[cfg(desktop)]
 fn enqueue_handoff_item(app: &mut Tern, item: HandoffItem) -> bool {
-	if item.id.is_empty()
+	// AyuGram creates the item first, then uploads each picture separately.
+	// A later peek can complete a queued item without resetting its destination.
+	if let Some(queued) = app.recall.pending_handoffs.iter_mut().find(|q| q.item.id == item.id) {
+		if item.attachments.len() > queued.item.attachments.len() {
+			queued.item.attachments = item.attachments;
+			return true;
+		}
+		return false;
+	}
+	if item.id.is_empty() || app.recall.pending_handoffs.len() >= MAX_QUEUED_HANDOFFS
 		|| app.recall.seen_handoffs.iter().any(|seen| seen == &item.id)
-		|| app
-			.recall
-			.pending_handoffs
-			.iter()
-			.any(|queued| queued.item.id == item.id)
 	{
 		return false;
 	}
@@ -1055,9 +1050,6 @@ fn enqueue_handoff_item(app: &mut Tern, item: HandoffItem) -> bool {
 		app.recall.seen_handoffs.pop_front();
 	}
 	app.recall.seen_handoffs.push_back(item.id.clone());
-	while app.recall.pending_handoffs.len() >= MAX_QUEUED_HANDOFFS {
-		app.recall.pending_handoffs.pop_front();
-	}
 	let agent = HandoffAgent::from_opt(item.agent.as_deref());
 	app.recall.pending_handoffs.push_back(QueuedHandoff {
 		item,
@@ -1091,30 +1083,6 @@ fn live_surface_id(pane: &Pane) -> Option<stencil_term::SurfaceId> {
 		.map(stencil_term::Surface::key)
 }
 
-#[cfg(desktop)]
-fn pane_draft_empty(app: &Tern, pane_id: u64) -> bool {
-	super::composer::draft_text(app, pane_id)
-		.as_deref()
-		.unwrap_or("")
-		.trim()
-		.is_empty()
-}
-
-/// Strict busy-safe predicate: true ONLY when `pane` is an awake, non-exited,
-/// live OSC 5522 coding-agent pane that is neither working nor holding an
-/// unfinished draft.
-#[cfg(desktop)]
-fn is_pane_idle_agent_empty(app: &Tern, pane: &Pane) -> bool {
-	pane.is_agent()
-		&& super::surface::attaches(pane)
-		&& !pane.working()
-		&& !pane.busy()
-		&& !pane.agent.pending
-		&& pane.exited.is_none()
-		&& !pane.hibernated
-		&& pane_draft_empty(app, pane.id)
-}
-
 /// Whether `pane` is a freshly opened idle empty shell (`Ctrl+A C` / `Ctrl+A \`)
 /// with no running foreground command.
 #[cfg(desktop)]
@@ -1145,7 +1113,9 @@ fn fresh_inline_pane(app: &Tern, front: &QueuedHandoff) -> Option<(u64, Option<s
 		return None;
 	}
 	let pane = app.session.pane(focus_id)?;
-	if !is_pane_idle_agent_empty(app, pane) && !is_pane_idle_empty_shell(pane) {
+	if !is_pane_idle_empty_shell(pane)
+		&& (!pane.is_agent() || chat_blocker(app, pane, &front.item).is_some())
+	{
 		return None;
 	}
 	let key = (focus_id, live_surface_id(pane));
@@ -1291,99 +1261,6 @@ fn find_dir_matching(app: &Tern, needle_lower: &str) -> Option<PathBuf> {
 }
 
 #[cfg(desktop)]
-fn find_first_idle_agent_pane(app: &Tern, preferred_cwd: Option<&Path>) -> Option<u64> {
-	if let Some(pref) = preferred_cwd
-		&& let Some(pane) = app
-			.session
-			.panes
-			.iter()
-			.find(|p| p.dir.path == pref && is_pane_idle_agent_empty(app, p))
-	{
-		return Some(pane.id);
-	}
-	app
-		.session
-		.panes
-		.iter()
-		.find(|p| is_pane_idle_agent_empty(app, p))
-		.map(|p| p.id)
-}
-
-/// Computes the 3-way busy-safe target for `queued`. Never returns a busy or
-/// non-empty pane.
-#[cfg(desktop)]
-fn resolve_handoff_target(app: &Tern, queued: &QueuedHandoff) -> HandoffTarget {
-	let guessed = guess_cwd_for_item(app, &queued.item);
-
-	// 1. Explicit chip selection by user (re-validated for busy-safety!).
-	if let Some(chosen) = &queued.override_target {
-		return match chosen {
-			HandoffTarget::Pane(id) => {
-				if app
-					.session
-					.pane(*id)
-					.is_some_and(|p| is_pane_idle_agent_empty(app, p))
-				{
-					HandoffTarget::Pane(*id)
-				} else {
-					HandoffTarget::NewTab(guessed)
-				}
-			},
-			other => other.clone(),
-		};
-	}
-
-	// 2. Inline-morphed fresh tab/split (<60s): stage right into it!
-	if let Some((focus_id, _)) = fresh_inline_pane(app, queued)
-		&& let Some(pane) = app.session.pane(focus_id)
-	{
-		if is_pane_idle_agent_empty(app, pane) {
-			return HandoffTarget::Pane(focus_id);
-		}
-		if is_pane_idle_empty_shell(pane) {
-			let dir = if !agents::is_home_dir(&pane.dir.path) {
-				pane.dir.path.clone()
-			} else {
-				guessed
-			};
-			return HandoffTarget::ReplaceFreshShell(dir);
-		}
-	}
-
-	// 3. Explicit preferred pane ID from sender (re-checked for busy-safety!).
-	if let Some(pane_id) = queued
-		.item
-		.target_pane_id
-		.as_deref()
-		.and_then(|s| s.trim().parse::<u64>().ok())
-		&& app
-			.session
-			.pane(pane_id)
-			.is_some_and(|p| is_pane_idle_agent_empty(app, p))
-	{
-		return HandoffTarget::Pane(pane_id);
-	}
-
-	// 4. Explicit placement hint from sender (`"split"` / `"new_tab"`).
-	match queued.item.target_mode.as_deref() {
-		Some("split") => return HandoffTarget::Split(guessed),
-		Some("new_tab") => return HandoffTarget::NewTab(guessed),
-		_ => {},
-	}
-
-	// 5. Focused pane itself is an empty idle agent pane -> stage straight into it!
-	if let Some(focus_id) = app.session.focus_id()
-		&& let Some(pane) = app.session.pane(focus_id)
-		&& is_pane_idle_agent_empty(app, pane)
-	{
-		return HandoffTarget::Pane(focus_id);
-	}
-
-	// 6. Focused pane is busy / non-empty / shell -> safe NewTab in guessed repo or `~`!
-	HandoffTarget::NewTab(guessed)
-}
-
-#[cfg(desktop)]
 fn build_handoff_draft(item: &HandoffItem) -> Option<String> {
 	let mut draft = String::new();
 	if let Some(prompt) = item.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -1473,156 +1350,103 @@ fn download_attachments_to_cache(
 }
 
 #[cfg(desktop)]
-fn execute_handoff_staging(
-	app: &mut Tern,
-	item_id: String,
-	draft_only: bool,
-	requested_target: HandoffTarget,
-	agent: HandoffAgent,
-	files: Vec<PathBuf>,
-) {
-	let Some(pos) = app
-		.recall
-		.pending_handoffs
-		.iter()
-		.position(|q| q.item.id == item_id)
-	else {
+fn handoff_error(app: &mut Tern, reason: &str) {
+	stencil_kit::toast_level(
+		&mut app.ui,
+		stencil_kit::ToastLevel::Error,
+		"Пакет остался в очереди",
+		reason,
+	);
+	render_handoff(app);
+}
+
+#[cfg(desktop)]
+fn execute_handoff_staging(app: &mut Tern, payload: StagedPayload, files: Vec<PathBuf>) {
+	let StagedPayload { item_id, draft_only, target, focus } = payload;
+	let Some(front) = app.recall.pending_handoffs.front().filter(|q| q.item.id == item_id) else {
 		return;
 	};
-	let queued = app
-		.recall
-		.pending_handoffs
-		.remove(pos)
-		.expect("queued handoff at pos");
-	let item = queued.item;
+	if let Some(reason) = target.blocker(app, &front.item) {
+		handoff_error(app, reason);
+		return;
+	}
+	if files.len() != front.item.attachments.len() {
+		handoff_error(app, "Пришли дополнительные вложения. Повторите вставку");
+		return;
+	}
+	let draft = build_handoff_draft(&front.item);
+	let origin = build_agent_origin(&front.item, target.cwd());
+	let result = match &target {
+		HandoffTarget::Pane { id, .. } => agents::stage_into_existing_pane(
+			&mut app.session, *id, draft, files, draft_only, origin,
+		),
+		_ => {
+			// A split or replacement uses the current focus, not a pane id.
+			// Do not open it on another tab/host after an asynchronous download.
+			if app.session.focus_id() != focus {
+				handoff_error(app, "Активная панель сменилась. Проверьте назначение");
+				return;
+			}
+			let placement = match &target {
+				HandoffTarget::NewTab(_) => AgentPlacement::NewTab,
+				HandoffTarget::Split(_) => AgentPlacement::Split,
+				HandoffTarget::ReplaceFreshShell(_) => {
+					if !app.session.focused().is_some_and(is_pane_idle_empty_shell)
+						|| is_suppressed_fresh_pane(app, front)
+					{
+						handoff_error(app, "Панель уже занята. Выберите другой чат");
+						return;
+					}
+					AgentPlacement::ReplaceIfAlone
+				},
+				HandoffTarget::Pane { .. } => unreachable!(),
+			};
+			let dir = target.cwd();
+			agents::start_with_options(app, StartOptions {
+				cwd: dir.to_path_buf(),
+				command: Some(agents::agent_command_for(front.agent.as_str(), dir)),
+				prompt: draft,
+				attachments: files,
+				draft_only,
+				placement: Some(placement),
+				carly: false,
+				origin,
+			}).map(|_| ())
+		},
+	};
+	if let Err(err) = result {
+		handoff_error(app, &err);
+		return;
+	}
 
+	// Only a successful handoff can consume the item or teach chat affinity.
+	let item = app.recall.pending_handoffs.pop_front().expect("checked front").item;
+	if !app.session.ephemeral() {
+		ack_handoff_async(&item.id);
+	}
+	if let Some(chat) = item.origin.as_ref().map(|o| o.tg_chat_id.trim()).filter(|s| !s.is_empty()) {
+		let cwd = target.cwd().to_string_lossy().into_owned();
+		if let Some(targets) = app.recall.workspace_targets.as_mut() {
+			targets.chat_affinity.insert(chat.to_owned(), cwd.clone());
+		}
+		if !app.session.ephemeral() {
+			post_affinity_async(chat.to_owned(), cwd);
+		}
+	}
 	if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
 		super::browser::open(app, url);
 	}
-	let draft = build_handoff_draft(&item);
-
-	// Re-verify busy-safety at exact delivery time (prevents race if a pane
-	// became busy while binary attachments were downloading!).
-	let final_target = match requested_target {
-		HandoffTarget::Pane(pane_id) => {
-			if app
-				.session
-				.pane(pane_id)
-				.is_some_and(|p| is_pane_idle_agent_empty(app, p))
-			{
-				HandoffTarget::Pane(pane_id)
-			} else {
-				let fallback = app
-					.session
-					.pane(pane_id)
-					.map(|p| p.dir.path.clone())
-					.filter(|p| p.is_dir())
-					.unwrap_or_else(|| guess_cwd_for_item(app, &item));
-				HandoffTarget::NewTab(fallback)
-			}
-		},
-		other => other,
-	};
-
-	let chosen_cwd = match &final_target {
-		HandoffTarget::Pane(id) => app
-			.session
-			.pane(*id)
-			.map(|p| p.dir.path.clone())
-			.unwrap_or_else(crate::session::home_dir),
-		HandoffTarget::NewTab(dir)
-		| HandoffTarget::Split(dir)
-		| HandoffTarget::ReplaceFreshShell(dir) => dir.clone(),
-	};
-	let origin = build_agent_origin(&item, &chosen_cwd);
-
-	let staged_ok = match final_target {
-		HandoffTarget::Pane(pane_id) => {
-			if draft.is_none() && files.is_empty() {
-				true
-			} else {
-				agents::stage_into_existing_pane(
-					&mut app.session,
-					pane_id,
-					draft.clone(),
-					files.clone(),
-					draft_only,
-					origin.clone(),
-				)
-				.is_ok()
-			}
-		},
-		HandoffTarget::NewTab(dir) => {
-			let cmd = agents::agent_command_for(agent.as_str(), &dir);
-			agents::start_with_options(app, StartOptions {
-				cwd:         dir,
-				command:     Some(cmd),
-				prompt:      draft.clone(),
-				attachments: files.clone(),
-				draft_only,
-				placement:   Some(AgentPlacement::NewTab),
-				carly:       false,
-				origin:      origin.clone(),
-			})
-			.is_ok()
-		},
-		HandoffTarget::Split(dir) => {
-			let cmd = agents::agent_command_for(agent.as_str(), &dir);
-			agents::start_with_options(app, StartOptions {
-				cwd:         dir,
-				command:     Some(cmd),
-				prompt:      draft.clone(),
-				attachments: files.clone(),
-				draft_only,
-				placement:   Some(AgentPlacement::Split),
-				carly:       false,
-				origin:      origin.clone(),
-			})
-			.is_ok()
-		},
-		HandoffTarget::ReplaceFreshShell(dir) => {
-			let cmd = agents::agent_command_for(agent.as_str(), &dir);
-			agents::start_with_options(app, StartOptions {
-				cwd:         dir,
-				command:     Some(cmd),
-				prompt:      draft.clone(),
-				attachments: files.clone(),
-				draft_only,
-				placement:   Some(AgentPlacement::ReplaceIfAlone),
-				carly:       false,
-				origin:      origin.clone(),
-			})
-			.is_ok()
-		},
-	};
-
-	if !staged_ok && let Some(text) = draft.as_deref() {
-		insert_into_composer_or_carly(app, text);
+	// Reveal a deliberately selected background chat, but never pull the user
+	// back if they moved on while the pictures were downloading.
+	let follow = app.session.focus_id() == focus && app.session.window_focused;
+	if follow && let HandoffTarget::Pane { id, .. } = target {
+		app.session.focus(id);
 	}
-
-	// Lazy ACK now that the handoff is actually staged!
-	ack_handoff_async(&item.id);
-
-	// Record learned (tg_chat_id -> chosen_cwd) workspace affinity.
-	if let Some(tg_chat_id) = item
-		.origin
-		.as_ref()
-		.map(|o| o.tg_chat_id.trim())
-		.filter(|s| !s.is_empty())
-	{
-		let cwd_str = chosen_cwd.to_string_lossy().into_owned();
-		if let Some(targets) = app.recall.workspace_targets.as_mut() {
-			targets
-				.chat_affinity
-				.insert(tg_chat_id.to_owned(), cwd_str.clone());
-		}
-		post_affinity_async(tg_chat_id.to_owned(), cwd_str);
+	advance_handoff(app);
+	if follow {
+		app.render();
+		super::stage::focus_grid(app);
 	}
-
-	app.recall.inline_active_key = None;
-	app.recall.last_handoff_render.clear();
-	render_handoff(app);
-	super::keys::publish(app);
 }
 
 #[cfg(desktop)]
@@ -1655,31 +1479,23 @@ fn post_affinity_async(tg_chat_id: String, cwd: String) {
 
 #[cfg(desktop)]
 fn dismiss_handoff(app: &mut Tern) {
-	if let Some(removed) = app.recall.pending_handoffs.pop_front() {
+	if app.recall.staging.is_some() {
+		return;
+	}
+	if let Some(removed) = app.recall.pending_handoffs.pop_front()
+		&& !app.session.ephemeral()
+	{
 		ack_handoff_async(&removed.item.id);
 	}
+	advance_handoff(app);
+}
+
+#[cfg(desktop)]
+fn advance_handoff(app: &mut Tern) {
 	app.recall.inline_active_key = None;
-	app.recall.last_handoff_render.clear();
+	app.recall.suppressed_inline.clear();
 	render_handoff(app);
 	super::keys::publish(app);
-}
-
-#[cfg(desktop)]
-fn set_handoff_target(app: &mut Tern, target: HandoffTarget) {
-	if let Some(front) = app.recall.pending_handoffs.front_mut() {
-		front.override_target = Some(target);
-		app.recall.last_handoff_render.clear();
-		render_handoff(app);
-	}
-}
-
-#[cfg(desktop)]
-fn toggle_handoff_agent(app: &mut Tern) {
-	if let Some(front) = app.recall.pending_handoffs.front_mut() {
-		front.agent = front.agent.toggle();
-		app.recall.last_handoff_render.clear();
-		render_handoff(app);
-	}
 }
 
 #[cfg(desktop)]
@@ -1712,272 +1528,169 @@ fn attachments_badge_ru(attachments: &[companion::AttachmentMeta]) -> Option<Str
 		.all(|a| a.mime.is_empty() || a.mime.starts_with("image/"));
 	if all_images {
 		Some(format!("{n} фото"))
-	} else if n == 1 {
-		Some(String::from("1 файл"))
 	} else {
-		Some(format!("{n} файла"))
+		let unit = match (n % 100, n % 10) {
+			(11..=14, _) => "файлов",
+			(_, 1) => "файл",
+			(_, 2..=4) => "файла",
+			_ => "файлов",
+		};
+		Some(format!("{n} {unit}"))
 	}
 }
 
+/// Strip transport metadata only from the glance, never from the editor payload.
 #[cfg(desktop)]
-fn target_summary_ru(app: &Tern, target: &HandoffTarget) -> String {
-	match target {
-		HandoffTarget::Pane(id) => {
-			let label = app
-				.session
-				.pane(*id)
-				.map(|p| short_dir_label(&p.dir.path))
-				.unwrap_or_else(|| String::from("таб"));
-			format!("В свободный таб: {label}")
-		},
-		HandoffTarget::NewTab(dir) | HandoffTarget::ReplaceFreshShell(dir) => {
-			format!("Новый таб: {}", short_dir_label(dir))
-		},
-		HandoffTarget::Split(dir) => format!("Сплит: {}", short_dir_label(dir)),
+fn handoff_preview(item: &HandoffItem) -> &str {
+	if let Some(prompt) = item.prompt.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+		return prompt;
 	}
+	let body = item.text.trim();
+	if !body.starts_with("[tg-bundle@1]") {
+		return if body.is_empty() { item.title.trim() } else { body };
+	}
+	body.lines()
+		.map(str::trim)
+		.find(|line| {
+			!line.is_empty()
+				&& !line.starts_with("[tg-bundle@1]")
+				&& !line.starts_with("Link: ")
+				&& !line.starts_with("Messages: ")
+				&& !line.starts_with("[#")
+				&& !line.starts_with("[media: ")
+				&& !line.starts_with("Locked numbers: ")
+		})
+		.unwrap_or_default()
 }
 
 #[cfg(desktop)]
 fn render_handoff(app: &mut Tern) {
+	use tern_icons::Icon;
+
+	use super::{commands::Command, keymap::{Action, shown_label}};
+
 	let root = app.recall.handoff_root;
 	if !app.ui.contains(root) {
 		return;
 	}
-	let Some(front) = app.recall.pending_handoffs.front().cloned() else {
+	let Some(front) = app.recall.pending_handoffs.front() else {
 		app.recall.inline_active_key = None;
-		app.recall.last_handoff_render.clear();
 		app.ui.remove_class(root, "ho-inline");
 		app.ui.set_style(root, "");
 		app.ui.set_attr(root, "hidden", true);
-		let kids: Vec<NodeId> = app.ui.children(root).to_vec();
-		for kid in kids {
+		for kid in app.ui.children(root).to_vec() {
 			app.ui.remove(kid);
 		}
 		return;
 	};
-
-	// If user manually typed in a freshly-opened pane while inline-morphed, keep
-	// the widget cleanly hidden on that pane/surface until they switch panes.
-	if is_suppressed_fresh_pane(app, &front) {
+	let automatic = front.override_target.is_none();
+	if super::picker::picking_handoff(app) || (automatic && is_suppressed_fresh_pane(app, front)) {
 		app.recall.inline_active_key = None;
 		app.ui.set_attr(root, "hidden", true);
 		return;
 	}
 
-	let inline_key = fresh_inline_pane(app, &front);
-	app.recall.inline_active_key = inline_key;
-	let target = resolve_handoff_target(app, &front);
-	let guessed_cwd = guess_cwd_for_item(app, &front.item);
-	let idle_pane = find_first_idle_agent_pane(app, Some(&guessed_cwd));
+	let inline = automatic.then(|| fresh_inline_pane(app, front)).flatten();
+	let target = resolve_handoff_target(app, front);
+	let blocker = target.blocker(app, &front.item);
+	let (icon, name, detail) = target.caption(app, front.agent);
+	let loading = app.recall.staging.is_some();
+	let disabled = loading || blocker.is_some();
 	let queue_len = app.recall.pending_handoffs.len();
-	let loading = app.recall.staging_in_flight;
-
-	let sig = format!(
-		"{}|{}|{:?}|{:?}|{:?}|{}|{}",
-		front.item.id,
-		queue_len,
-		inline_key,
-		target,
-		front.agent,
-		idle_pane.unwrap_or(0),
-		loading,
-	);
-	let already_shown = app.ui.attr(root, "hidden").is_none();
-	if already_shown && app.recall.last_handoff_render == sig {
-		return;
+	let mut source = source_label_ru(&front.item);
+	if let Some(origin) = &front.item.origin && !origin.tg_msg_ids.is_empty() {
+		source.push_str(&format!(" · {} сообщ.", origin.tg_msg_ids.len()));
 	}
-	app.recall.last_handoff_render = sig;
+	let badge = attachments_badge_ru(&front.item.attachments);
+	let preview = handoff_preview(&front.item);
+	let preview = &preview[..preview.floor_char_boundary(512.min(preview.len()))];
+	let pick_key = shown_label(&Action::Run(Command::PickHandoffTarget));
+	let draft_key = shown_label(&Action::Run(Command::StageHandoff));
+	let run_key = shown_label(&Action::Run(Command::RunHandoff));
+	let primary = if loading { "Загружаю…" } else { "Вставить" };
 
-	let kids: Vec<NodeId> = app.ui.children(root).to_vec();
-	for kid in kids {
-		app.ui.remove(kid);
-	}
+	app.recall.inline_active_key = inline;
 	app.ui.remove_attr(root, "hidden");
-
-	let src = source_label_ru(&front.item);
-	let att_badge = attachments_badge_ru(&front.item.attachments);
-
-	// ── State 2: Inline Morphed above fresh empty composer (<60s) ─────────
-	if let Some((pane_id, _)) = inline_key {
-		app.ui.add_class(root, "ho-inline");
-		if let Some((_, panes)) = app.stage.laid()
-			&& let Some((_, rect)) = panes.iter().find(|(id, _)| *id == pane_id)
-		{
-			let width = (rect.w - 32.0).clamp(260.0, 560.0);
-			let left = rect.x + ((rect.w - width) * 0.5).max(16.0);
-			let bottom = (app.ui.viewport.h - (rect.y + rect.h) + 84.0).max(24.0);
-			app.ui.set_style(
-				root,
-				InlineStyle::new()
-					.with(Property::Left, left)
-					.with(Property::Bottom, bottom)
-					.with(Property::Width, width),
-			);
-		} else {
-			app.ui.set_style(root, "");
-		}
-		let inline_line = match &att_badge {
-			Some(badge) => format!("{src} · {badge} · Alt+I вставить"),
-			None => format!("{src} · Alt+I вставить"),
-		};
-		let cta_label = if loading { "Загрузка…" } else { "Alt+I" };
-		ui!(retain &mut app.ui, root =>
-			<div class="ho-inline-bar">
-				<span class="rc-orb" aria-hidden="true"/>
-				<span class="ho-inline-text">{inline_line}</span>
-				<button class="rc-cta ho-cta-sm" type="button" disabled={loading}
-					on:click={|doc, _| super::defer(doc, |app| stage_active_handoff(app, true))}>
-					{cta_label}
-				</button>
-				<button class="ho-close" type="button" aria-label="Закрыть"
-					on:click={|doc, _| super::defer(doc, dismiss_handoff)}>"×"</button>
-			</div>
-		);
-		return;
+	app.ui.toggle_class(root, "ho-inline", inline.is_some());
+	if let Some((id, _)) = inline
+		&& let Some((_, panes)) = app.stage.laid()
+		&& let Some((_, rect)) = panes.iter().find(|(pane, _)| *pane == id)
+	{
+		let zoom = super::zoom::factor(app);
+		let available = (app.ui.viewport.w - 24.0).max(0.0);
+		let width = (rect.w - 32.0).clamp(280.0 * zoom, 560.0 * zoom).min(available);
+		let left = (rect.x + (rect.w - width) * 0.5).clamp(12.0, 12.0 + (available - width));
+		let bottom = (app.ui.viewport.h - rect.y - rect.h + 84.0 * zoom).max(24.0);
+		app.ui.set_style(root, InlineStyle::new()
+			.with(Property::Left, left / zoom)
+			.with(Property::Bottom, bottom / zoom)
+			.with(Property::Width, width / zoom));
+	} else {
+		app.ui.set_style(root, "");
 	}
 
-	// ── State 1: Compact Non-Modal Corner Pill (busy-safe targets + chips) ─
-	app.ui.remove_class(root, "ho-inline");
-	app.ui.set_style(root, "");
-
-	let target_line = format!("{} · Alt+I", target_summary_ru(app, &target));
-	let header_summary = match &att_badge {
-		Some(badge) => format!("{src} · {badge}"),
-		None => src,
-	};
-	let title = if front.item.title.trim().is_empty() {
-		target_line.clone()
-	} else {
-		front.item.title.clone()
-	};
-	let preview = front
-		.item
-		.prompt
-		.as_deref()
-		.filter(|s| !s.trim().is_empty())
-		.unwrap_or(&front.item.text)
-		.trim()
-		.to_owned();
-	let home = crate::session::home_dir();
-	let guessed_is_home = agents::is_home_dir(&guessed_cwd);
-	let guessed_label = short_dir_label(&guessed_cwd);
-	let split_cwd = app
-		.session
-		.focus_id()
-		.and_then(|id| app.session.pane(id))
-		.map(|p| p.dir.path.clone())
-		.filter(|p| p.is_dir())
-		.unwrap_or_else(|| guessed_cwd.clone());
-
-	let repo_tab_active = matches!(&target, HandoffTarget::NewTab(d) if d == &guessed_cwd && !guessed_is_home);
-	let home_tab_active = matches!(&target, HandoffTarget::NewTab(d) if agents::is_home_dir(d));
-	let split_active = matches!(&target, HandoffTarget::Split(_));
-	let idle_active = idle_pane.is_some_and(|id| target == HandoffTarget::Pane(id));
-	let agent_label = front.agent.as_str();
-	let queue_text = (queue_len > 1).then(|| format!("1/{queue_len}"));
-	let cta_label = if loading { "Загрузка…" } else { "Вставить · Alt+I" };
-
-	let mut chips = NodeId::default();
 	ui!(retain &mut app.ui, root =>
 		<div class="ho-card">
 			<div class="ho-head">
-				<span class="rc-orb" aria-hidden="true"/>
-				<span class="ho-eyebrow">{header_summary}</span>
-				if let Some(q) = queue_text {
-					<span class="ho-queue">{q}</span>
+				<span class="ho-source" aria-live="polite">{source}</span>
+				if let Some(badge) = badge {
+					<span class="ho-meta">{badge}</span>
 				}
-				<button class="ho-close" type="button" aria-label="Закрыть"
-					on:click={|doc, _| super::defer(doc, dismiss_handoff)}>"×"</button>
+				if queue_len > 1 {
+					<span class="ho-queue">{format!("1/{queue_len}")}</span>
+				}
+				if inline.is_none() {
+					<button class="ho-close" type="button" aria-label="Убрать пакет из очереди" disabled={loading}
+						on:click={|doc, _| super::defer(doc, dismiss_handoff)}><i:x/></button>
+				}
 			</div>
-			<div class="ho-title">{title}</div>
-			if !preview.is_empty() {
-				<div class="ho-body">{preview}</div>
+			if inline.is_none() && !preview.is_empty() {
+				<div class="ho-preview">{preview}</div>
 			}
-			<div ref={&mut chips} class="ho-chips"/>
-			<div class="ho-foot">
-				<div class="ho-actions">
-					<button class="rc-cta ho-cta-sm" type="button" disabled={loading}
-						on:click={|doc, _| super::defer(doc, |app| stage_active_handoff(app, true))}>
-						{cta_label}
-					</button>
-					<button class="ho-secondary" type="button" disabled={loading}
+			<button class="ho-target" type="button" aria-haspopup="dialog" disabled={loading}
+				on:click={|doc, _| super::defer(doc, pick_handoff_target)}>
+				<i:{icon}/>
+				if inline.is_none() {
+					<span class="ho-address">
+						<span class="ho-name">{name}</span>
+						<span class="ho-detail">{detail}</span>
+					</span>
+				}
+				<span class="ho-switch">
+					<span>"Выбрать чат"</span>
+					if inline.is_none() && !pick_key.is_empty() {
+						<span class="ho-key">{pick_key}</span>
+					}
+				</span>
+				<i:chev/>
+			</button>
+			if let Some(reason) = blocker {
+				<span class="ho-reason" role="status">{reason}</span>
+			}
+			<div class="ho-actions">
+				if inline.is_none() {
+					<button class="btn quiet ho-run" type="button" disabled={disabled}
 						on:click={|doc, _| super::defer(doc, |app| stage_active_handoff(app, false))}>
-						"Alt+⇧I"
+						<span>"Запустить"</span>
+						if !run_key.is_empty() { <span class="ho-key">{run_key}</span> }
 					</button>
-				</div>
-				<span class="rc-hint">{target_line}</span>
+				}
+				<button class="btn accent ho-paste" type="button" disabled={disabled}
+					on:click={|doc, _| super::defer(doc, |app| stage_active_handoff(app, true))}>
+					<span>{primary}</span>
+					if !loading && !draft_key.is_empty() { <span class="ho-key">{draft_key}</span> }
+				</button>
+				if inline.is_some() {
+					<button class="ho-close" type="button" aria-label="Убрать пакет из очереди" disabled={loading}
+						on:click={|doc, _| super::defer(doc, dismiss_handoff)}><i:x/></button>
+				}
 			</div>
 		</div>
 	);
-
-	// Populate clickable target chips (`Новый таб: <repo>`, `~`, `Сплит`, open idle tab, quiet `agy|omp`).
-	let mut add_chip = |label: String, active: bool, quiet: bool, on_click: Box<dyn Fn(&mut Tern)>| {
-		let btn = app.ui.create(Tag::Button);
-		app.ui.add_class(btn, "ho-chip");
-		if active {
-			app.ui.add_class(btn, "active");
-		}
-		if quiet {
-			app.ui.add_class(btn, "quiet");
-		}
-		app.ui.set_attr(btn, "type", "button");
-		let text = app.ui.create_text(&label);
-		app.ui.append(btn, text);
-		let cb = std::rc::Rc::new(on_click);
-		app.ui.on(btn, EventKind::Click, move |doc, _| {
-			let cb = cb.clone();
-			super::defer(doc, move |app| cb(app));
-		});
-		app.ui.append(chips, btn);
-	};
-
-	if !guessed_is_home {
-		let dir = guessed_cwd.clone();
-		add_chip(
-			format!("+ {guessed_label}"),
-			repo_tab_active,
-			false,
-			Box::new(move |app| set_handoff_target(app, HandoffTarget::NewTab(dir.clone()))),
-		);
-	}
-	{
-		let dir = home.clone();
-		add_chip(
-			String::from("~"),
-			home_tab_active,
-			false,
-			Box::new(move |app| set_handoff_target(app, HandoffTarget::NewTab(dir.clone()))),
-		);
-	}
-	{
-		let dir = split_cwd;
-		add_chip(
-			String::from("Сплит"),
-			split_active,
-			false,
-			Box::new(move |app| set_handoff_target(app, HandoffTarget::Split(dir.clone()))),
-		);
-	}
-	if let Some(idle_id) = idle_pane {
-		let idle_label = app
-			.session
-			.pane(idle_id)
-			.map(|p| short_dir_label(&p.dir.path))
-			.unwrap_or_else(|| String::from("таб"));
-		add_chip(
-			format!("○ {idle_label}"),
-			idle_active,
-			false,
-			Box::new(move |app| set_handoff_target(app, HandoffTarget::Pane(idle_id))),
-		);
-	}
-	add_chip(
-		agent_label.to_owned(),
-		false,
-		true,
-		Box::new(toggle_handoff_agent),
-	);
 }
+
+#[cfg(all(test, desktop))]
+mod handoff_tests;
 
 #[cfg(test)]
 mod tests {

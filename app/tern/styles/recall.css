@@ -220,217 +220,221 @@
 	white-space: nowrap;
 }
 
-/* ---------- Unified Non-Modal Morphing Handoff Widget (#tn-handoff) */
+/* Incoming Telegram / phone handoff. The address and the action are distinct:
+   choosing a destination never submits anything. */
 #tn-handoff {
 	position: fixed;
-	right: 18px;
-	bottom: 22px;
+	right: 16px;
+	bottom: 36px;
 	z-index: 55;
-	width: min(390px, calc(100vw - 36px));
+	zoom: var(--tn-zoom, 1);
+	width: min(406px, calc(100vw - 32px));
+	container: handoff / inline-size;
 	&[hidden] {
 		display: none;
+	}
+	.ho-card {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 12px;
+		border-radius: var(--r-panel);
+		background: var(--pop-fill);
+		backdrop-filter: var(--pop-filter);
+		box-shadow: var(--pop-shadow);
+		-stencil-backdrop-sense: auto;
+		font: 400 var(--fs-chrome) / var(--lh-chrome) var(--sans);
+		color: var(--t1);
+		&:-stencil-backdrop-busy {
+			box-shadow: var(--pop-shadow-busy);
+		}
+	}
+	.ho-head,
+	.ho-target,
+	.ho-actions {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+		gap: 8px;
+	}
+	.ho-head {
+		padding-left: 4px;
+	}
+	.ho-source,
+	.ho-name,
+	.ho-detail {
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+	.ho-source {
+		flex: 1;
+		font-weight: 550;
+	}
+	.ho-meta,
+	.ho-queue,
+	.ho-detail,
+	.ho-reason {
+		font: var(--fs-meta) / var(--lh-chrome) var(--sans);
+		color: var(--t2);
+	}
+	.ho-queue,
+	.ho-meta {
+		flex: none;
+		font-variant-numeric: tabular-nums;
+	}
+	.ho-close {
+		display: grid;
+		place-items: center;
+		flex: none;
+		width: var(--ctl-h-sm);
+		height: var(--ctl-h-sm);
+		border-radius: var(--ctl-r);
+		color: var(--t2);
+		background: transparent;
+		.ico {
+			width: 14px;
+			height: 14px;
+		}
+		&:hover {
+			background: var(--fill-2);
+			color: var(--t1);
+		}
+	}
+	.ho-preview {
+		margin: 0 4px;
+		max-height: 36px;
+		overflow: hidden;
+		color: var(--t2);
+		line-height: 18px;
+		word-break: break-word;
+	}
+	.ho-target {
+		padding: 9px 10px;
+		border-radius: var(--r-ctl);
+		background: var(--fill-2);
+		text-align: left;
+		color: var(--t1);
+		font-size: var(--fs-chrome);
+		&:hover {
+			background: var(--fill-3);
+		}
+		&:active {
+			background: var(--fill-4);
+		}
+		.ico {
+			flex: none;
+			width: 15px;
+			height: 15px;
+			color: var(--t2);
+		}
+	}
+	.ho-address,
+	.ho-switch {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+	.ho-address {
+		min-width: 0;
+		flex: 1;
+	}
+	.ho-name {
+		font-weight: 550;
+		-stencil-ellipsis-at: middle;
+	}
+	.ho-detail {
+		-stencil-ellipsis-at: path;
+	}
+	.ho-switch {
+		flex: none;
+		align-items: flex-end;
+		font-weight: 500;
+		white-space: nowrap;
+		.ho-key {
+			color: var(--t2);
+		}
+	}
+	.ho-key {
+		font-size: var(--fs-cap);
+		font-weight: 400;
+	}
+	.ho-reason {
+		margin: 0 4px;
+		color: var(--warn-ink);
+	}
+	.ho-actions {
+		justify-content: space-between;
+		.btn {
+			height: var(--ctl-h-lg);
+			justify-content: center;
+			gap: 8px;
+		}
+		.ho-paste {
+			padding: 0 14px;
+		}
+	}
+	button {
+		cursor: pointer;
+		&[disabled] {
+			cursor: default;
+			opacity: 0.6;
+		}
 	}
 	&.ho-inline {
 		right: auto;
 		bottom: 84px;
-		width: min(560px, calc(100vw - 48px));
-	}
-}
-
-.ho-card {
-	display: flex;
-	flex-direction: column;
-	gap: 9px;
-	padding: 12px 14px;
-	border-radius: 16px;
-	background:
-		radial-gradient(110% 80% at 96% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 64%),
-		color-mix(in srgb, var(--bg-2, #1b1f26) 94%, #0d0f14);
-	backdrop-filter: blur(20px);
-	box-shadow:
-		inset 0 0 0 1px var(--l2, rgb(255 255 255 / 11%)),
-		inset 0 1px 0 rgb(255 255 255 / 10%),
-		0 18px 40px -16px rgb(0 0 0 / 68%);
-}
-
-.ho-inline-bar {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	padding: 8px 10px 8px 12px;
-	border-radius: 14px;
-	background:
-		radial-gradient(120% 90% at 92% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 62%),
-		color-mix(in srgb, var(--bg-2, #1b1f26) 95%, #0d0f14);
-	backdrop-filter: blur(18px);
-	box-shadow:
-		inset 0 0 0 1px color-mix(in srgb, var(--accent, #ff8f71) 28%, var(--l2, rgb(255 255 255 / 12%))),
-		0 14px 32px -14px rgb(0 0 0 / 72%);
-}
-
-.ho-inline-text {
-	flex: 1;
-	min-width: 0;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-	font: 500 12.5px/1.25 var(--sans);
-	color: var(--t1);
-}
-
-.ho-head {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-}
-
-.ho-eyebrow {
-	flex: 1;
-	min-width: 0;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-	font: 500 12px/1.2 var(--sans);
-	color: var(--t2);
-}
-
-.ho-badge {
-	flex: none;
-	padding: 2px 7px;
-	border-radius: 999px;
-	background: color-mix(in srgb, var(--accent, #ff8f71) 16%, transparent);
-	color: var(--accent, #ff8f71);
-	font: 550 11px/1.25 var(--sans);
-	white-space: nowrap;
-}
-
-.ho-queue {
-	flex: none;
-	padding: 2px 6px;
-	border-radius: 999px;
-	background: var(--fill-2, rgb(255 255 255 / 8%));
-	color: var(--t2);
-	font: 500 11px/1.25 var(--sans);
-	font-variant-numeric: tabular-nums;
-	white-space: nowrap;
-}
-
-.ho-close {
-	flex: none;
-	width: 24px;
-	height: 24px;
-	border: 0;
-	border-radius: 999px;
-	background: transparent;
-	color: var(--t3);
-	font: 400 15px/1 var(--sans);
-	cursor: pointer;
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	&:hover {
-		background: var(--fill-2);
-		color: var(--t1);
-	}
-}
-
-.ho-title {
-	font: 550 13px/1.3 var(--sans);
-	color: var(--t1);
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.ho-body {
-	font: 400 12px/1.4 var(--sans);
-	color: var(--t2);
-	max-height: 44px;
-	overflow: hidden;
-	word-break: break-word;
-}
-
-.ho-chips {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 5px;
-}
-
-.ho-chip {
-	height: 24px;
-	padding: 0 9px;
-	border: 0;
-	border-radius: 999px;
-	background: color-mix(in srgb, var(--bg-1, #14171d) 88%, transparent);
-	box-shadow: inset 0 0 0 1px var(--l1, rgb(255 255 255 / 9%));
-	color: var(--t2);
-	font: 500 11.5px/1 var(--sans);
-	cursor: pointer;
-	white-space: nowrap;
-	transition: background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
-	&:hover {
-		color: var(--t1);
-		background: var(--fill-2, rgb(255 255 255 / 10%));
-	}
-	&.active {
-		color: var(--t1);
-		background: color-mix(in srgb, var(--accent, #ff8f71) 18%, var(--bg-1, #14171d));
-		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #ff8f71) 52%, transparent);
-	}
-	&.quiet {
-		margin-left: auto;
-		color: var(--t3);
-		font: 500 11px/1 var(--mono);
-		&:hover {
-			color: var(--t2);
+		.ho-card {
+			flex-direction: row;
+			align-items: center;
+			padding: 8px;
+			gap: 6px;
+		}
+		.ho-head {
+			flex: 1;
+		}
+		.ho-target {
+			flex: none;
+			height: var(--ctl-h-lg);
+			padding: 0 8px;
+			> .ico:first-child {
+				display: none;
+			}
 		}
 	}
-}
-
-.ho-foot {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 8px;
-}
-
-.ho-actions {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-}
-
-.ho-cta-sm {
-	height: 28px;
-	padding: 0 12px;
-	font-size: 12px;
-}
-
-.ho-secondary {
-	height: 28px;
-	padding: 0 10px;
-	border: 0;
-	border-radius: 999px;
-	background: var(--fill-2, rgb(255 255 255 / 8%));
-	color: var(--t2);
-	font: 500 11.5px/1 var(--sans);
-	cursor: pointer;
-	white-space: nowrap;
-	&:hover {
-		color: var(--t1);
-		background: var(--fill-3, rgb(255 255 255 / 13%));
+	@container handoff (max-width: 362px) {
+		.ho-run .ho-key,
+		.ho-switch .ho-key {
+			display: none;
+		}
 	}
-	&:disabled {
-		opacity: 0.45;
-		cursor: default;
+	@container handoff (max-width: 450px) {
+		&.ho-inline .ho-meta,
+		&.ho-inline .ho-key {
+			display: none;
+		}
+	}
+	@container handoff (max-width: 310px) {
+		.ho-key,
+		.ho-target > .ico:first-child {
+			display: none;
+		}
+		&.ho-inline .ho-card {
+			flex-wrap: wrap;
+		}
+		&.ho-inline .ho-head {
+			flex-basis: 100%;
+		}
+		&.ho-inline .ho-actions {
+			margin-left: auto;
+		}
 	}
 }
 
 @media (prefers-reduced-motion: reduce) {
 	.rc-dot,
-	.rc-cta,
-	.ho-chip {
+	.rc-cta {
 		transition: none;
 	}
 }

@@ -692,8 +692,9 @@ fn applies_at(app: &Tern, here: &Here, action: &Action) -> bool {
 		// Only in a chat composer or open Carly input; elsewhere Alt+E stays the terminal's.
 		Action::Run(Command::EnhancePrompt) => Command::EnhancePrompt.available(app),
 		Action::Run(Command::InstantRecall) => Command::InstantRecall.available(app),
-		Action::Run(Command::StageHandoff) => Command::StageHandoff.available(app),
-		Action::Run(Command::RunHandoff) => Command::RunHandoff.available(app),
+		Action::Run(cmd @ (Command::PickHandoffTarget | Command::StageHandoff | Command::RunHandoff)) => {
+			cmd.available(app)
+		},
 		// In a chat with a glance; elsewhere ⌘. stays the view's or the
 		// program's.
 		Action::Run(Command::FocusGlance) => super::surface::has_glance(app),
@@ -1582,6 +1583,12 @@ fn keydown_acts(app: &mut Tern, press: &KeyPress, mods: Modifiers, time: f64) ->
 					|| super::composer::key(app, press)
 					|| match resolved {
 						Some(Resolved::Run(action)) if is_tern(&action) => {
+							#[cfg(desktop)]
+							if matches!(action, Action::Run(Command::StageHandoff | Command::RunHandoff))
+								&& app.recall.handoff_key.replace(press.latin_key()).is_some()
+							{
+								return true;
+							}
 							pressed(app, action);
 							true
 						},
@@ -1615,6 +1622,15 @@ pub(super) fn keyup_app(app: &mut Tern, mods: Modifiers, time: f64, up: Option<&
 	};
 	if matches!(up.key, OPTION) || !mods.alt {
 		super::pip::option(app, false);
+	}
+	#[cfg(desktop)]
+	if let Some(held) = app.recall.handoff_key
+		&& match (held, up.latin_key()) {
+			(Key::Char(a), Key::Char(b)) => a.eq_ignore_ascii_case(&b),
+			(a, b) => a == b,
+		}
+	{
+		app.recall.handoff_key = None;
 	}
 	let keymap = keymap::current();
 	let (ran, after) = release(&keymap, &app.input.taps, up, time, |a| applies(app, a));

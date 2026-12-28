@@ -259,6 +259,9 @@ enum Mode {
 	PipOver(u64),
 	/// Send a selection to an agent block.
 	SendTo(Rc<super::file::send::Snippet>),
+	/// Frozen addresses for the incoming item. Filtering must not retarget a row.
+	#[cfg(desktop)]
+	Handoff(Rc<str>, Rc<[super::recall::Destination]>),
 	/// Insert a snippet into file block `0`.
 	Snippets(u64, Rc<[stencil_code::SnippetDef]>),
 	/// A plugin's items ([`Question::Items`]).
@@ -962,6 +965,31 @@ pub fn open_send(app: &mut Tern, snippet: super::file::send::Snippet) {
 	]);
 }
 
+/// Choose the destination, not the action: Enter never sends a handoff.
+#[cfg(desktop)]
+pub(super) fn open_handoff(app: &mut Tern, item: String, choices: Vec<super::recall::Destination>) {
+	let current = choices.iter().position(|choice| choice.row.current);
+	open(
+		app,
+		Mode::Handoff(item.into(), choices.into()),
+		Icon::Search,
+		"Куда вставить",
+		"Найти чат или папку",
+	);
+	let root = app.picker.root;
+	app.ui.add_class(root, "anchored");
+	app.ui.add_class(root, "handoff");
+	if let Some(index) = current {
+		app.picker.list().select_source(&mut app.ui, index, ListboxReveal::Nearest);
+	}
+	super::dock::sync_queries(app);
+}
+
+#[cfg(desktop)]
+pub(super) fn picking_handoff(app: &Tern) -> bool {
+	matches!(app.picker.mode, Some(Mode::Handoff(..)))
+}
+
 /// Opens Insert snippet… for file block `block_id`.
 pub fn open_snippets(app: &mut Tern, block_id: u64, defs: Vec<stencil_code::SnippetDef>) {
 	let mode = Mode::Snippets(block_id, defs.into());
@@ -1111,6 +1139,7 @@ fn open(app: &mut Tern, mode: Mode, icon: Icon, label: &str, placeholder: &str) 
 	ui.cancel_exit(root);
 	ui.remove_attr(root, "hidden");
 	ui.remove_class(root, "anchored");
+	ui.remove_class(root, "handoff");
 	ui.remove_attr(list, "hidden");
 	ui.set_style(card, "");
 	ui.set_attr(card, "aria-label", label.to_owned());
@@ -1311,6 +1340,8 @@ pub fn state(app: &Tern) -> Option<serde_json::Value> {
 		Mode::HostWindows(_) => ("host-windows", None),
 		Mode::PipOver(_) => ("pip-over", None),
 		Mode::SendTo(_) => ("send", None),
+		#[cfg(desktop)]
+		Mode::Handoff(..) => ("handoff", None),
 		Mode::Snippets(..) => ("snippets", None),
 		Mode::Items(_) => ("pick", None),
 		Mode::Text => ("prompt", None),
@@ -2027,18 +2058,26 @@ fn rows(app: &Tern, query: &str) -> Vec<Row> {
 		Some(Mode::PipOver(pane)) => owner_rows(app, *pane, query),
 		Some(Mode::SendTo(_)) => agent_rows(app, query),
 		Some(Mode::Snippets(_, defs)) => snippet_rows(defs, query),
-		Some(Mode::Items(items)) => item_rows(items, query),
+		#[cfg(desktop)]
+		Some(Mode::Handoff(_, destinations)) => item_rows(
+			destinations.iter().map(|d| &d.row), query, true,
+		),
+		Some(Mode::Items(items)) => item_rows(items.iter(), query, false),
 		Some(Mode::Text) => Vec::new(),
 	}
 }
 
-/// The rows of a plugin's items matching `query`, in the plugin's order.
-fn item_rows(items: &[Item], query: &str) -> Vec<Row> {
+/// A handoff's second line contains the searchable directory and conversation
+/// title. Keep source indices even when only a subset of panes matches.
+fn item_rows<'a>(items: impl Iterator<Item = &'a Item>, query: &str, search_detail: bool) -> Vec<Row> {
 	items
-		.iter()
 		.enumerate()
 		.filter_map(|(i, item)| {
-			let hits = fuzzy(query, &item.label)?.hits;
+			let hits = match fuzzy(query, &item.label) {
+				Some(found) => found.hits,
+				None if search_detail && (fuzzy(query, &item.detail).is_some() || fuzzy(query, &item.group).is_some()) => Vec::new(),
+				None => return None,
+			};
 			Some(Row {
 				pick: Pick::Item(i),
 				group: Cow::Owned(item.group.clone()),
@@ -2619,6 +2658,13 @@ fn choose(app: &mut Tern, i: usize, split: bool) {
 			super::stage::focus_grid(app);
 		},
 		(Mode::Items(_), Pick::Item(i)) => answer(app, Answer::Item(i)),
+		#[cfg(desktop)]
+		(Mode::Handoff(item, choices), Pick::Item(i)) => {
+			close(app);
+			if let Some(choice) = choices.get(i) {
+				super::recall::select_destination(app, &item, choice);
+			}
+		},
 		(Mode::SendTo(snippet), Pick::Block(agent)) => {
 			dismiss(app);
 			super::file::send::deliver(app, agent, &snippet);
