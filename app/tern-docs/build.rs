@@ -32,7 +32,10 @@ struct Entry<'a> {
 }
 
 fn main() {
-	let book = Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
+	let manifest_dir = PathBuf::from(
+		env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+	);
+	let book = manifest_dir.join(BOOK);
 	let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
 	let pages = out.join("pages");
 	fs::create_dir_all(&pages).expect("creating OUT_DIR/pages");
