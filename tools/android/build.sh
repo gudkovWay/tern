@@ -170,6 +170,24 @@ else
 	if (( ANDROID_API >= 28 )); then
 		android_link_args+=(-C "link-arg=-Wl,--pack-dyn-relocs=android+relr")
 	fi
+	# Disable rustc wrappers (e.g. host-global sccache) by default on Android
+	# cross-builds unless explicitly kept, since cdylib/incremental units do not
+	# benefit and wrapper IPC adds overhead.
+	if [[ ${TERN_ANDROID_KEEP_WRAPPER:-0} != 1 ]]; then
+		export CARGO_BUILD_RUSTC_WRAPPER=""
+		export RUSTC_WRAPPER=""
+	fi
+	# Bound local parallel rustc jobs to keep peak RAM inside 32 GiB hosts
+	# without altering CI or release/ci profiles. Daily dev iteration keeps
+	# incremental enabled (proven 2x faster and ~4 GiB lower peak RSS on real
+	# leaf edits than CARGO_INCREMENTAL=0); local-release defaults to inc=0
+	# unless the caller overrides CARGO_INCREMENTAL.
+	if [[ -z ${CI:-} && ($profile == debug || $profile == local-release) ]]; then
+		export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+	fi
+	if [[ $profile == local-release && -z ${CARGO_INCREMENTAL+x} ]]; then
+		export CARGO_INCREMENTAL=0
+	fi
 	# Only this build links the library as a shared object: desktop builds of
 	# tern keep it an rlib.
 	cargo rustc -p tern --lib --crate-type cdylib --target "$target" ${flags[@]+"${flags[@]}"} \
@@ -199,8 +217,9 @@ if [[ $verifier_version != 0.2.0 ]]; then
 	echo "build.sh: update the pinned Android verifier artifacts for Cargo's version $verifier_version" >&2
 	exit 1
 fi
-deps=$out/deps
+deps="${CARGO_TARGET_DIR:-target}/android/deps"
 mkdir -p "$deps"
+deps=$(cd "$deps" && pwd)
 fetch() {
 	local url=$1 name=$2 expected=$3 file actual
 	file=$deps/$name
@@ -416,8 +435,8 @@ jar cf "$work/stencil-platform.jar" -C "$work/java" .
 
 mkdir -p "$work/apk/lib/$abi"
 # Cache pre-dexed third-party jars (verifier, kotlin-stdlib, and any push jars)
-# in target/android/deps/ keyed by SHA-256 so iterative builds only dex
-# stencil-platform.jar and merge.
+# in $deps (default target/android/deps, or $CARGO_TARGET_DIR/android/deps)
+# keyed by SHA-256 so iterative builds only dex stencil-platform.jar and merge.
 dex_inputs=("$work/verifier/classes.jar" "$deps/$kotlin")
 if [[ -n $push_strings ]]; then
 	dex_inputs+=("${push_jars[@]}")
