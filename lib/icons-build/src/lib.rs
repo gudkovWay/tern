@@ -67,6 +67,11 @@ pub fn generate(svg_dirs: &[&Path], enum_name: &str, default: &str) {
 	s.push_str("\t\t&");
 	let _ = writeln!(s, "{}[self as usize]\n\t}}\n}}\n", data_name(enum_name));
 	write(enum_name, &s);
+	// Publish the base icon names directly via Cargo metadata rather than an
+	// absolute source directory path, so cached build-script outputs remain
+	// relocatable across sibling worktrees sharing CARGO_TARGET_DIR.
+	let names: Vec<&str> = own.iter().map(|e| e.name.as_str()).collect();
+	println!("cargo::metadata=names={}", names.join(","));
 }
 
 /// Writes `$OUT_DIR/<enum_name>.rs` for the crate to `include!`.
@@ -86,9 +91,18 @@ pub fn generate(svg_dirs: &[&Path], enum_name: &str, default: &str) {
 /// when the calling crate does not depend on stencil-icons (cargo then sets
 /// no `DEP_STENCIL_ICONS_SVG`).
 pub fn extend(svg_dirs: &[&Path], enum_name: &str) {
-	let framework = env::var_os("DEP_STENCIL_ICONS_SVG")
-		.expect("DEP_STENCIL_ICONS_SVG: the calling crate must depend on stencil-icons");
-	let base = entries(&[Path::new(&framework)]);
+	let base = if let Some(raw) = env::var_os("DEP_STENCIL_ICONS_NAMES") {
+		let raw = raw
+			.into_string()
+			.expect("DEP_STENCIL_ICONS_NAMES must be UTF-8");
+		names_entries(&raw)
+	} else {
+		let framework = env::var_os("DEP_STENCIL_ICONS_SVG").expect(
+			"DEP_STENCIL_ICONS_NAMES or DEP_STENCIL_ICONS_SVG: the calling crate must depend on \
+			 stencil-icons",
+		);
+		entries(&[Path::new(&framework)])
+	};
 	let own = entries(svg_dirs);
 	for e in &own {
 		assert!(
@@ -257,6 +271,42 @@ fn entries(dirs: &[&Path]) -> Vec<Entry> {
 	entries
 }
 
+/// Converts a kebab-case icon name to its CamelCase enum variant.
+fn variant_for(name: &str) -> String {
+	name
+		.split('-')
+		.map(|part| {
+			let mut chars = part.chars();
+			chars
+				.next()
+				.map_or_default(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
+		})
+		.collect()
+}
+
+/// Parses comma-separated kebab-case icon names published by [`generate`].
+fn names_entries(raw: &str) -> Vec<Entry> {
+	let mut entries: Vec<Entry> = raw
+		.split(',')
+		.filter(|name| !name.is_empty())
+		.map(|name| {
+			assert!(
+				name
+					.bytes()
+					.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+				"{name:?}: icon names are kebab-case"
+			);
+			Entry {
+				name:    name.to_owned(),
+				variant: variant_for(name),
+				path:    PathBuf::new(),
+			}
+		})
+		.collect();
+	entries.sort_by(|a, b| a.name.cmp(&b.name));
+	entries
+}
+
 /// Names one icon file.
 fn entry(path: PathBuf) -> Entry {
 	let name = path
@@ -272,15 +322,7 @@ fn entry(path: PathBuf) -> Entry {
 		"{}: icon file names are kebab-case",
 		path.display()
 	);
-	let variant = name
-		.split('-')
-		.map(|part| {
-			let mut chars = part.chars();
-			chars
-				.next()
-				.map_or_default(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
-		})
-		.collect();
+	let variant = variant_for(&name);
 	Entry { name, variant, path }
 }
 
