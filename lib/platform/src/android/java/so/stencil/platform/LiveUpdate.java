@@ -387,6 +387,7 @@ final class LiveUpdate {
     private static void post(Context context, String grant, LiveUpdateState state,
             boolean alert, long timeout, LiveUpdateState.Labels labels) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (StencilNotifications.quietAgentAlerts()) alert = false;
         // The system keeps an existing channel as the user set it up.
         NotificationChannel channel = new NotificationChannel(CHANNEL, labels.get("channel", 0),
                 NotificationManager.IMPORTANCE_HIGH);

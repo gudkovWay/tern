@@ -31,6 +31,15 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Keep the capture thread alive while the display is off, also
+         for builds without Play Services. The call owns and releases it. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Optional self-heal for ScreenCaptureService after HyperOS SwipeUpClean pushes it into
@@ -60,11 +69,8 @@
     <!-- @PUSH_BEGIN@ -->
     <!-- Pushed notifications: what a remote host tells the phone while Tern
          does not run. firebase-messaging and play-services-cloud-messaging:
-         receiving Play services' messages, and staying awake while one is
-         handled. (Their INTERNET, ACCESS_NETWORK_STATE and POST_NOTIFICATIONS
-         are asked for above.) -->
+         receiving Play services' messages. WAKE_LOCK is also needed for calls. -->
     <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- @PUSH_END@ -->
 
     <application
@@ -126,6 +132,11 @@
             android:name="so.stencil.platform.FloatingAssistantService"
             android:exported="false"
             android:stopWithTask="false" />
+        <service
+            android:name="so.stencil.platform.CarlyCallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone"
+            android:stopWithTask="true" />
         <!-- Temporary microphone foreground service and floating mascot pill active only while
              dictating a voice message into an agent chat across app switches. -->
         <service

@@ -74,6 +74,19 @@ final class StencilNotifications {
 
     private StencilNotifications() {}
 
+    // While the app has a live, private route for agent cues, FCM and live
+    // updates still replace the same visible cards but must not chime too.
+    // Process-only: a cold push must never inherit an abandoned call.
+    private static volatile boolean agentRoute;
+
+    static void routeAgentAlerts(boolean routed) {
+        agentRoute = routed;
+    }
+
+    static boolean quietAgentAlerts() {
+        return agentRoute;
+    }
+
     /**
      * Posts a notification, replacing the one with the same {@code id}: whether it
      * shows, or will once the user answers the permission dialog this opens (the
@@ -135,7 +148,7 @@ final class StencilNotifications {
         manager.createNotificationChannel(channel);
         waiting.remove(id);
         manager.notify(id, 0, build(context, id, title, subtitle, body, NO_ACTIONS, NO_ACTIONS,
-                new boolean[0], false, channelId));
+                new boolean[0], quietAgentAlerts(), channelId));
         return true;
     }
 

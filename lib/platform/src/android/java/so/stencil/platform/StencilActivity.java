@@ -983,6 +983,46 @@ public final class StencilActivity extends NativeActivity {
         BiometricSigner.sign(this, reqId, title, subtitle, canonicalPayload);
     }
 
+    private volatile boolean callWindowFocused;
+    static native void nativeCarlyCallWake();
+
+    public String carlyCallStart() {
+        if (activeInstance != this || !resumed || !callWindowFocused || appLocked
+                || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) {
+            return "Откройте и разблокируйте Tern";
+        }
+        if (!VoiceRecorder.hasPermission(this)) {
+            runOnUiThread(() -> {
+                if (activeInstance == this && resumed && !appLocked && !isDeviceLockedOrAsleep()) {
+                    requestPermissions(new String[] {VoiceRecorder.RECORD_AUDIO},
+                            VoiceRecorder.PERMISSION_REQUEST);
+                }
+            });
+            return "Разрешите микрофон и начните звонок ещё раз";
+        }
+        return CarlyCallService.begin(this);
+    }
+
+    public String carlyCallStatus() {
+        return CarlyCallService.status();
+    }
+
+    public boolean carlyHeadsetAvailable() {
+        return CarlyCallAudio.alertDevice(this) != null;
+    }
+
+    public String carlyRecordingStatus() {
+        return VoiceRecorder.recordingStatus();
+    }
+
+    public byte[] carlyCallTakePcm() {
+        return CarlyCallService.takePcm();
+    }
+
+    public void carlyCallControl(String action, int value, String text) {
+        CarlyCallService.control(this, action, value, text);
+    }
+
     public String voiceStart() {
         return VoiceRecorder.start(this);
     }
@@ -2369,6 +2409,7 @@ public final class StencilActivity extends NativeActivity {
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
+        callWindowFocused = hasFocus;
         if (!hasFocus && editor != null) {
             editor.cancelConnection();
         }

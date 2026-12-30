@@ -39,6 +39,39 @@ final class VoiceRecorder {
 
     private static final Object LOCK = new Object();
     private static volatile boolean recording;
+    // A call reserves the same microphone before its service starts, including
+    // during mute. Never expose it as a dictation to legacy stop/cancel calls.
+    private static long callEpoch;
+    private static volatile boolean silenced;
+
+    static boolean reserveCall(long epoch) {
+        synchronized (LOCK) {
+            if (recording || callEpoch != 0 || epoch == 0) return false;
+            callEpoch = epoch;
+            return true;
+        }
+    }
+
+    static void releaseCall(long epoch) {
+        synchronized (LOCK) {
+            if (callEpoch == epoch) callEpoch = 0;
+        }
+    }
+
+    static String recordingStatus() {
+        synchronized (LOCK) {
+            if (!recording || activeOwner != OWNER_DICTATION) return null;
+            return "{\"capture_id\":" + activeCaptureId + ",\"captured_ms\":" + capturedMs()
+                    + ",\"level\":" + rmsLevel() + ",\"paused\":" + paused
+                    + ",\"silenced\":" + silenced + "}";
+        }
+    }
+
+    static boolean isSilenced(AudioRecord recorder) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return false;
+        android.media.AudioRecordingConfiguration config = recorder.getActiveRecordingConfiguration();
+        return config != null && config.isClientSilenced();
+    }
     private static volatile boolean paused;
     private static volatile float rms;
     private static volatile int activeOwner = OWNER_NONE;
@@ -89,6 +122,7 @@ final class VoiceRecorder {
             return "error: Разрешите микрофон в приложении";
         }
         synchronized (LOCK) {
+            if (callEpoch != 0) return "error: Микрофон занят звонком";
             if (recording) {
                 if (activeOwner == owner && activeCaptureId == captureId) {
                     return "ok";
@@ -145,6 +179,7 @@ final class VoiceRecorder {
             capturedBytes = 0L;
             activeOwner = owner;
             activeCaptureId = captureId;
+            silenced = false;
             recording = true;
             try {
                 rec.startRecording();
@@ -176,6 +211,12 @@ final class VoiceRecorder {
                 while (recording) {
                     int n = localRec.read(chunk, 0, chunk.length);
                     if (n > 0) {
+                        try {
+                            silenced = isSilenced(localRec);
+                        } catch (RuntimeException unavailable) {
+                            // Monitoring is best effort on vendor AudioRecord implementations.
+                            silenced = false;
+                        }
                         if (paused) {
                             rms = 0f;
                             continue;

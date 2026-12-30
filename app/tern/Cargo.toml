@@ -131,6 +131,9 @@ xutf.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true
 hmac.workspace = true
+# The paired, loopback-only Even Hub endpoint on Android, also exercised
+# by the native host tests.
+httparse.workspace = true
 # Sealed push and activity text (`sealed`): hosts seal for phones, phones
 # seal their answers.
 aes-gcm.workspace = true
@@ -212,6 +215,9 @@ tern-clawdi = { workspace = true, default-features = false }
 # on Linux (`main.rs`, `memory.rs`).
 [target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
 libmimalloc-sys.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
 
 # The session daemon's named pipe, its DACL and user checks on Windows;
 # `remote doctor --host`'s UDP table.
