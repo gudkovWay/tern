@@ -30,6 +30,8 @@ pub(super) struct Request {
 
 pub(super) enum Action {
 	Preflight,
+	Models,
+	Summary,
 	Pair { code: String },
 	Frame { wear: String, ready: bool, seen: u64 },
 	Gesture { revision: u64, gesture: String },
@@ -55,6 +57,27 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 		}};
 	}
 	Ok(match path {
+		"/v1/chat/completions" => {
+			// Even AI sends one user message. It is neither a call command nor
+			// a request to send text to a pane. Discard it at this boundary.
+			#[derive(Deserialize)]
+			struct Message {
+				role:    String,
+				content: String,
+			}
+			#[derive(Deserialize)]
+			struct Chat {
+				messages: [Message; 1],
+				#[serde(default)]
+				stream:   bool,
+			}
+			let Chat { messages: [request], stream } =
+				serde_json::from_slice(body).map_err(|_| 400u16)?;
+			if request.role != "user" || request.content.trim().is_empty() || stream {
+				return Err(400);
+			}
+			Action::Summary
+		},
 		"/pair" => {
 			let code = decode!(code: String);
 			if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
@@ -139,7 +162,17 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	}
 	let path = request.path.ok_or(400u16)?;
 	let asset = Asset::lookup(path);
-	if asset.is_none() && !matches!(path, "/pair" | "/frame" | "/gesture" | "/widget" | "/notify") {
+	if asset.is_none()
+		&& !matches!(
+			path,
+			"/pair"
+				| "/frame"
+				| "/gesture"
+				| "/widget"
+				| "/notify"
+				| "/v1/models"
+				| "/v1/chat/completions"
+		) {
 		return Err(404);
 	}
 	let length = get("Content-Length")?.unwrap_or("0");
@@ -150,7 +183,21 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	if length > MAX_BODY {
 		return Err(413);
 	}
+	// These two routes are for the native Even App, not a web origin.
+	if path.starts_with("/v1/") {
+		if get("Origin")?.is_some() || get("X-EvenHub-Recipient-Id")?.is_some() {
+			return Err(400);
+		}
+		if path == "/v1/models" {
+			if request.method != Some("GET") || length != 0 {
+				return Err(405);
+			}
+		} else if request.method != Some("POST") {
+			return Err(405);
+		}
+	}
 	let preflight = match request.method {
+		Some("GET") if path == "/v1/models" => false,
 		Some("GET") if asset.is_some() => {
 			if length != 0
 				|| get("Authorization")?.is_some()
@@ -222,7 +269,9 @@ async fn receive(stream: &mut TcpStream, host: &str, accepted: Instant) -> Resul
 	if let Some(asset) = head.asset {
 		return Ok(Incoming::Preview(asset));
 	}
-	let action = if head.preflight {
+	let action = if head.path == "/v1/models" {
+		Action::Models
+	} else if head.preflight {
 		Action::Preflight
 	} else if n - end == head.length {
 		action(head.path, &bytes[end..n])?

@@ -108,6 +108,18 @@ pub fn quiet_notices(quiet: bool) {
 	control("quiet", i32::from(quiet), "");
 }
 
+/// Only explicit taps on the unlocked Android setup page call this.
+pub fn copy_even(value: &str) -> bool {
+	with_activity(|env, activity| {
+		let value = env.new_string(value)?;
+		env.call_method(activity, jni_str!("copyEvenSetting"), jni_sig!("(Ljava/lang/String;)Z"), &[
+			JValue::Object(&value),
+		])?
+		.z()
+	})
+	.unwrap_or(false)
+}
+
 pub fn headset_available() -> bool {
 	with_activity(|env, activity| {
 		env.call_method(activity, jni_str!("carlyHeadsetAvailable"), jni_sig!("()Z"), &[])?

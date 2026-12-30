@@ -13,38 +13,42 @@ pub(crate) const MAX_PAGE: usize = 24 * 1024;
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Model {
-	pub(crate) status:      String,
-	pub(crate) route:       String,
-	pub(crate) wear:        String,
-	pub(crate) target:      String,
-	pub(crate) title:       String,
-	pub(crate) transcript:  String,
-	pub(crate) answer:      String,
+	pub(crate) status:          String,
+	pub(crate) route:           String,
+	pub(crate) wear:            String,
+	pub(crate) target:          String,
+	pub(crate) title:           String,
+	pub(crate) transcript:      String,
+	pub(crate) answer:          String,
 	#[serde(skip)]
-	pub(crate) pin:         String,
-	pub(crate) next_signal: String,
-	pub(crate) lines:       Vec<String>,
-	pub(crate) page:        usize,
-	pub(crate) pages:       usize,
-	pub(crate) waiting:     usize,
-	pub(crate) list:        bool,
-	pub(crate) review:      bool,
-	pub(crate) choices:     usize,
-	pub(crate) headset:     bool,
-	pub(crate) elapsed_sec: u64,
-	pub(crate) level:       u8,
-	pub(crate) live:        bool,
-	pub(crate) muted:       bool,
-	pub(crate) speaking:    bool,
-	pub(crate) online:      bool,
-	pub(crate) wearing:     bool,
-	pub(crate) lens:        bool,
-	pub(crate) dnd:         bool,
-	pub(crate) signals:     bool,
-	pub(crate) voice:       bool,
-	pub(crate) mirror:      bool,
-	pub(crate) recording:   bool,
-	pub(crate) sensitive:   bool,
+	pub(crate) pin:             String,
+	#[serde(skip)]
+	pub(crate) summary_enabled: bool,
+	#[serde(skip)]
+	pub(crate) summary_notice:  String,
+	pub(crate) next_signal:     String,
+	pub(crate) lines:           Vec<String>,
+	pub(crate) page:            usize,
+	pub(crate) pages:           usize,
+	pub(crate) waiting:         usize,
+	pub(crate) list:            bool,
+	pub(crate) review:          bool,
+	pub(crate) choices:         usize,
+	pub(crate) headset:         bool,
+	pub(crate) elapsed_sec:     u64,
+	pub(crate) level:           u8,
+	pub(crate) live:            bool,
+	pub(crate) muted:           bool,
+	pub(crate) speaking:        bool,
+	pub(crate) online:          bool,
+	pub(crate) wearing:         bool,
+	pub(crate) lens:            bool,
+	pub(crate) dnd:             bool,
+	pub(crate) signals:         bool,
+	pub(crate) voice:           bool,
+	pub(crate) mirror:          bool,
+	pub(crate) recording:       bool,
+	pub(crate) sensitive:       bool,
 }
 
 impl Model {
@@ -117,6 +121,12 @@ pub enum Action {
 	Pair,
 	/// Revoke its local credential.
 	Unpair,
+	/// Copy the Custom Agent address on the phone.
+	#[serde(skip)]
+	SummaryUrl,
+	/// Issue or revoke the separate, read-only Even AI token on the phone.
+	#[serde(skip)]
+	SummaryKey(bool),
 	/// Navigate the queue or interpret an utterance.
 	Command(String),
 }
@@ -126,7 +136,7 @@ impl Action {
 	/// inject dictated text. Navigation is bound to the page on display.
 	pub(crate) fn from_desktop(&self, page: &Model) -> bool {
 		match self {
-			Self::Pair | Self::Unpair | Self::Start => false,
+			Self::Pair | Self::Unpair | Self::Start | Self::SummaryUrl | Self::SummaryKey(_) => false,
 			Self::Volume(step) => page.live && page.headset && matches!(step, -1 | 1),
 			Self::Mute(_) | Self::End | Self::Silence => page.live,
 			Self::Command(action) => {

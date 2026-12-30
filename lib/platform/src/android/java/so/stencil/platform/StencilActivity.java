@@ -986,6 +986,21 @@ public final class StencilActivity extends NativeActivity {
     private volatile boolean callWindowFocused;
     static native void nativeCarlyCallWake();
 
+    public boolean copyEvenSetting(String value) {
+        if (activeInstance != this || !resumed || !callWindowFocused || appLocked
+                || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) return false;
+        try {
+            ClipData clip = ClipData.newPlainText("Even AI", value);
+            android.os.PersistableBundle extras = new android.os.PersistableBundle();
+            extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+            getSystemService(android.content.ClipboardManager.class).setPrimaryClip(clip);
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
     public String carlyCallStart() {
         if (activeInstance != this || !resumed || !callWindowFocused || appLocked
                 || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) {

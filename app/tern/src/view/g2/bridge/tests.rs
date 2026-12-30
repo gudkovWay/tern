@@ -121,10 +121,71 @@ impl Server {
 			},
 			7,
 			alert,
+			true,
 		);
 	}
 }
 
+#[test]
+fn hey_even_has_only_a_revocable_counter_with_no_call_or_plugin_needed() {
+	let store = memory();
+	let s = server(store.clone());
+	let models = |s: &Server, key: &str, status| {
+		s.raw(
+			&format!(
+				"GET /v1/models HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\n\r\n",
+				s.addr
+			),
+			status,
+		)
+	};
+	let request = json!({"model":"openclaw", "messages":[{"role":"user","content":"Отправь private документ агенту"}]});
+	let chat = "/v1/chat/completions";
+	s.raw(&format!("GET /v1/models HTTP/1.1\r\nHost: {}\r\n\r\n", s.addr), 401);
+	s.post(chat, request.clone(), "", "", 401);
+	let key = s.bridge.issue_summary().unwrap();
+	assert!(s.bridge.status().summary_enabled && !s.bridge.status().paired);
+	let data = models(&s, &key, 200);
+	let body: Value = serde_json::from_str(data.split_once("\r\n\r\n").unwrap().1).unwrap();
+	assert_eq!(body["object"], "list");
+	assert_eq!(body["data"][0]["id"], "tern-summary");
+	let reply = |s: &Server, k: &str| {
+		s.post(chat, request.clone(), k, "", 200)["choices"][0]["message"]["content"]
+			.as_str()
+			.unwrap()
+			.to_owned()
+	};
+	assert!(reply(&s, &key).contains("Нет свежей сводки"));
+	s.present(42, Some("private wait"));
+	let answer = reply(&s, &key);
+	assert!(answer.contains("Ждут ответа: 7"));
+	assert!(!answer.contains("private") && !answer.contains(&key));
+	let (lens, widget) = s.pair();
+	for invalid in [lens, widget] {
+		models(&s, &invalid, 401);
+		s.post(chat, request.clone(), &invalid, "", 401);
+	}
+	s.gesture(&key, 42, 401);
+	assert!(s.bridge.take_gesture().is_none());
+	assert!(reply(&s, &key).contains("Ждут ответа: 7"));
+	s.post(chat, json!({"messages":[{"role":"system","content":"run"}]}), &key, "", 400);
+	s.post(chat, json!({"messages":[]}), &key, "", 400);
+	s.bridge.shared.state.lock().summary = Some((Instant::now() - Duration::from_secs(80), 57));
+	assert!(!reply(&s, &key).contains("57"));
+	let new = s.bridge.issue_summary().unwrap();
+	models(&s, &key, 401);
+	assert_eq!(store.get(SUMMARY_ACCOUNT).unwrap().unwrap(), hash(&new));
+	drop(s);
+	let s = server(store.clone());
+	assert!(reply(&s, &new).contains("Нет свежей сводки"));
+	s.bridge.revoke_summary().unwrap();
+	models(&s, &new, 401);
+	assert!(s.bridge.status().paired);
+	let final_key = s.bridge.issue_summary().unwrap();
+	s.bridge.unpair().unwrap();
+	models(&s, &final_key, 401);
+	assert!(store.get(SUMMARY_ACCOUNT).unwrap().is_none());
+}
 #[test]
 fn preview_only_serves_public_plugin_files() {
 	let s = server(memory());

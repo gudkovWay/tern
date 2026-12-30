@@ -38,22 +38,23 @@ struct Call {
 
 #[derive(Default)]
 pub(super) struct Phone {
-	bridge:      Option<Bridge>,
-	fault:       Option<String>,
-	last:        Option<Instant>,
-	call:        Option<Call>,
-	audio:       audio::Status,
-	last_route:  Option<(Instant, bool)>,
-	last_level:  Option<(u64, u64, Instant)>,
-	last_draft:  Option<(u64, String, Instant)>,
-	alerts:      Alerts,
-	glance:      Glance,
-	test_signal: bool,
-	previous:    Option<Model>,
-	revision:    u64,
-	queue_rev:   u64,
-	quiet:       bool,
-	last_sent:   Option<Instant>,
+	bridge:         Option<Bridge>,
+	fault:          Option<String>,
+	last:           Option<Instant>,
+	call:           Option<Call>,
+	audio:          audio::Status,
+	last_route:     Option<(Instant, bool)>,
+	last_level:     Option<(u64, u64, Instant)>,
+	last_draft:     Option<(u64, String, Instant)>,
+	alerts:         Alerts,
+	glance:         Glance,
+	test_signal:    bool,
+	previous:       Option<Model>,
+	revision:       u64,
+	queue_rev:      u64,
+	quiet:          bool,
+	summary_notice: String,
+	last_sent:      Option<Instant>,
 }
 
 impl Phone {
@@ -182,6 +183,8 @@ impl Phone {
 		let mut mode = "idle";
 		if let Some(bridge) = &self.bridge {
 			let status = bridge.status();
+			m.summary_enabled = status.summary_enabled;
+			m.summary_notice.clone_from(&self.summary_notice);
 			self.alerts.acknowledge(status.seen);
 			if !status.pin.is_empty() {
 				m.pin = status.pin;
@@ -349,6 +352,7 @@ impl Phone {
 				} else {
 					None
 				},
+				m.online,
 			);
 		}
 		if self.previous.as_ref() != Some(&page)
@@ -411,10 +415,43 @@ impl Driver {
 					return;
 				}
 				self.phone.bridge = None;
+				self.phone.summary_notice.clear();
 				self.phone.fault = None;
 				self.notice.clear();
 				app.session.settings.carly.g2_lens = false;
 				app.session.save_settings();
+			},
+			Action::SummaryUrl => {
+				self.phone.summary_notice =
+					if audio::copy_even("http://127.0.0.1:47621/v1/chat/completions") {
+						"Адрес Even AI скопирован"
+					} else {
+						"Не удалось скопировать адрес"
+					}
+					.into();
+			},
+			Action::SummaryKey(enable) => {
+				let Some(bridge) = &self.phone.bridge else {
+					self.notice = "Включи связь с Even G2".into();
+					return;
+				};
+				self.phone.summary_notice = if enable {
+					match bridge.issue_summary() {
+						Ok(key) if audio::copy_even(&key) => {
+							"Новый токен скопирован. Вставь его в Even AI.".into()
+						},
+						Ok(_) => bridge
+							.revoke_summary()
+							.err()
+							.unwrap_or_else(|| "Не удалось скопировать токен. Создай новый.".into()),
+						Err(e) => e,
+					}
+				} else {
+					bridge
+						.revoke_summary()
+						.err()
+						.unwrap_or_else(|| "Доступ Even AI отозван".into())
+				};
 			},
 			Action::TestSignal => {
 				self.phone.test_signal = true;
