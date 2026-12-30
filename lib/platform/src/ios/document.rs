@@ -774,6 +774,7 @@ mod tests {
 			element:     7,
 			autocorrect: true,
 			secret:      false,
+			numeric:     false,
 			field:       Some(TextField {
 				id: 7,
 				frame: DRect { x: 90.0, y: 40.0, w: 300.0, h: 60.0 }.as_rect(),

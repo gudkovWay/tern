@@ -149,6 +149,7 @@ public final class StencilActivity extends NativeActivity {
     // The focused input takes a secret: the keyboard types a password (see
     // SECRET_INPUT_TYPE).
     private boolean secretKeys;
+    private boolean numericKeys;
     // The insets last pushed to native code (UI thread only).
     private boolean insetsPushed;
     private boolean keyboardVisible;
@@ -2156,13 +2157,14 @@ public final class StencilActivity extends NativeActivity {
 
     /**
      * Called on the UI thread; an unchanged session never restarts composition. Native
-     * code starts a new generation when {@code raw} (raw keys) or {@code secret} (a
-     * password input) changes, so the input method reads the new input type.
+     * code starts a new generation when the keyboard hints change, so the input
+     * method reads the new input type.
      */
     public void setTextInput(long nextGeneration, boolean enabled, boolean showKeyboard,
-            boolean raw, boolean secret) {
+            boolean raw, boolean secret, boolean numeric) {
         rawKeys = raw;
         secretKeys = secret;
+        numericKeys = numeric;
         boolean restart = generation != nextGeneration || inputEnabled != enabled;
         if (!restart && keyboardRequested == showKeyboard && !showKeyboard) {
             return;
@@ -2201,8 +2203,9 @@ public final class StencilActivity extends NativeActivity {
             if (field == null && text == null) {
                 return;
             }
-            if (field == null || text == null || field.autocorrect != autocorrect) {
-                // Another kind of connection: mirroring or not, prose or not.
+            if (field == null || text == null || field.session != session
+                    || field.autocorrect != autocorrect) {
+                // A new generation needs its own mirror even if both fields are empty.
                 replaceField(text == null ? null
                         : new FieldMirror(session, text, anchor, focus, autocorrect));
                 return;
@@ -2579,23 +2582,28 @@ public final class StencilActivity extends NativeActivity {
             info.imeOptions = EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_ENTER_ACTION
                     | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                    | (secretKeys ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
-            info.contentMimeTypes = editorContentMimeTypes(secretKeys);
+                    | (secretKeys || numericKeys ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+            info.contentMimeTypes = editorContentMimeTypes(secretKeys || numericKeys);
             info.initialCapsMode = 0;
             FieldMirror mirror = field != null && field.session == generation ? field : null;
+            if (numericKeys) {
+                info.inputType = InputType.TYPE_CLASS_NUMBER
+                        | (secretKeys ? InputType.TYPE_NUMBER_VARIATION_PASSWORD : 0);
+            } else if (secretKeys) {
+                info.inputType = SECRET_INPUT_TYPE;
+            } else if (mirror == null) {
+                info.inputType = editorInputType(rawKeys);
+            } else {
+                info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | (mirror.autocorrect ? InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                                : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            }
             if (mirror == null) {
-                info.inputType = secretKeys ? SECRET_INPUT_TYPE : editorInputType(rawKeys);
                 info.initialSelStart = ORIGIN;
                 info.initialSelEnd = ORIGIN;
                 connection = new EditorConnection(this, generation);
                 return connection;
             }
-            // Prose takes suggestions and autocorrection; commands and code don't; a
-            // secret is a password.
-            info.inputType = secretKeys ? SECRET_INPUT_TYPE
-                    : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                            | (mirror.autocorrect ? InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
-                                    : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             info.initialSelStart = Selection.getSelectionStart(mirror.text);
             info.initialSelEnd = Selection.getSelectionEnd(mirror.text);
             if (Build.VERSION.SDK_INT >= 30) {
@@ -2729,7 +2737,7 @@ public final class StencilActivity extends NativeActivity {
 
         @Override
         public boolean commitContent(InputContentInfo inputContentInfo, int flags, Bundle opts) {
-            if (!isActive() || secretKeys || inputContentInfo == null) {
+            if (!isActive() || secretKeys || numericKeys || inputContentInfo == null) {
                 return false;
             }
             Uri uri = inputContentInfo.getContentUri();
@@ -2761,7 +2769,7 @@ public final class StencilActivity extends NativeActivity {
         }
     }
 
-    /** MIME types advertised in {@link EditorInfo#contentMimeTypes}: none for passwords. */
+    /** MIME types advertised in {@link EditorInfo#contentMimeTypes}: none for passwords or digits. */
     static String[] editorContentMimeTypes(boolean secret) {
         return secret ? null : IMAGE_MIME_TYPES;
     }

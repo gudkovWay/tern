@@ -34,6 +34,9 @@ pub struct TextInput {
 	/// it as one, suggesting and learning nothing (Android's password input
 	/// type, iOS secure text entry). Other hosts ignore it.
 	pub secret:      bool,
+	/// The field requests a digit keypad (`inputmode="numeric"`). A hint
+	/// for the soft keyboard, not a restriction on pasted or physical input.
+	pub numeric:     bool,
 	/// The focused text field when the host reads fields: the text the app
 	/// keeps for the focused input (a program's composer), else the focused
 	/// field when it takes handwriting (an editable, visible field that is

@@ -102,7 +102,7 @@ public final class StencilActivityDispatchTest {
                 String.class, int.class, int.class);
         send.setAccessible(true);
 
-        activity.setTextInput(41, true, false, true, false);
+        activity.setTextInput(41, true, false, true, false, false);
         Field event = ACTIVITY.getDeclaredField("SELECT");
         event.setAccessible(true);
         try {

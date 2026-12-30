@@ -16,6 +16,12 @@ use stencil_ui::{
 /// below -1 would flip or zero the scale, so it clamps to a tiny positive one.
 const MIN_SCALE: f64 = 1e-3;
 
+fn numeric_keyboard(doc: &Document, node: NodeId) -> bool {
+	doc.attr(node, "inputmode")
+		.and_then(stencil_ui::AttrValue::text)
+		.is_some_and(|mode| mode.eq_ignore_ascii_case("numeric"))
+}
+
 /// The document's text input as the host takes it (`None`: off): the
 /// focused input's caret, accessibility id, whether it takes prose (its
 /// `spellcheck` state, [`Document::spellchecks`]) and whether a secret
@@ -44,6 +50,7 @@ pub fn text_input(doc: &Document, fields: bool) -> Option<platform::TextInput> {
 		element: focused.map_or_default(|node| a11y::node_id(node).0),
 		autocorrect: focused.is_some_and(|node| doc.spellchecks(node)),
 		secret: doc.password_focused(),
+		numeric: focused.is_some_and(|node| numeric_keyboard(doc, node)),
 		field,
 	})
 }
@@ -74,9 +81,11 @@ pub fn sync_text_input(
 		};
 		let autocorrect = doc.spellchecks(node);
 		let secret = doc.password_focused();
+		let numeric = numeric_keyboard(doc, node);
 		let changed = caret != input.caret
 			|| autocorrect != input.autocorrect
 			|| secret != input.secret
+			|| numeric != input.numeric
 			|| selection != field.selection
 			|| frame != field.frame;
 		field.frame = frame;
@@ -84,6 +93,7 @@ pub fn sync_text_input(
 		input.caret = caret;
 		input.autocorrect = autocorrect;
 		input.secret = secret;
+		input.numeric = numeric;
 		return changed;
 	}
 	*lines = key;
@@ -290,6 +300,31 @@ mod tests {
 	use super::*;
 
 	const AT: platform::Vec2 = platform::Vec2 { x: 12.5, y: 40.0 };
+
+	#[test]
+	fn digit_keyboard_follows_the_focused_field_even_when_only_the_hint_changes() {
+		let mut doc = Document::new();
+		let code = doc.create(stencil_ui::Tag::Input);
+		let name = doc.create(stencil_ui::Tag::Input);
+		doc.append(doc.body(), code);
+		doc.append(doc.body(), name);
+		doc.set_attr(code, "inputmode", "numeric");
+		doc.focus(code);
+		doc.update(0.0);
+		let (mut old, mut lines) = (None, None);
+		assert!(sync_text_input(&doc, true, &mut old, &mut lines));
+		assert!(old.as_ref().unwrap().numeric);
+		assert!(!sync_text_input(&doc, true, &mut old, &mut lines));
+		for (hint, expected) in [("text", false), ("NUMERIC", true)] {
+			doc.set_attr(code, "inputmode", hint);
+			assert!(sync_text_input(&doc, true, &mut old, &mut lines));
+			assert_eq!(old.as_ref().unwrap().numeric, expected);
+		}
+		doc.focus(name);
+		doc.update(1.0);
+		assert!(sync_text_input(&doc, true, &mut old, &mut lines));
+		assert!(!old.unwrap().numeric);
+	}
 
 	#[test]
 	fn host_field_selection_moves_without_rebuilding_its_glyphs() {

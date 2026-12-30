@@ -4,6 +4,7 @@ import android.content.ClipDescription;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Looper;
+import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -219,7 +220,7 @@ public final class ImeReplayTest {
         session++;
         lag = lagged;
         sim = new Sim(field, text);
-        activity.setTextInput(session, true, false, false, false);
+        activity.setTextInput(session, true, false, false, false, false);
         if (field) {
             activity.setTextField(session, 0, text, text.length(), text.length(), true);
         } else {
@@ -469,7 +470,7 @@ public final class ImeReplayTest {
 
         // Secret inputs must not advertise or accept committed images.
         session++;
-        activity.setTextInput(session, true, false, false, true);
+        activity.setTextInput(session, true, false, false, true, false);
         activity.setTextField(session, 0, field ? "" : null, 0, 0, false);
         EditorInfo secretInfo = new EditorInfo();
         InputConnection secretIc = view.onCreateInputConnection(secretInfo);
@@ -487,6 +488,43 @@ public final class ImeReplayTest {
         }
         System.out.println("ok " + (field ? "field" : "terminal")
                 + (lagged ? ", late reports" : "") + ": contentMimeTypes and commitContent guards");
+    }
+
+    private static void identicalFieldsKeepTheirOwnSelection() {
+        start(true, "012");
+        start(true, "012");
+        EditorInfo info = new EditorInfo();
+        InputConnection ic = view.onCreateInputConnection(info);
+        if (ic == null || info.initialSelStart != 3 || info.initialSelEnd != 3
+                || !"012".contentEquals(ic.getTextBeforeCursor(3, 0))) {
+            throw new AssertionError("same-value focus change opened a terminal connection");
+        }
+        System.out.println("ok identical fields retain surrounding text and selection");
+    }
+
+    private static void numericKeyboard(boolean field) {
+        start(field, "");
+        for (boolean secret : new boolean[] {false, true}) {
+            session++;
+            activity.setTextField(session, 0, field ? "" : null, 0, 0, false);
+            activity.setTextInput(session, true, false, false, secret, true);
+            EditorInfo info = new EditorInfo();
+            InputConnection ic = view.onCreateInputConnection(info);
+            int want = InputType.TYPE_CLASS_NUMBER
+                    | (secret ? InputType.TYPE_NUMBER_VARIATION_PASSWORD : 0);
+            if (ic == null || info.inputType != want
+                    || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) == 0
+                    || (info.contentMimeTypes != null && info.contentMimeTypes.length != 0)) {
+                throw new AssertionError("wrong numeric editor: " + info.inputType);
+            }
+        }
+        start(field, "");
+        EditorInfo text = new EditorInfo();
+        if (view.onCreateInputConnection(text) == null
+                || (text.inputType & InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) {
+            throw new AssertionError("numeric keyboard leaked to a text field");
+        }
+        System.out.println("ok numeric keypad and return to text");
     }
 
     public static void main(String[] args) throws Exception {
@@ -550,6 +588,12 @@ public final class ImeReplayTest {
                 () -> punctuationSwap(field),
                 () -> recompose(field),
                 () -> contentMimeTypesAndRejections(field),
+                () -> numericKeyboard(field),
+                () -> {
+                    if (field) {
+                        identicalFieldsKeepTheirOwnSelection();
+                    }
+                },
                 () -> swiftKeyRecorded(field),
                 () -> {
                     if (!field) {

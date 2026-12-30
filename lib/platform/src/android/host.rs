@@ -233,17 +233,18 @@ impl Host {
 	/// selection, and the app answers each with the field's new state before
 	/// it returns. A prose field ([`TextInput::autocorrect`]) gets the
 	/// keyboard's suggestions and autocorrection, a secret one
-	/// ([`TextInput::secret`]) a password keyboard. Focus moving or the
-	/// field's text or selection changing closes the edit menu.
+	/// ([`TextInput::secret`]) a password keyboard, a numeric one
+	/// ([`TextInput::numeric`]) a digit keypad. Focus moving or the field's
+	/// text or selection changing closes the edit menu.
 	pub fn set_text_input(&mut self, input: Option<&TextInput>) {
 		let edited = self.state.ime.set_field(
 			input.and_then(|input| input.field.as_ref()),
 			input.is_some_and(|input| input.autocorrect),
 		);
-		self
-			.state
-			.ime
-			.set_secret(input.is_some_and(|input| input.secret));
+		self.state.ime.set_keyboard_hints(
+			input.is_some_and(|input| input.secret),
+			input.is_some_and(|input| input.numeric),
+		);
 		let element = input.map(|input| input.element);
 		let was = self.state.text_input.replace(element);
 		if element.is_none() || was.is_none() {
