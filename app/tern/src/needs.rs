@@ -35,14 +35,19 @@ use stencil_i18n::tr;
 use stencil_term::{
 	Screen,
 	status::{Blocker, Records, State},
-	surface::Derived,
+	surface::{Derived, EpochId},
 };
 use web_time::Instant;
 
 use crate::{
 	attention::{self, Answer, AskKind, Prompt},
+	daemon::{
+		client::{Client, OmpSession},
+		omp::prompt,
+		wire,
+	},
 	inbox::{self, Kind},
-	session::{Alert, Session},
+	session::{Alert, Session, hosts},
 };
 
 /// How long a card answered in place says so before it leaves (ms).
@@ -328,6 +333,36 @@ pub struct Needs {
 	/// The structured prompt each waiting pane's live surface held when last
 	/// read: a sync reads a surface again only once its document changed.
 	asked:   stencil_hash::HashMap<u64, Asked>,
+	watches: stencil_hash::HashMap<u64, Watch>,
+}
+
+/// A card enters with a read-only subscription. Neither a user action
+/// nor a draft can acquire a replacement binding for an earlier card.
+#[derive(Debug)]
+struct Watch {
+	session:  OmpSession,
+	revision: EpochId,
+	instance: u64,
+	frame:    u64,
+	bound:    Option<(prompt::Key, Instant)>,
+	closed:   bool,
+	desktop:  Option<(OmpSession, Answer, Instant)>,
+}
+
+fn client(s: &Session, pane: u64) -> Option<&Client> {
+	s.host(hosts::host_of(pane))?.link.client()
+}
+
+impl Watch {
+	fn submit(&self, client: &Client, answer: Answer) -> Option<(prompt::Key, OmpSession)> {
+		if self.closed || self.desktop.is_some() || !self.session.prompt_current(client) {
+			return None;
+		}
+		let (key, since) = self.bound?;
+		let age_ms = u64::try_from(since.elapsed().as_millis()).ok()?;
+		let session = client.prompt_request(prompt::Request::Answer { key, age_ms, answer })?;
+		Some((key, session))
+	}
 }
 
 /// The prompt a pane's live surface `surface` asked at one revision of its
@@ -363,6 +398,46 @@ fn asked(
 }
 
 impl Needs {
+	/// Local card identity, also before the watch reply. Never confused
+	/// with the host's own question number.
+	pub(crate) fn watch_id(&self, pane: u64) -> Option<u64> {
+		Some(self.watches.get(&pane)?.session.prompt_ticket())
+	}
+
+	pub(crate) fn question(&self, pane: u64) -> Option<prompt::Key> {
+		let watch = self.watches.get(&pane)?;
+		(!watch.closed && watch.desktop.is_none()).then_some(watch.bound?.0)
+	}
+
+	pub(crate) fn submit(
+		&self,
+		s: &Session,
+		pane: u64,
+		answer: Answer,
+	) -> Option<(prompt::Key, OmpSession)> {
+		let watch = self.watches.get(&pane)?;
+		let target = s.pane(pane)?;
+		let screen = target.term.as_ref()?.screen();
+		let surface = screen.surfaces().live()?;
+		let item = self
+			.item(Key::Waits(pane))
+			.filter(|i| i.live && i.answered.is_none())?;
+		let ask = item.prompt.as_ref()?;
+		if target.instance != watch.instance
+			|| target.hibernated
+			|| target.waking
+			|| target.handing_over()
+			|| target.restart_id.is_some()
+			|| !matches!(s.host(hosts::host_of(pane))?.link.state, hosts::HostState::Connected)
+			|| surface.doc().subtree_epoch(ask.anchor(surface.doc())?) != watch.revision
+			|| attention::prompt_all(screen, "").as_ref() != Some(ask)
+			|| ask.checked_events(screen, answer).is_none()
+		{
+			return None;
+		}
+		watch.submit(client(s, pane)?, answer)
+	}
+
 	/// Brings the items up to session `s` at document time `now`: new waits
 	/// and failures come in, stamped `now`; those resolved go (an answered
 	/// one once its outcome was said); snoozes due end. True when anything
@@ -416,6 +491,76 @@ impl Needs {
 				.then(|| pane.status().filter(|r| r.state == State::Blocked))
 				.flatten();
 			let prompt = asked(&mut self.asked, pane.id, term.screen());
+			let mut renewed = again.contains(&pane.id);
+			let mut withdrawn = false;
+			let mut accepted = None;
+			if let Some(ask) = prompt.as_ref().filter(|p| p.answerable())
+				&& let Some(client) = client(s, pane.id).filter(|c| c.level() >= wire::LENS_LEVEL)
+				&& let Some(surface) = term.screen().surfaces().live()
+				&& let Some(anchor) = ask.anchor(surface.doc())
+			{
+				let revision = surface.doc().subtree_epoch(anchor);
+				let frame = surface.seq();
+				let replace = self.watches.get(&pane.id).is_none_or(|w| {
+					renewed || w.instance != pane.instance || w.revision != revision
+						|| !w.session.prompt_current(client)
+						// A rejected observation can race a newer frame. A
+						// once-bound question, however, stays spent on repaint.
+						|| w.closed && w.bound.is_none() && w.frame != frame
+				});
+				if replace {
+					self.watches.remove(&pane.id);
+					if let Some(session) = client.prompt_request(prompt::Request::Watch {
+						pane: hosts::native(pane.id),
+						surface: surface.key().get(),
+						frame,
+						prompt: Box::new(ask.clone()),
+					}) {
+						self.watches.insert(pane.id, Watch {
+							session,
+							revision,
+							instance: pane.instance,
+							frame,
+							bound: None,
+							closed: false,
+							desktop: None,
+						});
+						renewed = true;
+					}
+				}
+				if let Some(w) = self.watches.get_mut(&pane.id) {
+					if let Some(reply) = w.session.take_prompt() {
+						match reply {
+							prompt::Reply::Bound(key)
+								if key.pane == hosts::native(pane.id)
+									&& key.instance == pane.instance
+									&& w.bound.is_none()
+									&& !w.closed
+									&& key.watch == w.session.prompt_ticket()
+									&& key.conn == client.conn_id() =>
+							{
+								w.bound = Some((key, Instant::now()));
+							},
+							_ => w.closed = true,
+						}
+						changed = true;
+					}
+					if let Some((session, answer, sent)) = &w.desktop {
+						let reply = session.take_prompt();
+						if reply.is_some() || sent.elapsed().as_millis() >= u128::from(prompt::TIMEOUT_MS)
+						{
+							if reply == Some(prompt::Reply::Accepted) {
+								accepted = Some(Outcome::of(*answer, ask.kind));
+							}
+							w.closed = true;
+							w.desktop = None;
+						}
+					}
+					withdrawn = w.closed || w.desktop.is_some();
+				}
+			} else {
+				self.watches.remove(&pane.id);
+			}
 			let group = Group::of(prompt.as_ref().map(|p| p.kind), record.and_then(|r| r.blocker));
 			let title = said(prompt.as_ref().map(|p| p.text.clone()))
 				.or_else(|| said(record.and_then(|r| r.msg.clone())))
@@ -443,10 +588,24 @@ impl Needs {
 				in_sight: sight == Some(pane.id),
 			};
 			seen.push(fresh.key);
-			changed |= self.put(fresh, again.contains(&pane.id), now);
+			changed |= self.put(fresh, renewed, now);
+			if withdrawn
+				&& let Some(item) = self.items.iter_mut().find(|i| i.key == Key::Waits(pane.id))
+			{
+				if let Some(outcome) = accepted {
+					item.answered = Some(Answered::Says(outcome, now + ANSWERED_MS));
+					changed = true;
+				} else if item.answered.is_none() {
+					item.answered = Some(Answered::Gone);
+					changed = true;
+				}
+			}
 		}
 		self
 			.asked
+			.retain(|pane, _| seen.contains(&Key::Waits(*pane)));
+		self
+			.watches
 			.retain(|pane, _| seen.contains(&Key::Waits(*pane)));
 		for e in s
 			.inbox
@@ -691,22 +850,34 @@ impl Needs {
 	/// none, its prompt changed since the last sync, or `answer` does not
 	/// apply.
 	pub fn answer(&mut self, s: &mut Session, key: Key, answer: Answer, now: f64) -> bool {
-		let Some(item) = self.items.iter_mut().find(|i| i.key == key && i.live) else {
-			return false;
-		};
-		let Some(asked) = s
-			.pane(key.pane())
-			.and_then(|p| p.term.as_ref())
-			.and_then(|t| attention::prompt_all(t.screen(), ""))
-			.filter(|asked| item.prompt.as_ref() == Some(asked))
+		let Key::Waits(pane) = key else { return false };
+		let Some(index) = self
+			.items
+			.iter()
+			.position(|i| i.key == key && i.live && i.answered.is_none())
 		else {
 			return false;
 		};
-		if !deliver(s, key.pane(), &asked, answer) {
-			return false;
+		if client(s, pane).is_some_and(|c| c.level() >= wire::LENS_LEVEL) {
+			let Some((_, session)) = self.submit(s, pane, answer) else {
+				return false;
+			};
+			let Some(watch) = self.watches.get_mut(&pane) else {
+				return false;
+			};
+			watch.desktop = Some((session, answer, Instant::now()));
+			self.items[index].answered = Some(Answered::Gone);
+			return true;
 		}
-		item.answered = Some(Answered::Says(Outcome::of(answer, asked.kind), now + ANSWERED_MS));
-		true
+		let Some(asked) = s
+			.pane(pane)
+			.and_then(|p| p.term.as_ref())
+			.and_then(|t| attention::prompt_all(t.screen(), ""))
+			.filter(|asked| self.items[index].prompt.as_ref() == Some(asked))
+		else {
+			return false;
+		};
+		deliver(s, pane, &asked, answer) && self.say(key, Outcome::of(answer, asked.kind), now)
 	}
 
 	/// Types `text` and a Return into the terminal of item `key`, which waits
@@ -772,11 +943,15 @@ impl Needs {
 /// needs-you card's buttons and a notification's ([`crate::view::notices`]).
 /// False when `answer` does not apply or the pane runs no program.
 pub fn deliver(s: &mut Session, pane: u64, prompt: &Prompt, answer: Answer) -> bool {
-	let events = prompt.events(answer);
-	if events.is_empty() {
+	// Standalone and legacy hosts only. A CAS-capable connection must
+	// never fall back to raw events when a binding is lost or rejected.
+	if client(s, pane).is_some_and(|c| c.level() >= wire::LENS_LEVEL) {
 		return false;
 	}
 	let Some(term) = s.pane_mut(pane).and_then(|p| p.term.as_mut()) else {
+		return false;
+	};
+	let Some(events) = prompt.checked_events(term.screen(), answer) else {
 		return false;
 	};
 	for event in events {
