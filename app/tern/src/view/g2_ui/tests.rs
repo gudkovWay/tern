@@ -83,6 +83,15 @@ fn attention_opens_call_and_back_removes_the_pairing_page_before_the_sheet() {
 	tap(&mut app, ".g2-gear");
 	let page = app.g2_ui.preferences.expect("settings page");
 	assert_eq!(phone_sheet::depth(&app), 2);
+	let (_, _, foot) = app.g2_ui.call.unwrap();
+	assert!(app.ui.attr(foot, "hidden").is_some());
+	app.g2.model.live = true;
+	sync(&mut app);
+	assert!(app.ui.attr(foot, "hidden").is_none());
+	assert_eq!(app.ui.query_all(".ps-foot .g2-end").unwrap().len(), 1);
+	app.g2.model.live = false;
+	sync(&mut app);
+	assert!(app.ui.attr(foot, "hidden").is_some());
 	let m = Model { pin: "057604".into(), ..Model::default() };
 	panel::settings(&mut app.ui, page, &m, true);
 	assert!(app.ui.text_content(page).contains(&m.pin));
@@ -90,6 +99,8 @@ fn attention_opens_call_and_back_removes_the_pairing_page_before_the_sheet() {
 	assert!(app.g2_ui.preferences.is_none());
 	assert!(!app.ui.contains(page));
 	assert!(app.g2_ui.call.is_some());
+	assert!(app.ui.attr(foot, "hidden").is_none());
+	assert_eq!(app.ui.query_all(".ps-foot .g2-start").unwrap().len(), 1);
 	assert!(phone_sheet::escape(&mut app));
 	assert!(app.g2_ui.call.is_none());
 }

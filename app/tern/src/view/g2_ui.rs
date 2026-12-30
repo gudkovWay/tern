@@ -124,11 +124,14 @@ fn settings_phone(app: &mut Tern) {
 	if app.g2_ui.preferences.is_some() {
 		return;
 	}
-	phone_sheet::push(app, "Even G2 и голос", |app, page| {
+	phone_sheet::push(app, "Even G2", |app, page| {
 		app.g2_ui.preferences = Some(page);
 		app.ui.focus(root);
 		phone_sheet::on_leave(app, move |app| {
 			app.g2_ui.preferences = None;
+			if phone_sheet::is_open(app) {
+				sync(app);
+			}
 			if phone_sheet::is_open(app) && app.ui.focused().is_none() {
 				app.ui.focus(root);
 			}
@@ -279,7 +282,12 @@ pub(super) fn sync(app: &mut Tern) {
 		let held = app.ui.focused_within(root).is_some();
 		let m = g2::model(app).clone();
 		panel::call(&mut app.ui, page, &m, true);
-		panel::controls(&mut app.ui, foot, &m, true);
+		let controls = m.live || app.g2_ui.preferences.is_none();
+		app.ui.set_attr(foot, "hidden", !controls);
+		app.ui.toggle_class(root, "has-foot", controls);
+		if controls {
+			panel::controls(&mut app.ui, foot, &m, true);
+		}
 		if let Some(settings) = app.g2_ui.preferences {
 			panel::settings(&mut app.ui, settings, &m, true);
 		}
