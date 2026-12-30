@@ -3,6 +3,8 @@
 //! page; its standalone voice uses the local Carly session as before.
 
 #[cfg(any(test, target_os = "android"))]
+pub(super) mod audio;
+#[cfg(any(test, target_os = "android"))]
 mod bridge;
 mod display;
 #[cfg(target_os = "android")]
