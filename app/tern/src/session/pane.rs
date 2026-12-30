@@ -251,6 +251,8 @@ pub struct Pane {
 	pub(crate) cold_search:   Option<ColdSearch>,
 	/// The notes plugins set on its text, which its surface views draw.
 	pub notes:                PaneNotes,
+	/// Window-local review draft for a specific live chat surface.
+	pub(crate) feedback:      Option<Box<crate::view::feedback::Review>>,
 }
 
 /// The notes plugins set on a pane's text (`cx.session:annotate`), which
@@ -1192,6 +1194,7 @@ impl Pane {
 			show_unsent: false,
 			cold_search: None,
 			notes: PaneNotes::default(),
+			feedback: None,
 		}
 	}
 

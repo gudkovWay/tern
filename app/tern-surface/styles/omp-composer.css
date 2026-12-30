@@ -1365,6 +1365,67 @@
 	   caption and a progress line along the card's foot. */
 	[data-role='omp.composer.chips'] {
 		gap: 6px;
+		flex-wrap: nowrap !important;
+		min-width: 0;
+		max-width: 100%;
+		overflow-x: auto;
+		overflow-y: hidden;
+	}
+	[data-role='omp.composer.chips'] > * {
+		flex-shrink: 0;
+	}
+	.sf-row.tn-review-row {
+		display: flex !important;
+	}
+	.tn-review-chips, .tn-review-controls {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+	.tn-review-btn {
+		flex: none;
+		height: 36px;
+		padding: 0 10px;
+		border-radius: 10px;
+		background: var(--fill-2);
+		box-shadow: inset 0 0 0 1px var(--l2);
+		font: 500 13px/18px var(--sans);
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	.tn-review-btn:hover, .tn-review-btn.active {
+		color: var(--accent-ink);
+		background: var(--accent-tint);
+	}
+	.tn-review-panel {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		min-width: 0;
+	}
+	.tn-review-quote {
+		max-height: 48px;
+		overflow-y: auto;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		padding-left: 10px;
+		border-left: 2px solid var(--accent-ink);
+	}
+	.tn-review-quote.preview {
+		max-height: 180px;
+	}
+	.tn-review-panel textarea {
+		height: 72px;
+		width: 100%;
+		padding: 8px;
+		border-radius: 8px;
+		background: var(--fill-2);
+		color: inherit;
+	}
+	.tn-review-controls {
+		justify-content: flex-end;
 	}
 	.sf-card[data-role='omp.composer.chip'] {
 		display: grid;

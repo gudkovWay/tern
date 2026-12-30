@@ -277,6 +277,7 @@ pub(super) struct Keys {
 	/// On the phone shell, Enter in a prompt composer inserts a newline so only
 	/// the explicit Send button submits.
 	phone_newline: bool,
+	review:        bool,
 }
 
 impl Keys {
@@ -292,6 +293,7 @@ impl Keys {
 				inserts: false,
 				sleeps: false,
 				phone_newline: false,
+				review: false,
 			};
 		};
 		// Paste follows typing ([`applies`]), below.
@@ -331,6 +333,7 @@ impl Keys {
 			inserts,
 			sleeps: inserts && sleeping(app, id),
 			phone_newline,
+			review: super::feedback::pending(app, id),
 		}
 	}
 
@@ -344,6 +347,7 @@ impl Keys {
 			&& !super::keys::unbound(press))
 			|| (self.sleeps && is_return(press))
 			|| (self.phone_newline && is_return(press))
+			|| (self.review && review_key(press))
 	}
 
 	/// Whether typed text goes over its selection ([`insert`]).
@@ -395,6 +399,10 @@ fn focused_view(app: &Tern) -> Option<&tern_surface::View> {
 	app.stage.surfaces(id)?.editing(term)
 }
 
+fn review_key(press: &KeyPress) -> bool {
+	press.key == Key::Enter && !press.mods.shift && !press.mods.alt && !press.mods.secondary
+}
+
 /// Runs `press` in the focused composer; false when it is not the
 /// composer's.
 pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
@@ -412,6 +420,13 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 			return send_phone_newline(app, id);
 		}
 	}
+	if review_key(press)
+		&& let Some(id) = focused_grid(app)
+		&& super::feedback::pending(app, id)
+	{
+		super::feedback::submit(app, id, press.mods.primary);
+		return true;
+	}
 	if let Some(taken) = sleeping_return(app, press) {
 		return taken;
 	}
@@ -426,6 +441,14 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 /// while the agent is busy (bypassing mobile `phone_newline` without invoking
 /// Stop/`session/cancel`, so AGY `/swarm` workers stay alive).
 pub fn send_submit_enter(app: &mut Tern, id: u64) -> bool {
+	composer_enter(app, id, Mods::EMPTY)
+}
+
+pub(super) fn send_review_enter(app: &mut Tern, id: u64, ctrl: bool) -> bool {
+	composer_enter(app, id, if ctrl { Mods::CTRL } else { Mods::EMPTY })
+}
+
+fn composer_enter(app: &mut Tern, id: u64, mods: Mods) -> bool {
 	let Some(handle) = app.stage.grid_handle(id) else {
 		return false;
 	};
@@ -435,11 +458,11 @@ pub fn send_submit_enter(app: &mut Tern, id: u64) -> bool {
 		let Some(term) = term else {
 			return;
 		};
-		grid.type_key(doc, term, TermKey::Enter, Mods::EMPTY, None);
+		grid.type_key(doc, term, TermKey::Enter, mods, None);
 		sent_ok = true;
 	});
 	if sent_ok {
-		sending(app, id, Sending::Key(TermKey::Enter, Mods::EMPTY, None));
+		sending(app, id, Sending::Key(TermKey::Enter, mods, None));
 		app.render();
 	}
 	sent_ok
@@ -984,7 +1007,7 @@ pub fn reply(app: &mut Tern, id: u64, quoted: &str) {
 /// `text` as a Markdown quote to reply under: `> ` before each line, `>`
 /// alone for a blank one, then a blank line; trailing spaces and the blank
 /// lines around the text dropped. Empty for blank text.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
 	let mut out = String::with_capacity(text.len() + text.len() / 8 + 4);
 	let mut blanks = 0;
 	for line in text.lines().map(str::trim_end) {
@@ -1248,8 +1271,12 @@ mod tests {
 			inserts:       false,
 			sleeps:        false,
 			phone_newline: true,
+			review:        false,
 		};
-		assert!(keys_phone.takes(&enter), "bare Enter is claimed on phone when phone_newline is active");
+		assert!(
+			keys_phone.takes(&enter),
+			"bare Enter is claimed on phone when phone_newline is active"
+		);
 		assert!(
 			!keys_phone.takes(&ctrl_enter),
 			"Ctrl+Enter stays unbound to phone_newline so external keyboards can still use chords"

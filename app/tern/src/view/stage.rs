@@ -753,6 +753,9 @@ impl PaneView {
 		if let Some(term) = pane.term.as_mut().or(pane.ended.as_mut()) {
 			super::surface::sync(ui, grid, &mut self.surfaces, term, me, cx);
 		}
+		if pane.feedback.is_some() {
+			super::feedback::sync(ui, grid.dock(), pane);
+		}
 		self.surfaces.sync_notes(ui, &pane.notes);
 		tern_surface::View::bind_grid(
 			ui,
@@ -1705,6 +1708,17 @@ fn mount_pane(app: &mut Tern, id: u64) {
 				super::defer_tracked(doc, move |app| hover_focus(app, id, pos));
 			},
 			_ => {},
+		}
+	});
+	#[cfg(desktop)]
+	doc.on_capture_event(inner, EventKind::PointerUp, move |doc, ev| {
+		if ev.button == stencil_ui::PointerButton::Primary
+			&& ev.pointer.kind == stencil_ui::PointerType::Mouse
+			&& doc.input().selection().is_some()
+			&& doc.closest(ev.target, ".sf-main").is_some()
+		{
+			let (x, y) = (ev.x, ev.y);
+			super::defer(doc, move |app| super::menus::review_selection(app, id, x, y));
 		}
 	});
 	super::files::drag::attach_pane_body(ui, inner, id);

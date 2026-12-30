@@ -91,6 +91,7 @@ pub mod explorer;
 pub mod extrakeys;
 #[cfg(native)]
 mod favicons;
+pub(crate) mod feedback;
 pub mod file;
 pub mod files;
 #[cfg(native)]

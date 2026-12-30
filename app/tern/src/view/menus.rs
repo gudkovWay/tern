@@ -496,6 +496,27 @@ pub fn pane_menu(app: &mut Tern, id: u64, menu: GridMenu) {
 	open_pane_menu(app, id, Some(menu), None, x, y);
 }
 
+fn review_items(id: u64, source: super::feedback::Source) -> [MenuItem; 2] {
+	[(false, "Ответить", Icon::TextQuote), (true, "Согласен", Icon::Check)].map(|(agree, label, icon)| {
+		let source = source.clone();
+		MenuItem::new(label).lead(icon).on_click(move |doc: &mut Document| {
+			let source = source.clone();
+			super::defer(doc, move |app| super::feedback::add(app, id, source, agree));
+		})
+	})
+}
+
+#[cfg(desktop)]
+pub(super) fn review_selection(app: &mut Tern, id: u64, x: f32, y: f32) {
+	if app.session.focus_id() != Some(id) || app.ui.top_layer().is_some() {
+		return;
+	}
+	if let Some(source) = super::feedback::selection(app, id) {
+		let menu = Menu::default().items(Vec::from(review_items(id, source))).keep_focus();
+		show(app, x, y + 12.0, None, menu);
+	}
+}
+
 /// The text menu of pane `id`'s focused field at viewport (`x`, `y`).
 ///
 /// The field is a block's `editor` or `input` a finger held still in
@@ -714,7 +735,9 @@ fn open_pane_menu(
 	}
 	// A program's docked composer (omp's, an ACP chat's) takes the selection
 	// as a quote to reply under.
-	if selected && let Some(quoted) = super::composer::reply_quote(app, id) {
+	if selected && let Some(source) = super::feedback::selection(app, id) {
+		items.extend(review_items(id, source));
+	} else if selected && let Some(quoted) = super::composer::reply_quote(app, id) {
 		items.push(
 			MenuItem::new(stencil_i18n::tr!("core.menus.reply_with_selection"))
 				.lead(Icon::TextQuote)

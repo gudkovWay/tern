@@ -3286,7 +3286,13 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 			},
 			Ask::Canvas { pane, event } => crate::plugins::canvas_event(app, pane, event),
 			Ask::Note { pane, owner, id, act } => {
-				crate::plugins::notes::event(app, pane, &owner, &id, act);
+				if owner == super::feedback::OWNER {
+					if act == tern_surface::notes::NoteAct::Click {
+						super::feedback::open(app, pane, &id);
+					}
+				} else {
+					crate::plugins::notes::event(app, pane, &owner, &id, act);
+				}
 			},
 			Ask::Open { pane, target, mods } => super::open_url(app, pane, &target, mods),
 			Ask::OpenImages { pane, targets, at, mods: _ } => {
