@@ -26,7 +26,7 @@ use jni::{
 };
 
 use super::{field::FieldSync, input::VirtualKey};
-use crate::{EditCommand, TextField, input::utf16_to_byte};
+use crate::{EditCommand, Event, TextField, input::utf16_to_byte};
 
 /// The most Backspace or Delete presses one [`Edit::Delete`] side replays.
 const MAX_DELETE: usize = 64;
@@ -73,21 +73,12 @@ struct Pending {
 	edit:       Edit,
 }
 
-/// What another app handed this one through an intent.
-pub(super) enum Arrival {
-	/// A VIEW intent's link.
-	Url(String),
-	/// An `ACTION_SEND` or `ACTION_SEND_MULTIPLE` intent's images, as the
-	/// activity copied them into the cache.
-	Files(Vec<PathBuf>),
-}
-
 /// Java callbacks can only enqueue work; they never enter the native UI.
 /// Arrivals ride the same bridge on their own queue: they belong to no input
 /// connection.
 struct Bridge {
 	sender:   flume::Sender<Pending>,
-	arrivals: flume::Sender<Arrival>,
+	arrivals: flume::Sender<Event>,
 	wake:     AndroidAppWaker,
 }
 
@@ -106,12 +97,8 @@ static BACK_INSETS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 
 /// System bar and hardware rounded-corner insets in device pixels:
 /// `[status_top, nav_bottom, corner_top, corner_bottom]`.
-static SYSTEM_INSETS: [AtomicI32; 4] = [
-	AtomicI32::new(0),
-	AtomicI32::new(0),
-	AtomicI32::new(0),
-	AtomicI32::new(0),
-];
+static SYSTEM_INSETS: [AtomicI32; 4] =
+	[AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 
 /// Actual software keyboard visibility, not a stale show request after the
 /// system hid it.
@@ -161,8 +148,8 @@ pub(super) fn on_ui_thread(
 /// The native side of the activity's text input connection.
 pub(super) struct Ime {
 	receiver:      flume::Receiver<Pending>,
-	/// What the activity's VIEW and SEND intents carried, in delivery order.
-	arrivals:      flume::Receiver<Arrival>,
+	/// Intents and page callbacks from the activity, in delivery order.
+	arrivals:      flume::Receiver<Event>,
 	generation:    Cell<i64>,
 	/// The focused input's element id while text input is on.
 	input:         Cell<Option<u64>>,
@@ -195,11 +182,8 @@ impl Ime {
 			// borrow neither deletes it nor escapes the attachment.
 			let object = unsafe { JObject::from_raw(env, activity.activity_as_ptr().cast()) };
 			let class = env.get_object_class(&object)?;
-			// SAFETY: nativeEdit, nativeInsets, nativeOpenUrl,
-			// nativeReceived and nativeMemoryShort are static and their Java
-			// signatures exactly match native_edit's, native_insets',
-			// native_open_url's, native_received's and native_memory_short's
-			// JNI arguments and void returns.
+			// SAFETY: these StencilActivity callbacks are static. Their Java
+			// signatures match the JNI arguments and void returns below.
 			unsafe {
 				env.register_native_methods(class, &[
 					NativeMethod::from_raw_parts(
@@ -231,6 +215,12 @@ impl Ime {
 						jni_str!("nativeMemoryShort"),
 						jni_str!("()V"),
 						native_memory_short as *mut c_void,
+					),
+					#[cfg(feature = "webview")]
+					NativeMethod::from_raw_parts(
+						jni_str!("nativeWebEvent"),
+						jni_str!("(JIILjava/lang/String;)V"),
+						native_web_event as *mut c_void,
 					),
 				])?;
 			}
@@ -391,8 +381,8 @@ impl Ime {
 		});
 	}
 
-	/// The next link a VIEW intent opened or images a SEND intent shared.
-	pub fn next_arrival(&self) -> Option<Arrival> {
+	/// The next activity event not tied to a text input connection.
+	pub fn next_arrival(&self) -> Option<Event> {
 		self.arrivals.try_recv().ok()
 	}
 
@@ -519,7 +509,7 @@ extern "system" fn native_open_url<'local>(
 			return Ok(());
 		};
 		let url = url.mutf8_chars(env)?.to_str().into_owned();
-		if bridge.arrivals.send(Arrival::Url(url)).is_ok() {
+		if bridge.arrivals.send(Event::OpenUrl(url)).is_ok() {
 			bridge.wake.wake();
 		}
 		Ok(())
@@ -546,7 +536,56 @@ extern "system" fn native_received<'local>(
 			files.push(PathBuf::from(path.mutf8_chars(env)?.to_str().into_owned()));
 		}
 		tracing::debug!(files = files.len(), "share received");
-		if bridge.arrivals.send(Arrival::Files(files)).is_ok() {
+		if bridge.arrivals.send(Event::Received(files)).is_ok() {
+			bridge.wake.wake();
+		}
+		Ok(())
+	})
+	.resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `WebPages` reports on the Java thread. The native looper owns the
+/// document and ignores events for pages that have since been destroyed.
+#[cfg(feature = "webview")]
+extern "system" fn native_web_event<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	id: jlong,
+	kind: jint,
+	value: jint,
+	text: JString<'local>,
+) {
+	use crate::{WebViewEvent as Web, WebViewId};
+
+	env.with_env(|env| -> jni::errors::Result<()> {
+		let Some(bridge) = BRIDGE.get() else {
+			return Ok(());
+		};
+		let event = match kind {
+			1 => Web::Title(text.mutf8_chars(env)?.to_str().into_owned()),
+			2 => Web::Url(text.mutf8_chars(env)?.to_str().into_owned()),
+			3 => Web::Progress(f64::from(value.clamp(0, 100)) / 100.0),
+			4 => Web::History { back: value & 1 != 0, forward: value & 2 != 0 },
+			5 => Web::Painted,
+			6 => Web::Failed(text.mutf8_chars(env)?.to_str().into_owned()),
+			7 => Web::Gone(stencil_i18n::tr!("webview.crashed").into_owned()),
+			8 => Web::Focus(value != 0),
+			9 | 10 => Web::Scrolled { y: f64::from(value), down: kind == 9 },
+			11 => Web::Failed(stencil_i18n::tr!("webview.unshown").into_owned()),
+			12 => Web::Failed(stencil_i18n::tr!("system.unsupported").into_owned()),
+			13 => {
+				if bridge.arrivals.send(Event::Back).is_ok() {
+					bridge.wake.wake();
+				}
+				return Ok(());
+			},
+			_ => return Ok(()),
+		};
+		if bridge
+			.arrivals
+			.send(Event::WebView { id: WebViewId(id as u64), event })
+			.is_ok()
+		{
 			bridge.wake.wake();
 		}
 		Ok(())

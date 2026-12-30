@@ -19,6 +19,8 @@ use super::{State, haptics, ime::on_ui_thread, now};
 use crate::ShareData;
 #[cfg(feature = "tray")]
 use crate::Tray;
+#[cfg(feature = "webview")]
+use crate::WebViewId;
 use crate::{
 	Accelerator, Backdrop, ClipboardData, Contents, Cursor, DVec2, DialogId, DialogResult, Display,
 	DropOp, Event, HapticCapability, HapticFeedback, HapticOutcome, HostError, KeepAwake, Menu,
@@ -28,8 +30,24 @@ use crate::{
 };
 #[cfg(feature = "notifications")]
 use crate::{LiveActivity, LiveActivityEnd, LiveActivityError, Notification, PushKey};
+
+/// Matches `WebPages.command` on the activity thread.
 #[cfg(feature = "webview")]
-use crate::{WebNav, WebViewId};
+#[repr(i32)]
+enum WebCommand {
+	Create   = 1,
+	Navigate = 2,
+	Show     = 3,
+	Hide     = 4,
+	Focus    = 5,
+	Blur     = 6,
+	Back     = 7,
+	Forward  = 8,
+	Reload   = 9,
+	Stop     = 10,
+	Destroy  = 11,
+	Clear    = 12,
+}
 
 /// Handle passed to every [`App`](crate::App) callback: the activity's
 /// window and host services (frame scheduling, text input and the software
@@ -360,7 +378,8 @@ impl Host {
 		});
 	}
 
-	/// No-op: Android manages edge-to-edge system bar placement via WindowInsets.
+	/// No-op: Android manages edge-to-edge system bar placement via
+	/// WindowInsets.
 	pub const fn set_under_home_indicator(&mut self, _under: bool) {}
 
 	/// Logical dp of uncovered bottom navigation bar / gesture pill and
@@ -374,8 +393,7 @@ impl Host {
 		let surface = self.state.surface_size.get();
 		let content = self.state.content.get();
 		let scale = self.state.scale.get().max(0.5);
-		let already_bottom =
-			surface[1].saturating_sub(content[1].saturating_add(content[3])) as i32;
+		let already_bottom = surface[1].saturating_sub(content[1].saturating_add(content[3])) as i32;
 		// Keep bottom chrome clear of both the gesture navigation bar and the
 		// display's physical curved bottom bezel without double-counting any
 		// inset NativeActivity's content_rect already excluded.
@@ -967,28 +985,36 @@ impl Host {
 	/// against.
 	pub const fn set_secure_input(&mut self, _on: bool) {}
 
-	/// An id for a web view that never shows: web views are not embedded
-	/// yet.
+	/// Creates a system WebView on the activity's UI thread. The first
+	/// placement supplies its clip and size before it can become visible.
 	#[cfg(feature = "webview")]
 	pub fn create_webview(
 		&mut self,
-		_url: &str,
+		url: &str,
 		_rect: Rect,
-		_store: crate::WebStore<'_>,
+		store: crate::WebStore<'_>,
 		_proxy: Option<crate::WebProxy<'_>>,
 		_needs: crate::WebNeeds,
 	) -> WebViewId {
-		WebViewId::next()
+		let id = WebViewId::next();
+		// A null initial address marks an unsupported private tab for its
+		// whole lifetime. No navigation may put it in Android's persistent store.
+		self.web_command(id, WebCommand::Create, (store != crate::WebStore::Private).then_some(url));
+		id
 	}
 
-	/// Nothing: Android's `WebView` offers apps no connecting to a server
-	/// ahead of a page.
+	/// Android's WebView offers no per-host preconnect.
 	#[cfg(feature = "webview")]
 	pub const fn warm_web(&mut self, _store: crate::WebStore<'_>, _url: &str) {}
 
-	/// No-op: no page keeps website data here ([`Self::create_webview`]).
+	/// Clears the system WebView's shared website data, never another
+	/// profile in response to clearing a named store on a different host.
 	#[cfg(feature = "webview")]
-	pub const fn clear_web_data(&mut self, _store: crate::WebStore<'_>) {}
+	pub fn clear_web_data(&mut self, store: crate::WebStore<'_>) {
+		if store == crate::WebStore::Default {
+			self.web_command(WebViewId(0), WebCommand::Clear, None);
+		}
+	}
 
 	/// Answers at once that Android cannot drive pages
 	/// ([`WebCall`](crate::WebCall)).
@@ -1002,45 +1028,141 @@ impl Host {
 		Some(crate::webcall::unsupported())
 	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Shows or hides a page, keeping its navigation history.
 	#[cfg(feature = "webview")]
-	pub const fn set_webview_visible(&mut self, _id: WebViewId, _visible: bool) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn webview_navigate(&mut self, _id: WebViewId, _url: &str) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn webview_go(&mut self, _id: WebViewId, _nav: WebNav) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn focus_webview(&mut self, _id: WebViewId, _on: bool) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn destroy_webview(&mut self, _id: WebViewId) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn place_webview(
-		&mut self,
-		_id: WebViewId,
-		_rect: Rect,
-		_look: Option<&crate::WebViewLook>,
-	) {
+	pub fn set_webview_visible(&mut self, id: WebViewId, visible: bool) {
+		self.web_command(
+			id,
+			if visible {
+				WebCommand::Show
+			} else {
+				WebCommand::Hide
+			},
+			None,
+		);
 	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Loads an address in an existing page.
 	#[cfg(feature = "webview")]
-	pub const fn order_webviews(&mut self, _order: &[WebViewId]) {}
+	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
+		self.web_command(id, WebCommand::Navigate, Some(url));
+	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Navigates the page's own history or controls its current load.
+	#[cfg(feature = "webview")]
+	pub fn webview_go(&mut self, id: WebViewId, nav: crate::WebNav) {
+		let command = match nav {
+			crate::WebNav::Back => WebCommand::Back,
+			crate::WebNav::Forward => WebCommand::Forward,
+			crate::WebNav::Reload => WebCommand::Reload,
+			crate::WebNav::Stop => WebCommand::Stop,
+		};
+		self.web_command(id, command, None);
+	}
+
+	/// Hands keyboard focus to the page or back to the activity.
+	#[cfg(feature = "webview")]
+	pub fn focus_webview(&mut self, id: WebViewId, on: bool) {
+		self.web_command(
+			id,
+			if on {
+				WebCommand::Focus
+			} else {
+				WebCommand::Blur
+			},
+			None,
+		);
+	}
+
+	/// Removes the page's panel and destroys its WebView.
+	#[cfg(feature = "webview")]
+	pub fn destroy_webview(&mut self, id: WebViewId) {
+		self.web_command(id, WebCommand::Destroy, None);
+	}
+
+	/// Orders all page operations on the same queue as the activity's IME.
+	#[cfg(feature = "webview")]
+	fn web_command(&self, id: WebViewId, command: WebCommand, url: Option<&str>) {
+		let url = url.map(str::to_owned);
+		on_ui_thread(&self.state.activity, "control a web page", move |env, activity| {
+			let url = match url {
+				Some(url) => env.new_string(&url)?.into(),
+				None => jni::objects::JObject::null(),
+			};
+			env.call_method(
+				activity,
+				jni_str!("webCommand"),
+				jni_sig!("(JILjava/lang/String;)V"),
+				&[JValue::Long(id.0 as i64), JValue::Int(command as i32), JValue::Object(&url)],
+			)?;
+			Ok(())
+		});
+	}
+
+	/// Positions the panel in the activity's device pixels. A move alone
+	/// keeps the previous look, whose clip and holes are window-relative.
+	#[cfg(feature = "webview")]
+	pub fn place_webview(&mut self, id: WebViewId, rect: Rect, look: Option<&crate::WebViewLook>) {
+		let edges = |r: Rect| {
+			let min = self.state.window_px(r.x, r.y);
+			let max = self.state.window_px(r.right(), r.bottom());
+			[min.x, min.y, max.x, max.y]
+		};
+		let bounds = edges(rect).map(|n| n.round() as i32);
+		let style = look.map(|look| {
+			// WebPages.Panel: alpha, pointer input, scrollbars, four radii,
+			// clip (zeroes for none), page scale, then a rectangle per floating
+			// control.
+			let mut data = Vec::with_capacity(12 + 4 * look.holes.len());
+			data.extend([look.alpha as f32, f32::from(look.interactive), f32::from(look.scrollbars)]);
+			let scale = self.state.scale.get() * look.zoom;
+			data.extend(look.radius.to_array().map(|r| (r * scale) as f32));
+			data.extend(look.clip.map_or([0.0; 4], edges));
+			data.push((look.zoom * look.page_zoom) as f32);
+			for hole in &look.holes {
+				data.extend(edges(hole.rect));
+			}
+			data
+		});
+		on_ui_thread(&self.state.activity, "place a web page", move |env, activity| {
+			let look = if let Some(data) = style {
+				let array = env.new_float_array(data.len())?;
+				array.set_region(env, 0, &data)?;
+				array
+			} else {
+				jni::objects::JFloatArray::default()
+			};
+			env.call_method(activity, jni_str!("webPlace"), jni_sig!("(JIIII[F)V"), &[
+				JValue::Long(id.0 as i64),
+				JValue::Int(bounds[0]),
+				JValue::Int(bounds[1]),
+				JValue::Int(bounds[2]),
+				JValue::Int(bounds[3]),
+				JValue::Object(&look),
+			])?;
+			Ok(())
+		});
+	}
+
+	/// Brings overlapping panels to the front in document paint order.
+	#[cfg(feature = "webview")]
+	pub fn order_webviews(&mut self, order: &[WebViewId]) {
+		let ids: Vec<_> = order.iter().map(|id| id.0 as i64).collect();
+		on_ui_thread(&self.state.activity, "stack web pages", move |env, activity| {
+			let order = env.new_long_array(ids.len())?;
+			order.set_region(env, 0, &ids)?;
+			env.call_method(activity, jni_str!("webOrder"), jni_sig!("([J)V"), &[JValue::Object(
+				&order,
+			)])?;
+			Ok(())
+		});
+	}
+
+	/// Android does not capture page thumbnails.
 	#[cfg(feature = "webview")]
 	pub const fn webview_snapshot(&mut self, _id: WebViewId) {}
 
-	/// Says the page has no Web Inspector: see [`Self::create_webview`].
+	/// Android does not expose an in-app Web Inspector.
 	#[cfg(feature = "webview")]
 	pub fn inspect_webview(&mut self, _id: WebViewId) -> Option<crate::WebInspector> {
 		Some(crate::WebInspector::Unavailable(
@@ -1054,25 +1176,25 @@ impl Host {
 	/// No-op: see [`Self::begin_geometry`].
 	pub const fn commit_geometry(&mut self) {}
 
-	/// Always `false`: no web view shows.
+	/// The WindowManager lays out panels on a separate UI thread.
 	#[cfg(feature = "webview")]
 	pub const fn webviews_in_step(&self) -> bool {
 		false
 	}
 
-	/// Always `false`: no web view shows.
+	/// Panels are axis-aligned.
 	#[cfg(feature = "webview")]
 	pub const fn webview_transforms(&self) -> bool {
 		false
 	}
 
-	/// Always `false`: no web view shows.
+	/// The panel window supports opacity.
 	#[cfg(feature = "webview")]
 	pub const fn webview_alpha(&self) -> bool {
-		false
+		true
 	}
 
-	/// Always `false`: no web view shows.
+	/// No snapshots; hide the panel when the document covers it.
 	#[cfg(feature = "webview")]
 	pub const fn webview_stills(&self) -> bool {
 		false

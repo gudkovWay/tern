@@ -44,9 +44,10 @@
 //! Android 16, which the app and that service both keep (`live`). The
 //! activity's resume, pause and stop are the app's phases ([`AppPhase`]).
 //! An open dialog is the system's photo picker, camera app or document
-//! picker, answered with contents instead of paths (`picker`). There is no
-//! native menu sheet, save dialog, message box, web view or accessibility
-//! adapter yet. The back camera streams through camera2 (`crate::camera`).
+//! picker, answered with contents instead of paths (`picker`). System
+//! WebViews draw in activity panels above the native surface. There is no
+//! native menu sheet, save dialog, message box or accessibility adapter yet.
+//! The back camera streams through camera2 (`crate::camera`).
 
 #[cfg(feature = "associations")]
 pub mod associations;
@@ -56,6 +57,7 @@ pub(crate) use boot::property;
 #[cfg(feature = "camera")]
 pub(crate) mod camera;
 mod clipboard;
+pub mod device_bridge;
 mod field;
 mod frame;
 #[path = "../ios/gesture.rs"]
@@ -79,7 +81,6 @@ pub mod secrets;
 mod share;
 #[cfg(feature = "spelling")]
 pub mod spelling;
-pub mod device_bridge;
 pub mod storage;
 
 use std::{
@@ -900,18 +901,13 @@ impl Looper {
 		self.state.ime.push_field(&self.state.activity);
 	}
 
-	/// Delivers the links VIEW intents opened and the images SEND intents
-	/// shared, once the app is attached (the launch intent's arrive before
-	/// the window does).
+	/// Delivers intents and WebView events once the app is attached (the
+	/// launch intent can arrive before the window).
 	fn arrivals(&mut self) {
 		if !self.attached {
 			return;
 		}
-		while let Some(arrival) = self.state.ime.next_arrival() {
-			let event = match arrival {
-				ime::Arrival::Url(url) => Event::OpenUrl(url),
-				ime::Arrival::Files(files) => Event::Received(files),
-			};
+		while let Some(event) = self.state.ime.next_arrival() {
 			self.dispatch(event);
 		}
 	}

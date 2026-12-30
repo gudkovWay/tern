@@ -53,8 +53,10 @@ tools/android/file-media.sh "$work"
 	$(find lib/platform/src/android/java -name '*.java') \
 	"$work/so/stencil/platform/FileMediaCatalog.java" \
 	"$work/so/stencil/platform/R.java" tools/android/tests/StencilActivityDispatchTest.java \
-	tools/android/tests/ReceivedShareTest.java tools/android/tests/BiometricSignerTest.java
+	tools/android/tests/ReceivedShareTest.java tools/android/tests/BiometricSignerTest.java \
+	tools/android/tests/WebPagesTest.java
 "$java" -Xss512k -classpath "$work:$android_jar" \
 	so.stencil.platform.StencilActivityDispatchTest
 "$java" -classpath "$work:$android_jar" so.stencil.platform.ReceivedShareTest
 "$java" -classpath "$work:$android_jar" so.stencil.platform.BiometricSignerTest
+"$java" -classpath "$work:$android_jar" so.stencil.platform.WebPagesTest

@@ -14,7 +14,8 @@
 //! child window, Linux a WPE WebKit page (the installed one when there is
 //! one, else the system's, else WebKitGTK 4.1's, rendered
 //! offscreen; each loaded at run time) on subsurfaces of the
-//! window, the web an `<iframe>` over the canvas (cross-origin frames report
+//! window, Android a system `WebView` in an activity panel, the web
+//! an `<iframe>` over the canvas (cross-origin frames report
 //! no title, history or focus beyond the frame's own `focus`).
 //!
 //! A web view sits above everything the app draws, so the app keeps it out
@@ -303,7 +304,8 @@ pub enum WebViewEvent {
 	/// tall element it scrolls in), `down` whether it moved toward the
 	/// page's end. Reported at most once a frame while it moves, on macOS
 	/// and Windows (a script of the app's in the page), iOS (the scroll
-	/// view's `contentOffset`, in points) and the web (same-origin frames
+	/// view's `contentOffset`, in points), Android (view scroll offset
+	/// in density-independent pixels) and the web (same-origin frames
 	/// alone); not on Linux.
 	Scrolled {
 		/// The vertical scroll offset, CSS px from the top.

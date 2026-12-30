@@ -162,6 +162,7 @@ public final class StencilActivity extends NativeActivity {
     private boolean presented;
     private EditorView editor;
     private View nativeContent;
+    private final WebPages webPages = new WebPages(this);
     // Native code registered nativeOpenUrl and nativeReceived (UI thread only);
     // until then, the launch link and the shares copied, oldest first, wait here.
     private boolean nativeReady;
@@ -222,6 +223,22 @@ public final class StencilActivity extends NativeActivity {
             int cornerBottom);
 
     private static native void nativeOpenUrl(String url);
+
+    static native void nativeWebEvent(long id, int event, int value, String text);
+
+    // NativeActivity's window lends its surface and input queue to Rust.
+    // The system WebViews live in attached panels on the Java UI thread.
+    public void webCommand(long id, int command, String url) {
+        webPages.command(id, command, url);
+    }
+
+    public void webPlace(long id, int left, int top, int right, int bottom, float[] look) {
+        webPages.place(id, left, top, right, bottom, look);
+    }
+
+    public void webOrder(long[] order) {
+        webPages.order(order);
+    }
 
     private static native void nativeReceived(String[] paths);
 
@@ -771,6 +788,7 @@ public final class StencilActivity extends NativeActivity {
         promptInFlight = false;
         boolean wasLocked = appLocked;
         appLocked = true;
+        webPages.setActive(false);
         if (armAutoPrompt) {
             autoPromptPending = true;
         }
@@ -818,6 +836,7 @@ public final class StencilActivity extends NativeActivity {
                 Log.w(TAG, "failed to dismiss lock dialog", e);
             }
         }
+        webPages.setActive(resumed);
         if (wasLocked) {
             deliverAppLockChanged(false);
         }
@@ -2358,7 +2377,7 @@ public final class StencilActivity extends NativeActivity {
             // HyperOS / Android 14–16 gesture navigation delays onPause() by ~0.8–1.2s
             // until the launcher transition finishes; promote the floating voice pill
             // immediately when our window loses focus during an active dictation.
-            if (!appLocked && !isFinishing()
+            if (!appLocked && !isFinishing() && !webPages.takesFocus()
                     && (lockDialog == null || !lockDialog.isShowing())
                     && VoiceCaptureService.isActive()) {
                 VoiceCaptureService.setHostForeground(false);
@@ -2391,6 +2410,7 @@ public final class StencilActivity extends NativeActivity {
         super.onResume();
         activeInstance = this;
         resumed = true;
+        webPages.setActive(!appLocked);
         setVoiceKeepScreenOn(voiceKeepScreenOn);
         FloatingAssistantService.setHostForeground(true);
         VoiceCaptureService.setHostForeground(true);
@@ -2416,6 +2436,7 @@ public final class StencilActivity extends NativeActivity {
     @Override
     protected void onPause() {
         resumed = false;
+        webPages.setActive(false);
         FloatingAssistantService.setHostForeground(false);
         VoiceCaptureService.setHostForeground(false);
         lockHandler.removeCallbacks(autoUnlockRunnable);
@@ -2436,6 +2457,7 @@ public final class StencilActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        webPages.destroy();
         if (activeInstance == this) {
             activeInstance = null;
         }
