@@ -348,15 +348,34 @@
 	}
 
 	/* TactileDialCode: 6 recessed mechanical tumbler slots grouped 3 · 3 */
-	.ck-dial-slots {
+	.ck-dial {
 		position: relative;
 		z-index: 1;
+		width: 100%;
+	}
+
+	.ck-dial-slots {
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		gap: 7px;
-		width: 100%;
 		padding: 4px 0;
+		pointer-events: none;
+	}
+
+	/* One native editor owns the whole strip, including the space between groups. */
+	.ck-dial-input {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		padding: 0;
+		border: 0;
+		outline: none;
+		box-shadow: none;
+		background: transparent;
+		color: transparent;
+		caret-color: transparent;
 		cursor: text;
 	}
 
@@ -424,35 +443,6 @@
 		box-shadow: inset 0 0 0 1.5px var(--bad);
 	}
 
-	/* Real keyboard/paste input integrated cleanly under the tumbler strip */
-	.ck-dial-entry {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		width: 100%;
-	}
-
-	.ck-dial-input {
-		width: 100%;
-		height: 44px;
-		padding: 0 14px;
-		border: 0;
-		border-radius: 13px;
-		background: rgb(0 0 0 / 36%);
-		box-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%);
-		color: #f5f6fa;
-		font: 550 16px/1 var(--mono);
-		font-variant-numeric: tabular-nums;
-		letter-spacing: 0.16em;
-		text-align: center;
-		outline: none;
-		&:focus {
-			box-shadow: inset 0 0 0 1.5px color-mix(in srgb, #ff8f71 76%, transparent);
-		}
-	}
-
 	.ck-vault-cta {
 		position: relative;
 		z-index: 1;
@@ -461,8 +451,8 @@
 		padding: 0 18px;
 		border: 0;
 		border-radius: 999px;
-		background: linear-gradient(180deg, #ffffff, #ebedf3);
-		color: #14161d;
+		background: rgb(35 18 16 / 88%);
+		color: #ffc6b7;
 		font: 650 15px/1 var(--sans);
 		letter-spacing: -0.01em;
 		display: inline-flex;
