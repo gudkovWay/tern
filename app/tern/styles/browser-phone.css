@@ -153,7 +153,15 @@
 			display: none;
 		}
 	}
-	/* the loading bar runs along the top of the page */
+	/* Keep the loading bar and a split pane's grab handle (stage.css)
+	   outside the native page: even a sliver painted over it freezes the
+	   whole WebView behind its still. */
+	.tn-pane .kit-web-pages {
+		margin-top: 2px;
+	}
+	.tn-pane.multi:not(.headed) .kit-web-pages {
+		margin-top: max(6px, var(--tn-pad-y, 0px));
+	}
 	.tn-pane .kit-web-prog,
 	.tn-pane .kit-web.tabbed > .kit-web-prog {
 		top: 0;

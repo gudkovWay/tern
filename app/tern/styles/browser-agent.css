@@ -68,6 +68,9 @@ html.inactive .bw-agent-active::after {
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #ff8f71) 34%, transparent);
 	cursor: pointer;
 	white-space: nowrap;
+	&[hidden] {
+		display: none;
+	}
 	&[data-paused='true'] {
 		color: var(--warn-ink, var(--warn));
 		background-color: color-mix(in srgb, var(--warn) 18%, transparent);

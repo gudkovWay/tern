@@ -559,11 +559,7 @@ enum CapsuleAction {
 /// Mounts browser block `id`'s view showing `tabs` into its pane body.
 fn mount(ui: &mut Document, body: NodeId, id: u64, tabs: &Tabs) -> Browser {
 	let view = BrowserView::mount(ui, body, tabs.clone());
-	ui.attach_component_sheets(view.root(), BROWSER_HOST, &[
-		super::stage::STAGE,
-		PHONE,
-		AGENT_CTL,
-	]);
+	ui.attach_component_sheets(view.root(), BROWSER_HOST, &[super::stage::STAGE, PHONE, AGENT_CTL]);
 	#[cfg(target_os = "macos")]
 	super::webext::dress(ui, view);
 	receive(ui, view, id);
@@ -736,9 +732,21 @@ fn swipe_tabs(ui: &mut Document, url: NodeId, view: Browser, id: u64) {
 		doc.style(ev.current).clear(P::Transform);
 		let dx = ev.x - p.x;
 		if !p.along {
+			let touch = ev.pointer.kind == stencil_ui::PointerType::Touch;
 			super::defer(doc, move |app| {
 				if let Some(view) = web(app, id) {
 					view.with(&mut app.ui, |ui, view| view.focus_address(ui));
+					if touch {
+						// The host consumes the tap before the newly revealed
+						// field publishes a caret. Ask with that field's layout,
+						// not while the native page still owns the connection.
+						let field = view.field();
+						app.ui.after_layout(field, move |ui| {
+							if ui.focused() == Some(field) {
+								ui.raise_keyboard();
+							}
+						});
+					}
 				}
 			});
 			return;
@@ -972,6 +980,22 @@ fn reading(app: &mut Tern, id: u64, down: bool) {
 	}
 }
 
+/// An HTML file served from a connected computer has no URL host to show.
+/// Name the file, not the internal loopback address or "New page".
+fn phone_site(page: &Page) -> String {
+	if let Some(path) = page.url.strip_prefix("file:///")
+		&& let Some(name) = path
+			.split(['?', '#'])
+			.next()
+			.and_then(|s| s.rsplit('/').next())
+		&& !name.is_empty()
+		&& let Some(decoded) = stencil_encoding::percent::decode_str(name)
+	{
+		return decoded.into_owned();
+	}
+	page.site()
+}
+
 /// The phone capsule's site of browser block `view` showing `page`
 /// (`.bw-url`), centered over the field while the field doesn't have the
 /// keys, as Safari names it; reload turns stop while the page loads
@@ -983,7 +1007,7 @@ fn label(ui: &mut Document, fld: NodeId, page: &Page) -> NodeId {
 	let text = if page.url.is_empty() {
 		String::new()
 	} else {
-		page.site()
+		phone_site(page)
 	};
 	ui.toggle_class(fld, "bw-lab", !text.is_empty());
 	ui.toggle_class(fld, "bw-loading", page.loading.is_some());
@@ -1048,7 +1072,7 @@ fn actions(app: &mut Tern, id: u64, more: NodeId) {
 		.session
 		.pane(id)
 		.and_then(Pane::page)
-		.map_or_default(|page| page.site());
+		.map_or_default(phone_site);
 	let spec = Spec::new(title)
 		.sub(site)
 		.dismiss(Dismiss::Done)
@@ -1435,6 +1459,90 @@ mod tests {
 		assert!(short(&mut app, 1280.0, true), "reading on keeps it short");
 		assert!(!short(&mut app, 900.0, false), "scrolling up brings it back");
 		assert_eq!(app.ui.text_content(label), "example.com", "the site, as Safari names it");
+	}
+
+	#[test]
+	fn phone_file_labels_name_the_hosted_document_not_a_blank_page() {
+		let page = Page::new("file:///srv/notes/My%20page.html?q=1#intro".into());
+		assert_eq!(phone_site(&page), "My page.html");
+		let page = Page::new("https://www.example.org/file:///srv/demo.html".into());
+		assert_eq!(phone_site(&page), "example.org");
+	}
+
+	#[test]
+	fn a_tap_on_a_manual_pages_address_offers_the_keyboard_without_an_agent_takeover() {
+		use stencil_ui::{HostRequest, InputEvent, Modifiers, Pointer, PointerButton, PointerType};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		super::super::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		open(&mut app, "https://example.org/");
+		app.ui.update(1000.0);
+		let id = app.session.focus_id().expect("focused browser");
+		let view = web(&app, id).expect("browser");
+		let root = view.root();
+		let ctl = part(&app.ui, root, ".bw-agent-ctl").expect("takeover control");
+		assert_eq!(app.ui.rect(ctl).raw().w, 0.0, "no agent is driving this browser");
+		let address = part(&app.ui, root, ".bw-url").expect("site label");
+		let at = app.ui.rect(address).raw().center();
+		let (x, y) = (at.x, at.y);
+		let pointer = Pointer { kind: PointerType::Touch, id: 1, ..Pointer::MOUSE };
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		let mut requests = Vec::new();
+		app.ui
+			.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		app.drain_deferred();
+		app.ui
+			.handle_input(InputEvent::PointerUp { x, y, button, pointer, mods });
+		app.ui.drain_host_requests(&mut requests);
+		app.drain_deferred();
+		// Window::event syncs before the frame. At that point a tap
+		// without a caret cannot start the Android input connection.
+		app.ui.drain_host_requests(&mut requests);
+		requests.clear();
+		app.ui.begin_layout_batch();
+		app.ui.update(1016.0);
+		app.ui.finish_layout(|_| {});
+		app.ui.drain_host_requests(&mut requests);
+		assert_eq!(app.ui.focused(), Some(view.field()));
+		assert!(app.ui.input().caret().is_some(), "the IME has a field to serve");
+		assert!(
+			requests
+				.iter()
+				.any(|r| matches!(r, HostRequest::Tapped(PointerType::Touch)))
+		);
+	}
+
+	#[test]
+	fn a_phone_page_beside_a_shell_stays_live_under_the_progress_bar_and_drag_handle() {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Default::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(411.0, 815.0, 2.625);
+		super::super::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		open(&mut app, "http://127.0.0.1:47727/");
+		let id = app.session.focus_id().expect("focused browser");
+		let page = web(&app, id)
+			.and_then(|web| web.page(&app.ui))
+			.expect("the block's page");
+		let (mut layers, mut holes) = (Vec::new(), Vec::new());
+		for (time, progress) in [(1000.0, 0.5), (2000.0, 1.0)] {
+			page_event(&mut app, id, 0, &WebEvent::Progress(progress));
+			app.ui.update(time);
+			app.ui.update(time + 500.0);
+			app.ui.native_layers(&mut layers, &mut holes);
+			let layer = layers.iter().find(|l| l.node == page).expect("native page");
+			let rect = layer.rect.expect("visible");
+			assert!(rect.w > 300.0 && rect.h > 500.0, "phone viewport: {rect:?}");
+			assert!(
+				!layer.occluded(),
+				"the OS would hide the whole page at {progress}: {:?}",
+				&holes[layer.occluders.clone()]
+			);
+		}
 	}
 
 	#[test]
