@@ -466,7 +466,8 @@ pub use stencil_input::{
 	DragOps, DropOp, EditCommand, Image, Key, Keymap, Modifiers, PencilAction, PencilGesture,
 	Pointer, PointerButton, PointerType, ScrollPhase, SwipeDirection, register_cursor,
 };
-#[cfg(not(target_os = "android"))]
+// The portable iOS document and Windows accessory tests also run on Android.
+#[cfg(any(test, not(target_os = "android")))]
 pub(crate) use stencil_math::DRect;
 pub(crate) use stencil_math::{DSize, DVec2};
 pub use stencil_math::{Rect, Size, Vec2};
