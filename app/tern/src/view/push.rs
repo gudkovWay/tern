@@ -935,6 +935,12 @@ mod tests {
 		app.session
 			.record(pane, Alert::Waiting, String::from("Allow edit?"));
 		notices::sync(&mut app);
+		let own = app
+			.notices
+			.approval_id(pane)
+			.expect("published approval")
+			.to_owned();
+		assert_ne!(own, format!("pane:{pane}"));
 		assert!(notices::clicked(&mut app, &own, Some("allow-once")));
 		assert!(!notices::take_raise(&mut app), "answered: Tern stays where it is");
 
@@ -951,7 +957,17 @@ mod tests {
 		let mut window = desktop();
 		let local = window.session.focus_id().expect("a pane");
 		asking(&mut window.session, local);
-		assert!(notices::clicked(&mut window, &format!("pane:{local}"), Some("allow-once")));
+		notices::phase(&mut window, AppPhase::Background);
+		window
+			.session
+			.record(local, Alert::Waiting, String::from("Allow edit?"));
+		notices::sync(&mut window);
+		let id = window
+			.notices
+			.approval_id(local)
+			.expect("desktop approval")
+			.to_owned();
+		assert!(notices::clicked(&mut window, &id, Some("allow-once")));
 		assert!(!notices::take_raise(&mut window), "answered without coming forward");
 	}
 

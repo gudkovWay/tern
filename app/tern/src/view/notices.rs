@@ -11,10 +11,10 @@
 //! [`stencil_system::System::notify`] (Notification Center, a freedesktop
 //! notification, a Windows toast, the web Notification API), titled with the
 //! pane's label, under its session when that is another one, and saying
-//! what happened. Its id names the pane (`pane:12`), so a newer one about
-//! the same pane replaces it. Clicking it brings Tern forward, this window in
-//! front, on that pane (switching tab and session). While Tern is the
-//! active app nothing posts: the banners ([`super::banners`]) say it.
+//! what happened. Its id names the pane (`pane:12`); approval buttons
+//! additionally name one particular posting. Clicking it brings Tern forward,
+//! this window in front, on that pane (switching tab and session). While Tern
+//! is the active app nothing posts: the banners ([`super::banners`]) say it.
 //! Entries already in the inbox when the window opens never post.
 //!
 //! **On a phone** (iOS, Android) the one window's focus does not say the app
@@ -73,7 +73,9 @@ use super::{
 };
 use crate::{
 	attention::{self, Answer, Prompt},
+	daemon::{omp::prompt, wire},
 	inbox::{Entry, notice_body},
+	needs::{Answered, Key},
 	session::{
 		Alert, Session,
 		hosts::{Host, HostId, HostState, host_of},
@@ -115,29 +117,59 @@ const PLUGIN_PREFIX: &str = "plugin:";
 #[derive(Debug, Default)]
 pub struct Notices {
 	/// Inbox entries numbered below it were considered already.
-	next:    u64,
+	next:      u64,
 	/// A click on a notification asked for this window to come to the front:
 	/// a desktop window shows itself on its next turn ([`take_raise`]).
-	raise:   bool,
+	raise:     bool,
 	/// The last notification posted per pane (its alert and body), while
 	/// the pane has an inbox entry: a repeat of it does not post again.
-	posted:  HashMap<u64, (Alert, String)>,
+	posted:    HashMap<u64, (Alert, String)>,
+	/// The exact local notification that offered an approval, never a push.
+	approvals: HashMap<u64, PostedApproval>,
 	/// The app's last phase; `None` until the system tells one (never on a
 	/// desktop, where window focus says whether Tern is active).
-	phase:   Option<AppPhase>,
+	phase:     Option<AppPhase>,
 	/// Panes with a notification posted since the app last was active (kept
 	/// only where phases are told), to remove once their pane is in sight;
 	/// a phone answers an approval from a notification's button only for
 	/// these ([`own`]).
-	shown:   Vec<u64>,
+	shown:     Vec<u64>,
 	/// Permission to notify was asked for ahead ([`asks_ahead`]).
 	#[cfg(not(hosts))]
-	asked:   bool,
+	asked:     bool,
 	/// The plugins' notifications posted from this window and not yet
 	/// clicked or taken back: their id and the block a click brings
 	/// forward.
 	#[cfg(native)]
-	plugins: Vec<(String, Option<u64>)>,
+	plugins:   Vec<(String, Option<u64>)>,
+}
+
+/// Keep the action names stable (Apple caches categories by action set).
+/// Android keys a PendingIntent by the notification id *and* the action,
+/// so the fresh id also prevents an old press acquiring replacement extras.
+#[derive(Debug)]
+struct PostedApproval {
+	id:         String,
+	entry:      u64,
+	connection: u64,
+	revision:   stencil_term::surface::EpochId,
+	watch:      Option<u64>,
+	bound:      Option<prompt::Key>,
+	submitted:  Option<Answer>,
+}
+
+impl Notices {
+	fn forget(&mut self, pane: u64) -> String {
+		self
+			.approvals
+			.remove(&pane)
+			.map_or_else(|| id(pane), |a| a.id)
+	}
+
+	#[cfg(test)]
+	pub(super) fn approval_id(&self, pane: u64) -> Option<&str> {
+		self.approvals.get(&pane).map(|a| a.id.as_str())
+	}
 }
 
 /// What a plugin asks to post (`cx:notify`).
@@ -254,15 +286,43 @@ pub fn sync(app: &mut Tern) {
 	};
 	#[cfg(wasm)]
 	let pushed: Vec<(HostId, Pushes)> = Vec::new();
-	for notification in due(&app.session, from, active, &pushed, &mut app.notices.posted) {
-		if app.notices.phase.is_some()
-			&& let Some(pane) = pane_of(&notification.id)
-			&& !app.notices.shown.contains(&pane)
+	for mut notification in due(&app.session, from, active, &pushed, &mut app.notices.posted) {
+		let Some(pane) = pane_of(&notification.id) else {
+			continue;
+		};
+		#[cfg(any(desktop, target_os = "android"))]
 		{
+			let m = super::g2::model(app);
+			// Preserve the native card and its bound actions. Its chime is
+			// redundant while the call or wearable owns the single cue.
+			notification.silent |= m.dnd
+				|| m.live
+				|| m.lens
+				|| (cfg!(target_os = "android") && super::phone_voice::active(app));
+		}
+		if app.notices.phase.is_some() && !app.notices.shown.contains(&pane) {
 			app.notices.shown.push(pane);
+		}
+		let old = app.notices.forget(pane);
+		if !notification.actions.is_empty() {
+			if let Some(posted) = bind(app, pane) {
+				notification.id.clone_from(&posted.id);
+				// The initial alert must not be lost to a slow or offline host.
+				// Offer buttons silently once this very observation is bound.
+				if posted.watch.is_some() && posted.bound.is_none() {
+					notification.actions.clear();
+				}
+				app.notices.approvals.insert(pane, posted);
+			} else {
+				notification.actions.clear();
+			}
+		}
+		if old != notification.id {
+			app.system.remove_notification(&old);
 		}
 		app.system.notify(notification);
 	}
+	sync_approvals(app, active);
 	// Auto-dismiss delivered mobile notifications as soon as the host clears
 	// their inbox entry (e.g. handled or read on desktop), even while the phone
 	// stays in the background.
@@ -276,7 +336,7 @@ pub fn sync(app: &mut Tern) {
 			still_pending
 		});
 		for pane in resolved {
-			app.system.remove_notification(&id(pane));
+			app.system.remove_notification(&app.notices.forget(pane));
 		}
 	}
 }
@@ -310,7 +370,7 @@ pub fn phase(app: &mut Tern, phase: AppPhase) {
 		.partition::<Vec<_>, _>(|&pane| in_sight(&app.session, pane));
 	app.notices.shown = kept;
 	for pane in seen {
-		app.system.remove_notification(&id(pane));
+		app.system.remove_notification(&app.notices.forget(pane));
 	}
 }
 
@@ -373,7 +433,8 @@ fn due(
 		.filter_map(|(e, n)| {
 			let last = (e.alert, n.body.clone());
 			let same = posted.insert(e.pane, last.clone()) == Some(last);
-			(e.count == 1 || !same).then_some(n)
+			// A second identical approval can be a new question.
+			(e.count == 1 || !same || !n.actions.is_empty()).then_some(n)
 		})
 		.collect()
 }
@@ -422,7 +483,7 @@ pub fn clicked(app: &mut Tern, id: &str, action: Option<&str>) -> bool {
 	};
 	if own(app, pane)
 		&& let Some(answer) = action.and_then(Answer::of)
-		&& answer_approval(app, pane, answer)
+		&& answer_approval(app, pane, id, answer)
 	{
 		return true;
 	}
@@ -485,7 +546,11 @@ fn notification(s: &Session, e: &Entry) -> Option<Notification> {
 		.filter(|&space| space != s.space)
 		.and_then(|space| s.space_of(space))
 		.map(|sp| sp.name.clone());
-	let actions = approval(s, row.pane).map_or_default(|a| a.actions());
+	let actions = if row.alert == Alert::Waiting {
+		approval(s, row.pane).map_or_default(|a| a.actions())
+	} else {
+		Vec::new()
+	};
 	Some(Notification {
 		id: id(row.pane),
 		title: row.label,
@@ -533,31 +598,162 @@ fn approval(s: &Session, pane: u64) -> Option<Prompt> {
 	attention::prompt(s.pane(pane)?.term.as_ref()?.screen(), "").filter(Prompt::is_tool_approval)
 }
 
-/// Answers the approval pane `pane` waits on from its notification; false
-/// when it no longer asks.
-fn answer_approval(app: &mut Tern, pane: u64, answer: Answer) -> bool {
-	let Some(asked) = approval(&app.session, pane) else {
+fn revision(s: &Session, pane: u64, ask: &Prompt) -> Option<stencil_term::surface::EpochId> {
+	let surface = s.pane(pane)?.term.as_ref()?.screen().surfaces().live()?;
+	let doc = surface.doc();
+	Some(doc.subtree_epoch(ask.anchor(doc)?))
+}
+
+fn bind(app: &Tern, pane: u64) -> Option<PostedApproval> {
+	let s = &app.session;
+	let entry = s
+		.inbox
+		.entries()
+		.iter()
+		.find(|e| e.pane == pane && e.alert == Alert::Waiting)?;
+	let host = s.host(host_of(pane))?;
+	let watch = if host
+		.link
+		.client()
+		.is_some_and(|c| c.level() >= wire::LENS_LEVEL)
+	{
+		Some(app.needs.model.watch_id(pane)?)
+	} else {
+		None
+	};
+	Some(PostedApproval {
+		id: format!("{}:{:032x}", id(pane), crate::random()?),
+		entry: entry.seq,
+		connection: host.link.incarnation,
+		revision: revision(s, pane, &approval(s, pane)?)?,
+		watch,
+		bound: app.needs.model.question(pane),
+		submitted: None,
+	})
+}
+
+/// Promote only the observation that caused the original alert. A receipt
+/// updates that same id once; a new question never inherits the outcome.
+fn sync_approvals(app: &mut Tern, active: bool) {
+	let model = &app.needs.model;
+	let s = &app.session;
+	app.notices.approvals.retain(|&pane, posted| {
+		let Some(entry) = s
+			.inbox
+			.entries()
+			.iter()
+			.find(|e| e.pane == pane && e.seq == posted.entry)
+			.filter(|_| {
+				s.host(host_of(pane))
+					.is_some_and(|host| host.link.incarnation == posted.connection)
+			})
+		else {
+			app.system.remove_notification(&posted.id);
+			return false;
+		};
+		if let Some(watch) = posted.watch {
+			if model.watch_id(pane) != Some(watch)
+				|| posted.submitted.is_none()
+					&& posted.bound.is_some()
+					&& model.question(pane) != posted.bound
+			{
+				app.system.remove_notification(&posted.id);
+				return false;
+			}
+			if let Some(answer) = posted.submitted {
+				if matches!(
+					model.item(Key::Waits(pane)).and_then(|i| i.answered),
+					Some(Answered::Says(..))
+				) {
+					app.system
+						.notify(outcome(s, pane, posted.id.clone(), answer));
+					posted.watch = None;
+				}
+			} else if !active
+				&& posted.bound.is_none()
+				&& let Some(key) = model.question(pane)
+				&& let Some(mut notice) = notification(s, entry)
+				&& approval(s, pane).and_then(|ask| revision(s, pane, &ask)) == Some(posted.revision)
+			{
+				posted.bound = Some(key);
+				notice.id.clone_from(&posted.id);
+				notice.silent = true;
+				app.system.notify(notice);
+			}
+		}
+		true
+	});
+}
+
+/// A click cannot acquire a watch. Compare the id, local incarnation and
+/// already-issued host key before submitting the one explicit choice.
+fn answer_approval(app: &mut Tern, pane: u64, id: &str, answer: Answer) -> bool {
+	let Some(posted) = app.notices.approvals.get_mut(&pane) else {
 		return false;
 	};
-	if !crate::needs::deliver(&mut app.session, pane, &asked, answer) {
+	if posted.id != id || posted.submitted.is_some() {
 		return false;
 	}
-	let label = app.session.pane(pane).map_or_default(|p| p.label());
+	app.stage.reclaim_terms(&mut app.session);
+	let s = &mut app.session;
+	let Some(asked) = approval(s, pane) else {
+		return false;
+	};
+	let offered = match answer {
+		Answer::Once | Answer::Deny => true,
+		Answer::Session => asked.scopes,
+		Answer::Option(_) => false,
+	};
+	if !offered
+		|| !s
+			.inbox
+			.entries()
+			.iter()
+			.any(|e| e.pane == pane && e.seq == posted.entry)
+		|| s
+			.host(host_of(pane))
+			.is_none_or(|host| host.link.incarnation != posted.connection)
+		|| revision(s, pane, &asked) != Some(posted.revision)
+	{
+		return false;
+	}
+	if let Some(watch) = posted.watch {
+		let model = &mut app.needs.model;
+		model.sync(s, app.ui.now);
+		if posted.bound.is_none()
+			|| model.watch_id(pane) != Some(watch)
+			|| model.question(pane) != posted.bound
+			|| !model.answer(s, Key::Waits(pane), answer, app.ui.now)
+		{
+			return false;
+		}
+	} else {
+		if !crate::needs::deliver(s, pane, &asked, answer) {
+			return false;
+		}
+		app.system
+			.notify(outcome(s, pane, posted.id.clone(), answer));
+	}
+	posted.submitted = Some(answer);
+	app.render();
+	true
+}
+
+fn outcome(s: &Session, pane: u64, id: String, answer: Answer) -> Notification {
+	let label = s.pane(pane).map_or_default(|p| p.label());
 	let body = if answer == Answer::Deny {
 		String::from(answer.outcome())
 	} else {
 		tr!("phone.notices.approval_continues", outcome = answer.outcome(), label = &label)
 	};
-	app.system.notify(Notification {
-		id: id(pane),
+	Notification {
+		id,
 		title: label,
 		body,
 		silent: true,
 		channel: Some(channel(Alert::Waiting)),
 		..Notification::default()
-	});
-	app.render();
-	true
+	}
 }
 
 /// Pane `pane`'s notification id.
@@ -567,7 +763,17 @@ fn id(pane: u64) -> String {
 
 /// The pane notification `id` is about.
 fn pane_of(id: &str) -> Option<u64> {
-	id.strip_prefix(PREFIX)?.parse().ok()
+	let rest = id.strip_prefix(PREFIX)?;
+	let pane = match rest.split_once(':') {
+		Some((pane, generation))
+			if generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit()) =>
+		{
+			pane
+		},
+		Some(_) => return None,
+		None => rest,
+	};
+	pane.parse().ok()
 }
 
 #[cfg(test)]
