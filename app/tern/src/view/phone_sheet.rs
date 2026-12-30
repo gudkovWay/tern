@@ -43,7 +43,7 @@ use stencil_kit::{
 	},
 };
 use stencil_ui::{
-	Document, EventKind, Key, NodeId, PointerButton, Tag,
+	Document, EventKind, Key, NodeId, PointerButton, ScrollBlock, Tag,
 	anim::Fill,
 	css::{InsetRect, Keyword, Length, Property as P, Transform, Value as Css},
 	ui,
@@ -677,6 +677,18 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 		doc.emit(root, SheetAction::Escape);
 	});
 	ui.on_action(root, sheet_action);
+	// The keyboard resizes the scroller even when a page refit already
+	// measured the new viewport before the sheet's next reaction.
+	ui.observe_size(body_node(ui, root), |doc, body, _| {
+		if let Some(field) = doc.focused()
+			&& doc.closest(field, ".ps-body") == Some(body)
+			&& doc
+				.closest(field, "input, textarea, [contenteditable]")
+				.is_some()
+		{
+			reveal_field(doc, field);
+		}
+	});
 	schedule_refit(ui, root, page);
 	ui.set_attr(done, "hidden", dismiss == Dismiss::Cancel);
 	ui.set_focus_boundary(root, true);
@@ -902,6 +914,20 @@ fn follow_window(app: &mut Tern) {
 		.toggle_class(o.root, "ps-mid", o.geom.floats(o.detent));
 	let nodes = sheet_nodes(&app.ui, o.root);
 	place(&mut app.ui, nodes, o.geom, o.at);
+}
+
+/// Keep the editor above the keyboard without moving the sheet itself.
+/// A field grouped with a submit button reveals the action as well.
+pub(super) fn reveal_field(doc: &mut Document, field: NodeId) {
+	if doc.focused() == Some(field)
+		&& let Some(body) = doc.closest(field, ".ps-body")
+	{
+		if let Some(group) = doc.closest(field, "[data-ps-field-group]") {
+			doc.scroll_into_view_within(group, body, ScrollBlock::End);
+		} else {
+			doc.scroll_into_view_within(field, body, ScrollBlock::Nearest);
+		}
+	}
 }
 
 /// What the open sheet shows (automation state).
@@ -1707,6 +1733,40 @@ mod tests {
 		let medium = g.medium.expect("room for Medium");
 		assert!((g.h - medium - 844.0 * 0.55).abs() < 0.5, "Medium shows 55% of the window");
 		assert_eq!(g.offset(Detent::Large), 0.0);
+	}
+
+	#[test]
+	fn raising_the_keyboard_reveals_the_focused_field_before_the_first_keystroke() {
+		use stencil_ui::Tag;
+
+		use crate::{session::Session, settings::Settings, view::phone};
+
+		let mut app = super::Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None).run(&mut app).expect("phone");
+		app.render();
+		let field = app.ui.create(Tag::Input);
+		super::open(&mut app, super::Spec::new("Device ID").at(Detent::Large), |app, parts| {
+			app.ui.append(parts.page, field);
+			app.ui.set_style(field, "margin-top:500px;height:44px");
+		});
+		app.ui.update(1500.0);
+		app.ui.begin_layout_batch();
+		app.ui.finish_layout(|_| {});
+		let body = app.ui.closest(field, ".ps-body").expect("body");
+		let before = app.ui.rect(field).raw().bottom();
+		assert!(before > 420.0 && before < 844.0);
+		app.ui.focus(field);
+		app.ui.set_viewport(390.0, 420.0, 1.0);
+		app.ui.begin_layout_batch();
+		super::refit(&mut app);
+		super::follow_window(&mut app);
+		app.ui.finish_layout(|_| {});
+		let editor = app.ui.rect(field).raw();
+		let bounds = app.ui.rect(body).raw();
+		assert_eq!(app.ui.focused(), Some(field));
+		assert!(app.ui.node(body).scroll[1] > 0.0, "{editor:?} in {bounds:?}");
+		assert!(editor.bottom() <= bounds.bottom() + 0.5, "{editor:?} in {bounds:?}");
 	}
 
 	#[test]
