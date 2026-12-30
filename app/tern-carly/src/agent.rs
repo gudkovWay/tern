@@ -425,6 +425,19 @@ impl Agent {
 		}
 	}
 
+	/// Mute the actual live microphone. The phase from omp, rather than
+	/// the click, is authoritative for the window's microphone indicator.
+	pub fn voice_mute(&mut self, muted: bool) {
+		if self.voice
+			&& !self.voice_quit
+			&& let Some(child) = &self.child
+		{
+			child
+				.process
+				.send(&json!({ "type": "live_mute", "muted": muted }));
+		}
+	}
+
 	/// Stops the realtime voice.
 	pub fn voice_stop(&mut self) {
 		self.voice_resume = None;
@@ -1633,6 +1646,11 @@ while IFS= read -r line; do
 				echo '{"type":"agent_end","isTerminal":true}' ;;
 			esac ;;
 		esac ;;
+	*'"type":"live_mute"'*)
+		case $line in
+		*'"muted":true'*) echo '{"type":"live_phase","phase":"muted"}' ;;
+		*) echo '{"type":"live_phase","phase":"listening"}' ;;
+		esac ;;
 	*'"type":"live_stop"'*)
 		if [ -n "$starting" ]; then
 			echo '{"type":"live_end","error":"Codex live sideband is not connected"}'
@@ -2055,6 +2073,26 @@ done
 		assert!(!fake.carly.busy());
 		assert!(!fake.carly.voice());
 		assert_eq!(fake.carly.load_day().turns, 0);
+	}
+
+	#[test]
+	fn voice_mute_controls_a_live_session_only_and_follows_its_phase() {
+		let mut fake = Fake::new();
+		fake.carly.voice_mute(true);
+		fake.carly.voice_start("");
+		fake.until(|agent, _| agent.child.as_ref().is_some_and(|c| c.live.is_none()));
+		for (on, phase) in [(true, "muted"), (false, "listening")] {
+			fake.carly.voice_mute(on);
+			fake.until(|_, events| {
+				events
+					.iter()
+					.any(|e| matches!(e, Event::Voice(Voice::Phase(p)) if p == phase))
+			});
+		}
+		fake.carly.voice_stop();
+		fake.carly.voice_mute(false);
+		fake.until(|agent, _| !agent.voice());
+		assert_eq!(fake.log().matches("live_mute").count(), 2);
 	}
 
 	#[test]
