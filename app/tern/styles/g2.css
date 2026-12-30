@@ -135,7 +135,7 @@
 
 @scope (.g2-sheet) {
 	:scope {
-		--g2-size: 46px;
+		--g2-size: 48px;
 		--g2-radius: var(--ctl-r-touch);
 		--g2-small: 14px;
 	}
@@ -168,7 +168,7 @@
 	.g2-head, .g2-wrap, .g2-controls, .g2-step {
 		display: flex;
 		align-items: center;
-		gap: 7px;
+		gap: 8px;
 		min-width: 0;
 		.ico { width: 16px; height: 16px; flex: none; }
 	}

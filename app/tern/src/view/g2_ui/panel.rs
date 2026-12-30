@@ -60,7 +60,7 @@ fn status(m: &Model) -> &str {
 }
 
 pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -> NodeId {
-	let show = phone || !m.sensitive || m.mirror;
+	let show = phone || (!m.online && !m.sensitive) || m.mirror;
 	let state = status(m);
 	ui!(retain doc, parent =>
 		<div class="g2-panel">
@@ -159,8 +159,10 @@ fn navigation(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
 				</div>
 			}
 			<div class="g2-wrap">
-				<button type="button" class="g2-key" on:click={Click::Command("назад")}>"Назад"</button>
-				<button type="button" class="g2-key" on:click={Click::Command("очередь")}>"Очередь · "{m.waiting}</button>
+				if !m.list {
+					<button type="button" class="g2-key" on:click={Click::Command("назад")}>"Назад"</button>
+					<button type="button" class="g2-key" on:click={Click::Command("очередь")}>"Очередь · "{m.waiting}</button>
+				}
 				if queue && !review {
 					<button type="button" class="g2-key" on:click={Click::Command("расскажи про первый вопрос")}>"Первый вопрос"</button>
 					<button type="button" class="g2-key" on:click={Click::Command("варианты")}>"Варианты"</button>
@@ -170,9 +172,12 @@ fn navigation(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
 				if queue {
 					<button type="button" class="g2-key" on:click={Click::Command("на что это повлияет")}>"Объяснить"</button>
 				}
-				<button type="button" class="g2-key" on:click={Click::Command("покажи цитату")}>"Цитата"</button>
-				<button type="button" class="g2-key" on:click={Click::Command("весь ответ")}>"Весь текст"</button>
+				if !m.list {
+					<button type="button" class="g2-key" on:click={Click::Command("покажи цитату")}>"Цитата"</button>
+					<button type="button" class="g2-key" on:click={Click::Command("весь ответ")}>"Весь текст"</button>
+				}
 				<button type="button" class="g2-key" on:click={Click::Command("что изменилось")}>"Что изменилось?"</button>
+				<button type="button" class="g2-key" on:click={Click::Command("история")}>"История"</button>
 			</div>
 			<div class="g2-wrap">
 				if queue {
@@ -279,6 +284,23 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model, phone: boo
 					<button type="button" class="g2-key" aria-label="Тише" on:click={Click::Act(Action::Volume(-1))}>"−"</button>
 					<span>"Громкость"</span>
 					<button type="button" class="g2-key" aria-label="Громче" on:click={Click::Act(Action::Volume(1))}>"+"</button>
+				</div>
+			}
+			if phone {
+				<div class="g2-group g2-pair">
+					<span class="g2-title">"Hey Even · Сводка"</span>
+					<p class="g2-sub">"Без звонка: сколько агентов ждут ответа. В Even AI → Custom agent укажи имя Carly, адрес и токен. Тексты чатов не передаются."</p>
+					if !m.lens { <p class="g2-sub">"Сначала включи «Текст на линзах»."</p> }
+					if !m.summary_notice.is_empty() { <span class="g2-state" role="status">{&m.summary_notice}</span> }
+					<div class="g2-wrap">
+						<button type="button" class="g2-key" on:click={Click::Act(Action::SummaryUrl)}>"Копировать адрес"</button>
+						<button type="button" class="g2-key g2-token" disabled={!m.lens} on:click={Click::Act(Action::SummaryKey(true))}>
+							{if m.summary_enabled { "Заменить токен" } else { "Создать и скопировать токен" }}
+						</button>
+						if m.summary_enabled {
+							<button type="button" class="g2-key g2-end" on:click={Click::Act(Action::SummaryKey(false))}>"Отозвать токен"</button>
+						}
+					</div>
 				</div>
 			}
 		</div>

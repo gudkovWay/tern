@@ -126,6 +126,54 @@ fn the_desktop_does_not_offer_to_start_a_connected_phones_microphone() {
 }
 
 #[test]
+fn only_the_reader_offers_text_navigation_and_the_desktop_needs_a_mirror() {
+	let mut doc = Document::new();
+	let root = doc.body();
+	let mut m = Model { live: true, list: true, online: true, ..Model::default() };
+	panel::call(&mut doc, root, &m, true);
+	let empty = doc.text_content(root);
+	assert!(empty.contains("История") && !empty.contains("Цитата"));
+	m.list = false;
+	panel::call(&mut doc, root, &m, true);
+	assert!(doc.text_content(root).contains("Весь текст"));
+
+	// Phone sheet and desktop popup are separate retained component trees.
+	let mut desktop = Document::new();
+	let popup = desktop.body();
+	m.mirror = true;
+	assert!(Action::Command("история".into()).from_desktop(&m));
+	panel::desktop(&mut desktop, popup, &m, false);
+	assert!(desktop.text_content(popup).contains("История"));
+	assert_eq!(desktop.query_all(".g2-nav").unwrap().len(), 1);
+	m.mirror = false;
+	panel::desktop(&mut desktop, popup, &m, false);
+	assert!(desktop.query_all(".g2-nav").unwrap().is_empty());
+	assert_eq!(desktop.query_all(".g2-end").unwrap().len(), 1);
+	assert!(!Action::Command("история".into()).from_desktop(&m));
+	assert!(doc.text_content(root).contains("Весь текст"));
+}
+
+#[test]
+fn the_counter_credential_stays_off_the_desktop_and_out_of_the_control_protocol() {
+	let mut doc = Document::new();
+	let parent = doc.body();
+	let mut m = Model { online: true, live: true, mirror: true, ..Model::default() };
+	panel::settings(&mut doc, parent, &m, true);
+	let token = doc.query_all(".g2-token").unwrap()[0];
+	assert!(doc.attr(token, "disabled").is_some());
+	m.lens = true;
+	m.summary_enabled = true;
+	panel::settings(&mut doc, parent, &m, true);
+	assert!(doc.text_content(parent).contains("Отозвать токен"));
+	assert!(!m.projection().summary_enabled);
+	panel::settings(&mut doc, parent, &m, false);
+	assert!(doc.query_all(".g2-token").unwrap().is_empty());
+	for action in [Action::SummaryUrl, Action::SummaryKey(true), Action::SummaryKey(false)] {
+		assert!(!action.from_desktop(&m));
+		assert!(serde_json::to_string(&action).is_err());
+	}
+}
+#[test]
 fn active_mirror_is_opt_in_and_never_displays_a_pairing_code() {
 	let mut doc = Document::new();
 	let parent = doc.body();
