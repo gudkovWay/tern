@@ -215,6 +215,23 @@ fn a_local_page_from_the_files_pane_opens_in_a_browser_block() {
 }
 
 #[test]
+fn remote_html_links_need_the_owning_hosts_route_and_keep_line_links_in_source() {
+	let file = FileRef { host: 7, path: PathBuf::from("/project/preview.html") };
+	let mut open = Open::new(file, Where::Over(1));
+	let served = |host| host == 7;
+	assert!(html_page(&open, true, served));
+	assert!(!html_page(&open, true, |host| host == 8));
+	assert!(!html_page(&open, false, served));
+	open.line = Some(1);
+	assert!(!html_page(&open, true, served));
+	open.line = None;
+	open.file.path.set_extension("txt");
+	assert!(!html_page(&open, true, served));
+	open.file.path.set_extension("xhtml");
+	assert!(html_page(&open, true, served));
+}
+
+#[test]
 fn owning_hub_routes_the_contents_not_the_suffix_and_never_promotes_markup() {
 	let dir = tempfile::tempdir().expect("tmp");
 	let (mut app, _) = window_on(&hub(), dir.path());

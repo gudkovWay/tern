@@ -127,6 +127,15 @@ fn open_with_policy(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> 
 	open_resolved(app, open, pages)
 }
 
+/// Candidate for a browser block, subject to the owning hub's content check.
+/// Remote HTML needs the host's files route, never a path on the phone.
+pub(super) fn html_page(open: &Open, pages: bool, served: impl FnOnce(HostId) -> bool) -> bool {
+	pages
+		&& open.line.is_none()
+		&& matches!(T::from_path(&open.file.path), Some(T::Html | T::Xhtml))
+		&& (open.file.host == crate::session::hosts::LOCAL || served(open.file.host))
+}
+
 fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 	// Every way of opening ends here: the system's (`--open-file`, Finder)
 	// come before the first frame.
@@ -138,10 +147,10 @@ fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 	let _span = tracing::debug_span!("file_open", path = %open.file.path.display()).entered();
 	// On the phone a file opens as a page over where it was asked for.
 	open.how = phone::how(app, open.how);
-	let page = pages
-		&& open.file.host == crate::session::hosts::LOCAL
-		&& open.line.is_none()
-		&& matches!(T::from_path(&open.file.path), Some(T::Html | T::Xhtml));
+	#[cfg(target_os = "android")]
+	let page = html_page(&open, pages, |host| served::host_addresses(&app.session, host).is_some());
+	#[cfg(not(target_os = "android"))]
+	let page = html_page(&open, pages, |_| false);
 	if matches!(open.how, Where::Default | Where::Preview | Where::Replace(_)) && open.line.is_none()
 	{
 		// A block already showing this file should keep its notebook kernel,
