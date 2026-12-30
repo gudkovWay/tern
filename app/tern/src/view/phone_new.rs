@@ -204,7 +204,6 @@ fn fill(app: &mut Tern) {
 			})
 			.mount(&mut app.ui, group);
 	}
-	let ui = &mut app.ui;
 	#[cfg(native)]
 	Row::new("GitLab · MR и релиз")
 		.icon(Icon::TileGit)
@@ -216,7 +215,7 @@ fn fill(app: &mut Tern) {
 				super::phone_cockpit::open_gitlab(app, None);
 			});
 		})
-		.mount(ui, group);
+		.mount(&mut app.ui, group);
 	#[cfg(native)]
 	if let Some(limits) = super::phone_plugins::ai_limits_widget(app) {
 		let val = limits
@@ -327,6 +326,7 @@ fn choose_place(app: &mut Tern, in_tab: bool) {
 fn pick_folder(app: &mut Tern) {
 	let here = app.session.start_dir();
 	let mut dirs: Vec<PathBuf> = Vec::new();
+	#[cfg(native)]
 	if let Some(home) = super::phone_cockpit::infer_host_home(app) {
 		dirs.push(home);
 	}
@@ -363,6 +363,30 @@ fn pick_folder(app: &mut Tern) {
 			.mount(ui, group);
 		}
 	});
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn folder_picker_keeps_the_start_directory_without_cockpit_targets() {
+	use crate::{session::Session, settings::Settings};
+
+	let dir = std::env::temp_dir().join("tern-folder-target");
+	let mut app = Tern::new(Session::new(Settings::default(), dir, true));
+	app.ui.set_viewport(390.0, 844.0, 1.0);
+	super::phone::Script::Phone(None).run(&mut app).unwrap();
+	app.render();
+	open(&mut app);
+	let start = app.session.start_dir();
+	assert!(!start.as_os_str().is_empty());
+	let button = app.ui.query_all(".pn-dir").unwrap()[0];
+	assert!(app.ui.click(button));
+	app.drain_deferred();
+	assert_eq!(phone_sheet::depth(&app), 2);
+	let label = display_path(&start);
+	let choices = app.ui.query_all(".ps-row .ps-lbl").unwrap();
+	assert!(choices.iter().any(|&id| app.ui.text_content(id) == label));
+	assert!(phone_sheet::escape(&mut app));
+	assert_eq!(folder(&app), start);
 }
 
 fn is_worktree_noise(path: &std::path::Path) -> bool {
