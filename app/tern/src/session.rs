@@ -1701,6 +1701,11 @@ impl Session {
 					crate::daemon::client::RestartOutcome::Legacy(term) => term,
 				}
 			} else {
+				// No Snapshot goes to the spawning window. Bind its first
+				// prompt to the same generation as every other viewer.
+				if daemon.hibernates() {
+					pane.instance = crate::daemon::wire::FIRST_PANE_INSTANCE;
+				}
 				daemon.spawn(spawn, config)
 			};
 			if shell {

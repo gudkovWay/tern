@@ -138,7 +138,14 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 		wire::{self, Request},
 	};
 
-	for (remote, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+	for (remote, lost, instance) in [
+		(false, false, 5),
+		(false, true, 5),
+		(true, false, 5),
+		(true, true, 5),
+		(false, false, 1),
+		(true, false, 1),
+	] {
 		let (client, sent) = client::recording(wire::LENS_LEVEL, None);
 		let mut session = Session::new(Settings::default(), std::env::temp_dir(), true);
 		let welcome = Welcome {
@@ -159,11 +166,18 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 			session.attach(client.clone(), welcome);
 			hosts::LOCAL
 		};
-		let (mut app, list) = programs(session, &["Север"]);
-		let p = &list[0];
+		let (mut app, list) = programs(session, &["Первая", "Север"]);
+		let p = &list[1];
 		assert_eq!(hosts::host_of(p.pane), host);
 		assert_eq!(p.pane != hosts::native(p.pane), remote);
-		app.session.pane_mut(p.pane).unwrap().instance = 5;
+		if instance == 1 {
+			assert!(sent.lock().iter().any(|request| {
+				matches!(request, Request::Spawn(spawn) if spawn.pane == hosts::native(p.pane))
+			}));
+			assert_eq!(app.session.pane(p.pane).unwrap().instance, 1, "before any snapshot");
+		} else {
+			app.session.pane_mut(p.pane).unwrap().instance = instance;
+		}
 		p.question(&mut app, "Выбор", ["Да", "Нет"]);
 		let requests = || {
 			sent
@@ -194,12 +208,12 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 		};
 		assert_eq!(*pane, hosts::native(p.pane));
 		let key = prompt::Key {
-			run:      8,
-			pane:     *pane,
-			instance: 5,
+			run: 8,
+			pane: *pane,
+			instance,
 			question: 10,
-			conn:     0,
-			watch:    *watch,
+			conn: 0,
+			watch: *watch,
 		};
 		reply(key.watch, Reply::Bound(key));
 		q.act(&mut app, "вопрос 1", 1);

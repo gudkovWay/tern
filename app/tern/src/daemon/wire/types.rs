@@ -933,6 +933,10 @@ pub enum Depth {
 	Tree,
 }
 
+/// A fresh `Spawn`'s generation. The spawning window builds the blank
+/// mirror itself, so unlike other viewers it gets no initial `Snapshot`.
+pub const FIRST_PANE_INSTANCE: u64 = 1;
+
 /// How to start a pane's program (not `Eq`: its theme is not).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spawn {

@@ -4044,7 +4044,10 @@ impl Daemon {
 		resume_file: Option<&Path>,
 	) -> Result<(), String> {
 		let _span = tracing::debug_span!("pane_spawn", id = spawn.pane).entered();
-		let instance = self.panes.get(&spawn.pane).map_or(1, |p| p.instance + 1);
+		let instance = self
+			.panes
+			.get(&spawn.pane)
+			.map_or(wire::FIRST_PANE_INSTANCE, |p| p.instance + 1);
 		if let Some(launch) = &spawn.plugin {
 			// The plugin host keys its running blocks by pane id.
 			if self.panes.contains_key(&spawn.pane) {
