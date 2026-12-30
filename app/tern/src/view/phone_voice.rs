@@ -19,6 +19,7 @@ use stencil_kit::{ToastLevel, toast_level};
 use stencil_ui::{
 	NodeId, Tag, TimerId,
 	css::{Length, Property, Transform},
+	top_layer::{InputTrap, KeyScope, LayerTier},
 	ui,
 };
 use tern_icons::Icon;
@@ -580,6 +581,14 @@ pub fn toggle_for_input(app: &mut Tern, node: NodeId) {
 	toggle(app, VoiceTarget::Input { host, node });
 }
 
+/// A closing editor must not strand an active microphone or receive a
+/// transcript after its replacement has opened.
+pub(super) fn release_input(app: &mut Tern, input: NodeId) {
+	if matches!(app.phone_ui.voice.target, Some(VoiceTarget::Input { node, .. }) if node == input) {
+		cancel(app);
+	}
+}
+
 /// Opens the SmartDraft sheet in `Enhance` mode for the current text of a
 /// `<textarea>` / `<input>` node (such as the New Agent sheet prompt box).
 pub fn enhance_input(app: &mut Tern, node: NodeId) {
@@ -1056,6 +1065,9 @@ fn target_badge(app: &Tern, target: VoiceTarget) -> String {
 				}
 			}
 			String::from("Чат")
+		},
+		VoiceTarget::Input { node, .. } if app.phone_ui.cockpit.is_prompt(node) => {
+			String::from("Новый агент")
 		},
 		VoiceTarget::Input { .. } => String::from("Поле"),
 	}
@@ -2001,6 +2013,19 @@ fn render(app: &mut Tern) {
 		return;
 	}
 	let phase = app.phone_ui.voice.phase.clone();
+	// A fixed bar in the phone shell paints *under* a sheet. Present it
+	// alongside its editor without taking Back or covering later dialogs.
+	if !matches!(phase, Phase::Idle)
+		&& let Some(VoiceTarget::Input { node, .. }) = app.phone_ui.voice.target
+		&& app.ui.contains(node)
+		&& app.ui.closest(node, ".ps-sheet").is_some()
+	{
+		app.ui
+			.show_top_layer(root, LayerTier::Sheet, InputTrap::None);
+		app.ui.set_layer_key_scope(root, KeyScope::Passive);
+	} else {
+		app.ui.hide_top_layer(root);
+	}
 	let target_pane = match app.phone_ui.voice.target {
 		Some(VoiceTarget::Pane { pane, .. })
 			if !matches!(phase, Phase::Idle | Phase::SmartDraft { .. }) =>
@@ -2387,6 +2412,43 @@ fn platform_voice_rms() -> f32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn sheet_dictation_exposes_pause_without_taking_back_or_surviving_its_editor() {
+		use crate::{session::Session, settings::Settings, view::phone_sheet};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None).run(&mut app).expect("phone");
+		app.render();
+		let field = app.ui.create(Tag::Textarea);
+		let spec = phone_sheet::Spec::new("Задача").at(phone_sheet::Detent::Large);
+		phone_sheet::open(&mut app, spec, |app, parts| {
+			app.ui.append(parts.page, field);
+			phone_sheet::on_leave(app, move |app| release_input(app, field));
+		});
+		let sheet = app.ui.closest(field, ".ps-sheet").unwrap();
+		app.phone_ui.voice.target =
+			Some(VoiceTarget::Input { host: app.session.current_host(), node: field });
+		app.phone_ui.voice.phase = Phase::Recording { paused: false };
+		render(&mut app);
+		app.ui.update(1500.0);
+		app.ui.begin_layout_batch();
+		app.ui.finish_layout(|_| {});
+		assert_eq!(app.ui.top_layer(), Some(sheet));
+		let pause = app.ui.query_all(".pv-pause").unwrap()[0];
+		let r = app.ui.rect(pause).raw();
+		let hit = app.ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5).unwrap();
+		assert_eq!(app.ui.closest(hit, ".pv-pause"), Some(pause));
+		assert!(app.ui.click(pause));
+		app.drain_deferred();
+		assert_eq!(app.phone_ui.voice.phase, Phase::Recording { paused: true });
+		release_input(&mut app, sheet);
+		assert!(active(&app));
+		assert!(phone_sheet::escape(&mut app));
+		assert!(!active(&app));
+		assert!(app.phone_ui.voice.target.is_none());
+	}
 
 	#[test]
 	fn git_branch_reads_regular_and_worktree_head() {

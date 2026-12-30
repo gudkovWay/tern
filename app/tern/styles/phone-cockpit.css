@@ -82,6 +82,12 @@
 		}
 	}
 
+	/* Keep the launch action scrollable above the floating dictation bar. */
+	.ck-launch {
+		display: flex;
+		padding: 4px 16px calc(var(--tn-home, 0px) + 68px);
+	}
+
 	.ck-bar {
 		display: flex;
 		align-items: center;

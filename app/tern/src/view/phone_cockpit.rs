@@ -348,8 +348,12 @@ impl Cockpit {
 		&self.quick_dirs
 	}
 
+	pub(super) fn is_prompt(&self, node: NodeId) -> bool {
+		self.prompt_node == Some(node)
+	}
+
 	pub(super) fn voice_context(&self, node: NodeId) -> Option<companion::RewriteContext> {
-		if self.prompt_node != Some(node) {
+		if !self.is_prompt(node) {
 			return None;
 		}
 		Some(companion::RewriteContext {
@@ -586,6 +590,7 @@ fn begin_sheet_session(app: &mut Tern) {
 		app.phone_ui.cockpit.projects.clear();
 		app.phone_ui.cockpit.quick_dirs.clear();
 		app.phone_ui.cockpit.remote_open_tabs.clear();
+		app.phone_ui.cockpit.prompt_draft.clear();
 		app.phone_ui.cockpit.mrs.clear();
 		app.phone_ui.cockpit.active_mr = None;
 		app.phone_ui.cockpit.active_diff = None;
@@ -603,6 +608,14 @@ fn begin_sheet_session(app: &mut Tern) {
 }
 
 fn on_sheet_closed(app: &mut Tern) {
+	if let Some(input) = app.phone_ui.cockpit.prompt_node {
+		phone_voice::release_input(app, input);
+		if app.ui.contains(input) {
+			app.ui
+				.input_value(input)
+				.clone_into(&mut app.phone_ui.cockpit.prompt_draft);
+		}
+	}
 	let ck = &mut app.phone_ui.cockpit;
 	ck.open = false;
 	ck.session_page = None;
@@ -1903,10 +1916,15 @@ fn render_steer_page(app: &mut Tern, page: NodeId) {
 }
 
 fn render_new_session(app: &mut Tern, page: NodeId) {
-	if let Some(node) = app.phone_ui.cockpit.prompt_node
-		&& app.ui.contains(node)
-	{
-		app.phone_ui.cockpit.prompt_draft = app.ui.input_value(node).to_owned();
+	// Project and pane replies rebuild this page while dictation can be in
+	// flight. Keep the original editor, including its selection and STT target.
+	let prompt = app
+		.phone_ui
+		.cockpit
+		.prompt_node
+		.filter(|&node| app.ui.contains(node));
+	if let Some(node) = prompt {
+		app.ui.lift(node);
 	}
 	clear_children(app, page);
 	rebuild_quick_dirs_from_session(app);
@@ -1926,7 +1944,6 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 	let in_tab = app.phone_ui.cockpit.placement_in_tab;
 	let selected_pane = app.phone_ui.cockpit.selected_target_pane;
 	let agent = app.phone_ui.cockpit.agent;
-	let draft = app.phone_ui.cockpit.prompt_draft.clone();
 	let projects_err = app.phone_ui.cockpit.projects_err.clone();
 
 	let ui = &mut app.ui;
@@ -2062,7 +2079,7 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 		}
 	}
 
-	let mut prompt_in = NodeId::default();
+	let mut field = NodeId::default();
 	let agy_on = agent == AgentKind::Agy;
 	let omp_on = agent == AgentKind::Omp;
 	let carly_on = agent == AgentKind::Carly;
@@ -2089,9 +2106,8 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 						redraw_active(app);
 					})}>"Carly"</button>
 			</div>
-			<div class="ck-field-wrap">
+			<div ref={&mut field} class="ck-field-wrap">
 				<span class="ck-label">"Задача (можно надиктовать через GigaAM и поправить)"</span>
-				<textarea ref={&mut prompt_in} class="ck-textarea" placeholder="Опиши задачу для агента на ПК…"/>
 			</div>
 			<div class="ck-bar">
 				<button class="ck-btn tp-press" type="button"
@@ -2113,8 +2129,15 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 			</div>
 		</div>
 	);
-	ui.set_input_value(prompt_in, &draft);
-	app.phone_ui.cockpit.prompt_node = Some(prompt_in);
+	if let Some(node) = prompt {
+		ui.append(field, node);
+	} else {
+		let node = ui!(retain ui, field =>
+			<textarea class="ck-textarea" placeholder="Опиши задачу для агента на ПК…"/>
+		);
+		ui.set_input_value(node, &app.phone_ui.cockpit.prompt_draft);
+		app.phone_ui.cockpit.prompt_node = Some(node);
+	}
 
 	// 1-tap Quote-Reply steering strip for the focused agent pane (zero Always Allow).
 	if let Some(focus_pane) = live_panes
@@ -2141,7 +2164,8 @@ fn render_new_session(app: &mut Tern, page: NodeId) {
 	} else {
 		format!("Открыть таб {} в {selected_cwd_label}", agent.label())
 	};
-	phone_sheet::primary(&mut app.ui, page, &launch_label, |doc| {
+	let launch = ui!(retain &mut app.ui, page => <div class="ck-launch"/>);
+	phone_sheet::primary(&mut app.ui, launch, &launch_label, |doc| {
 		super::defer(doc, launch_agent_session);
 	});
 }
@@ -2186,12 +2210,13 @@ fn push_dir_picker(app: &mut Tern) {
 }
 
 fn launch_agent_session(app: &mut Tern) {
-	if let Some(node) = app.phone_ui.cockpit.prompt_node
-		&& app.ui.contains(node)
-	{
-		app.phone_ui.cockpit.prompt_draft = app.ui.input_value(node).to_owned();
-	}
-	let prompt = app.phone_ui.cockpit.prompt_draft.trim().to_owned();
+	let ck = &app.phone_ui.cockpit;
+	let prompt = ck
+		.prompt_node
+		.filter(|&node| app.ui.contains(node))
+		.map_or(ck.prompt_draft.as_str(), |node| app.ui.input_value(node))
+		.trim()
+		.to_owned();
 	let agent = app.phone_ui.cockpit.agent;
 	if agent == AgentKind::Carly {
 		phone_sheet::close(app);
@@ -2927,6 +2952,34 @@ mod agent_command_tests {
 	use std::path::Path;
 
 	use super::*;
+
+	#[test]
+	fn project_refresh_preserves_the_dictation_target_until_the_sheet_is_closed() {
+		use crate::{session::Session, settings::Settings};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None).run(&mut app).expect("phone");
+		app.render();
+		phone_sheet::open(&mut app, Spec::new("Новый агент"), |app, parts| {
+			app.phone_ui.cockpit.session_page = Some(parts.page);
+			render_new_session(app, parts.page);
+			phone_sheet::on_leave(app, on_sheet_closed);
+		});
+		let editor = app.phone_ui.cockpit.prompt_node.unwrap();
+		app.ui.set_input_value(editor, "Проверь");
+		app.ui.focus(editor);
+		let host = active_host(&app);
+		let seq = app.phone_ui.cockpit.projects_gen;
+		handle_reply(&mut app, Reply::Projects { host, seq, res: Ok(Vec::new()) });
+		redraw_active(&mut app);
+		assert_eq!(app.ui.query_all(".ck-textarea").unwrap(), [editor]);
+		assert_eq!(app.ui.focused(), Some(editor));
+		assert_eq!(app.ui.input_value(editor), "Проверь");
+		phone_sheet::close(&mut app);
+		assert_eq!(app.phone_ui.cockpit.prompt_node, None);
+		assert_eq!(app.phone_ui.cockpit.prompt_draft, "Проверь");
+	}
 
 	#[test]
 	fn agy_is_default_and_omp_uses_allow_home_in_home_dir() {
