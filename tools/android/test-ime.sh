@@ -9,7 +9,7 @@
 #   tools/android/test-ime.sh
 #
 # Requires the Android SDK, NDK and JDK (tools/android/env.sh), an Android
-# 16 (android-36) platform and one booted arm64 emulator or device on adb
+# 16 (android-36) platform and one booted arm64 or x86_64 target on adb
 # ($ANDROID_SERIAL picks one). Leaves no files behind, on the host or the device.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -22,6 +22,12 @@ fi
 platform=$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -1)
 android_jar=$platform/android.jar
 tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+abi=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
+case "$abi" in
+arm64-v8a) cc=$CC_aarch64_linux_android ;;
+x86_64) cc=$CC_x86_64_linux_android ;;
+*) echo "test-ime: unsupported ABI: $abi" >&2; exit 1 ;;
+esac
 work=$(mktemp -d)
 remote=/data/local/tmp/stencil-ime-test
 trap 'rm -rf "$work"; adb shell rm -rf "$remote" >/dev/null 2>&1 || true' EXIT
@@ -45,7 +51,7 @@ javac --release 8 -classpath "$android_jar" -d "$work/classes" \
 	"$work/so/stencil/platform/R.java" tools/android/tests/ImeReplayTest.java
 "$tools/d8" --min-api 28 --lib "$android_jar" --output "$work" \
 	$(find "$work/classes" -name '*.class')
-"$CC_aarch64_linux_android" -shared -fPIC -o "$work/libimereplay.so" \
+"$cc" -shared -fPIC -o "$work/libimereplay.so" \
 	tools/android/tests/ime_replay.c
 
 adb shell mkdir -p "$remote" >/dev/null
