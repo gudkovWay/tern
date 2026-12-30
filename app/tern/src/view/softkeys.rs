@@ -51,6 +51,8 @@ const EXTRA_KEYS: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/extrakeys
 const TYPING: &str = "input,textarea,[contenteditable],.sf-editor,.sf-input,.sf-types,.ed-code,\
                       [data-keyrow],[data-composer-part],#cmp,[data-role='omp.overlay.console'] \
                       .sf-term-clip";
+/// Native fields handle their own focus and caret on a primary press.
+const FIELD: &str = "input,textarea,[contenteditable]";
 /// A pane's surface content over or under its cells: a covering view, a
 /// chat's dock, overlays.
 const SURFACE: &str = ".tv-cover,.tv-dock,.tv-layer";
@@ -358,6 +360,8 @@ fn moved(doc: &mut Document, ev: &mut Event) {
 /// (one leaving typing lets go as it ends); one that types keeps the field
 /// the pane focused (a finger's press on the cells isn't prevented, and its
 /// default would move focus to the cells, which take none).
+/// A press directly on a field must still run its default: otherwise the
+/// previous field keeps both focus and the keyboard's input mode.
 fn pressed(doc: &mut Document, ev: &mut Event) {
 	let st = press_state(doc);
 	if st.was.is_none() {
@@ -365,9 +369,10 @@ fn pressed(doc: &mut Document, ev: &mut Event) {
 	}
 	if !st.engaged {
 		blur_field_doc(doc);
-	} else if doc
-		.focused()
-		.is_some_and(|f| doc.closest(f, TYPING).is_some())
+	} else if doc.closest(ev.target, FIELD).is_none()
+		&& doc
+			.focused()
+			.is_some_and(|f| doc.closest(f, TYPING).is_some())
 	{
 		ev.keep_focus();
 	}
@@ -459,7 +464,7 @@ fn selecting(app: &Tern) -> bool {
 /// Whether a text field (the keyboard's reason to show) holds focus.
 fn field_focused_doc(doc: &Document) -> bool {
 	doc.focused()
-		.is_some_and(|f| doc.closest(f, "input,textarea,[contenteditable]").is_some())
+		.is_some_and(|f| doc.closest(f, FIELD).is_some())
 }
 
 /// Drops focus off a text field.
@@ -534,10 +539,12 @@ mod tests {
 			.expect("the phone client");
 		let body = app.ui.body();
 		let ui = &mut app.ui;
+		let mut code = NodeId::default();
 		let mut field = NodeId::default();
 		let mut button = NodeId::default();
 		ui!(retain ui, body =>
 			<div>
+				<input ref={&mut code} inputmode="numeric" style="position:fixed;left:20px;top:150px;width:200px;height:30px;z-index:999"/>
 				<input ref={&mut field} style="position:fixed;left:20px;top:200px;width:200px;height:30px;z-index:999"/>
 				<button ref={&mut button} style="position:fixed;left:20px;top:300px;width:200px;height:40px;z-index:999">"Close"</button>
 			</div>
@@ -563,10 +570,19 @@ mod tests {
 		};
 		let center = |app: &mut Tern, node: NodeId| app.ui.rect(node).raw().center();
 
+		let Vec2 { x, y } = center(&mut app, code);
+		input(&mut app, InputEvent::PointerDown { x, y, button: pbutton, clicks: 1, pointer, mods });
+		input(&mut app, InputEvent::PointerUp { x, y, button: pbutton, pointer, mods });
+		assert_eq!(app.ui.focused(), Some(code));
+		input(&mut app, InputEvent::Text("0".into()));
+
 		let Vec2 { x, y } = center(&mut app, field);
 		input(&mut app, InputEvent::PointerDown { x, y, button: pbutton, clicks: 1, pointer, mods });
 		input(&mut app, InputEvent::PointerUp { x, y, button: pbutton, pointer, mods });
 		assert_eq!(app.ui.focused(), Some(field), "a tap on the field types");
+		input(&mut app, InputEvent::Text("poco".into()));
+		assert_eq!(app.ui.input_value(field), "poco");
+		assert_eq!(app.ui.input_value(code), "0");
 
 		let Vec2 { x, y } = center(&mut app, button);
 		input(&mut app, InputEvent::PointerDown { x, y, button: pbutton, clicks: 1, pointer, mods });
