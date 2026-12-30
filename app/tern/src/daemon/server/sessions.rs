@@ -11,48 +11,57 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Sessions {
 	/// Its Files tree sessions by session id.
-	pub(super) fs:        HashMap<u64, Tree>,
+	pub(super) fs:         HashMap<u64, Tree>,
 	/// Its screen sharing sessions by session id.
 	#[cfg_attr(
 		not(hosts),
 		expect(clippy::zero_sized_map_values, reason = "no such session exists in this build")
 	)]
-	pub(super) screens:   HashMap<u64, Screen>,
+	pub(super) screens:    HashMap<u64, Screen>,
 	/// Its git sessions' engines by session id.
 	#[cfg_attr(
 		not(hosts),
 		expect(clippy::zero_sized_map_values, reason = "no such session exists in this build")
 	)]
-	pub(super) gits:      HashMap<u64, GitWorker>,
+	pub(super) gits:       HashMap<u64, GitWorker>,
 	/// One checkout reader for the window's visible panes, not a repository
 	/// engine (history, refs and diffs) per terminal.
 	#[cfg(hosts)]
-	summaries:            Option<Box<SummaryWatch>>,
+	summaries:             Option<Box<SummaryWatch>>,
 	/// Its process sessions by session id.
 	#[cfg_attr(
 		not(hosts),
 		expect(clippy::zero_sized_map_values, reason = "no such session exists in this build")
 	)]
-	pub(super) procs:     HashMap<u64, ProcsFeed>,
+	pub(super) procs:      HashMap<u64, ProcsFeed>,
 	/// The recording each of its profile sessions follows, by session id
 	/// ([`MAX_PROFILES`] at most).
-	pub(super) profiles:  HashMap<u64, crate::daemon::profile::Key>,
+	pub(super) profiles:   HashMap<u64, crate::daemon::profile::Key>,
 	/// Its errands running on threads of their own.
 	#[cfg(hosts)]
-	pub(super) errands:   Arc<Errands>,
+	pub(super) errands:    Arc<Errands>,
 	/// Its git sessions' avatar fetcher, once one asked.
 	#[cfg(hosts)]
-	pub(super) avatars:   Option<GitAvatars>,
+	pub(super) avatars:    Option<GitAvatars>,
 	/// Its omp sessions' posts by session id.
 	#[cfg(hosts)]
-	pub(super) omps:      HashMap<u64, Arc<OmpPosts>>,
+	pub(super) omps:       HashMap<u64, Arc<OmpPosts>>,
+	/// Live ask bindings by observing session. A close, disconnect or
+	/// change of question revokes the right to answer.
+	#[cfg(hosts)]
+	pub(super) questions:  HashMap<u64, (crate::daemon::omp::prompt::Key, Instant)>,
+	/// One desktop subscription or mobile publisher per connection.
+	#[cfg(hosts)]
+	pub(super) lens_watch: Option<u64>,
+	#[cfg(hosts)]
+	pub(super) page:       Option<(u64, crate::daemon::omp::lens::Message)>,
 	/// Its notebook sessions by session id.
 	#[cfg(hosts)]
-	pub(super) notebooks: HashMap<u64, notebooks::Session>,
+	pub(super) notebooks:  HashMap<u64, notebooks::Session>,
 	/// Its SQLite sessions' feeds ([`sqlite::Feeds`]) by session id.
-	pub(super) sqlites:   HashMap<u64, u64>,
+	pub(super) sqlites:    HashMap<u64, u64>,
 	/// Its directory listings' stop flags by listing id ([`Daemon::list`]).
-	listings:             HashMap<u64, Arc<AtomicBool>>,
+	listings:              HashMap<u64, Arc<AtomicBool>>,
 }
 
 impl Sessions {
@@ -1265,10 +1274,18 @@ impl Daemon {
 					*cancelled = true;
 				}
 			},
+			OmpRequest::Prompt(request) => self.question_request(from, id, request),
+			OmpRequest::Lens(message) => {
+				if json.len() <= crate::daemon::omp::lens::MAX_PAGE {
+					self.lens_request(from, id, message);
+				}
+			},
 			OmpRequest::Close => {
+				self.lens_close(from, id);
 				let Some(client) = self.clients.get_mut(&from) else {
 					return;
 				};
+				client.sessions.questions.remove(&id);
 				if let Some(posts) = client.sessions.omps.remove(&id) {
 					posts.close();
 				}

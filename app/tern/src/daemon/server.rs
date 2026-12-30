@@ -140,6 +140,8 @@ mod fork;
 mod handoff;
 mod hibernate;
 mod host_settings;
+#[cfg(hosts)]
+mod lens;
 mod live;
 mod notebooks;
 mod pane;
@@ -1590,6 +1592,8 @@ impl Daemon {
 			self.answer_waits();
 			self.attention_due(Instant::now());
 			#[cfg(hosts)]
+			self.close_questions();
+			#[cfg(hosts)]
 			self.push_due(Instant::now());
 			self.autosave();
 			if self.idled_out(Instant::now()) {
@@ -2321,6 +2325,10 @@ impl Daemon {
 				}
 				let mut legacy_left = false;
 				if let Some(mut client) = self.clients.remove(&id) {
+					#[cfg(hosts)]
+					if client.sessions.page.is_some() {
+						self.lens_departed(id, &client.conn.identity.acting().user);
+					}
 					legacy_left = client.conn.ready
 						&& client.conn.kind.is_window()
 						&& client.conn.version < wire::HIBERNATE_LEVEL;
@@ -2508,6 +2516,12 @@ impl Daemon {
 		if !greeted && !matches!(request, Request::Hello { .. } | Request::Whoami { .. }) {
 			tracing::warn!(id = from, "daemon request before hello");
 			self.note(Note::Gone(from));
+			return;
+		}
+		#[cfg(hosts)]
+		if let Request::Input { pane, bytes } = &request
+			&& self.duplicate_submit(from, *pane, bytes)
+		{
 			return;
 		}
 		// What the user types into a pane answers the notice it waited
@@ -4166,7 +4180,9 @@ impl Daemon {
 		let run = state::own_acp(&program, &args);
 		#[cfg(target_os = "linux")]
 		let run = run.or_else(|| {
-			if settings.agents.auto_acp == Some(false) && env.iter().any(|(k, _)| k == "OMP_HOST_SOCKET") {
+			if settings.agents.auto_acp == Some(false)
+				&& env.iter().any(|(k, _)| k == "OMP_HOST_SOCKET")
+			{
 				state::routed_agy(&program, &args)
 			} else {
 				None

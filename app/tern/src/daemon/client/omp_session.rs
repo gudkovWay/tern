@@ -4,6 +4,7 @@
 use stencil_hash::HashSet;
 
 use super::*;
+use crate::daemon::omp::{lens::Message as Lens, prompt};
 
 /// What an [`OmpSession`] shares with the reader.
 #[derive(Debug, Default)]
@@ -16,17 +17,23 @@ pub(super) struct OmpInbox {
 #[derive(Debug, Default)]
 struct OmpState {
 	/// Posts sent and not answered (nor cancelled), by ticket.
-	posts:   HashSet<u64>,
+	posts:      HashSet<u64>,
 	/// Answers not taken yet.
-	answers: VecDeque<(u64, Result<serde_json::Value, OmpFailure>)>,
+	answers:    VecDeque<(u64, Result<serde_json::Value, OmpFailure>)>,
 	/// The hosted Carly's last
 	/// [`Request::Open`](tern_carly::remote::Request::Open) sent: sent
 	/// again on the next connection.
-	open:    Option<tern_carly::remote::Open>,
+	open:       Option<tern_carly::remote::Open>,
 	/// The newest hosted Carly reply number seen.
-	seen:    Option<u64>,
+	seen:       Option<u64>,
 	/// Hosted Carly replies not taken yet.
-	agent:   VecDeque<tern_carly::remote::Reply>,
+	agent:      VecDeque<tern_carly::remote::Reply>,
+	/// Desktop subscriptions survive a redial; pages and controls do not.
+	watching:   bool,
+	lens:       VecDeque<Lens>,
+	/// One observation or conditional submission per dedicated session.
+	prompt:     Option<prompt::Reply>,
+	generation: Option<u64>,
 }
 
 impl OmpInbox {
@@ -54,6 +61,26 @@ impl OmpInbox {
 				}
 				state.agent.push_back(reply);
 			},
+			Ok(OmpReply::Prompt(reply)) => {
+				let mut state = self.state.lock();
+				if state.generation.is_some() {
+					state.prompt = Some(reply);
+				}
+			},
+			Ok(OmpReply::Lens(message)) => {
+				let mut state = self.state.lock();
+				if let Lens::Page { from, .. } | Lens::Gone(from) = &message {
+					state
+						.lens
+						.retain(|m| !matches!(m, Lens::Page { from: n, .. } if n == from));
+				}
+				// A stalled client must not accumulate old requests. Losing
+				// a keypress is preferable to applying it to a new target.
+				if state.lens.len() == 32 {
+					state.lens.pop_front();
+				}
+				state.lens.push_back(message);
+			},
 			Err(error) => tracing::warn!(id, %error, "malformed omp reply"),
 		}
 	}
@@ -64,16 +91,27 @@ impl OmpInbox {
 	/// took her meanwhile (`take: false`) and asking for the replies after
 	/// the last one seen.
 	pub(super) fn reconnect(&self, shared: &Shared, id: u64) {
-		let open = {
+		let (watching, open) = {
 			let mut state = self.state.lock();
+			if state.generation.take().is_some() {
+				state.prompt = Some(prompt::Reply::Unknown);
+			}
+			state.lens.clear();
+			state.lens.push_back(Lens::Gone(0));
 			let OmpState { posts, answers, .. } = &mut *state;
 			answers.extend(posts.drain().map(|ticket| (ticket, Err(OmpFailure::Lost))));
-			state.open.clone().map(|mut open| {
-				open.take = false;
-				open.seen = state.seen;
-				open
-			})
+			(
+				state.watching,
+				state.open.clone().map(|mut open| {
+					open.take = false;
+					open.seen = state.seen;
+					open
+				}),
+			)
 		};
+		if watching && shared.level() >= wire::LENS_LEVEL {
+			send_omp(shared, id, &crate::daemon::omp::OmpRequest::Lens(Lens::Watch));
+		}
 		if let Some(open) = open {
 			let request =
 				crate::daemon::omp::OmpRequest::Agent(tern_carly::remote::Request::Open(open));
@@ -110,6 +148,22 @@ pub struct OmpSession {
 }
 
 impl OmpSession {
+	/// Dedicated, connection-bound and never replayed. The subscription's
+	/// own id is the receipt ticket, including for a later status lookup.
+	pub(crate) fn prompt_ticket(&self) -> u64 {
+		self.id
+	}
+
+	pub(crate) fn prompt_current(&self, client: &Client) -> bool {
+		Arc::ptr_eq(&self.shared, &client.shared)
+			&& self.inbox.state.lock().generation
+				== Some(self.shared.meta.pull_gen.load(Ordering::Relaxed))
+	}
+
+	pub(crate) fn take_prompt(&self) -> Option<prompt::Reply> {
+		self.inbox.state.lock().prompt.take()
+	}
+
 	/// POSTs `body` to `path` (`/v1/chat/completions`) of the host's omp
 	/// gateway; [`Self::drain`] gives the answer under `ticket`.
 	pub fn post(&self, ticket: u64, path: &str, body: &serde_json::Value, timeout: Duration) {
@@ -159,6 +213,23 @@ impl OmpSession {
 		send_omp(&self.shared, self.id, &crate::daemon::omp::OmpRequest::Agent(request));
 	}
 
+	/// Subscribe, replace a live projection or send one control. Only
+	/// subscriptions, never user actions, are repeated on reconnect.
+	pub fn lens(&self, message: Lens) {
+		if self.shared.level() < wire::LENS_LEVEL {
+			return;
+		}
+		if message == Lens::Watch {
+			self.inbox.state.lock().watching = true;
+		}
+		send_omp(&self.shared, self.id, &crate::daemon::omp::OmpRequest::Lens(message));
+	}
+
+	/// Takes one pending projection or user action.
+	pub fn take_lens(&self) -> Option<Lens> {
+		self.inbox.state.lock().lens.pop_front()
+	}
+
 	/// What the hosted Carly said since the last call, oldest first.
 	pub fn take_agent(&self) -> Vec<tern_carly::remote::Reply> {
 		self.inbox.state.lock().agent.drain(..).collect()
@@ -191,6 +262,25 @@ impl Drop for OmpSession {
 }
 
 impl Client {
+	pub(crate) fn prompt_request(&self, request: prompt::Request) -> Option<OmpSession> {
+		if self.level() < wire::LENS_LEVEL {
+			return None;
+		}
+		let generation = self.shared.meta.pull_gen.load(Ordering::Relaxed);
+		if let prompt::Request::Answer { key, .. } = &request
+			&& key.conn != self.conn_id()
+		{
+			return None;
+		}
+		let json = serde_json::to_string(&crate::daemon::omp::OmpRequest::Prompt(request)).ok()?;
+		let session = self.omp_session();
+		session.inbox.state.lock().generation = Some(generation);
+		self
+			.shared
+			.send_gen(&Request::Omp { id: session.id, json }, generation);
+		Some(session)
+	}
+
 	/// A session for the daemon machine's omp: nothing runs there until a
 	/// post or a hosted Carly's open; answers wake the window; dropping it
 	/// sends `Close`.

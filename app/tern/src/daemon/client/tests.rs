@@ -446,6 +446,32 @@ fn omp_posts_answer_by_ticket_and_a_reattach_fails_those_in_flight_as_lost() {
 	assert_eq!(serde_json::from_str::<OmpRequest>(&json).unwrap(), OmpRequest::Close);
 }
 
+#[test]
+fn prompt_requests_are_level_gated_and_not_replayed_or_completed_on_a_new_link() {
+	use crate::daemon::omp::{OmpReply, prompt};
+
+	let key =
+		prompt::Key { run: 8, pane: 7, instance: 1, question: 2, conn: 0, watch: 10 };
+	let answer = prompt::Request::Answer { key, age_ms: 0, answer: crate::attention::Answer::Once };
+	let (old, old_out) = recording(wire::LENS_LEVEL - 1, None);
+	assert!(old.prompt_request(answer.clone()).is_none());
+	assert!(old_out.lock().is_empty());
+	let (client, sent) = recording(wire::LENS_LEVEL, None);
+	let mut post = client.prompt_request(answer).unwrap();
+	assert_eq!(sent.lock().len(), 1);
+	let late = Reply::Omp {
+		id:   post.prompt_ticket(),
+		json: serde_json::to_string(&OmpReply::Prompt(prompt::Reply::Accepted)).unwrap(),
+	};
+	let (new, next) = recording(wire::LENS_LEVEL, None);
+	post.reattach(&new);
+	client.replay(late);
+	assert!(!post.prompt_current(&new));
+	assert_eq!(post.take_prompt(), Some(prompt::Reply::Unknown));
+	assert_eq!(post.take_prompt(), None);
+	assert!(next.lock().is_empty(), "no automatic replay");
+}
+
 /// Only a daemon at [`wire::CARLY_LEVEL`] hosts Carly.
 #[test]
 fn runs_carly_only_from_its_level() {

@@ -3177,6 +3177,11 @@ impl Client {
 		self.shared.level() >= wire::CARLY_LEVEL
 	}
 
+	/// Whether the daemon supports a live Carly phone projection.
+	pub fn projects_lens(&self) -> bool {
+		self.shared.level() >= wire::LENS_LEVEL
+	}
+
 	/// Whether the daemon (as its last welcome said) runs notebook kernels
 	/// for a window ([`Client::notebook_session`]).
 	pub fn runs_notebooks(&self) -> bool {

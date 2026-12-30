@@ -14,6 +14,258 @@ use stencil_term::{PromptConfig, ShellState};
 
 use super::{Daemon, Note, Reply};
 
+/// Structured agent questions are unrelated to the native shell prompt.
+/// Execute both the comparison and the handoff in the daemon loop.
+#[cfg(hosts)]
+mod questions {
+	use std::time::Instant;
+
+	use super::super::{Daemon, Pane, send_omp, wire};
+	use crate::{
+		attention::{self, Answer, AttentionState, PromptAction},
+		daemon::omp::{
+			OmpReply,
+			prompt::{Key, Reply, Request, TIMEOUT_MS},
+		},
+	};
+
+	impl Pane {
+		fn asking(&self) -> bool {
+			self.open
+				&& self.exited.is_none()
+				&& self.sleep.is_awake()
+				&& self.shadow.is_none()
+				&& !self.attention.spent
+				&& self.attention.state() == AttentionState::Waiting
+				&& self.attention.current_target(self.term.screen())
+		}
+
+		fn current_question(&self, key: Key) -> bool {
+			self.instance == key.instance && self.attention.question() == key.question && self.asking()
+		}
+
+		/// The input is always derived from the authoritative screen, never
+		/// from client-provided event JSON or text.
+		pub(in crate::daemon::server) fn answer_question(
+			&mut self,
+			question: u64,
+			answer: Answer,
+		) -> bool {
+			if !self.asking() || self.attention.question() != question {
+				return false;
+			}
+			let screen = self.term.screen();
+			if attention::prompt(screen, self.attention.message()).as_ref() != self.attention.prompt()
+			{
+				return false;
+			}
+			let Some(prompt) = attention::prompt_all(screen, "") else {
+				return false;
+			};
+			let Some(events) = prompt.checked_events(screen, answer) else {
+				return false;
+			};
+			self.attention.answered();
+			self.attention.spent = true;
+			self.last_input_at = Instant::now();
+			self.term.respond(|screen| {
+				for event in events {
+					screen.surface_event(&event);
+				}
+			});
+			true
+		}
+	}
+
+	impl Daemon {
+		/// Direct desktop widgets use the regular TSP input path, not a
+		/// Needs card. Only a completed submit on this exact ask counts;
+		/// cursor, select/change, render and arbitrary PTY input do not.
+		pub(in crate::daemon::server) fn duplicate_submit(
+			&mut self,
+			from: u64,
+			pane: u64,
+			bytes: &[u8],
+		) -> bool {
+			let Some(body) = bytes
+				.strip_prefix(b"\x1b_tsp;e;")
+				.and_then(|b| b.strip_suffix(b"\x1b\\"))
+			else {
+				return false;
+			};
+			let Some(p) = self.panes.get_mut(&pane) else {
+				return false;
+			};
+			let Some(ask) = p.attention.prompt() else {
+				return false;
+			};
+			let Ok(event) = serde_json::from_slice::<serde_json::Value>(body) else {
+				return false;
+			};
+			let (Some("action"), Some(sf), Some(id), Some(act)) = (
+				event["ev"].as_str(),
+				event["sf"].as_str(),
+				event["id"].as_str(),
+				event["act"].as_str(),
+			) else {
+				return false;
+			};
+			let clicked = |button: &Option<String>| act == "click" && button.as_deref() == Some(id);
+			let final_event = match &ask.action {
+				PromptAction::DisplayOnly => false,
+				PromptAction::ToolApproval { surface, node, .. } => {
+					sf == surface && id == node && matches!(act, "allow" | "deny")
+				},
+				PromptAction::PermissionOverlay { surface, option_ids, .. } => {
+					sf == surface && act == "click" && option_ids.iter().any(|i| i == id)
+				},
+				PromptAction::AskOverlay { surface, submit_btn_id, cancel_btn_id, .. } => {
+					sf == surface && (act == "click" && id == submit_btn_id || clicked(cancel_btn_id))
+				},
+				PromptAction::PlanReview { surface, approve_btn_id, deny_btn_id } => {
+					sf == surface && (clicked(approve_btn_id) || clicked(deny_btn_id))
+				},
+				PromptAction::Questions { surface, node_id, item_id, is_last, .. } => {
+					sf == surface
+						&& id == node_id
+						&& if *is_last {
+							act == "submit"
+						} else {
+							act == "next" && event["item"].as_str() == Some(item_id.as_str())
+						}
+				},
+			};
+			if !final_event {
+				return false;
+			}
+			if !p.asking()
+				|| !self
+					.clients
+					.get(&from)
+					.is_some_and(|c| c.conn.kind.is_window() && !c.key.closed && c.key.sees(&p.window))
+			{
+				return true;
+			}
+			p.attention.spent = true;
+			self.spend_question(pane);
+			false
+		}
+
+		pub(in crate::daemon::server) fn question_request(
+			&mut self,
+			from: u64,
+			id: u64,
+			request: Request,
+		) {
+			let Some(client) = self.clients.get_mut(&from) else {
+				return;
+			};
+			if !client.conn.ready
+				|| !client.conn.kind.is_window()
+				|| client.key.closed
+				|| client.conn.version < wire::LENS_LEVEL
+			{
+				return;
+			}
+			let pane = match &request {
+				Request::Watch { pane, .. } => *pane,
+				Request::Answer { key, .. } | Request::Status { key, .. } => key.pane,
+			};
+			let tx = client.conn.tx.clone();
+			let Some(p) = self
+				.panes
+				.get_mut(&pane)
+				.filter(|p| client.key.sees(&p.window))
+			else {
+				send_omp(&tx, id, &OmpReply::Prompt(Reply::Unknown));
+				return;
+			};
+			let watches = &mut client.sessions.questions;
+			let result = match request {
+				Request::Watch { surface, frame, prompt, .. } => {
+					let screen = p.term.screen();
+					if watches.len() >= 256 || watches.contains_key(&id) {
+						Reply::Unknown
+					} else if p.asking()
+						&& screen
+							.surfaces()
+							.live()
+							.is_some_and(|s| s.key().get() == surface && s.seq() == frame)
+						&& attention::prompt_all(screen, "").as_ref() == Some(prompt.as_ref())
+					{
+						let key = Key {
+							run: self.epoch,
+							pane,
+							instance: p.instance,
+							question: p.attention.question(),
+							conn: from,
+							watch: id,
+						};
+						watches.insert(id, (key, Instant::now()));
+						Reply::Bound(key)
+					} else {
+						Reply::Closed
+					}
+				},
+				Request::Answer { key, age_ms, answer } => {
+					if key.run != self.epoch
+						|| key.conn != from
+						|| watches.contains_key(&id)
+						|| key.watch == id
+					{
+						Reply::Unknown
+					} else if !p.current_question(key) {
+						Reply::Closed
+					} else if !watches.get(&key.watch).is_some_and(|(bound, started)| {
+						let elapsed = started.elapsed().as_millis();
+						let age = u128::from(age_ms);
+						*bound == key && age <= elapsed + 100 && elapsed < age + u128::from(TIMEOUT_MS)
+					}) {
+						Reply::Unknown
+					} else if p.answer_question(key.question, answer) {
+						p.attention.receipt = Some((key, id));
+						self.spend_question(pane);
+						Reply::Accepted
+					} else {
+						Reply::Closed
+					}
+				},
+				Request::Status { key, ticket } => {
+					if key.run != self.epoch {
+						Reply::Unknown
+					} else if p.attention.receipt == Some((key, ticket)) {
+						Reply::Accepted
+					} else if p.current_question(key) {
+						Reply::Open
+					} else {
+						Reply::Closed
+					}
+				},
+			};
+			send_omp(&tx, id, &OmpReply::Prompt(result));
+		}
+
+		/// Withdraw other windows' cards even if the program has not yet
+		/// repainted its question (or it changed twice between renders).
+		pub(in crate::daemon::server) fn close_questions(&mut self) {
+			for client in self.clients.values_mut() {
+				client.sessions.questions.retain(|&id, (key, _)| {
+					let keep = !client.key.closed
+						&& client.conn.kind.is_window()
+						&& self
+							.panes
+							.get(&key.pane)
+							.is_some_and(|p| client.key.sees(&p.window) && p.current_question(*key));
+					if !keep {
+						send_omp(&client.conn.tx, id, &OmpReply::Prompt(Reply::Closed));
+					}
+					keep
+				});
+			}
+		}
+	}
+}
+
 /// The directory of the control files of the daemon on `socket`: beside
 /// the socket, in its private directory. A Windows named pipe
 /// (`\\.\pipe\tern-<user>`) has no directory beside it, where creating one

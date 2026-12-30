@@ -34,37 +34,73 @@ use crate::{
 /// it stood at its end.
 pub(super) const SUMMARY_EVERY: Duration = Duration::from_millis(250);
 
+/// The server's own surface handle and node lifetime. A program can reuse
+/// both its wire surface id and node id after closing a document.
+#[cfg(hosts)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Anchor {
+	surface:  u32,
+	birth:    stencil_term::surface::EpochId,
+	revision: stencil_term::surface::EpochId,
+}
+
+#[cfg(hosts)]
+impl Anchor {
+	fn of(screen: &Screen, ask: &Prompt) -> Option<Self> {
+		let surface = screen.surfaces().live()?;
+		if !surface.listens() || surface.state() != stencil_term::SurfaceState::Live {
+			return None;
+		}
+		let doc = surface.doc();
+		let node = ask.anchor(doc)?;
+		Some(Self {
+			surface:  surface.key().get(),
+			birth:    doc.birth_epoch(node),
+			revision: doc.subtree_epoch(node),
+		})
+	}
+}
+
 /// What a pane's program asks of its user.
 #[derive(Debug)]
 pub(super) struct Attention {
 	/// What it is doing.
-	state:    AttentionState,
+	state:              AttentionState,
 	/// What it said of that: its status report's `msg`, or the
 	/// notification it waits with.
-	message:  String,
+	message:            String,
 	/// When it entered `state`.
-	since:    Instant,
+	since:              Instant,
 	/// The structured prompt it waits on (approval, question, or plan review).
-	prompt:   Option<Prompt>,
+	prompt:             Option<Prompt>,
 	/// It waits with a notification, not a status report: no report will
 	/// say it stopped, so the user typing into it does.
-	noticed:  bool,
+	noticed:            bool,
 	/// The states it entered since the push policy last looked, oldest
 	/// first, each with what it said of it ([`Attention::take_entered`]):
 	/// every change exactly once, however many one stretch of output made.
 	#[cfg(hosts)]
-	entered:  Vec<(AttentionState, String)>,
+	entered:            Vec<(AttentionState, String)>,
 	/// Which of its questions `approval` is: it counts every change of
 	/// its state and of the approval it waits on, so an answer meant for
 	/// an earlier question is told from one for this
 	/// ([`Attention::question`]).
 	#[cfg(hosts)]
-	question: u64,
+	question:           u64,
+	/// Only the authoritative screen's epochs. A replacement in a single
+	/// frame need not change either the status or the summarized wording.
+	#[cfg(hosts)]
+	anchor:             Option<Anchor>,
+	#[cfg(hosts)]
+	pub(super) spent:   bool,
+	/// Last successful handoff, retained across the next status transition.
+	#[cfg(hosts)]
+	pub(super) receipt: Option<(crate::daemon::omp::prompt::Key, u64)>,
 	/// When it entered `state` by the wall clock, which a phone's live
 	/// surface counts from: the same at every look, and right after the
 	/// machine slept.
 	#[cfg(hosts)]
-	began:    SystemTime,
+	began:              SystemTime,
 }
 
 /// The most state changes of a pane kept for the push policy's next look
@@ -86,6 +122,12 @@ impl Attention {
 			#[cfg(hosts)]
 			question:               0,
 			#[cfg(hosts)]
+			anchor:                 None,
+			#[cfg(hosts)]
+			spent:                  false,
+			#[cfg(hosts)]
+			receipt:                None,
+			#[cfg(hosts)]
 			began:                  SystemTime::now(),
 		}
 	}
@@ -100,6 +142,14 @@ impl Attention {
 	#[cfg(hosts)]
 	pub(super) const fn prompt(&self) -> Option<&Prompt> {
 		self.prompt.as_ref()
+	}
+
+	/// Revalidate at dispatch too: the live terminal, not just the last
+	/// settled attention summary, must still own the target.
+	#[cfg(hosts)]
+	pub(super) fn current_target(&self, screen: &Screen) -> bool {
+		self.anchor.is_some()
+			&& self.anchor == self.prompt.as_ref().and_then(|ask| Anchor::of(screen, ask))
 	}
 
 	/// Which of its questions the approval it waits on is: never the same
@@ -190,8 +240,19 @@ impl Attention {
 			.then(|| attention::prompt(screen, &self.message))
 			.flatten();
 		#[cfg(hosts)]
-		if prompt != self.prompt {
-			self.question += 1;
+		{
+			let anchor = prompt.as_ref().and_then(|ask| Anchor::of(screen, ask));
+			if prompt != self.prompt || anchor != self.anchor {
+				// A repaint invalidates a draft, but must not re-arm a
+				// spent button while the program processes the answer.
+				if anchor.map(|a| (a.surface, a.birth)) != self.anchor.map(|a| (a.surface, a.birth))
+					|| prompt.as_ref().map(|p| &p.action) != self.prompt.as_ref().map(|p| &p.action)
+				{
+					self.spent = false;
+				}
+				self.question += 1;
+				self.anchor = anchor;
+			}
 		}
 		self.prompt = prompt;
 	}
@@ -217,6 +278,7 @@ impl Attention {
 				self.entered.remove(0);
 			}
 			self.entered.push((state, message.to_owned()));
+			self.spent = false;
 			self.question += 1;
 			self.began = SystemTime::now();
 		}

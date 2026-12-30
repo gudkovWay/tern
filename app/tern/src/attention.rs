@@ -169,7 +169,7 @@ impl AskKind {
 
 /// How an answer from a notification or Lock Screen is delivered back into a
 /// waiting surface.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptAction {
 	/// Display-only prompt (no safe single-tap Lock Screen action).
 	DisplayOnly,
@@ -241,7 +241,7 @@ pub enum PromptAction {
 /// question overlay, questionnaire, or plan review), carrying its summarized
 /// headline, compact chip text, optional choice labels, and how to deliver an
 /// answer back to its surface.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
 	/// Permission, question, or plan review.
 	pub kind:    AskKind,
@@ -262,7 +262,7 @@ pub struct Prompt {
 
 /// An answer to a [`Prompt`] given outside its own buttons: on a
 /// notification, or on a phone's Lock Screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
 	/// Allow only this time.
 	Once,
@@ -333,6 +333,84 @@ impl Prompt {
 			},
 			_ => None,
 		}
+	}
+
+	/// The document node whose replacement starts another ask, even when
+	/// the new ids and wording are identical. Epochs stay on this machine.
+	pub(crate) fn anchor<'a>(&self, doc: &'a Document) -> Option<&'a Node> {
+		let id = match &self.action {
+			PromptAction::DisplayOnly => return None,
+			PromptAction::ToolApproval { node, .. } => return doc.get(node),
+			PromptAction::Questions { node_id, .. } => return doc.get(node_id),
+			PromptAction::AskOverlay { list_id, .. } => list_id,
+			PromptAction::PermissionOverlay { option_ids, .. } => option_ids.first()?,
+			PromptAction::PlanReview { approve_btn_id, deny_btn_id, .. } => {
+				approve_btn_id.as_ref().or(deny_btn_id.as_ref())?
+			},
+		};
+		let mut node = doc.get(id)?;
+		while !role(node).starts_with("omp.overlay.") {
+			node = doc.get(node.parent()?)?;
+		}
+		Some(node)
+	}
+
+	/// Check the entire action before emitting its first frame. In particular,
+	/// an enabled list can still contain an individually disabled item.
+	pub(crate) fn checked_events(&self, screen: &Screen, answer: Answer) -> Option<Vec<Value>> {
+		let surface = screen.surfaces().live()?;
+		if !surface.listens() || surface.state() != stencil_term::SurfaceState::Live {
+			return None;
+		}
+		let doc = surface.doc();
+		let enabled = |id: &str| {
+			let Some(mut node) = doc.get(id) else {
+				return false;
+			};
+			loop {
+				if ["hidden", "disabled", "readonly"]
+					.iter()
+					.any(|key| node.prop(key).and_then(Value::as_bool) == Some(true))
+				{
+					return false;
+				}
+				let Some(parent) = node.parent() else {
+					return true;
+				};
+				let Some(next) = doc.get(parent) else {
+					return false;
+				};
+				node = next;
+			}
+		};
+		if let (PromptAction::Questions { node_id, item_id, choice_values, .. }, Answer::Option(i)) =
+			(&self.action, answer)
+		{
+			let value = choice_values.get(usize::from(i))?;
+			let items = doc.get(node_id)?.prop("items")?.as_array()?;
+			let item = items
+				.iter()
+				.find(|item| item["id"].as_str() == Some(item_id.as_str()))?;
+			let choice = item["choices"]
+				.as_array()?
+				.iter()
+				.find(|c| c["value"].as_str() == Some(value.as_str()))?;
+			if [item, choice].iter().any(|v| {
+				["disabled", "hidden", "readonly"]
+					.iter()
+					.any(|prop| v[*prop] == true)
+			}) {
+				return None;
+			}
+		}
+		let events = self.events(answer);
+		(!events.is_empty()
+			&& events.iter().all(|event| {
+				event["sf"].as_str() == Some(surface.id())
+					&& event["id"].as_str().is_some_and(enabled)
+					&& (event["ev"] != "select" || event["item"].as_str().is_some_and(enabled))
+			}))
+		.then_some(events)
 	}
 
 	/// The TSP surface event(s) that deliver `answer` into the waiting

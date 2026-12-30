@@ -14,6 +14,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod lens;
+pub(crate) mod prompt;
+
 /// What a window asks an omp session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OmpRequest {
@@ -38,6 +41,10 @@ pub enum OmpRequest {
 	/// A message for this window's hosted Carly (level
 	/// [`super::wire::CARLY_LEVEL`]).
 	Agent(tern_carly::remote::Request),
+	/// Companion window protocol (level [`super::wire::LENS_LEVEL`]).
+	Lens(lens::Message),
+	/// Conditional structured answer or read-only observation.
+	Prompt(prompt::Request),
 	/// End the session: answers in flight are dropped and a held Carly
 	/// parks.
 	Close,
@@ -56,6 +63,10 @@ pub enum OmpReply {
 	},
 	/// What the window's hosted Carly reports.
 	Agent(tern_carly::remote::Reply),
+	/// The latest page, a one-shot control or the loss of its publisher.
+	Lens(lens::Message),
+	/// A host observation, never an agent completion.
+	Prompt(prompt::Reply),
 }
 
 /// Why a post has no answer (`stencil_git::omp::OmpError` on the host, plus

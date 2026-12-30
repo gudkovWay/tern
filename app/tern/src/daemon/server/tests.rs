@@ -655,6 +655,94 @@ fn omp_posts_answer_by_ticket_out_of_order_and_cancels_closes_and_caps_hold() {
 	assert!(matches!(&refused[..], [(7, 64, Err(OmpFailure::Refused(_)))]), "{refused:?}");
 }
 
+#[cfg(hosts)]
+#[test]
+fn lens_only_routes_the_current_page_to_a_local_window_and_never_replays_a_control() {
+	use crate::daemon::{
+		identity::{Hop, Identity, Method},
+		omp::{
+			OmpReply, OmpRequest,
+			lens::{Action, Message, Model},
+		},
+	};
+	let (_wake, notes) = channel().unwrap();
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let mut attach = |id, kind, user: &str| {
+		let rx = join(&mut daemon, id);
+		daemon.note(Note::Request(id, Request::Hello {
+			version:  wire::VERSION,
+			identity: None,
+			kind:     ClientKind::Window,
+			window:   String::new(),
+			fresh:    false,
+			every:    false,
+		}));
+		let conn = &mut daemon.clients.get_mut(&id).unwrap().conn;
+		conn.kind = kind;
+		conn.identity = Identity { hops: vec![Hop::new(user, Method::Local, "", "test", user)] };
+		heard(&rx);
+		rx
+	};
+	let pc = attach(1, ClientKind::Window, "ada");
+	let phone = attach(2, ClientKind::Remote, "ada");
+	let remote = attach(3, ClientKind::Remote, "ada");
+	let other = attach(4, ClientKind::Window, "someone");
+	let read = |rx: &Frames| {
+		heard(rx)
+			.into_iter()
+			.filter_map(|reply| {
+				let Reply::Omp { json, .. } = reply else {
+					return None;
+				};
+				let OmpReply::Lens(message) = serde_json::from_str(&json).unwrap() else {
+					return None;
+				};
+				Some(message)
+			})
+			.collect::<Vec<_>>()
+	};
+	let send = |daemon: &mut Daemon, from, message| {
+		let json = serde_json::to_string(&OmpRequest::Lens(message)).unwrap();
+		daemon.note(Note::Request(from, Request::Omp { id: 9, json }));
+	};
+	for id in [1, 3, 4] {
+		send(&mut daemon, id, Message::Watch);
+	}
+	let mut model = Box::new(Model {
+		live: true,
+		mirror: true,
+		pin: "123456".into(),
+		transcript: "not shared".into(),
+		title: "A1".into(),
+		..Model::default()
+	});
+	send(&mut daemon, 2, Message::Page { from: 3, revision: 4, model: model.clone() });
+	let shown = Message::Page { from: 2, revision: 4, model: Box::new(model.projection()) };
+	assert_eq!(read(&pc), [shown.clone()]);
+	assert!(read(&other).is_empty() && read(&remote).is_empty());
+	let command = |revision, action| Message::Control { to: 2, revision, action };
+	for (from, rev, action) in [
+		(1, 3, Action::End),
+		(3, 4, Action::Mute(true)),
+		(4, 4, Action::End),
+		(1, 4, Action::Start),
+		(1, 4, Action::Command("arbitrary speech".into())),
+	] {
+		send(&mut daemon, from, command(rev, action));
+	}
+	assert!(read(&phone).is_empty());
+	send(&mut daemon, 1, command(4, Action::Mute(true)));
+	assert_eq!(read(&phone), [command(4, Action::Mute(true))]);
+	send(&mut daemon, 1, Message::Watch);
+	assert_eq!(read(&pc), [shown]);
+	assert!(read(&phone).is_empty());
+	model.mirror = false;
+	send(&mut daemon, 2, Message::Page { from: 0, revision: 5, model });
+	assert!(matches!(&read(&pc)[..], [Message::Page { model, .. }] if model.title.is_empty()));
+	daemon.note(Note::Gone(2));
+	assert_eq!(read(&pc), [Message::Gone(2)]);
+}
+
 /// The hosted Carly replies waiting on `rx`.
 #[cfg(hosts)]
 fn carly_heard(rx: &Frames) -> Vec<tern_carly::remote::Reply> {
@@ -664,7 +752,7 @@ fn carly_heard(rx: &Frames) -> Vec<tern_carly::remote::Reply> {
 		.filter_map(|reply| match reply {
 			Reply::Omp { json, .. } => match serde_json::from_str(&json).expect("a reply") {
 				OmpReply::Agent(reply) => Some(reply),
-				OmpReply::Posted { .. } => None,
+				OmpReply::Posted { .. } | OmpReply::Lens(_) | OmpReply::Prompt(_) => None,
 			},
 			_ => None,
 		})
@@ -3828,6 +3916,210 @@ fn events_told(typed: &flume::Receiver<Vec<u8>>, ev: &str) -> Vec<serde_json::Va
 		.filter_map(|json| serde_json::from_str::<serde_json::Value>(json).ok())
 		.filter(|event| event["ev"] == ev)
 		.collect()
+}
+
+#[cfg(hosts)]
+#[test]
+fn one_host_handoff_per_question_across_windows_and_a_read_only_receipt() {
+	use crate::{
+		attention::{Answer, prompt_all},
+		daemon::omp::{
+			OmpReply, OmpRequest,
+			prompt::{Reply as Receipt, Request as Ask},
+		},
+	};
+
+	let (_wake, notes) = channel().unwrap();
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let pc = welcomed(&mut daemon, 1);
+	let phone = join(&mut daemon, 2);
+	daemon.note(Note::Request(2, Request::Hello {
+		version:  wire::VERSION,
+		identity: Some(Identity {
+			hops: vec![Hop::new("alice", Method::Tailscale, "phone", "desk", "alice")],
+		}),
+		kind:     ClientKind::Window,
+		window:   String::new(),
+		fresh:    false,
+		every:    false,
+	}));
+	heard(&phone);
+	assert_eq!(daemon.clients[&2].conn.kind, ClientKind::Remote);
+	fed_pane(&mut daemon, 7, "");
+	let (tx, typed) = flume::unbounded();
+	let p = daemon.panes.get_mut(&7).unwrap();
+	let config = stencil_term::Config { surfaces: true, ..Default::default() };
+	p.term = Terminal::remote(
+		stencil_term::Screen::with_config(80, 24, config),
+		Typed(tx),
+		p.inbox.as_ref().unwrap(),
+	);
+	const BLOCKED: &[u8] = b"\x1b]7501;state=blocked:msg=QWxsb3cgZWRpdD8=\x07";
+	const AGAIN: &[u8] =
+		b"\x1b]7501;state=working\x07\x1b]7501;state=blocked:msg=QWxsb3cgZWRpdD8=\x07";
+	written(
+		&mut daemon,
+		7,
+		concat!(
+			"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"screen\"}\x1b\\",
+			"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"n1\",\"s1\",null,",
+			"{\"id\":\"n1\",\"k\":\"text\",\"p\":{\"text\":\"Allow \
+			 edit?\",\"status\":\"ask\"}}]]}\x1b\\",
+		)
+		.as_bytes(),
+	);
+	written(&mut daemon, 7, BLOCKED);
+	let watch = |d: &Daemon| {
+		let screen = d.panes[&7].term.screen();
+		let surface = screen.surfaces().live().unwrap();
+		Ask::Watch {
+			pane:    7,
+			surface: surface.key().get(),
+			frame:   surface.seq(),
+			prompt:  Box::new(prompt_all(screen, "").unwrap()),
+		}
+	};
+	let send = |d: &mut Daemon, from, id, request| {
+		let json = serde_json::to_string(&OmpRequest::Prompt(request)).unwrap();
+		d.request(from, Request::Omp { id, json });
+	};
+	let read = |rx: &Frames| {
+		heard(rx)
+			.into_iter()
+			.filter_map(|reply| {
+				let Reply::Omp { id, json } = reply else {
+					return None;
+				};
+				let OmpReply::Prompt(reply) = serde_json::from_str(&json).unwrap() else {
+					return None;
+				};
+				Some((id, reply))
+			})
+			.collect::<Vec<_>>()
+	};
+	let bind = |d: &mut Daemon, from, id, rx: &Frames| {
+		let request = watch(d);
+		send(d, from, id, request);
+		let replies = read(rx);
+		let [(ticket, Receipt::Bound(key))] = replies.as_slice() else {
+			panic!("{replies:?}")
+		};
+		assert_eq!(*ticket, id);
+		*key
+	};
+	let answer = |key| Ask::Answer { key, age_ms: 0, answer: Answer::Once };
+	let mut wrong_surface = watch(&daemon);
+	let Ask::Watch { surface, .. } = &mut wrong_surface else {
+		unreachable!()
+	};
+	*surface += 1;
+	send(&mut daemon, 2, 7, wrong_surface);
+	let mut wrong_target = watch(&daemon);
+	let Ask::Watch { prompt, .. } = &mut wrong_target else {
+		unreachable!()
+	};
+	let crate::attention::PromptAction::ToolApproval { node, .. } = &mut prompt.action else {
+		unreachable!()
+	};
+	*node = String::from("n2");
+	send(&mut daemon, 2, 8, wrong_target);
+	assert_eq!(read(&phone), [(7, Receipt::Closed), (8, Receipt::Closed)]);
+	assert!(daemon.clients[&2].sessions.questions.is_empty());
+	let desktop = bind(&mut daemon, 1, 10, &pc);
+	let mobile = bind(&mut daemon, 2, 10, &phone);
+	send(&mut daemon, 1, 11, answer(desktop));
+	send(&mut daemon, 2, 11, answer(mobile));
+	assert_eq!(read(&pc), [(11, Receipt::Accepted)]);
+	assert_eq!(read(&phone), [(11, Receipt::Closed)]);
+	assert_eq!(events_told(&typed, "action").len(), 1);
+	daemon.close_questions();
+	assert_eq!(read(&pc), [(10, Receipt::Closed)]);
+	assert_eq!(read(&phone), [(10, Receipt::Closed)]);
+	written(&mut daemon, 7, AGAIN);
+	send(&mut daemon, 2, 12, Ask::Status { key: desktop, ticket: 11 });
+	send(&mut daemon, 2, 13, Ask::Status { key: mobile, ticket: 11 });
+	send(&mut daemon, 2, 14, answer(mobile));
+	assert_eq!(read(&phone), [
+		(12, Receipt::Accepted),
+		(13, Receipt::Closed),
+		(14, Receipt::Closed)
+	]);
+	let second = bind(&mut daemon, 2, 15, &phone);
+	assert_ne!(second.question, mobile.question);
+	written(&mut daemon, 7, AGAIN);
+	send(&mut daemon, 2, 16, answer(second));
+	assert_eq!(read(&phone), [(16, Receipt::Closed)], "identical ABA without a new TSP frame");
+	let third = bind(&mut daemon, 2, 17, &phone);
+	send(&mut daemon, 1, 18, answer(third));
+	assert_eq!(read(&pc), [(18, Receipt::Unknown)], "a binding is connection-local");
+	daemon
+		.clients
+		.get_mut(&2)
+		.unwrap()
+		.sessions
+		.questions
+		.get_mut(&17)
+		.unwrap()
+		.1 -= Duration::from_secs(10);
+	send(&mut daemon, 2, 19, answer(third));
+	assert_eq!(read(&phone), [(19, Receipt::Unknown)], "expired packet");
+	assert!(events_told(&typed, "action").is_empty());
+	let fourth = bind(&mut daemon, 2, 20, &phone);
+	daemon.request(1, Request::Input {
+		pane:  7,
+		bytes: Bytes::from_static(
+			b"\x1b_tsp;e;{\"ev\":\"action\",\"sf\":\"s1\",\"id\":\"n1\",\"act\":\"deny\"}\x1b\\",
+		),
+	});
+	send(&mut daemon, 2, 21, answer(fourth));
+	assert_eq!(read(&phone), [(21, Receipt::Closed)]);
+	assert_eq!(events_told(&typed, "action")[0]["act"], "deny");
+	written(&mut daemon, 7, AGAIN);
+	let fifth = bind(&mut daemon, 2, 22, &phone);
+	daemon.panes.get_mut(&7).unwrap().window = "not-yours".into();
+	send(&mut daemon, 2, 23, answer(fifth));
+	assert_eq!(read(&phone), [(23, Receipt::Unknown)]);
+	daemon.panes.get_mut(&7).unwrap().window.clear();
+	daemon.clients.get_mut(&2).unwrap().conn.version = wire::LENS_LEVEL - 1;
+	send(&mut daemon, 2, 24, answer(fifth));
+	assert!(read(&phone).is_empty());
+	daemon.clients.get_mut(&2).unwrap().conn.version = wire::VERSION;
+	let before = watch(&daemon);
+	written(
+		&mut daemon,
+		7,
+		concat!(
+			"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"del\",\"n1\"],[\"add\",\"n1\",\"s1\",null,",
+			"{\"id\":\"n1\",\"k\":\"text\",\"p\":{\"text\":\"Allow \
+			 edit?\",\"status\":\"ask\"}}]]}\x1b\\",
+		)
+		.as_bytes(),
+	);
+	send(&mut daemon, 2, 25, answer(fifth));
+	send(&mut daemon, 2, 26, before);
+	assert_eq!(read(&phone), [(25, Receipt::Closed), (26, Receipt::Closed)]);
+	assert!(events_told(&typed, "action").is_empty());
+	let latest = bind(&mut daemon, 2, 27, &phone);
+	assert_ne!(latest.question, fifth.question);
+	send(&mut daemon, 2, 28, answer(latest));
+	assert_eq!(read(&phone), [(28, Receipt::Accepted)]);
+	assert_eq!(events_told(&typed, "action").len(), 1);
+	written(&mut daemon, 7, AGAIN);
+	let previous = bind(&mut daemon, 2, 29, &phone);
+	// Reuse the same program ids and text before the next attention
+	// settlement. A cached summary alone cannot authorize this target.
+	let p = daemon.panes.get_mut(&7).unwrap();
+	p.term.screen_mut().feed(
+		concat!(
+			"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":3,\"ops\":[[\"del\",\"n1\"],[\"add\",\"n1\",\"s1\",null,",
+			"{\"id\":\"n1\",\"k\":\"text\",\"p\":{\"text\":\"Allow \
+			 edit?\",\"status\":\"ask\"}}]]}\x1b\\",
+		)
+		.as_bytes(),
+	);
+	send(&mut daemon, 2, 30, answer(previous));
+	assert_eq!(read(&phone), [(30, Receipt::Closed)]);
+	assert!(events_told(&typed, "action").is_empty());
 }
 
 /// The feature lists of the `features` events written to a program

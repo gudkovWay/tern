@@ -195,13 +195,18 @@ use super::*;
 /// `errors`, `rollback`; [`Request::PluginOp`], [`Reply::PluginOp`],
 /// [`Reply::PluginWindowCall`], [`Request::PluginWindowAnswer`],
 /// [`PLUGIN_LIVE_LEVEL`]).
+/// 89: a phone shares the active Carly page with local windows through
+/// an omp session ([`LENS_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 88;
+pub const VERSION: u32 = 89;
+
+/// First daemon that can relay a phone's active Carly page.
+pub const LENS_LEVEL: u32 = 89;
 
 /// The first level supporting live plugin lifecycle operations (`changes`,
 /// `check`, `apply`, `errors`, `rollback`) and coordinated window-facet

@@ -533,7 +533,7 @@ impl Daemon {
 				);
 				// Only this host gives a question the id an answer names.
 				let ask = match p.attention.prompt() {
-					Some(prompt) if prompt.answerable() => {
+					Some(prompt) if prompt.answerable() && !p.attention.spent => {
 						asks.ask(pane, p.attention.question(), prompt, at, push::mint)
 					},
 					Some(prompt) => Some(activity::Ask {
@@ -849,31 +849,26 @@ impl Daemon {
 				tracing::debug!(%device, "an answer to a question nobody asks any more; dropped");
 				continue;
 			};
-			let asked = self.panes.get_mut(&pane).and_then(|p| {
-				let prompt = p.attention.prompt()?.clone();
-				(p.attention.question() == question).then_some((p, prompt))
-			});
-			let Some((p, prompt)) = asked else {
-				tracing::debug!(%device, pane, "an answer to a question its pane left; dropped");
-				continue;
-			};
-			let events = prompt.events(answer);
-			if events.is_empty() {
-				tracing::debug!(%device, pane, answer = answer.as_str(), "an answer does not apply to this prompt; dropped");
+			// The lock screen was offered only the capped projection.
+			if matches!(answer, Answer::Option(i) if usize::from(i) >= crate::attention::MAX_OPTIONS)
+				|| !self
+					.panes
+					.get_mut(&pane)
+					.is_some_and(|p| p.answer_question(question, answer))
+			{
+				tracing::debug!(%device, pane, "an answer to a closed or changed question; dropped");
 				continue;
 			}
-			// As a window's input does: it answers what the pane waited
-			// with, and reaches the program through its terminal.
-			p.attention.answered();
-			for event in events {
-				p.term.respond(|screen| screen.surface_event(&event));
-			}
-			// One answer per question: its buttons leave the surfaces.
-			self.push.asks.spend(pane);
-			self.push.stale = true;
+			self.spend_question(pane);
 			let answer = answer.as_str();
 			tracing::info!(%device, pane, answer, "an approval answered on a phone's live surface");
 		}
+	}
+
+	/// Window and push buttons spend the same live question.
+	pub(super) fn spend_question(&mut self, pane: u64) {
+		self.push.asks.spend(pane);
+		self.push.stale = true;
 	}
 }
 
