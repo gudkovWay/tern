@@ -62,6 +62,26 @@ fn status(m: &Model) -> &str {
 pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -> NodeId {
 	let show = phone || (!m.online && !m.sensitive) || m.mirror;
 	let state = status(m);
+	// An empty queue repeats the phone header on the lens.
+	let lens_clock = phone && m.list && m.waiting == 0;
+	let spoken_page = phone
+		&& !lens_clock
+		&& !m.answer.is_empty()
+		&& (m.answer == m.title
+			|| m.answer.lines().eq(m.lines.iter().map(String::as_str))
+			|| (m.choices > 0
+				&& !m.review
+				&& m
+					.answer
+					.strip_prefix(m.title.as_str())
+					.and_then(|s| s.strip_prefix(" · "))
+					.is_some_and(|said| {
+						said.split(" · ").eq(
+							m.lines
+								.iter()
+								.filter_map(|line| line.split_once(" · ").map(|(_, label)| label)),
+						)
+					})));
 	ui!(retain doc, parent =>
 		<div class="g2-panel">
 			<div class="g2-head">
@@ -80,7 +100,9 @@ pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -
 			if m.live && !m.muted && m.recording {
 				<div class="g2-meter" aria-hidden="true"><div style:width={Length::Percent(f32::from(m.level.min(100)))}/></div>
 			}
-			if !state.is_empty() { <span class="g2-state" role="status">{state}</span> }
+			if !state.is_empty() && !(m.live && m.muted && state == "Микрофон выключен") {
+				<span class="g2-state" role="status">{state}</span>
+			}
 			if !m.live {
 				<p class="g2-copy">"Скажи, кому передать задачу, или спроси: «Кто ждёт ответа?»"</p>
 				if phone {
@@ -91,9 +113,9 @@ pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -
 				}
 			} else {
 				if show && !m.transcript.is_empty() { <p class="g2-said">{&m.transcript}</p> }
-				if show && !m.answer.is_empty() { <p class="g2-copy">{&m.answer}</p> }
+				if show && !m.answer.is_empty() && !spoken_page { <p class="g2-copy">{&m.answer}</p> }
 				if phone || !m.lens || !m.wearing {
-					if show && (!m.title.is_empty() || !m.lines.is_empty()) {
+					if show && !lens_clock && (!m.title.is_empty() || !m.lines.is_empty()) {
 						<div class="g2-page">
 							if !m.title.is_empty() { <span class="g2-title">{&m.title}</span> }
 							for (i, line) in m.lines.iter().enumerate(), key = i {

@@ -162,6 +162,59 @@ fn the_desktop_does_not_offer_to_start_a_connected_phones_microphone() {
 }
 
 #[test]
+fn phone_shows_call_state_once_and_keeps_the_reader_without_waiting_agents() {
+	let mut doc = Document::new();
+	let root = doc.body();
+	let mut m = Model {
+		live: true,
+		list: true,
+		elapsed_sec: 80,
+		status: "Слушаю".into(),
+		title: "Carly  01:20".into(),
+		lines: vec!["Слушаю".into()],
+		..Model::default()
+	};
+	panel::call(&mut doc, root, &m, true);
+	let text = doc.text_content(root);
+	assert_eq!(text.matches("01:20").count(), 1);
+	assert_eq!(text.matches("Слушаю").count(), 1);
+	m.muted = true;
+	m.status = "Микрофон выключен".into();
+	m.lines = vec![m.status.clone()];
+	panel::call(&mut doc, root, &m, true);
+	assert_eq!(doc.text_content(root).matches("Микрофон выключен").count(), 1);
+	m.list = false;
+	m.title = "Заметка".into();
+	m.lines = vec!["Сохранённый ответ".into()];
+	panel::call(&mut doc, root, &m, true);
+	assert!(doc.text_content(root).contains("Сохранённый ответ"));
+}
+
+#[test]
+fn phone_shows_a_spoken_question_once_and_keeps_a_distinct_explanation() {
+	let mut doc = Document::new();
+	let root = doc.body();
+	let mut m = Model {
+		live: true,
+		waiting: 1,
+		choices: 2,
+		page: 1,
+		pages: 1,
+		title: "Что сравнить?".into(),
+		answer: "Что сравнить? · Оба режима · Только фон".into(),
+		lines: vec!["›1 · Оба режима".into(), " 2 · Только фон".into()],
+		..Model::default()
+	};
+	panel::call(&mut doc, root, &m, true);
+	assert_eq!(doc.text_content(root).matches("Что сравнить?").count(), 1);
+	assert_eq!(doc.text_content(root).matches("Только фон").count(), 1);
+	assert_eq!(doc.query_all(".g2-pick").unwrap().len(), 2);
+	m.answer = "Изменится только отчёт.".into();
+	panel::call(&mut doc, root, &m, true);
+	assert!(doc.text_content(root).contains(&m.answer));
+}
+
+#[test]
 fn only_the_reader_offers_text_navigation_and_the_desktop_needs_a_mirror() {
 	let mut doc = Document::new();
 	let root = doc.body();
