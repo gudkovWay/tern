@@ -334,9 +334,21 @@ if [[ -n $push_strings ]]; then
 	done
 fi
 unzip -q "$deps/$verifier" classes.jar 'res/*' -d "$work/verifier"
-# The verifier permits HTTP only for the certificate revocation hosts in
-# its network_security_config; the app manifest references this resource.
+# Keep the verifier's revocation hosts and default-deny policy. Local
+# browser previews (including adb reverse) need HTTP on loopback only.
 cp -R "$work/verifier/res" "$work/res"
+python3 - "$work/res/xml/network_security_config.xml" <<'PY'
+import sys
+from xml.etree import ElementTree as ET
+
+config = ET.parse(sys.argv[1])
+if config.find("base-config").get("cleartextTrafficPermitted") != "false":
+    raise SystemExit("unexpected verifier cleartext policy")
+local = ET.SubElement(config.getroot(), "domain-config", cleartextTrafficPermitted="true")
+for host in ("localhost", "127.0.0.1", "::1"):
+    ET.SubElement(local, "domain", includeSubdomains="false").text = host
+config.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
+PY
 
 # Android 9+ uses adaptive vector layers; the launcher owns their mask and size.
 # ic_notification is the status bar's icon of the app's notifications.
