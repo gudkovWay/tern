@@ -1011,6 +1011,30 @@ fn toggle(app: &mut Tern, target: VoiceTarget) {
 	}
 }
 
+/// The lens reports the owner of the current capture, never the pane
+/// that happened to gain focus afterwards. PCM time comes from Android.
+#[cfg(target_os = "android")]
+pub(super) fn lens_status(app: &Tern) -> Option<(u64, String, &'static str)> {
+	let voice = &app.phone_ui.voice;
+	let status = match voice.phase {
+		Phase::Starting => "Подключение…",
+		Phase::Recording { .. } => "Запись",
+		Phase::Transcribing => "Распознаю речь",
+		Phase::SmartDraft { .. } => "Черновик готов",
+		Phase::Error(_) => "Ошибка записи",
+		Phase::Idle => return None,
+	};
+	let target = voice.target?;
+	let badge = match target {
+		VoiceTarget::Pane { pane, instance, .. } if pane_matches(app, pane, instance) => {
+			super::inbox::label(&app.session, pane).unwrap_or_else(|| target_badge(app, target))
+		},
+		VoiceTarget::Input { node, .. } if super::carly::is_input(app, node) => "Carly".into(),
+		_ => target_badge(app, target),
+	};
+	Some((voice.capture_id, badge, status))
+}
+
 fn target_badge(app: &Tern, target: VoiceTarget) -> String {
 	match target {
 		VoiceTarget::Pane { pane, .. } => {
@@ -1701,6 +1725,8 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 					let allow_pty_fallback = !app.phone_ui.voice.backgrounded;
 					let delivered = deliver_text(app, target, &text, allow_pty_fallback);
 					if delivered {
+						#[cfg(target_os = "android")]
+						super::g2::draft_ready(app, capture_id);
 						platform_dictation_status(capture_id, OverlayStatus::Delivered, "Вставлено ✓");
 						if matches!(target, VoiceTarget::Pane { .. }) {
 							// Chat composers have the inline [✨] enhancer button directly

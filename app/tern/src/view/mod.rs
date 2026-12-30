@@ -100,6 +100,14 @@ pub mod fileworld;
 pub mod find;
 pub mod fixture;
 pub mod framing;
+#[cfg(any(desktop, target_os = "android"))]
+mod g2;
+#[cfg(target_os = "android")]
+mod g2_audio;
+#[cfg(any(desktop, target_os = "android"))]
+mod g2_queue;
+#[cfg(any(desktop, target_os = "android"))]
+mod g2_ui;
 pub mod git;
 #[cfg(native)]
 pub mod gitworld;
@@ -641,6 +649,11 @@ pub struct Tern {
 	pub git:                  git::Git,
 	/// Carly, the assistant: her pill, last answer and agent.
 	pub carly:                carly::Carly,
+	/// The live call belongs to this window, not to a sheet or pane.
+	#[cfg(any(desktop, target_os = "android"))]
+	g2: g2::State,
+	#[cfg(any(desktop, target_os = "android"))]
+	g2_ui: g2_ui::Ui,
 	/// The window half of this machine's plugins ([`crate::plugins`]).
 	pub plugins:              crate::plugins::Window,
 	/// The remote hosts' plugin style sheets ([`plugins::sync_css`]).
@@ -980,6 +993,10 @@ impl Tern {
 			scan: scan::Sheet::default(),
 			git,
 			carly: carly::Carly::default(),
+			#[cfg(any(desktop, target_os = "android"))]
+			g2: g2::State::default(),
+			#[cfg(any(desktop, target_os = "android"))]
+			g2_ui: g2_ui::Ui::default(),
 			#[cfg(native)]
 			plugins: crate::plugins::Window::default(),
 			#[cfg(wasm)]
@@ -1118,6 +1135,8 @@ impl Tern {
 		carly::install(&mut app);
 		draft::install(&mut app);
 		services::session(&mut app);
+		#[cfg(any(desktop, target_os = "android"))]
+		g2::install(&mut app);
 		app.render();
 		services::ready(&app);
 		app

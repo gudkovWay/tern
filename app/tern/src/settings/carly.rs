@@ -32,6 +32,16 @@ pub struct CarlySettings {
 	/// Opening Carly (⌘ twice, the palette) turns her microphone on, as a
 	/// click on it does (default off).
 	pub voice_on_open: bool,
+	/// Enable the paired Even Hub projection on this phone.
+	pub g2_lens: bool,
+	/// Share the current projection with windows on the paired computer.
+	pub g2_mirror: bool = true,
+	/// Report new questions without forwarding their content as alerts.
+	pub g2_signals: bool = true,
+	/// Keep new requests in the queue without interrupting.
+	pub g2_dnd: bool,
+	/// Speak replies when a private output has been confirmed.
+	pub g2_voice: bool = true,
 }
 
 impl CarlySettings {

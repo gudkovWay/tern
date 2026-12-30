@@ -296,6 +296,10 @@ pub fn sync(app: &mut Tern) {
 	let editing = editing(app);
 	let menu = hidden(app);
 	let shows = editing || menu == Some(false);
+	#[cfg(any(desktop, target_os = "android"))]
+	if editing || !shows {
+		super::g2_ui::hide_bar(app);
+	}
 	let was_shown = app.widgets.drawn.is_some();
 	let list = &app.session.settings.widgets;
 	// Defer mounting a hidden bar, but retire slots removed from an
@@ -315,6 +319,10 @@ pub fn sync(app: &mut Tern) {
 	if app.widgets.menu != menu {
 		app.widgets.menu = menu;
 		app.bar.set_bar(super::window::menu_bar(app));
+		#[cfg(any(desktop, target_os = "android"))]
+		if shows && !editing {
+			super::g2_ui::sync(app);
+		}
 	}
 	let html = app.ui.root();
 	app.ui.toggle_class(html, "tn-widgets", shows);

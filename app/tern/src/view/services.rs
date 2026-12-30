@@ -39,6 +39,8 @@ pub(crate) enum Capability {
 	Screen,
 	Sqlite,
 	Carly,
+	#[cfg(target_os = "android")]
+	Call,
 	Draft,
 	Runs,
 	Plugins,

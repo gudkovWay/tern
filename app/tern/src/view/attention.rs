@@ -321,6 +321,15 @@ fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 	ui.insert_before(parts.end, chat, Some(parts.done));
 	ui.insert_before(parts.end, more, Some(parts.done));
 	let dock = ui!(retain ui, parts.foot => <div class="at-dock"/>);
+	#[cfg(any(desktop, target_os = "android"))]
+	let page = {
+		let list = ui.create(Tag::Div);
+		super::g2_ui::attention(app, parts.page);
+		app.ui.append(parts.page, list);
+		list
+	};
+	#[cfg(not(any(desktop, target_os = "android")))]
+	let page = parts.page;
 	// Carly docks at the foot; she goes back where she was once it closes.
 	let carly = carly::root(app);
 	let home = app.ui.parent(carly);
@@ -328,7 +337,7 @@ fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 	app.ui.add_class(carly, "at-in");
 	app.phone_ui.attention.sheet = Some(Sheet {
 		root: parts.root,
-		page: parts.page,
+		page,
 		entry: None,
 		carly: false,
 		turns: carly::turns(app),
@@ -344,6 +353,8 @@ fn closed(app: &mut Tern) {
 	let Some(sheet) = app.phone_ui.attention.sheet.take() else {
 		return;
 	};
+	#[cfg(any(desktop, target_os = "android"))]
+	super::g2_ui::leave_attention(app);
 	app.carly.aside = None;
 	let carly = carly::root(app);
 	app.ui.remove_class(carly, "at-in");
