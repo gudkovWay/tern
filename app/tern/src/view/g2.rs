@@ -101,6 +101,20 @@ pub(super) fn act(app: &mut Tern, seen: Selection, action: Action) {
 	update(app, Some((seen, action)));
 }
 
+/// A local voice transition can happen synchronously, without a bus wake.
+/// Observe it before the first spoken turn advances the history cursor.
+#[cfg(desktop)]
+pub(super) fn sync_voice(app: &mut Tern, live: bool) {
+	if app
+		.g2
+		.driver
+		.as_ref()
+		.is_some_and(|d| live || d.started.is_some())
+	{
+		update(app, None);
+	}
+}
+
 #[cfg(target_os = "android")]
 pub(super) fn draft_ready(app: &mut Tern, capture: u64) {
 	if let Some((id, target, _)) = super::phone_voice::lens_status(app)

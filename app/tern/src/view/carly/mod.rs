@@ -2431,6 +2431,8 @@ pub fn sync(app: &mut Tern) {
 	}
 
 	block::sync(app);
+	#[cfg(desktop)]
+	super::g2::sync_voice(app, live);
 }
 
 /// Wakes Carly from idle sleep and resets her hibernation countdown.

@@ -43,6 +43,31 @@ fn bar_opens_a_single_card_and_background_updates_leave_focus_alone() {
 }
 
 #[test]
+fn desktop_voice_outside_the_popup_updates_the_bar_and_includes_the_first_turn() {
+	use crate::view::carly::world::{Phase, Script};
+	let mut app = application();
+	Script::Voice(Phase::Listening, Some(0.24))
+		.run(&mut app)
+		.unwrap();
+	assert!(app.g2.model.live);
+	assert_eq!(app.g2.model.level, 24);
+	assert_eq!(app.ui.query_all("#widgetbar .g2-end").unwrap().len(), 1);
+	Script::Heard("Кто ждёт?".into()).run(&mut app).unwrap();
+	Script::Voice(Phase::Speaking, Some(0.35))
+		.run(&mut app)
+		.unwrap();
+	Script::Said("Астра ждёт.".into()).run(&mut app).unwrap();
+	tap(&mut app, "#widgetbar .g2-line");
+	let popup = app.g2_ui.popup.unwrap().root;
+	assert!(app.ui.text_content(popup).contains("Кто ждёт?"));
+	assert!(app.ui.text_content(popup).contains("Астра ждёт."));
+	Script::VoiceOff.run(&mut app).unwrap();
+	assert!(!app.g2.model.live);
+	assert!(app.ui.query_all("#widgetbar .g2-end").unwrap().is_empty());
+	assert!(!app.ui.text_content(popup).contains("Астра ждёт."));
+}
+
+#[test]
 fn attention_opens_call_and_back_removes_the_pairing_page_before_the_sheet() {
 	let mut app = application();
 	app.ui.set_viewport(390.0, 844.0, 1.0);
