@@ -1,7 +1,7 @@
 [workspace]
 members = ["lib/*", "app/*", "sdk/rust"]
-# Patched third-party sources (see `[patch.crates-io]`) are not members.
-exclude = ["vendor/*"]
+# Patched third-party sources and the TypeScript-only Even Hub app.
+exclude = ["vendor/*", "app/tern-g2"]
 resolver = "3"
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into

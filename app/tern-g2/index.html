@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; connect-src http://127.0.0.1:47621; base-uri 'none'; form-action 'none'">
+   <title>Tern · Even G2</title>
+   <link rel="stylesheet" href="./settings.css">
+   <script defer src="./main.js"></script>
+</head>
+<body>
+   <main>
+      <header>
+         <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="16" cy="16" r="11"/><path d="M16 2v7m0 14v7M2 16h7m14 0h7"/>
+            <circle cx="16" cy="16" r="3" fill="currentColor"/>
+         </svg>
+         Tern <span>/</span> Even G2
+         <button id="language" type="button" lang="en">English</button>
+      </header>
+      <section>
+         <h1 data-en="Glasses display">Проекция на линзы</h1>
+         <p id="status" role="status">Ожидание Even Hub…</p>
+         <form hidden autocomplete="off">
+            <label for="code" data-en="Pairing code">Код подключения</label>
+            <p id="hint" data-en="Open Tern on this phone and enter the six digits from Even G2 settings.">Откройте Tern на этом телефоне и введите шесть цифр из настроек Even G2.</p>
+            <input id="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off" aria-describedby="hint" placeholder="······">
+            <button type="submit" data-en="Pair with Tern">Подключить Tern</button>
+         </form>
+      </section>
+      <dl>
+         <dt data-en="Controls">Управление</dt>
+         <dd data-en="Swipe to navigate. Tap to select. Double tap to go back or open the exit dialog.">Свайп — перемещение, касание — выбор. Двойное касание — назад или к выходу.</dd>
+         <dt data-en="Sound">Звук</dt>
+         <dd data-en="Tern captures audio on the phone. This plugin does not use the glasses microphone.">Записью управляет Tern на телефоне. Плагин не использует микрофон очков.</dd>
+         <dt data-en="Dashboard widget">Виджет Dashboard</dt>
+         <dd data-en="A snapshot, not a live timer. Updates at most once a minute and can go stale.">Сводка, а не живой таймер. Обновляется не чаще раза в минуту и может устареть.</dd>
+      </dl>
+   </main>
+</body>
+</html>

@@ -11,6 +11,19 @@
         "typescript": "catalog:",
       },
     },
+    "app/tern-g2": {
+      "name": "@stencil-hq/tern-g2",
+      "version": "0.1.0",
+      "dependencies": {
+        "@evenrealities/even_hub_sdk": "0.0.16",
+        "@evenrealities/pretext": "0.1.4",
+      },
+      "devDependencies": {
+        "@evenrealities/evenhub-cli": "0.3.2",
+        "@types/bun": "1.4.2",
+        "typescript": "catalog:",
+      },
+    },
     "sdk/typescript": {
       "name": "@stencil-hq/tern",
       "version": "0.2.0",
@@ -28,6 +41,12 @@
     "typescript": "6.0.3",
   },
   "packages": {
+    "@evenrealities/even_hub_sdk": ["@evenrealities/even_hub_sdk@0.0.16", "", {}, "sha512-8/qMR4W3vna6xAM5/dFDmKoTR98D7Vo3TDBrtS0JgdUSvBVyAnUXuhODI3H587fI2TfLbp4T+FNT3EdkB3+Big=="],
+
+    "@evenrealities/evenhub-cli": ["@evenrealities/evenhub-cli@0.3.2", "", { "bin": { "eh": "main.js", "evenhub": "main.js" } }, "sha512-ZAIQtcNG+CkUX1qhzx3wkkGhWezyUPYI6mx87Gbii5pSM3se1w8o8IS4PrEXLBbVq4LsoKFQ8AVJYld+1TtMnA=="],
+
+    "@evenrealities/pretext": ["@evenrealities/pretext@0.1.4", "", {}, "sha512-gSZk/uxIhZW3geOM5bP1IS0s1sg7cA7KLLpBDgH9T1+ZNHMIFTMcgQN1qw4+/Xi/rcxsDsWZ7UZndIS/s4fRcA=="],
+
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.67.0", "", { "os": "android", "cpu": "arm" }, "sha512-2olh3ioEmc4gRzQm7jxyB1b/PFBoFvTq8KdgYySeNpysDtA6DEg2Mvya4/I6flhL7G0eOrE8RD7JCNCIMhE16Q=="],
 
     "@oxfmt/binding-android-arm64": ["@oxfmt/binding-android-arm64@0.67.0", "", { "os": "android", "cpu": "arm64" }, "sha512-ulfw8EHN1MBq/MFFDXw2/M1VAFu5mRUcnuZ8Hqbv9viAnFzO9t1jKSAsDqKYYDGMlytF/uj6Z5z5n/tHupnKhw=="],
@@ -105,6 +124,8 @@
     "@oxlint/binding-win32-x64-msvc": ["@oxlint/binding-win32-x64-msvc@1.82.0", "", { "os": "win32", "cpu": "x64" }, "sha512-VTVoRIWJTb+wvUX8EYoPArfFH02whuR10goFXE/LHRRX33ajRrFgqbcONXZMiF4C5rnattfkm87HqYn8jb8hmQ=="],
 
     "@stencil-hq/tern": ["@stencil-hq/tern@workspace:sdk/typescript"],
+
+    "@stencil-hq/tern-g2": ["@stencil-hq/tern-g2@workspace:app/tern-g2"],
 
     "@types/bun": ["@types/bun@1.4.2", "", { "dependencies": { "bun-types": "1.4.2" } }, "sha512-GimotNn7+ZV0uVArItBbriZsR1oNf0+WTzPkdcFrzShI7k2norL0uzEaJT8T33dWr7O/c9ZDuAFQrctKCi72oQ=="],
 

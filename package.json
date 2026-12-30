@@ -5,7 +5,8 @@
   "type": "module",
   "workspaces": {
     "packages": [
-      "sdk/typescript"
+      "sdk/typescript",
+      "app/tern-g2"
     ],
     "catalog": {
       "@types/node": "25.9.1",
@@ -22,7 +23,7 @@
     "lint:colors": "bun tools/css/color-lint.ts",
     "lint:stripes": "bun tools/css/stripes.ts",
     "lint:scopes": "bun tools/css/scopes.ts",
-    "typecheck": "bun run --filter '@stencil-hq/tern' typecheck",
+    "typecheck": "bun run --filter '@stencil-hq/tern' --filter '@stencil-hq/tern-g2' typecheck",
     "format": "oxfmt",
     "check": "oxlint --disable-nested-config --fix && oxfmt",
     "fix": "oxlint --disable-nested-config --fix --fix-suggestions --fix-dangerously && oxfmt",

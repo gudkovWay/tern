@@ -1,0 +1,58 @@
+{
+   "layout": "layout.json",
+   "config": {
+      "binding": {
+         "type": "string",
+         "source": {
+            "localStorage": "ternWidget"
+         },
+         "required": true
+      }
+   },
+   "interval": {
+      "seconds": 60
+   },
+   "data": {
+      "interval": 60,
+      "endpoint": "http://127.0.0.1:47621/widget",
+      "request": {
+         "method": "POST",
+         "url": "http://127.0.0.1:47621/widget",
+         "body": {
+            "binding": {
+               "from": "config.binding"
+            }
+         }
+      },
+      "responseMap": {
+         "title": "$.title",
+         "summary": "$.summary",
+         "detail": "$.detail"
+      }
+   },
+   "notify": {
+      "interval": 60,
+      "endpoint": "http://127.0.0.1:47621/notify"
+   },
+   "defaultData": {
+      "config": {
+         "binding": ""
+      },
+      "response": {
+         "title": "Tern",
+         "summary": "Нет сводки",
+         "detail": "Откройте Tern на телефоне"
+      }
+   },
+   "bindings": {
+      "title": {
+         "from": "data.title"
+      },
+      "summary": {
+         "from": "data.summary"
+      },
+      "detail": {
+         "from": "data.detail"
+      }
+   }
+}

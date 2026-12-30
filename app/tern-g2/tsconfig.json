@@ -1,0 +1,25 @@
+{
+   "compilerOptions": {
+      "target": "ES2022",
+      "lib": [
+         "ES2024",
+         "DOM"
+      ],
+      "module": "ESNext",
+      "moduleResolution": "Bundler",
+      "strict": true,
+      "noEmit": true,
+      "skipLibCheck": true,
+      "isolatedModules": true,
+      "verbatimModuleSyntax": true,
+      "noUncheckedIndexedAccess": true,
+      "exactOptionalPropertyTypes": true,
+      "types": [
+         "bun"
+      ]
+   },
+   "include": [
+      "src",
+      "tests"
+   ]
+}

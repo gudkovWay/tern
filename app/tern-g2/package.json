@@ -1,0 +1,23 @@
+{
+   "name": "@stencil-hq/tern-g2",
+   "version": "0.1.0",
+   "private": true,
+   "type": "module",
+   "scripts": {
+      "build": "rm -rf dist && mkdir -p dist/widget && bun build ./src/main.ts --target=browser --outfile=dist/main.js && cp index.html settings.css dist/ && cp public/widget/manifest.json public/widget/layout.json dist/widget/",
+      "typecheck": "tsc --noEmit -p .",
+      "test": "bun test --max-concurrency=1",
+      "pack": "bun run build && rm -rf .plugin-only && mkdir .plugin-only && cp dist/index.html dist/settings.css dist/main.js .plugin-only/ && evenhub pack app.json .plugin-only --sdk-ver 0.0.16 -o tern-g2-plugin-only.ehpk",
+      "pack:dev": "bun run pack",
+      "qr": "evenhub qr --url http://127.0.0.1:47621/"
+   },
+   "dependencies": {
+      "@evenrealities/even_hub_sdk": "0.0.16",
+      "@evenrealities/pretext": "0.1.4"
+   },
+   "devDependencies": {
+      "@evenrealities/evenhub-cli": "0.3.2",
+      "@types/bun": "1.4.2",
+      "typescript": "catalog:"
+   }
+}
