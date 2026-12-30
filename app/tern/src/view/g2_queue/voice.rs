@@ -311,7 +311,11 @@ impl Queue {
 			);
 		}
 		if let Some(wait) = wait {
-			let options: Vec<_> = wait.choices.iter().map(|c| &c.label).collect();
+			let options: Vec<_> = wait
+				.choices
+				.iter()
+				.map(|c| serde_json::json!({"label": c.label, "detail": c.detail}))
+				.collect();
 			let detail = wait.prompt.as_ref().and_then(|p| p.detail.as_deref());
 			context.push_str(&serde_json::json!({"pane": pane, "question": wait.question(app), "detail": detail, "options": options}).to_string());
 		}

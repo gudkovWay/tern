@@ -194,9 +194,13 @@ fn collect_text(doc: &Document, node: &Node, out: &mut String) {
 			out.push_str(value);
 			out.push('\n');
 		}
-	} else if let Some(spans) = props.get("spans").and_then(Value::as_array) {
+	} else if let Some(spans) = props
+		.get("spans")
+		.or_else(|| props.get("label"))
+		.and_then(Value::as_array)
+	{
 		for span in spans {
-			if let Some(t) = span.get("t").and_then(Value::as_str) {
+			if let Some(t) = span.as_str().or_else(|| span.get("t")?.as_str()) {
 				out.push_str(t);
 			}
 		}

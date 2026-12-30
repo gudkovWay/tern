@@ -507,11 +507,14 @@ impl Queue {
 
 	fn message(&self, app: &Tern, pos: &Position) -> Option<Message> {
 		let pane = app.session.pane(pos.target.as_ref()?.pane)?;
-		let prompt = match pos.question {
-			Some(id) => Some(self.wait(id)?.prompt.as_ref()?),
+		let ask = match pos.question {
+			Some(id) => {
+				let wait = self.wait(id)?;
+				Some((wait.prompt.as_ref()?, wait.choices.as_slice()))
+			},
 			None => None,
 		};
-		source::message(pane, prompt)
+		source::message(pane, ask)
 	}
 
 	fn publish(&mut self, app: &Tern) {

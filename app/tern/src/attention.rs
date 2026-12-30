@@ -195,8 +195,8 @@ pub enum PromptAction {
 		/// Node id of the button Esc picks (`deny`), a reject.
 		deny_btn_id:  Option<String>,
 	},
-	/// Single-choice `omp.overlay.ask` (`select` picks a radio row, then
-	/// clicking submit finishes the sheet).
+	/// Single-choice `omp.overlay.ask` or `omp.editor.ask`: select a radio
+	/// row, then activate the submit button.
 	AskOverlay {
 		/// Surface id carrying the ask overlay.
 		surface:       String,
@@ -209,6 +209,9 @@ pub enum PromptAction {
 		submit_btn_id: String,
 		/// Optional node id of the cancel/decline action button.
 		cancel_btn_id: Option<String>,
+		/// The docked editor sends named actions, not a generic click.
+		#[serde(default)]
+		docked:        bool,
 	},
 	/// Single-choice `Kind::Questions` step (`change` picks the value, then
 	/// `submit` or `next`).
@@ -349,7 +352,7 @@ impl Prompt {
 			},
 		};
 		let mut node = doc.get(id)?;
-		while !role(node).starts_with("omp.overlay.") {
+		while !role(node).starts_with("omp.overlay.") && role(node) != "omp.editor.ask" {
 			node = doc.get(node.parent()?)?;
 		}
 		Some(node)
@@ -449,19 +452,24 @@ impl Prompt {
 				option_ids,
 				submit_btn_id,
 				cancel_btn_id,
+				docked,
 			} => match answer {
 				Answer::Option(i) => option_ids
 					.get(usize::from(i))
 					.map(|item| {
 						vec![
 							json!({ "ev": "select", "sf": surface, "id": list_id, "item": item }),
-							json!({ "ev": "action", "sf": surface, "id": submit_btn_id, "act": "click" }),
+							json!({ "ev": "action", "sf": surface, "id": submit_btn_id,
+								"act": if *docked { "submit" } else { "click" } }),
 						]
 					})
 					.unwrap_or_default(),
 				Answer::Deny => cancel_btn_id
 					.as_ref()
-					.map(|btn| vec![json!({ "ev": "action", "sf": surface, "id": btn, "act": "click" })])
+					.map(|btn| {
+						vec![json!({ "ev": "action", "sf": surface, "id": btn,
+							"act": if *docked { "cancel" } else { "click" } })]
+					})
 					.unwrap_or_default(),
 				Answer::Once | Answer::Session => Vec::new(),
 			},
@@ -667,8 +675,13 @@ fn find_overlay_prompt(
 		});
 	}
 
-	// Ask overlay (`omp.overlay.ask`).
-	if let Some(overlay) = find_node(doc, scope, &|n| role(n).starts_with("omp.overlay.ask")) {
+	// The phone renders the active composer ask as a sheet. A parked
+	// `omp.editor.ask.hidden` is not a live set of choices.
+	if let Some(overlay) = find_node(doc, scope, &|n| {
+		role(n).starts_with("omp.overlay.ask")
+			|| (scope.id() == "dock" && n.kind() == Kind::Col && role(n) == "omp.editor.ask")
+	}) {
+		let docked = role(overlay) == "omp.editor.ask";
 		let raw_q = find_node(doc, overlay, &|n| role(n) == "omp.ask.question")
 			.map(|n| node_text(doc, n))
 			.filter(|s| !s.is_empty())
@@ -677,13 +690,27 @@ fn find_overlay_prompt(
 		let short = short_question(AskKind::Question.as_str(), &text);
 		// Only expose direct single-tap buttons when the sheet is a single radio
 		// option list (no typed inputs, no multi-select checkboxes, only 1 list).
-		let has_input = find_node(doc, overlay, &|n| role(n) == "omp.ask.input").is_some();
-		let has_check = find_node(doc, overlay, &|n| role(n) == "omp.ask.check").is_some();
+		let complex = find_node(doc, overlay, &|n| {
+			matches!(role(n), "omp.ask.input" | "omp.ask.check" | "omp.ask.questions" | "omp.ask.form")
+		})
+		.is_some();
 		let list_count = count_nodes(doc, overlay, &|n| role(n) == "omp.ask.options");
-		let submit_btn_id = find_action_button(doc, overlay, &["submit", "choose", "confirm"]);
-		let cancel_btn_id = find_action_button(doc, overlay, &["cancel", "decline", "skip"]);
-		let (list_id, labels, item_ids, first_detail) = if !has_input && !has_check && list_count == 1
-		{
+		let (submit_btn_id, cancel_btn_id) = if docked {
+			// e.g. 2.actions/submit. IDs are opaque; use the actual click
+			// binding, not a label or the text after a slash.
+			let bound = |action: &str| {
+				action_buttons(doc, overlay)
+					.find(|b| b.prop("actions").and_then(|a| a["click"].as_str()) == Some(action))
+					.map(|b| b.id().to_owned())
+			};
+			(bound("submit"), bound("cancel"))
+		} else {
+			(
+				find_action_button(doc, overlay, &["submit", "choose", "confirm"]),
+				find_action_button(doc, overlay, &["cancel", "decline", "skip"]),
+			)
+		};
+		let (list_id, labels, item_ids, first_detail) = if !complex && list_count == 1 {
 			extract_option_list(doc, overlay, cap)
 		} else {
 			(None, Vec::new(), Vec::new(), None)
@@ -695,6 +722,7 @@ fn find_overlay_prompt(
 				option_ids: item_ids,
 				submit_btn_id,
 				cancel_btn_id,
+				docked,
 			},
 			_ => PromptAction::DisplayOnly,
 		};
@@ -825,11 +853,8 @@ fn extract_option_list(
 			continue;
 		}
 		if detail.is_none()
-			&& let Some(d) = child.props().get("detail").and_then(|v| {
-				v.as_str()
-					.map(str::to_owned)
-					.or_else(|| v.get("t").and_then(Value::as_str).map(str::to_owned))
-			}) {
+			&& let Some(d) = option_detail(child)
+		{
 			let d = summarize_question(&d, 64);
 			if !d.is_empty() {
 				detail = Some(d);
@@ -842,6 +867,17 @@ fn extract_option_list(
 		}
 	}
 	(Some(list.id().to_owned()), labels, ids, detail)
+}
+
+/// Plain explanation from an option, not its label, badge or action.
+pub(crate) fn option_detail(node: &Node) -> Option<String> {
+	let detail = node.prop("detail")?;
+	let text = match detail {
+		Value::String(s) => s.clone(),
+		Value::Array(_) => stencil_term::surface::search::cell_text(detail),
+		_ => detail.get("t")?.as_str()?.to_owned(),
+	};
+	(!text.trim().is_empty()).then_some(text)
 }
 
 /// The buttons (`omp.btn`) of `overlay`'s action row, left to right.
@@ -1019,6 +1055,42 @@ mod tests {
 			json!({"ev": "select", "sf": "s1", "id": "ask.opts", "item": "ask.opts.1"}),
 			json!({"ev": "action", "sf": "s1", "id": "ask.actions.submit", "act": "click"}),
 		]);
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn only_an_open_single_choice_editor_can_submit_or_cancel_from_attention() {
+		let mut screen =
+			Screen::with_config(80, 24, stencil_term::Config { surfaces: true, ..Default::default() });
+		let recording = include_str!("../goldens/fixtures/omp-panel-ask.jsonl");
+		let open = recording.lines().take(3).collect::<Vec<_>>().join("\n");
+		screen.feed(&crate::view::surface::recorded(&open));
+		let p = prompt_all(&screen, "").unwrap();
+		assert_eq!(p.options.len(), 3);
+		assert_eq!(p.detail.as_deref(), Some("Simplest; the sender retries after its ack timeout."));
+		assert_eq!(p.events(Answer::Deny), [
+			json!({"ev":"action","id":"2.actions/cancel","act":"cancel","sf":"s:1"})
+		]);
+		assert!(p.events(Answer::Option(3)).is_empty());
+		assert!(p.events(Answer::Once).is_empty());
+		let hide = recording.lines().nth(3).unwrap();
+		screen.feed(&crate::view::surface::recorded(hide));
+		assert!(prompt_all(&screen, "").is_none());
+
+		for fixture in [
+			include_str!("../goldens/fixtures/omp-panel-ask-multi.jsonl"),
+			include_str!("../goldens/fixtures/omp-panel-ask-form.jsonl"),
+		] {
+			let mut screen = Screen::with_config(80, 24, stencil_term::Config {
+				surfaces: true,
+				..Default::default()
+			});
+			let open = fixture.lines().take(3).collect::<Vec<_>>().join("\n");
+			screen.feed(&crate::view::surface::recorded(&open));
+			let multi = prompt_all(&screen, "").expect("readable, not a one-step answer");
+			assert!(!multi.answerable());
+			assert!(multi.events(Answer::Option(0)).is_empty());
+		}
 	}
 
 	#[test]

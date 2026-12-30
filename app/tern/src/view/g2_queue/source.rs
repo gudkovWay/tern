@@ -122,6 +122,7 @@ pub(super) fn delivery_id(pane: &Pane, prompt: &Prompt) -> Option<DeliveryId> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OptionRow {
 	pub label:  String,
+	pub detail: Option<String>,
 	pub id:     String,
 	pub answer: Answer,
 }
@@ -130,11 +131,9 @@ pub(super) fn options(pane: &Pane, prompt: &Prompt) -> Vec<OptionRow> {
 	let Some(doc) = document(pane) else {
 		return Vec::new();
 	};
-	let row = |answer: Answer, label: &str, id: &str| OptionRow {
-		label: label.to_owned(),
-		id: id.to_owned(),
-		answer,
-	};
+	fn row(answer: Answer, label: &str, id: &str) -> OptionRow {
+		OptionRow { label: label.to_owned(), detail: None, id: id.to_owned(), answer }
+	}
 	let ids = match &prompt.action {
 		PromptAction::DisplayOnly => return Vec::new(),
 		PromptAction::ToolApproval { scopes, .. } => {
@@ -164,27 +163,32 @@ pub(super) fn options(pane: &Pane, prompt: &Prompt) -> Vec<OptionRow> {
 		.zip(&prompt.options)
 		.enumerate()
 		.filter_map(|(index, (id, short))| {
-			let label = match &prompt.action {
-				PromptAction::Questions { .. } => item(doc, prompt)?
-					.get("choices")?
-					.as_array()?
-					.iter()
-					.find(|v| v["value"].as_str() == Some(id.as_str()))?["label"]
-					.as_str()?
-					.to_owned(),
+			let (label, detail) = match &prompt.action {
+				PromptAction::Questions { .. } => {
+					let choice = item(doc, prompt)?
+						.get("choices")?
+						.as_array()?
+						.iter()
+						.find(|v| v["value"].as_str() == Some(id.as_str()))?;
+					(
+						choice["label"].as_str()?.to_owned(),
+						choice["description"].as_str().map(str::to_owned),
+					)
+				},
 				_ => {
 					let node = doc.get(id)?;
 					if disabled(node) {
 						return None;
 					}
-					node_text(doc, node)
+					(node_text(doc, node), crate::attention::option_detail(node))
 				},
 			};
-			Some(row(
-				Answer::Option(u8::try_from(index).ok()?),
-				if label.is_empty() { short } else { &label },
-				id,
-			))
+			Some(OptionRow {
+				label: if label.is_empty() { short.clone() } else { label },
+				detail,
+				id: id.clone(),
+				answer: Answer::Option(u8::try_from(index).ok()?),
+			})
 		})
 		.collect()
 }
@@ -304,10 +308,10 @@ fn latest<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a Node> {
 
 /// A question belongs to its enclosing assistant turn, or to the question
 /// node itself. Never substitute the pane's unrelated last reply for a modal.
-pub(super) fn message(pane: &Pane, prompt: Option<&Prompt>) -> Option<Message> {
+pub(super) fn message(pane: &Pane, ask: Option<(&Prompt, &[OptionRow])>) -> Option<Message> {
 	let doc = document(pane)?;
 	let mut text = String::new();
-	let node = if let Some(prompt) = prompt {
+	let node = if let Some((prompt, choices)) = ask {
 		let question = root(doc, prompt)?;
 		let mut ancestor = Some(question);
 		while let Some(node) = ancestor {
@@ -330,7 +334,21 @@ pub(super) fn message(pane: &Pane, prompt: Option<&Prompt>) -> Option<Message> {
 		} else {
 			let node = find_node(doc, question, &|n| role(n) == "omp.ask.question")?;
 			text = node_text(doc, node);
-			node
+			if matches!(prompt.action, PromptAction::AskOverlay { docked: true, .. }) {
+				// The dock isn't an assistant reply. Read the original options
+				// and their explanations, never an unrelated last chat turn.
+				for option in choices {
+					text.push('\n');
+					text.push_str(&option.label);
+					if let Some(detail) = &option.detail {
+						text.push_str(" — ");
+						text.push_str(detail);
+					}
+				}
+				question
+			} else {
+				node
+			}
 		}
 	} else {
 		let node = latest(doc, doc.get("main")?)?;

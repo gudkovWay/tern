@@ -99,6 +99,56 @@ impl Program {
 }
 
 #[test]
+fn docked_omp_question_keeps_every_detail_and_sends_the_native_tap_events() {
+	let (mut app, programs) = fixture(&["Лира"]);
+	let p = &programs[0];
+	let recording = include_str!("../../../goldens/fixtures/omp-panel-ask.jsonl");
+	let open = recording.lines().take(3).collect::<Vec<_>>().join("\n");
+	p.feed(&mut app, &crate::view::surface::recorded(&open));
+	p.feed(&mut app, WAITING);
+	p.sent.0.lock().clear();
+
+	let mut queue = Queue::default();
+	queue.act(&mut app, "Расскажи про первый вопрос", 1);
+	let question = queue.current();
+	assert_eq!(question.choices, 3, "Other is not a radio answer");
+	assert!(question.lines[1].contains("Park in a bounded replay buffer"));
+	let Effect::Ask { context, .. } = queue.act(&mut app, "На что это повлияет?", 2)
+	else {
+		panic!("expected an explanation");
+	};
+	for detail in ["Simplest;", "Keep up to 8 frames", "Apply backpressure"] {
+		assert!(context.contains(detail), "{context}");
+	}
+	queue.act(&mut app, "весь ответ", 3);
+	let Mode::Read { message, .. } = &queue.position.mode else {
+		panic!("the docked question has a readable original");
+	};
+	assert!(
+		message
+			.text
+			.contains("Block the connection — Apply backpressure")
+	);
+	assert!(!message.text.contains("Session::recv"));
+	queue.act(&mut app, "к вариантам", 4);
+	queue.act(&mut app, "выбери второй вариант", 5);
+	assert!(queue.current().review && p.output().is_empty());
+	queue.act(&mut app, "подтвердить", 6);
+	let sent = p.output();
+	let events: Vec<serde_json::Value> = sent
+		.split("\x1b\\")
+		.filter_map(|part| part.strip_prefix("\x1b_tsp;e;"))
+		.map(|data| serde_json::from_str(data).unwrap())
+		.collect();
+	assert_eq!(events, [
+		json!({"ev":"select","id":"2.q0","item":"2.q0/option:1","sf":"s:1"}),
+		json!({"ev":"action","id":"2.actions/submit","act":"submit","sf":"s:1"}),
+	]);
+	queue.act(&mut app, "подтвердить", 7);
+	assert_eq!(p.output(), sent);
+}
+
+#[test]
 fn voice_addresses_the_displayed_question_not_the_active_tab() {
 	let (mut app, programs) = fixture(&["Лира", "Вектор", "Комета"]);
 	programs[0].question(&mut app, "Что показывать?", ["Оба режима", "Только ошибки"]);

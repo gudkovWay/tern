@@ -119,8 +119,11 @@ mod questions {
 				PromptAction::PermissionOverlay { surface, option_ids, .. } => {
 					sf == surface && act == "click" && option_ids.iter().any(|i| i == id)
 				},
-				PromptAction::AskOverlay { surface, submit_btn_id, cancel_btn_id, .. } => {
-					sf == surface && (act == "click" && id == submit_btn_id || clicked(cancel_btn_id))
+				PromptAction::AskOverlay { surface, submit_btn_id, cancel_btn_id, docked, .. } => {
+					let (submit, cancel) = if *docked { ("submit", "cancel") } else { ("click", "click") };
+					sf == surface
+						&& (act == submit && id == submit_btn_id
+							|| act == cancel && cancel_btn_id.as_deref() == Some(id))
 				},
 				PromptAction::PlanReview { surface, approve_btn_id, deny_btn_id } => {
 					sf == surface && (clicked(approve_btn_id) || clicked(deny_btn_id))

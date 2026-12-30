@@ -3930,6 +3930,45 @@ fn events_told(typed: &flume::Receiver<Vec<u8>>, ev: &str) -> Vec<serde_json::Va
 
 #[cfg(hosts)]
 #[test]
+fn a_docked_form_is_spent_only_by_the_named_submit_or_cancel() {
+	for act in ["submit", "cancel"] {
+		let (_wake, notes) = channel().unwrap();
+		let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+		let _pc = welcomed(&mut daemon, 1);
+		fed_pane(&mut daemon, 7, "");
+		let (tx, _typed) = flume::unbounded();
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane.term = Terminal::remote(
+			stencil_term::Screen::with_config(80, 24, stencil_term::Config {
+				surfaces: true,
+				..Default::default()
+			}),
+			Typed(tx),
+			pane.inbox.as_ref().unwrap(),
+		);
+		let open = include_str!("../../../goldens/fixtures/omp-panel-ask.jsonl")
+			.lines()
+			.take(3)
+			.collect::<Vec<_>>()
+			.join("\n");
+		written(&mut daemon, 7, &crate::view::surface::recorded(&open));
+		written(&mut daemon, 7, b"\x1b]7501;state=blocked:kind=question:app=omp\x07");
+		let event = |action: &str| {
+			let msg = serde_json::json!({
+				"ev":"action", "id":format!("2.actions/{act}"), "sf":"s:1", "act":action
+			});
+			format!("\x1b_tsp;e;{msg}\x1b\\")
+		};
+		assert!(!daemon.duplicate_submit(1, 7, event("click").as_bytes()));
+		assert!(!daemon.panes[&7].attention.spent);
+		assert!(!daemon.duplicate_submit(1, 7, event(act).as_bytes()));
+		assert!(daemon.panes[&7].attention.spent);
+		assert!(daemon.duplicate_submit(1, 7, event(act).as_bytes()));
+	}
+}
+
+#[cfg(hosts)]
+#[test]
 fn one_host_handoff_per_question_across_windows_and_a_read_only_receipt() {
 	use crate::{
 		attention::{Answer, prompt_all},
