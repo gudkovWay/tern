@@ -27,6 +27,7 @@ use crate::{
 
 struct Call {
 	host:        (HostId, u64),
+	claiming:    Option<Instant>,
 	epoch:       u64,
 	endpoint:    Endpoint,
 	bearer:      String,
@@ -169,7 +170,7 @@ impl Phone {
 	) {
 		self.last = Some(Instant::now());
 		let now = now_ms();
-		m.online = carly::call_host(app).is_some_and(|(_, held)| held);
+		m.online = link.is_some() || carly::call_host(app).is_some_and(|(_, held)| held);
 		let headset = self.private_route();
 		m.headset = headset;
 		m.route = if headset && m.voice && self.audio.error.is_none() {
@@ -228,6 +229,8 @@ impl Phone {
 			if m.status.is_empty() {
 				m.status = if m.muted {
 					"Микрофон выключен"
+				} else if self.call.as_ref().is_some_and(|c| c.claiming.is_some()) {
+					"Подключаю Carly…"
 				} else if self.audio.silenced {
 					"Микрофон заглушён Android"
 				} else if busy {
@@ -423,9 +426,6 @@ impl Driver {
 
 	fn begin_phone(&mut self, app: &mut Tern) -> Result<(), String> {
 		let host = self.host.ok_or("Подключи компьютер в Tern")?;
-		if carly::call_host(app) != Some((host.0, true)) {
-			return Err("Нет связи с Carly на ПК".into());
-		}
 		let endpoint = phone_voice::resolve_endpoint(app, host.0)?;
 		let key = phone_voice::host_identity_key(app, host.0);
 		let credentials = Credentials::paired_for(&key);
@@ -442,9 +442,11 @@ impl Driver {
 					.unwrap_or_else(|| "Не удалось запустить микрофон".into()),
 			);
 		}
+		let held = carly::claim_call(app).inspect_err(|_| audio::end())?;
 		self.started = Some(Instant::now());
 		self.phone.call = Some(Call {
 			host,
+			claiming: (!held).then(Instant::now),
 			epoch: status.epoch,
 			endpoint,
 			bearer: credentials.bearer,
@@ -510,11 +512,29 @@ impl Driver {
 			self.finish(status.error.as_deref().unwrap_or("Звонок завершён"));
 			return;
 		}
-		if self.host != Some(call.host) || carly::call_host(app) != Some((call.host.0, true)) {
-			audio::end();
-			self.finish("Потеряна связь с ПК · звонок завершён");
+		// A Start can require the host's "Use here" handoff. Keep the
+		// original utterance parked until Opened, never send it to a new PC.
+		let owner = carly::call_host(app);
+		if self.host == Some(call.host)
+			&& owner == Some((call.host.0, false))
+			&& call
+				.claiming
+				.is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+		{
+			self.phone.audio = status;
 			return;
 		}
+		if self.host != Some(call.host) || owner != Some((call.host.0, true)) {
+			audio::end();
+			let reason = if call.claiming.is_some() {
+				"Не удалось подключить Carly · звонок завершён"
+			} else {
+				"Потеряна связь с ПК · звонок завершён"
+			};
+			self.finish(reason);
+			return;
+		}
+		call.claiming = None;
 		let interrupted = status.muted || status.silenced;
 		if interrupted || status.revision != self.phone.audio.revision {
 			call.recognizing = None;

@@ -818,6 +818,16 @@ fn hosted_carly_parks_per_actor_and_key_and_a_swept_park_starts_over() {
 	let second = window(&mut daemon, 2);
 	send(&mut daemon, 2, 1, &open(false, None));
 	assert!(matches!(&carly_heard(&second)[..], [CarlyReply::Elsewhere]));
+	// Explicit call start on the other device takes this same session,
+	// while a passive open or reconnect never steals it back.
+	send(&mut daemon, 2, 1, &open(true, None));
+	assert_eq!(fresh(&second), Some(false));
+	assert!(carly_heard(&first).iter().any(|r| matches!(r, CarlyReply::Taken)));
+	send(&mut daemon, 1, 1, &open(false, None));
+	assert!(matches!(&carly_heard(&first)[..], [CarlyReply::Elsewhere]));
+	send(&mut daemon, 1, 1, &open(true, None));
+	assert_eq!(fresh(&first), Some(false));
+	assert!(carly_heard(&second).iter().any(|r| matches!(r, CarlyReply::Taken)));
 	// Her holder going parks her; the same actor adopts her.
 	daemon.note(Note::Gone(1));
 	assert_eq!((daemon.agents.carlys.len(), daemon.agents.parked_carlys.len()), (0, 1));

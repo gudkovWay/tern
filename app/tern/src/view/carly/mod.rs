@@ -1394,6 +1394,21 @@ pub(super) fn call_host(app: &Tern) -> Option<(crate::session::hosts::HostId, bo
 	Some((host.home()?, host.held()))
 }
 
+/// Only the local Start gesture may take Carly from a second window.
+/// Opening the settings, subscribing to the lens or reconnecting never does.
+#[cfg(target_os = "android")]
+pub(super) fn claim_call(app: &mut Tern) -> Result<bool, String> {
+	let host = app.carly.brain.as_mut().and_then(Brain::host_mut).ok_or("Carly недоступна")?;
+	if host.held() {
+		return Ok(true);
+	}
+	if matches!(host.notice(), Some(brain::Notice::Elsewhere)) {
+		host.take();
+		return Ok(false);
+	}
+	Err(host.notice().map_or_else(|| "Нет связи с Carly на ПК".to_owned(), brain::Notice::text))
+}
+
 #[cfg(desktop)]
 pub(super) fn spoken_turn(app: &Tern, since: u64) -> Option<(&str, &str)> {
 	let turn = app.carly.turns.last()?;
