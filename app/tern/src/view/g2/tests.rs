@@ -309,6 +309,11 @@ fn returning_to_options_preserves_the_queue_and_hangup_clears_the_reader() {
 	assert_eq!(d.reply, "Сейчас никто не ждёт.");
 	d.command(&mut app, "Статус ответа");
 	assert!(d.reply.contains("ещё нет ответа"));
+	let feedback = d.compose(&app);
+	assert!(feedback.lines.join(" ").contains("ещё нет ответа"));
+	assert!(!feedback.review);
+	d.command(&mut app, "Подтверждаю");
+	assert!(d.compose(&app).list && d.reply.is_empty());
 	d.reading = Some(Reading::new(&"Очень длинная заметка. ".repeat(50)));
 	d.command(&mut app, "дальше");
 	assert_eq!(d.compose(&app).page, 2);

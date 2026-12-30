@@ -349,7 +349,9 @@ impl Driver {
 			"выключи микрофон" | "заглуши микрофон" => {
 				Some(Action::Mute(true))
 			},
-			"тише" | "сделай тише" => Some(Action::Volume(-1)),
+			"тише" | "сделай тише" | "сделай потише" => {
+				Some(Action::Volume(-1))
+			},
 			"громче" | "сделай громче" => Some(Action::Volume(1)),
 			"хватит читать" | "замолчи" | "стоп" => Some(Action::Silence),
 			"не беспокоить" | "выключи уведомления" => {
@@ -373,7 +375,10 @@ impl Driver {
 					reading.step(true);
 					return;
 				},
-				"назад" | "к вариантам" | "открыть" => {
+				"назад" | "к вариантам" | "открыть" | "подтверди" | "подтверждаю" | "подтвердить" =>
+				{
+					// An explanation may have replaced the review on the lens.
+					// Don't confirm an option behind it.
 					self.reading = None;
 					self.reply.clear();
 					return;
@@ -384,10 +389,25 @@ impl Driver {
 		self.reading = None;
 		self.turn = None;
 		self.reply.clear();
+		let before = self.queue.current().revision;
 		let effect = self.queue.act_at(app, raw, now_ms(), seen);
 		self.last_queue = Some(Instant::now());
 		match effect {
-			Effect::Say(words) => self.say(app, words),
+			Effect::Say(words) => {
+				// A local acknowledgement (bookmark, postpone, stale choice…)
+				// must be readable without headphones. Never cover the actual
+				// question, choice or receipt that this same command just opened.
+				let page = self.queue.current();
+				if before == page.revision
+					&& !page.review
+					&& !words.is_empty()
+					&& !Queue::opens_list(text)
+					&& !Queue::opens_options(text)
+				{
+					self.reading = Some(Reading::new(&words));
+				}
+				self.say(app, words);
+			},
 			Effect::Ask { text, context, pane } => match carly::call_ask(app, text, &context, pane) {
 				Ok(id) => self.turn = Some(id),
 				Err(reason) => self.notice = reason,

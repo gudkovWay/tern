@@ -108,6 +108,26 @@ impl Wait {
 }
 
 impl Queue {
+	/// These commands explicitly ask to see the controls, even when
+	/// refreshing them produces the same page and revision.
+	pub fn opens_list(text: &str) -> bool {
+		matches!(
+			text,
+			"кто меня ждет"
+				| "кто ждет"
+				| "кто ждет ответа"
+				| "очередь"
+				| "список"
+				| "обнови список"
+				| "покажи очередь"
+				| "к списку"
+		)
+	}
+
+	pub fn opens_options(text: &str) -> bool {
+		matches!(text, "к вариантам" | "варианты" | "покажи варианты")
+	}
+
 	#[cfg(any(test, target_os = "android"))]
 	pub fn act(&mut self, app: &mut Tern, command: &str, now_ms: u64) -> Effect {
 		self.act_at(app, command, now_ms, None)
@@ -320,14 +340,7 @@ impl Queue {
 			"статус ответа" | "проверь квитанцию" => {
 				return say("В этом разговоре ещё нет ответа.");
 			},
-			"кто меня ждет"
-			| "кто ждет"
-			| "кто ждет ответа"
-			| "очередь"
-			| "список"
-			| "обнови список"
-			| "покажи очередь"
-			| "к списку" => {
+			_ if Self::opens_list(text) => {
 				self.list();
 				let brief: Vec<_> = self
 					.shown
@@ -555,7 +568,7 @@ impl Queue {
 			"цитата" | "покажи цитату" | "процитируй" => {
 				return self.read(app, true, false, None);
 			},
-			"к вариантам" | "варианты" | "покажи варианты" => {
+			_ if Self::opens_options(text) => {
 				return self
 					.selected()
 					.map(|w| w.serial)
