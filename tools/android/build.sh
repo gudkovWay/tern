@@ -392,6 +392,21 @@ sed -e "s/@VERSION@/$version/g" -e "s/@VERSION_CODE@/$code/g" "${push_blocks[@]}
 mkdir "$work/assets"
 cp "${notices[@]}" "$work/assets/"
 
+# The phone serves Even Hub preview itself. Ship only these fresh public files,
+# never a plugin archive, build cache, local settings or other workspace files.
+bun install --frozen-lockfile --ignore-scripts --filter '@stencil-hq/tern-g2'
+(cd app/tern-g2 && bun run build)
+mkdir -p "$work/assets/g2/widget"
+for asset in index.html settings.css main.js widget/manifest.json widget/layout.json app.json; do
+	src=app/tern-g2/dist/$asset
+	[[ $asset != app.json ]] || src=app/tern-g2/app.json
+	if [[ ! -f $src || -L $src || ! -s $src || $(wc -c <"$src") -gt 2097152 ]]; then
+		echo "build.sh: missing, unsafe or oversized Even Hub asset: $asset" >&2
+		exit 1
+	fi
+	cp "$src" "$work/assets/g2/$asset"
+done
+
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
 # Platform Java reads the app resources in either variant. With push,
 # aapt2 also writes R.java for each AAR package that reads resources there.
