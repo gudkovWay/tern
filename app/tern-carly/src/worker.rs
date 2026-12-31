@@ -297,6 +297,11 @@ impl Runner {
 				self.applied = seq;
 				self.push_schedule();
 			},
+			Request::VoiceConnect { sdp_offer, voice } => {
+				self.agent.voice_connect(&sdp_offer, &voice);
+			},
+			Request::VoiceMute(muted) => self.agent.voice_mute(muted),
+			Request::VoiceStop => self.agent.voice_stop(),
 		}
 	}
 
@@ -328,7 +333,17 @@ impl Runner {
 			self.flush_at = Some(now + FLUSH);
 		}
 		let changed = state != self.outbox.lock().state;
-		if changed || self.flush_at.is_some_and(|at| now >= at) {
+		let immediate = self.pending.iter().any(|event| {
+			matches!(
+				event,
+				Event::Voice(
+					crate::event::Voice::Answer(_)
+						| crate::event::Voice::Phase(_)
+						| crate::event::Voice::Ended(_)
+				)
+			)
+		});
+		if changed || immediate || self.flush_at.is_some_and(|at| now >= at) {
 			self.flush_at = None;
 			let events = mem::take(&mut self.pending);
 			self.outbox.lock().queue(events, state);
@@ -538,5 +553,38 @@ mod tests {
 		assert_eq!(shown.tasks().len(), 2);
 		let stored = fs::read_to_string(dir.path().join("schedule.json")).unwrap();
 		assert_eq!(stored.matches("\"Tea\"").count(), 1, "{stored}");
+	}
+
+	#[test]
+	fn hosted_voice_connect_forwards_answer_phase_and_end() {
+		use crate::event::Voice;
+
+		let dir = tempfile::tempdir().unwrap();
+		let (worker, _) = worker(&dir);
+		worker.send(Request::VoiceConnect {
+			sdp_offer: String::from("v=0\r\nfake-offer\r\n"),
+			voice:     String::from("sol"),
+		});
+		let mut seen = Vec::new();
+		until(|| {
+			seen.extend(events(&worker.take()));
+			seen
+				.iter()
+				.any(|e| matches!(e, Event::Voice(Voice::Answer(_))))
+		});
+		assert!(
+			seen.contains(&Event::Voice(Voice::Answer(String::from("v=0\r\nfake-answer\r\n")))),
+			"{seen:?}"
+		);
+		worker.send(Request::VoiceMute(true));
+		until(|| {
+			seen.extend(events(&worker.take()));
+			seen.contains(&Event::Voice(Voice::Phase(String::from("muted"))))
+		});
+		worker.send(Request::VoiceStop);
+		until(|| {
+			seen.extend(events(&worker.take()));
+			seen.contains(&Event::Voice(Voice::Ended(None)))
+		});
 	}
 }

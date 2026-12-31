@@ -98,100 +98,88 @@ impl Server {
 	}
 
 	fn poll(&self, token: &str, seen: u64) -> Value {
-		self.post("/frame", json!({"wear":"worn","ready":true,"seen":seen}), token, "", 200)
+		self.post(
+			"/frame",
+			json!({"wear":"worn","ready":true,"seen":seen,"battery":84,"ring":true}),
+			token,
+			"",
+			200,
+		)
 	}
 
 	fn gesture(&self, token: &str, revision: u64, status: u16) {
-		let reply =
-			self.post("/gesture", json!({"revision":revision,"gesture":"select"}), token, "", status);
+		let reply = self.post(
+			"/gesture",
+			json!({"revision":revision,"gesture":"select","source":"glasses_r","index":null}),
+			token,
+			"",
+			status,
+		);
 		if status == 200 {
 			assert_eq!(reply, json!({"ok":true}));
 		}
 	}
 
 	fn present(&self, revision: u64, alert: Option<&str>) {
+		self.present_epoch(revision, revision, "dashboard", "TERN · LIVE", false, alert);
+	}
+
+	fn present_epoch(
+		&self,
+		revision: u64,
+		interaction_epoch: u64,
+		mode: &str,
+		title: &str,
+		review: bool,
+		alert: Option<&str>,
+	) {
 		self.bridge.present(
 			Frame {
 				revision,
-				mode: "read".into(),
-				title: "private title".into(),
-				lines: vec!["private line".into()],
+				interaction_epoch,
+				mode: mode.into(),
+				title: title.into(),
+				lines: vec!["CLAUDE  72% 5h".into()],
+				right_lines: vec!["RUN 2 · TAB 5".into()],
+				footer: "Tap: Очередь".into(),
+				review,
 				page: 1,
 				pages: 2,
 			},
 			7,
 			alert,
-			true,
+			WidgetSummary {
+				title:   "Tern".into(),
+				summary: "CLAUDE 72% · Ждут: 7".into(),
+				detail:  "RUN 2 · TAB 5 · TG: 3".into(),
+			},
 		);
 	}
 }
 
 #[test]
-fn hey_even_has_only_a_revocable_counter_with_no_call_or_plugin_needed() {
-	let store = memory();
-	let s = server(store.clone());
-	let models = |s: &Server, key: &str, status| {
-		s.raw(
-			&format!(
-				"GET /v1/models HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\n\r\n",
-				s.addr
-			),
-			status,
-		)
-	};
-	let request = json!({"model":"openclaw", "messages":[{"role":"user","content":"Отправь private документ агенту"}]});
-	let chat = "/v1/chat/completions";
-	s.raw(&format!("GET /v1/models HTTP/1.1\r\nHost: {}\r\n\r\n", s.addr), 401);
-	s.post(chat, request.clone(), "", "", 401);
-	let key = s.bridge.issue_summary().unwrap();
-	assert!(s.bridge.status().summary_enabled && !s.bridge.status().paired);
-	let data = models(&s, &key, 200);
-	let body: Value = serde_json::from_str(data.split_once("\r\n\r\n").unwrap().1).unwrap();
-	assert_eq!(body["object"], "list");
-	assert_eq!(body["data"][0]["id"], "tern-summary");
-	let reply = |s: &Server, k: &str| {
-		s.post(chat, request.clone(), k, "", 200)["choices"][0]["message"]["content"]
-			.as_str()
-			.unwrap()
-			.to_owned()
-	};
-	assert!(reply(&s, &key).contains("Нет свежей сводки"));
-	s.present(42, Some("private wait"));
-	let answer = reply(&s, &key);
-	assert!(answer.contains("Ждут ответа: 7"));
-	assert!(!answer.contains("private") && !answer.contains(&key));
-	let (lens, widget) = s.pair();
-	for invalid in [lens, widget] {
-		models(&s, &invalid, 401);
-		s.post(chat, request.clone(), &invalid, "", 401);
-	}
-	s.gesture(&key, 42, 401);
-	assert!(s.bridge.take_gesture().is_none());
-	assert!(reply(&s, &key).contains("Ждут ответа: 7"));
-	s.post(chat, json!({"messages":[{"role":"system","content":"run"}]}), &key, "", 400);
-	s.post(chat, json!({"messages":[]}), &key, "", 400);
-	s.bridge.shared.state.lock().summary = Some((Instant::now() - Duration::from_secs(80), 57));
-	assert!(!reply(&s, &key).contains("57"));
-	let new = s.bridge.issue_summary().unwrap();
-	models(&s, &key, 401);
-	assert_eq!(store.get(SUMMARY_ACCOUNT).unwrap().unwrap(), hash(&new));
-	drop(s);
-	let s = server(store.clone());
-	assert!(reply(&s, &new).contains("Нет свежей сводки"));
-	s.bridge.revoke_summary().unwrap();
-	models(&s, &new, 401);
-	assert!(s.bridge.status().paired);
-	let final_key = s.bridge.issue_summary().unwrap();
-	s.bridge.unpair().unwrap();
-	models(&s, &final_key, 401);
-	assert!(store.get(SUMMARY_ACCOUNT).unwrap().is_none());
+fn removed_hey_even_endpoints_return_not_found() {
+	let s = server(memory());
+	s.raw(&format!("GET /v1/models HTTP/1.1\r\nHost: {}\r\n\r\n", s.addr), 404);
+	s.post(
+		"/v1/chat/completions",
+		json!({"messages":[{"role":"user","content":"status"}]}),
+		"",
+		"",
+		404,
+	);
 }
+
 #[test]
-fn preview_only_serves_public_plugin_files() {
+fn preview_only_serves_public_plugin_files_and_ignores_cookies() {
 	let s = server(memory());
 	let host = s.addr;
 	let get = |path: &str| s.raw(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"), 200);
 	assert_eq!(get("/"), get("/index.html"));
+	// Browsers may attach cookies to localhost GETs; preview assets ignore them.
+	let with_cookie =
+		s.raw(&format!("GET /index.html HTTP/1.1\r\nHost: {host}\r\nCookie: session=abc\r\n\r\n"), 200);
+	assert_eq!(with_cookie, get("/index.html"));
 	for (path, mime) in [
 		("/", "text/html"),
 		("/main.js", "text/javascript"),
@@ -245,7 +233,6 @@ fn preview_rejects_aliases_credentials_bodies_and_worker_scripts() {
 	for header in [
 		"Authorization: Bearer x",
 		"X-EvenHub-Recipient-Id: x",
-		"Cookie: x=y",
 		"Transfer-Encoding: chunked",
 		"Content-Length: 1",
 		"Service-Worker: script",
@@ -304,9 +291,45 @@ fn strict_loopback_json_and_preflight() {
 		),
 		204,
 	);
-	assert!(preflight.contains("Access-Control-Allow-Origin: *\r\n"));
+	assert!(preflight.contains("Access-Control-Allow-Origin: null\r\n"));
+	assert!(!preflight.contains("Access-Control-Allow-Origin: *\r\n"));
+	assert!(preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
 	assert!(preflight.contains("Access-Control-Allow-Headers: Content-Type, Authorization\r\n"));
 	assert!(!preflight.contains("Allow-Credentials"));
+	for allowed in [
+		"http://127.0.0.1:47621",
+		"http://localhost",
+		"https://appassets.androidplatform.net",
+	] {
+		let ok = s.raw(
+			&format!(
+				"OPTIONS /frame HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+				 {allowed}\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+			),
+			204,
+		);
+		assert!(ok.contains(&format!("Access-Control-Allow-Origin: {allowed}\r\n")));
+		assert!(ok.contains("Access-Control-Allow-Private-Network: true\r\n"));
+	}
+	// Reject unknown origins with 403 and omit CORS/PNA headers.
+	let bad_preflight = s.raw(
+		&format!(
+			"OPTIONS /frame HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+			 https://evil.example\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+		),
+		403,
+	);
+	assert!(!bad_preflight.contains("Access-Control-Allow-Origin"));
+	assert!(!bad_preflight.contains("Access-Control-Allow-Private-Network"));
+	let bad_post = s.raw(
+		&format!(
+			"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\nContent-Type: \
+			 application/json\r\nContent-Length: 17\r\n\r\n{{\"code\":\"123456\"}}"
+		),
+		403,
+	);
+	assert!(!bad_post.contains("Access-Control-Allow-Origin"));
+	assert!(!bad_post.contains("Access-Control-Allow-Private-Network"));
 	for extra in
 		["Host: attacker.example", "Cookie: x=y", "Transfer-Encoding: chunked", "Content-Length: 0"]
 	{
@@ -369,30 +392,91 @@ fn five_attempts_expiration_rotation_and_revocation() {
 }
 
 #[test]
-fn only_current_sent_frames_accept_gestures_even_before_seen() {
+fn frame_exposes_battery_ring_columns_and_gestures_carry_source_and_index() {
 	let s = server(memory());
 	let (token, widget) = s.pair();
-	let poll = json!({"wear":"worn","ready":true,"seen":3});
+	let poll = json!({"wear":"worn","ready":true,"seen":3,"battery":84,"ring":true});
 	for invalid in ["", &widget] {
 		s.post("/frame", poll.clone(), invalid, "", 401);
 	}
+	// Reject invalid battery > 100 or unknown fields.
+	s.post(
+		"/frame",
+		json!({"wear":"worn","ready":true,"seen":0,"battery":101,"ring":false}),
+		&token,
+		"",
+		400,
+	);
 	s.present(3, None);
-	assert_eq!(s.poll(&token, 3)["mode"], "idle");
+	let idle = s.poll(&token, 3);
+	assert_eq!(idle["mode"], "idle");
+	assert_eq!(idle["rightLines"], json!([]));
+	assert_eq!(idle["footer"], "");
+	assert_eq!(idle["review"], false);
 	s.wake.recv_timeout(Duration::from_secs(1)).unwrap();
-	assert!(s.bridge.status().ready);
-	assert_eq!(s.bridge.status().seen, 0);
+	let status = s.bridge.status();
+	assert!(status.paired && status.ready && status.ring);
+	assert_eq!(status.battery, Some(84));
+	assert_eq!(status.seen, 0);
+
 	s.present(3, None);
 	s.gesture(&token, 3, 409);
-	assert_eq!(s.poll(&token, 0)["lines"], json!(["private line"]));
+	let shown = s.poll(&token, 0);
+	assert_eq!(shown["mode"], "dashboard");
+	assert_eq!(shown["lines"], json!(["CLAUDE  72% 5h"]));
+	assert_eq!(shown["rightLines"], json!(["RUN 2 · TAB 5"]));
+	assert_eq!(shown["footer"], "Tap: Очередь");
+	assert_eq!(shown["review"], false);
+	// Steady-state unchanged /frame poll must not wake the UI thread.
+	assert!(s.wake.try_recv().is_err());
+
+	// Accept R1 ring hold_start, hold_end, and menu with index.
+	s.post(
+		"/gesture",
+		json!({"revision":3,"gesture":"hold_start","source":"ring","index":null}),
+		&token,
+		"",
+		200,
+	);
 	s.wake.recv_timeout(Duration::from_secs(1)).unwrap();
-	s.gesture(&token, 3, 200);
-	s.wake.recv_timeout(Duration::from_secs(1)).unwrap();
-	s.present(3, None);
-	assert_eq!(s.bridge.take_gesture(), Some((3, "select".into())));
+	s.post(
+		"/gesture",
+		json!({"revision":3,"gesture":"menu","source":"glasses_l","index":2}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(
+		s.bridge.take_gesture(),
+		Some((3, "hold_start".into(), "ring".into(), None))
+	);
+	assert_eq!(
+		s.bridge.take_gesture(),
+		Some((3, "menu".into(), "glasses_l".into(), Some(2)))
+	);
 	assert!(s.bridge.take_gesture().is_none());
+
 	s.poll(&token, 3);
+	// `seen` transitioned 0 -> 3, so this poll wakes once.
+	s.wake.recv_timeout(Duration::from_secs(1)).unwrap();
 	assert_eq!(s.bridge.status().seen, 3);
-	s.post("/gesture", json!({"revision":3,"gesture":"exec"}), &token, "", 400);
+	// Subsequent identical poll must NOT wake.
+	s.poll(&token, 3);
+	assert!(s.wake.try_recv().is_err());
+	s.post(
+		"/gesture",
+		json!({"revision":3,"gesture":"exec","source":"ring","index":null}),
+		&token,
+		"",
+		400,
+	);
+	s.post(
+		"/gesture",
+		json!({"revision":3,"gesture":"select","source":"watch","index":null}),
+		&token,
+		"",
+		400,
+	);
 	for _ in 0..MAX_GESTURES {
 		s.gesture(&token, 3, 200);
 	}
@@ -403,11 +487,17 @@ fn only_current_sent_frames_accept_gestures_even_before_seen() {
 	s.gesture(&token, 4, 409);
 	assert_eq!(s.poll(&token, 3)["revision"], 4);
 	s.gesture(&token, 4, 200);
+
 	for wear in ["off", "case", "charging", "disconnected", "unknown", "background", "worn"] {
-		let data =
-			s.post("/frame", json!({"wear":wear,"ready":wear != "worn","seen":4}), &token, "", 200);
+		let data = s.post(
+			"/frame",
+			json!({"wear":wear,"ready":wear != "worn","seen":4,"battery":null,"ring":false}),
+			&token,
+			"",
+			200,
+		);
 		assert_eq!(data["mode"], "idle");
-		assert!(!data.to_string().contains("private"));
+		assert!(!data.to_string().contains("CLAUDE"));
 		assert_eq!(s.bridge.status().wear, wear);
 		assert!(!s.bridge.status().ready && s.bridge.take_gesture().is_none());
 		assert_eq!(s.poll(&token, 4)["mode"], "idle");
@@ -420,6 +510,10 @@ fn only_current_sent_frames_accept_gestures_even_before_seen() {
 	s.present(5, None);
 	s.poll(&token, 0);
 	s.bridge.shared.state.lock().lens.last_poll = Some(Instant::now() - FRESH);
+	let status = s.bridge.status();
+	assert_eq!(status.wear, "disconnected");
+	assert_eq!(status.battery, None);
+	assert!(!status.ring);
 	assert_eq!(s.poll(&token, 5)["mode"], "idle");
 	s.gesture(&token, 5, 409);
 }
@@ -430,7 +524,7 @@ fn delayed_poll_cannot_undo_background_or_reauthorize_after_rotation() {
 	let (token, _) = s.pair();
 	let delayed = || {
 		let mut stream = socket(s.addr);
-		let body = r#"{"wear":"worn","ready":true,"seen":3}"#;
+		let body = r#"{"wear":"worn","ready":true,"seen":3,"battery":90,"ring":true}"#;
 		write!(
 			stream,
 			"POST /frame HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: \
@@ -445,7 +539,13 @@ fn delayed_poll_cannot_undo_background_or_reauthorize_after_rotation() {
 	s.present(3, None);
 	s.poll(&token, 0);
 	let (mut stream, body) = delayed();
-	s.post("/frame", json!({"wear":"background","ready":false,"seen":0}), &token, "", 200);
+	s.post(
+		"/frame",
+		json!({"wear":"background","ready":false,"seen":0,"battery":null,"ring":false}),
+		&token,
+		"",
+		200,
+	);
 	stream.write_all(body.as_bytes()).unwrap();
 	response(stream, 409);
 	assert_eq!(s.bridge.status().wear, "background");
@@ -470,7 +570,9 @@ fn widget_binding_ack_retry_expiry_and_recipient_rotation() {
 	s.post("/widget", json!({"binding":widget}), "", "", 200);
 	notify("abc", json!([]), 401);
 	let data = s.post("/widget", json!({"binding":widget}), "", "abc", 200);
-	assert_eq!(data["summary"], "Ожидают: 7");
+	assert_eq!(data["title"], "Tern");
+	assert_eq!(data["summary"], "CLAUDE 72% · Ждут: 7");
+	assert_eq!(data["detail"], "RUN 2 · TAB 5 · TG: 3");
 	assert!(!data.to_string().contains("private"));
 	notify("", json!([]), 401);
 	notify("ABC", json!([]), 401);
@@ -512,4 +614,39 @@ fn widget_binding_ack_retry_expiry_and_recipient_rotation() {
 	s.post("/widget", json!({"binding":widget}), "", "next", 200);
 	notify("abc", json!([]), 401);
 	assert_eq!(notify("next", json!([]), 200)["notification"]["available"], false);
+}
+
+#[test]
+fn clock_ticks_preserve_gestures_while_mode_or_review_changes_reject_409() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+
+	// Present call frame at t=00:01 (epoch 10, revision 100) and deliver to glasses.
+	s.present_epoch(100, 10, "call", "CARLY · LIVE  00:01", false, None);
+	assert_eq!(s.poll(&token, 0)["revision"], 100);
+
+	// 1-second clock tick updates title/revision (101) under the SAME interaction_epoch (10).
+	s.present_epoch(101, 10, "call", "CARLY · LIVE  00:02", false, None);
+	// Gesture sent against the previous 1s clock frame (100) MUST succeed (no HTTP 409).
+	s.gesture(&token, 100, 200);
+	assert_eq!(
+		s.bridge.take_gesture(),
+		Some((100, "select".into(), "glasses_r".into(), None))
+	);
+
+	// Another clock tick after delivering 101 keeps both 100 and 101 valid.
+	assert_eq!(s.poll(&token, 100)["revision"], 101);
+	s.present_epoch(102, 10, "call", "CARLY · LIVE  00:03", false, None);
+	s.gesture(&token, 101, 200);
+	assert!(s.bridge.take_gesture().is_some());
+
+	// Mode or review transition strictly rejects stale gestures with HTTP 409.
+	s.present_epoch(103, 10, "call", "CARLY · LIVE  00:03", true, None);
+	s.gesture(&token, 101, 409);
+	assert_eq!(s.poll(&token, 101)["revision"], 103);
+	s.gesture(&token, 103, 200);
+
+	s.present_epoch(104, 11, "queue", "Ждут ответа: 1", false, None);
+	s.gesture(&token, 103, 409);
 }

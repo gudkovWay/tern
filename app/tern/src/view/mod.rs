@@ -106,6 +106,8 @@ mod g2;
 #[cfg(target_os = "android")]
 mod g2_audio;
 #[cfg(any(desktop, target_os = "android"))]
+mod g2_dashboard;
+#[cfg(any(desktop, target_os = "android"))]
 mod g2_queue;
 #[cfg(any(desktop, target_os = "android"))]
 mod g2_ui;

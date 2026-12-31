@@ -1280,8 +1280,28 @@ impl Daemon {
 					self.lens_request(from, id, message);
 				}
 			},
+			OmpRequest::Voice(request) => {
+				#[cfg(desktop)]
+				self.carly_voice_request(from, id, request);
+				#[cfg(not(desktop))]
+				if matches!(request, crate::daemon::omp::VoiceRequest::Start { .. })
+					&& let Some(client) = self.clients.get(&from)
+				{
+					send_omp(
+						&client.conn.tx,
+						id,
+						&OmpReply::Voice(crate::daemon::omp::VoiceReply::Event(
+							crate::daemon::omp::VoiceBridgeEvent::Ended(Some(String::from(
+								"This host cannot bridge live voice",
+							))),
+						)),
+					);
+				}
+			},
 			OmpRequest::Close => {
 				self.lens_close(from, id);
+				#[cfg(desktop)]
+				self.carly_voice_close_holder(|holder| holder == (from, id), None);
 				let Some(client) = self.clients.get_mut(&from) else {
 					return;
 				};
@@ -1378,6 +1398,15 @@ mod mobile {
 				Ok(OmpRequest::Agent(tern_carly::remote::Request::Open(_))) => {
 					let failed = tern_carly::remote::Reply::Failed(why);
 					send_omp(&client.conn.tx, id, &OmpReply::Agent(failed));
+				},
+				Ok(OmpRequest::Voice(crate::daemon::omp::VoiceRequest::Start { .. })) => {
+					send_omp(
+						&client.conn.tx,
+						id,
+						&OmpReply::Voice(crate::daemon::omp::VoiceReply::Event(
+							crate::daemon::omp::VoiceBridgeEvent::Ended(Some(why)),
+						)),
+					);
 				},
 				_ => {},
 			}

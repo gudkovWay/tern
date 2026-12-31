@@ -1,16 +1,31 @@
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk';
 
 export type Wear = 'worn' | 'off' | 'case' | 'charging' | 'unknown' | 'disconnected' | 'background';
-export type Gesture = 'up' | 'down' | 'select' | 'back' | 'exit';
-export type Status = { wear: Wear; ready: boolean; seen: number };
+export type Mode = 'dashboard' | 'queue' | 'call' | 'telegram' | 'pulse' | 'idle';
+export type Gesture = 'up' | 'down' | 'select' | 'back' | 'exit' | 'hold_start' | 'hold_end' | 'menu';
+export type InputSource = 'glasses_r' | 'glasses_l' | 'ring' | 'unknown';
+
+export type Status = {
+   wear: Wear;
+   ready: boolean;
+   seen: number;
+   battery: number | null;
+   ring: boolean;
+};
+
 export type Frame = {
    revision: number;
-   mode: 'idle' | 'call' | 'pulse' | 'read' | 'list';
+   mode: Mode;
    title: string;
    lines: string[];
+   rightLines?: string[];
+   footer?: string;
+   review?: boolean;
    page: number;
    pages: number;
 };
+
+const MODES: readonly Mode[] = ['dashboard', 'queue', 'call', 'telegram', 'pulse', 'idle'];
 
 export class HttpError extends Error {
    constructor(readonly status: number) {
@@ -64,25 +79,58 @@ export async function pair(store: StorageBridge, code: string) {
    return data.token;
 }
 
+function isStringArray(value: unknown): value is string[] {
+   return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+function parseFrame(raw: unknown): Frame {
+   if (!raw || typeof raw !== 'object') throw new Error('frame');
+   const data = raw as Record<string, unknown>;
+   if (typeof data.revision !== 'number' || !Number.isSafeInteger(data.revision) || data.revision < 0 ||
+      typeof data.mode !== 'string' || !MODES.includes(data.mode as Mode) ||
+      typeof data.title !== 'string' || !isStringArray(data.lines) ||
+      typeof data.page !== 'number' || !Number.isSafeInteger(data.page) ||
+      typeof data.pages !== 'number' || !Number.isSafeInteger(data.pages)) {
+      throw new Error('frame');
+   }
+   const frame: Frame = {
+      revision: data.revision,
+      mode: data.mode as Mode,
+      title: data.title,
+      lines: data.lines,
+      page: data.page,
+      pages: data.pages,
+   };
+   if (data.rightLines !== undefined && data.rightLines !== null) {
+      if (!isStringArray(data.rightLines)) throw new Error('frame');
+      frame.rightLines = data.rightLines;
+   }
+   if (data.footer !== undefined && data.footer !== null) {
+      if (typeof data.footer !== 'string') throw new Error('frame');
+      frame.footer = data.footer;
+   }
+   if (data.review !== undefined && data.review !== null) {
+      if (typeof data.review !== 'boolean') throw new Error('frame');
+      frame.review = data.review;
+   }
+   return frame;
+}
+
 export type Link = {
    frame(status: Status): Promise<Frame>;
-   gesture(revision: number, gesture: Gesture): Promise<void>;
+   gesture(revision: number, gesture: Gesture, source: InputSource, index: number | null): Promise<void>;
 };
 
 export function companion(token: string): Link {
    return {
       async frame(status: Status) {
-         const data = (await post('/frame', status, token)) as Frame;
-         if (!data || !Number.isSafeInteger(data.revision) || data.revision < 0 ||
-            !['idle', 'call', 'pulse', 'read', 'list'].includes(data.mode) ||
-            typeof data.title !== 'string' || !Array.isArray(data.lines) ||
-            !data.lines.every(line => typeof line === 'string') ||
-            !Number.isSafeInteger(data.page) || !Number.isSafeInteger(data.pages)) throw new Error('frame');
-         return data;
+         return parseFrame(await post('/frame', status, token));
       },
-      async gesture(revision: number, gesture: Gesture) {
-         const result = await post('/gesture', { revision, gesture }, token);
-         if (!result || typeof result !== 'object' || !('ok' in result) || result.ok !== true) throw new Error('gesture');
+      async gesture(revision: number, gesture: Gesture, source: InputSource = 'unknown', index: number | null = null) {
+         const result = await post('/gesture', { revision, gesture, source, index }, token);
+         if (!result || typeof result !== 'object' || !('ok' in result) || result.ok !== true) {
+            throw new Error('gesture');
+         }
       },
    };
 }

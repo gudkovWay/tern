@@ -17,6 +17,89 @@ use serde_json::Value;
 pub mod lens;
 pub(crate) mod prompt;
 
+/// Base64 serde adapter for compact raw Opus packets inside JSON wire frames.
+mod opus_b64 {
+	use serde::{Deserialize, Deserializer, Serializer};
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
+	const MAX_OPUS_B64_BYTES: usize = 2_048;
+	const MAX_OPUS_BYTES: usize = 1_275;
+
+	pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(&STANDARD.encode(bytes))
+	}
+
+	pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<Vec<u8>, D::Error> {
+		let encoded = String::deserialize(deserializer)?;
+		if encoded.len() > MAX_OPUS_B64_BYTES {
+			return Err(serde::de::Error::custom("encoded opus frame exceeds 2048 bytes"));
+		}
+		let bytes = STANDARD
+			.decode(encoded.as_bytes())
+			.map_err(serde::de::Error::custom)?;
+		if bytes.len() > MAX_OPUS_BYTES {
+			return Err(serde::de::Error::custom("decoded opus frame exceeds 1275 bytes"));
+		}
+		Ok(bytes)
+	}
+}
+
+/// Live voice bridge requests carried on an [`OmpRequest::Voice`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceRequest {
+	/// Start a host-bridged headless WebRTC live voice call (`voice`: empty
+	/// for host/omp default).
+	Start {
+		/// Requested realtime voice name, or empty for default.
+		voice: String,
+	},
+	/// Mute or unmute upstream microphone audio.
+	Mute(bool),
+	/// Stop the active live voice call and tear down the WebRTC peer.
+	Stop,
+	/// Interrupt Carly's current spoken reply (barge-in).
+	Interrupt,
+	/// One upstream 20 ms raw Opus frame from the client microphone.
+	Audio {
+		/// Monotonic frame sequence number.
+		seq:  u32,
+		/// Raw Opus payload bytes (base64 on the wire).
+		#[serde(with = "opus_b64")]
+		opus: Vec<u8>,
+	},
+}
+
+/// Live voice bridge replies carried on an [`OmpReply::Voice`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum VoiceReply {
+	/// One downstream 20 ms raw Opus frame from the remote Realtime WebRTC track.
+	Audio {
+		/// Monotonic frame sequence number.
+		seq:  u32,
+		/// Raw Opus payload bytes (base64 on the wire).
+		#[serde(with = "opus_b64")]
+		opus: Vec<u8>,
+	},
+	/// A lifecycle, phase, transcript, or error event from the voice bridge.
+	Event(VoiceBridgeEvent),
+}
+
+/// Events emitted by the host daemon's live voice bridge for the calling client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum VoiceBridgeEvent {
+	/// Phase update: `"connecting"`, `"listening"`, `"speaking"`, `"working"`,
+	/// `"muted"`, or `"error"`.
+	Phase(String),
+	/// User speech transcript (`(text, is_final)`).
+	Heard(String, bool),
+	/// Carly's spoken transcript (`(text, is_final)`).
+	Said(String, bool),
+	/// The live voice call ended (`Some(error)` when it failed or was rejected).
+	Ended(Option<String>),
+}
+
 /// What a window asks an omp session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OmpRequest {
@@ -45,6 +128,8 @@ pub enum OmpRequest {
 	Lens(lens::Message),
 	/// Conditional structured answer or read-only observation.
 	Prompt(prompt::Request),
+	/// Host-bridged real-time live voice control and 20 ms Opus frames.
+	Voice(VoiceRequest),
 	/// End the session: answers in flight are dropped and a held Carly
 	/// parks.
 	Close,
@@ -67,6 +152,8 @@ pub enum OmpReply {
 	Lens(lens::Message),
 	/// A host observation, never an agent completion.
 	Prompt(prompt::Reply),
+	/// Downstream 20 ms Opus frames and voice lifecycle/transcript events.
+	Voice(VoiceReply),
 }
 
 /// Why a post has no answer (`stencil_git::omp::OmpError` on the host, plus

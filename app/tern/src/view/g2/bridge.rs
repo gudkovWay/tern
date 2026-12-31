@@ -25,14 +25,22 @@ use tokio::sync::oneshot;
 use self::http::{Action, Reply, Request};
 
 const ACCOUNT: &str = "tern-g2-v1";
-const SUMMARY_ACCOUNT: &str = "tern-even-summary-v1";
 const STORE_ERROR: &str = "G2 credential storage unavailable";
 const FRESH: Duration = Duration::from_secs(3);
 const PIN_LIFE: Duration = Duration::from_secs(120);
 const ALERT_LIFE: Duration = Duration::from_secs(300);
 const MAX_GESTURES: usize = 16;
+const SENT_RING_CAP: usize = 3;
 
 type Hash = [u8; 32];
+
+fn ct_eq(a: &Hash, b: &Hash) -> bool {
+	let mut diff = 0u8;
+	for i in 0..32 {
+		diff |= a[i] ^ b[i];
+	}
+	diff == 0
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Credentials {
@@ -66,40 +74,76 @@ struct Pin {
 	attempts: u8,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Frame {
-	pub revision: u64,
-	pub mode:     String,
-	pub title:    String,
-	pub lines:    Vec<String>,
-	pub page:     usize,
-	pub pages:    usize,
+	pub revision:          u64,
+	#[serde(skip)]
+	pub interaction_epoch: u64,
+	pub mode:              String,
+	pub title:             String,
+	pub lines:             Vec<String>,
+	pub right_lines:       Vec<String>,
+	pub footer:            String,
+	pub review:            bool,
+	pub page:              usize,
+	pub pages:             usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WidgetSummary {
+	pub title:   String,
+	pub summary: String,
+	pub detail:  String,
+}
+
+impl Default for WidgetSummary {
+	fn default() -> Self {
+		Self {
+			title:   String::from("Tern"),
+			summary: String::from("Ожидают: 0"),
+			detail:  String::from("Откройте Tern на телефоне"),
+		}
+	}
 }
 
 pub(super) struct Status {
-	pub paired:          bool,
-	pub summary_enabled: bool,
-	pub pin:             String,
-	pub ready:           bool,
-	pub wear:            String,
-	pub seen:            u64,
+	pub paired:  bool,
+	pub pin:     String,
+	pub ready:   bool,
+	pub wear:    String,
+	pub seen:    u64,
+	pub battery: Option<u8>,
+	pub ring:    bool,
+}
+
+struct SentFrame {
+	revision:          u64,
+	interaction_epoch: u64,
+	mode:              String,
+	review:            bool,
+	at:                Instant,
 }
 
 #[derive(Default)]
 struct Lens {
-	last_poll: Option<Instant>,
-	wear:      Option<String>,
-	ready:     bool,
-	seen:      u64,
-	frame:     Option<(Instant, Frame)>,
-	sent:      Option<(u64, Instant)>,
-	gestures:  VecDeque<(u64, String)>,
+	last_poll:   Option<Instant>,
+	wear:        Option<String>,
+	ready:       bool,
+	seen:        u64,
+	battery:     Option<u8>,
+	ring:        bool,
+	#[cfg(target_os = "android")]
+	dirty:       bool,
+	frame:       Option<(Instant, Frame)>,
+	sent_recent: VecDeque<SentFrame>,
+	gestures:    VecDeque<(u64, String, String, Option<usize>)>,
 }
 
 impl Lens {
 	fn clear(&mut self) {
 		self.frame = None;
-		self.sent = None;
+		self.sent_recent.clear();
 		self.seen = 0;
 		self.gestures.clear();
 	}
@@ -108,6 +152,8 @@ impl Lens {
 		if self.last_poll.is_some_and(|t| t.elapsed() >= FRESH) {
 			self.ready = false;
 			self.wear = Some("disconnected".into());
+			self.battery = None;
+			self.ring = false;
 			self.last_poll = None;
 			self.clear();
 		} else if self
@@ -124,19 +170,67 @@ impl Lens {
 		if !self.ready {
 			return;
 		}
-		if self.sent.map(|(revision, _)| revision) != Some(frame.revision) {
+		let same_interaction = self.frame.as_ref().is_some_and(|(_, prev)| {
+			prev.mode == frame.mode
+				&& prev.review == frame.review
+				&& prev.interaction_epoch == frame.interaction_epoch
+		});
+		if !same_interaction {
 			self.gestures.clear();
+			self.sent_recent.clear();
 		}
 		self.frame = Some((Instant::now(), frame));
 	}
 
+	fn record_sent(&mut self, revision: u64, interaction_epoch: u64, mode: String, review: bool) {
+		if self
+			.sent_recent
+			.iter()
+			.any(|s| s.revision == revision && s.interaction_epoch == interaction_epoch)
+		{
+			return;
+		}
+		if self.sent_recent.len() >= SENT_RING_CAP {
+			self.sent_recent.pop_front();
+		}
+		self.sent_recent.push_back(SentFrame {
+			revision,
+			interaction_epoch,
+			mode,
+			review,
+			at: Instant::now(),
+		});
+	}
+
 	fn current(&self, revision: u64) -> bool {
-		self.ready
-			&& self.sent.is_some_and(|(sent, _)| sent == revision)
-			&& self
-				.frame
-				.as_ref()
-				.is_some_and(|(_, frame)| frame.revision == revision)
+		if !self.ready {
+			return false;
+		}
+		let Some((_, frame)) = &self.frame else {
+			return false;
+		};
+		self.sent_recent.iter().any(|s| {
+			s.revision == revision
+				&& s.interaction_epoch == frame.interaction_epoch
+				&& s.mode == frame.mode
+				&& s.review == frame.review
+		})
+	}
+
+	fn can_gesture(&self, revision: u64, accepted: Instant) -> bool {
+		if !self.ready {
+			return false;
+		}
+		let Some((_, frame)) = &self.frame else {
+			return false;
+		};
+		self.sent_recent.iter().any(|s| {
+			s.revision == revision
+				&& s.interaction_epoch == frame.interaction_epoch
+				&& s.mode == frame.mode
+				&& s.review == frame.review
+				&& accepted >= s.at
+		})
 	}
 }
 
@@ -148,6 +242,7 @@ struct Alert {
 #[derive(Default)]
 struct Widget {
 	waiting:      usize,
+	summary:      WidgetSummary,
 	last_binding: Option<Instant>,
 	pending:      Option<Alert>,
 	finished:     VecDeque<String>,
@@ -169,9 +264,10 @@ impl Widget {
 		}
 	}
 
-	fn present(&mut self, waiting: usize, event: Option<&str>, key: Hash) {
+	fn present(&mut self, waiting: usize, alert: Option<&str>, summary: WidgetSummary, key: Hash) {
 		self.waiting = waiting;
-		let Some(event) = event.filter(|id| !id.is_empty() && waiting > 0) else {
+		self.summary = summary;
+		let Some(event) = alert.filter(|id| !id.is_empty() && waiting > 0) else {
 			self.pending = None;
 			return;
 		};
@@ -215,8 +311,6 @@ impl Widget {
 
 #[derive(Default)]
 struct State {
-	summary_key: Option<Hash>,
-	summary:     Option<(Instant, usize)>,
 	credentials: Option<Credentials>,
 	pin:         Option<Pin>,
 	lens:        Lens,
@@ -224,20 +318,6 @@ struct State {
 }
 
 impl State {
-	fn summary(&self) -> Reply {
-		let text = match self.summary {
-			Some((at, n)) if at.elapsed() < FRESH => {
-				format!("Tern · Ждут ответа: {n}. Для управления начни звонок с Carly.")
-			},
-			Some((at, n)) if at.elapsed() < Duration::from_secs(60) => format!(
-				"Tern · {} с назад ждали ответа: {n}. Открой Tern для обновления.",
-				at.elapsed().as_secs()
-			),
-			_ => String::from("Нет свежей сводки. Проверь подключение Tern к компьютеру."),
-		};
-		Reply::json(&json!({"choices":[{"message":{"role":"assistant","content":text}}]}))
-	}
-
 	fn expire_pin(&mut self) {
 		if self
 			.pin
@@ -271,7 +351,7 @@ impl Shared {
 			if accepted < pin.issued {
 				return Err(401);
 			}
-			if hash(code) != hash(&pin.code) {
+			if !ct_eq(&hash(code), &hash(&pin.code)) {
 				pin.attempts -= 1;
 				if pin.attempts == 0 {
 					state.pin = None;
@@ -298,7 +378,7 @@ impl Shared {
 	) -> Result<Reply, u16> {
 		let mut state = self.state.lock();
 		let mut credentials = state.credentials.ok_or(401u16)?;
-		if credentials.widget != hash(binding) {
+		if !ct_eq(&credentials.widget, &hash(binding)) {
 			return Err(401);
 		}
 		if recipient.is_some() {
@@ -308,9 +388,14 @@ impl Shared {
 			state.widget.last_binding = Some(accepted);
 		}
 		drop(state);
-		if recipient.is_some() && recipient != credentials.recipient {
+		if let Some(new_recipient) = recipient
+			&& credentials
+				.recipient
+				.as_ref()
+				.is_none_or(|old| !ct_eq(old, &new_recipient))
+		{
 			let replaced = credentials.recipient.is_some();
-			credentials.recipient = recipient;
+			credentials.recipient = Some(new_recipient);
 			save(store, credentials)?;
 			let mut state = self.state.lock();
 			if replaced {
@@ -318,13 +403,17 @@ impl Shared {
 			}
 			state.credentials = Some(credentials);
 		}
-		let waiting = self.state.lock().widget.waiting;
-		Ok(Reply::json(&json!({"title":"Tern", "summary":format!("Ожидают: {waiting}"),
-			"detail":"Откройте Tern на телефоне"})))
+		let summary = self.state.lock().widget.summary.clone();
+		Ok(Reply::json(&json!({
+			"title": summary.title,
+			"summary": summary.summary,
+			"detail": summary.detail,
+		})))
 	}
 
 	fn handle(&self, request: Request, stream: &tokio::net::TcpStream) {
-		let Request { accepted, action, bearer, recipient } = request;
+		let Request { accepted, action, bearer, recipient, origin } = request;
+		let origin = origin.as_deref();
 		let mut wake = false;
 		let mut sent = None;
 		// The socket is writable. Commit each small response with one nonblocking
@@ -333,14 +422,6 @@ impl Shared {
 		let creds = state.credentials;
 		let reply = match action {
 			Action::Preflight => Reply::empty(204),
-			Action::Models | Action::Summary if bearer.is_none() || bearer != state.summary_key => {
-				Reply::empty(401)
-			},
-			Action::Models => Reply::json(&json!({"object":"list", "data":[{"id":"tern-summary"}]})),
-			Action::Summary => {
-				wake = true;
-				state.summary()
-			},
 			// Serialize credential changes through the final write without
 			// holding the UI's status/present mutex over key store I/O.
 			Action::Pair { code } => {
@@ -350,9 +431,13 @@ impl Shared {
 				self
 					.redeem(&store, &code, accepted)
 					.unwrap_or_else(Reply::empty)
-					.send(stream);
+					.send(stream, origin);
 				drop(store);
 				if active {
+					#[cfg(target_os = "android")]
+					{
+						self.state.lock().lens.dirty = true;
+					}
 					self.wake.wake();
 				}
 				return;
@@ -363,73 +448,111 @@ impl Shared {
 				self
 					.widget(&store, &binding, recipient, accepted)
 					.unwrap_or_else(Reply::empty)
-					.send(stream);
+					.send(stream, origin);
 				return;
 			},
 			Action::Notify { received_ids } => {
-				if recipient.is_some()
-					&& recipient == creds.and_then(|c| c.recipient)
-					&& !state.widget.last_binding.is_some_and(|t| accepted < t)
-				{
+				let recipient_ok = match (recipient.as_ref(), creds.and_then(|c| c.recipient)) {
+					(Some(got), Some(expected)) => ct_eq(got, &expected),
+					_ => false,
+				};
+				if recipient_ok && !state.widget.last_binding.is_some_and(|t| accepted < t) {
 					state.widget.notify(received_ids)
 				} else {
 					Reply::empty(401)
 				}
 			},
-			_ if !creds.is_some_and(|c| Some(c.lens) == bearer) => Reply::empty(401),
-			Action::Frame { wear, ready, seen } => {
-				wake = true;
+			_ if !match (creds, bearer.as_ref()) {
+				(Some(c), Some(got)) => ct_eq(&c.lens, got),
+				_ => false,
+			} => Reply::empty(401),
+			Action::Frame { wear, ready, seen, battery, ring } => {
 				let lens = &mut state.lens;
 				lens.expire();
 				if lens.last_poll.is_some_and(|t| accepted < t) {
 					Reply::empty(409)
 				} else {
+					let prev_ready = lens.ready;
+					let prev_battery = lens.battery;
+					let prev_ring = lens.ring;
+					let prev_seen = lens.seen;
+					let wear_changed = lens.wear.as_deref() != Some(wear.as_str());
+
 					lens.last_poll = Some(accepted);
 					lens.ready = ready && wear == "worn";
 					lens.wear = Some(wear);
+					lens.battery = battery;
+					lens.ring = ring;
 					if !lens.ready {
 						lens.clear();
 					}
 					lens.seen = if lens
-						.sent
-						.is_some_and(|(revision, at)| revision == seen && accepted >= at)
+						.sent_recent
+						.iter()
+						.any(|s| s.revision == seen && accepted >= s.at)
 					{
 						seen
 					} else {
 						0
 					};
+					let state_changed = wear_changed
+						|| lens.ready != prev_ready
+						|| lens.battery != prev_battery
+						|| lens.ring != prev_ring
+						|| lens.seen != prev_seen
+						|| (lens.frame.is_none() && lens.ready);
+					wake = state_changed;
+					#[cfg(target_os = "android")]
+					if state_changed {
+						lens.dirty = true;
+					}
 					if let Some((_, frame)) = &lens.frame {
-						sent = Some(frame.revision);
+						sent = Some((
+							frame.revision,
+							frame.interaction_epoch,
+							frame.mode.clone(),
+							frame.review,
+						));
 						Reply::json(frame)
 					} else {
-						Reply::json(
-							&json!({"revision":0,"mode":"idle","title":"","lines":[],"page":0,"pages":0}),
-						)
+						Reply::json(&json!({
+							"revision": 0,
+							"mode": "idle",
+							"title": "",
+							"lines": [],
+							"rightLines": [],
+							"footer": "",
+							"review": false,
+							"page": 0,
+							"pages": 0,
+						}))
 					}
 				}
 			},
-			Action::Gesture { revision, gesture } => {
-				wake = true;
+			Action::Gesture { revision, gesture, source, index } => {
 				let lens = &mut state.lens;
 				lens.expire();
-				if !lens.current(revision) || lens.sent.is_some_and(|(_, at)| accepted < at) {
+				if !lens.can_gesture(revision, accepted) {
 					Reply::empty(409)
 				} else if lens.gestures.len() == MAX_GESTURES {
 					Reply::empty(429)
 				} else {
-					lens.gestures.push_back((revision, gesture));
+					lens.gestures.push_back((revision, gesture, source, index));
+					wake = true;
+					#[cfg(target_os = "android")]
+					{
+						lens.dirty = true;
+					}
 					Reply::json(&json!({"ok":true}))
 				}
 			},
 		};
-		if reply.send(stream)
-			&& let Some(revision) = sent
-			&& !state
-				.lens
-				.sent
-				.is_some_and(|(previous, _)| previous == revision)
+		if reply.send(stream, origin)
+			&& let Some((revision, interaction_epoch, mode, review)) = sent
 		{
-			state.lens.sent = Some((revision, Instant::now()));
+			state
+				.lens
+				.record_sent(revision, interaction_epoch, mode, review);
 		}
 		drop(state);
 		if wake {
@@ -459,13 +582,8 @@ impl Bridge {
 			.map(|data| serde_json::from_slice(&data))
 			.transpose()
 			.map_err(|_| STORE_ERROR)?;
-		let summary_key = store
-			.get(SUMMARY_ACCOUNT)
-			.map_err(|_| STORE_ERROR)?
-			.map(|data| Hash::try_from(data).map_err(|_| STORE_ERROR))
-			.transpose()?;
 		let shared = Arc::new(Shared {
-			state: Mutex::new(State { credentials, summary_key, ..State::default() }),
+			state: Mutex::new(State { credentials, ..State::default() }),
 			store: Mutex::new(store),
 			wake,
 		});
@@ -486,24 +604,6 @@ impl Bridge {
 		Ok(Self { shared, stop: Some(stop), worker: Some(worker) })
 	}
 
-	/// A separate, revocable token for a content-free, read-only adapter.
-	/// Neither the preview site nor a paired plugin can mint one.
-	pub(super) fn issue_summary(&self) -> Result<String, String> {
-		let token = hex::encode(&random::<32>()?);
-		let key = hash(&token);
-		let store = self.shared.store.lock();
-		store.set(SUMMARY_ACCOUNT, &key).map_err(|_| STORE_ERROR)?;
-		self.shared.state.lock().summary_key = Some(key);
-		Ok(token)
-	}
-
-	pub(super) fn revoke_summary(&self) -> Result<(), String> {
-		let store = self.shared.store.lock();
-		store.delete(SUMMARY_ACCOUNT).map_err(|_| STORE_ERROR)?;
-		self.shared.state.lock().summary_key = None;
-		Ok(())
-	}
-
 	pub(super) fn pair(&self) -> Result<String, String> {
 		let code = pin()?;
 		let store = self.shared.store.lock();
@@ -516,12 +616,11 @@ impl Bridge {
 		Ok(code)
 	}
 
-	/// Revocation must also work after "Текст на линзах" stopped the
-	/// listener, including if something else now holds its port.
+	/// Revocation must also work after Even G2 stopped the listener,
+	/// including if something else now holds its port.
 	#[cfg(target_os = "android")]
 	pub(super) fn forget() -> Result<(), String> {
 		let store = stencil_secrets::secrets();
-		store.delete(SUMMARY_ACCOUNT).map_err(|_| STORE_ERROR)?;
 		store
 			.delete(ACCOUNT)
 			.map(|_| ())
@@ -531,7 +630,6 @@ impl Bridge {
 	pub(super) fn unpair(&self) -> Result<(), String> {
 		let store = self.shared.store.lock();
 		*self.shared.state.lock() = State::default();
-		store.delete(SUMMARY_ACCOUNT).map_err(|_| STORE_ERROR)?;
 		store.delete(ACCOUNT).map_err(|_| STORE_ERROR.to_owned())?;
 		Ok(())
 	}
@@ -541,36 +639,65 @@ impl Bridge {
 		state.expire_pin();
 		state.lens.expire();
 		Status {
-			paired:          state.credentials.is_some(),
-			summary_enabled: state.summary_key.is_some(),
-			pin:             state
+			paired:  state.credentials.is_some(),
+			pin:     state
 				.pin
 				.as_ref()
 				.map(|p| p.code.clone())
 				.unwrap_or_default(),
-			ready:           state.lens.ready,
-			wear:            state.lens.wear.clone().unwrap_or_else(|| "unknown".into()),
-			seen:            state.lens.seen,
+			ready:   state.lens.ready,
+			wear:    state.lens.wear.clone().unwrap_or_else(|| "unknown".into()),
+			seen:    state.lens.seen,
+			battery: state.lens.battery,
+			ring:    state.lens.ring,
 		}
 	}
 
-	pub(super) fn present(&self, frame: Frame, waiting: usize, alert: Option<&str>, online: bool) {
+	pub(super) fn present(
+		&self,
+		frame: Frame,
+		waiting: usize,
+		alert: Option<&str>,
+		widget: WidgetSummary,
+	) {
 		let mut state = self.shared.state.lock();
-		state.summary = online.then(|| (Instant::now(), waiting));
 		if let Some(credentials) = state.credentials {
 			state.lens.present(frame);
-			state.widget.present(waiting, alert, credentials.widget);
+			state.widget.present(waiting, alert, widget, credentials.widget);
 		}
 	}
 
-	pub(super) fn take_gesture(&self) -> Option<(u64, String)> {
+	pub(super) fn take_gesture(&self) -> Option<(u64, String, String, Option<usize>)> {
 		let mut state = self.shared.state.lock();
 		let lens = &mut state.lens;
 		lens.expire();
 		lens
 			.gestures
 			.pop_front()
-			.filter(|(revision, _)| lens.current(*revision))
+			.filter(|(revision, ..)| lens.current(*revision))
+	}
+
+	/// Refreshes the active frame timestamp without cloning or rewriting its
+	/// payload. Returns `false` if no active frame is present.
+	#[cfg(target_os = "android")]
+	pub(super) fn touch(&self) -> bool {
+		let mut state = self.shared.state.lock();
+		state.lens.expire();
+		if let Some((at, _)) = &mut state.lens.frame {
+			*at = Instant::now();
+			true
+		} else {
+			false
+		}
+	}
+
+	/// Returns `true` if a gesture or wear/status transition arrived since last
+	/// checked.
+	#[cfg(target_os = "android")]
+	pub(super) fn take_dirty(&self) -> bool {
+		let mut state = self.shared.state.lock();
+		let dirty = std::mem::take(&mut state.lens.dirty) || !state.lens.gestures.is_empty();
+		dirty
 	}
 }
 

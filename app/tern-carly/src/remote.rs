@@ -71,6 +71,17 @@ pub enum Request {
 		/// The mutations, in order.
 		ops: Vec<schedule::Op>,
 	},
+	/// Connect a caller-owned WebRTC live voice peer (`live_connect`).
+	VoiceConnect {
+		/// The headless WebRTC peer's SDP offer.
+		sdp_offer: String,
+		/// The realtime voice name (`sol`, `maple`, …); empty: omp's setting.
+		voice:     String,
+	},
+	/// Mute or unmute the active live voice session.
+	VoiceMute(bool),
+	/// Stop the active live voice session.
+	VoiceStop,
 }
 
 /// How a window holds its hosted Carly ([`Request::Open`]).
@@ -182,6 +193,9 @@ mod tests {
 			Request::Answer { id: String::from("h-1"), answer: Answer::ok("done") },
 			Request::SetHeartbeat(None),
 			Request::Schedule { seq: 2, ops: vec![schedule::Op::Remove(TaskId(3))] },
+			Request::VoiceConnect { sdp_offer: String::from("v=0\r\n"), voice: String::from("sol") },
+			Request::VoiceMute(true),
+			Request::VoiceStop,
 		];
 		for request in requests {
 			let text = serde_json::to_string(&request).unwrap();

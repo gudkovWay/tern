@@ -17,13 +17,25 @@ use super::{
 
 const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/g2.css");
 
+#[derive(PartialEq, Eq)]
+struct BarStamp {
+	show:    bool,
+	live:    bool,
+	muted:   bool,
+	wearing: bool,
+	open:    bool,
+	elapsed: u64,
+	target:  String,
+	pill:    Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Ui {
 	bar:         Option<NodeId>,
+	bar_stamp:   Option<BarStamp>,
 	entry:       Option<NodeId>,
 	popup:       Option<PopoverHandle>,
-	settings:    bool,
-	call:        Option<(NodeId, NodeId, NodeId)>,
+	call:        Option<(NodeId, NodeId, NodeId, NodeId)>,
 	preferences: Option<NodeId>,
 }
 
@@ -32,9 +44,6 @@ enum Click {
 	Call,
 	Settings,
 	Close,
-	Command(&'static str),
-	Question(usize),
-	Option(usize),
 	Act(Action),
 }
 
@@ -48,26 +57,14 @@ fn bind(doc: &mut Document, root: NodeId) {
 		super::defer(doc, move |app| match click {
 			Click::Call if phone::on(app) => open_phone(app),
 			Click::Settings if phone::on(app) => settings_phone(app),
-			Click::Call => popup(app, false),
-			Click::Settings => popup(app, true),
+			Click::Call | Click::Settings => popup(app),
 			Click::Close => close_popup(app),
-			Click::Command(words) => command(app, seen, words.into()),
-			Click::Question(n) => command(app, seen, format!("вопрос {n}")),
-			Click::Option(n) => command(app, seen, format!("выбрать вариант {n}")),
 			Click::Act(action) => {
 				g2::act(app, seen, action);
-				sync(app);
 			},
 		});
 		true
 	});
-}
-
-fn command(app: &mut Tern, seen: g2::Selection, words: String) {
-	if g2::model(app).live {
-		g2::act(app, seen, Action::Command(words));
-		sync(app);
-	}
 }
 
 pub(super) fn mount(app: &mut Tern) {
@@ -80,6 +77,7 @@ pub(super) fn mount(app: &mut Tern) {
 	let doc = &mut app.ui;
 	let bar = doc.create(Tag::Div);
 	doc.add_class(bar, "g2-bar");
+	doc.set_attr(bar, "hidden", true);
 	doc.append(parent, bar);
 	doc.attach_component_sheets(bar, "tn-g2-bar", &[SHEET]);
 	bind(doc, bar);
@@ -111,7 +109,12 @@ fn open_phone(app: &mut Tern) {
 			.on_close(|app| app.g2_ui.call = None),
 		|app, parts| {
 			bind(&mut app.ui, parts.root);
-			app.g2_ui.call = Some((parts.root, parts.page, parts.foot));
+			let gear = ui!(retain &mut app.ui, parts.root =>
+				<button class="g2-gear tp-press" type="button" aria-label="Настройки Even G2"
+					title="Настройки Even G2" on:click={Click::Settings}><i:gear/></button>
+			);
+			app.ui.insert_before(parts.end, gear, Some(parts.done));
+			app.g2_ui.call = Some((parts.root, parts.page, parts.foot, gear));
 			sync(app);
 		},
 	);
@@ -156,43 +159,42 @@ fn close_popup(app: &mut Tern) {
 	if let Some(handle) = app.g2_ui.popup.take() {
 		handle.close(&mut app.ui);
 	}
-	app.g2_ui.settings = false;
 	sync(app);
 }
 
-fn popup(app: &mut Tern, settings: bool) {
+fn popup(app: &mut Tern) {
 	let Some(bar) = app.g2_ui.bar else { return };
 	if app.g2_ui.popup.is_some() {
-		if app.g2_ui.settings == settings {
-			close_popup(app);
-			return;
-		}
-	} else {
-		let side = if widgets::at_top(app) {
-			Side::Below
-		} else {
-			Side::Above
-		};
-		let pop = Popover::new()
-			.anchor(PopoverAnchor::Node(bar))
-			.prefer(side)
-			.dismiss(PopoverDismiss::Light { invoker: Some(bar) })
-			.focus(PopoverFocus::Restore)
-			.role("dialog", "Carly · Even G2")
-			.open_window_with(&mut app.ui, |doc| super::defer(doc, close_popup));
-		app.ui.add_class(pop.root, "g2-pop");
-		app.ui
-			.attach_component_sheets(pop.root, "tn-g2-pop", &[SHEET]);
-		app.ui.set_focus_boundary(pop.root, true);
-		bind(&mut app.ui, pop.root);
-		app.g2_ui.popup = Some(pop);
+		close_popup(app);
+		return;
 	}
-	app.g2_ui.settings = settings;
+	let side = if widgets::at_top(app) {
+		Side::Below
+	} else {
+		Side::Above
+	};
+	let pop = Popover::new()
+		.anchor(PopoverAnchor::Node(bar))
+		.prefer(side)
+		.dismiss(PopoverDismiss::Light { invoker: Some(bar) })
+		.focus(PopoverFocus::Restore)
+		.role("dialog", "Carly · Even G2")
+		.open_window_with(&mut app.ui, |doc| super::defer(doc, close_popup));
+	app.ui.add_class(pop.root, "g2-pop");
+	app.ui
+		.attach_component_sheets(pop.root, "tn-g2-pop", &[SHEET]);
+	app.ui.set_focus_boundary(pop.root, true);
+	bind(&mut app.ui, pop.root);
+	app.g2_ui.popup = Some(pop);
 	sync(app);
 	if let Some(pop) = app.g2_ui.popup {
 		app.ui.set_scroll(pop.root, 0.0, 0.0);
 		app.ui.focus(pop.root);
 	}
+}
+
+fn bar_visible(m: &Model) -> bool {
+	m.live || (m.online && hw_pill_text(m).is_some())
 }
 
 fn clock(seconds: u64) -> String {
@@ -215,41 +217,86 @@ fn mute_label(muted: bool) -> &'static str {
 	}
 }
 
+fn hw_pill_text(m: &Model) -> Option<String> {
+	let show = m.wearing
+		|| (m.lens
+			&& m.paired
+			&& matches!(m.wear.as_str(), "Надеты" | "Подключение…" | "Сняты" | "В футляре" | "На зарядке"));
+	if !show {
+		return None;
+	}
+	let mut label = if m.wearing {
+		String::from("● G2")
+	} else {
+		String::from("G2")
+	};
+	if let Some(pct) = m.battery {
+		label.push_str(&format!(" {pct}%"));
+	}
+	if m.ring {
+		label.push_str(" · R1");
+	}
+	Some(label)
+}
+
 pub(super) fn sync(app: &mut Tern) {
 	let phone = phone::on(app);
 	if phone && app.g2_ui.call.is_none() && app.g2_ui.entry.is_none() && app.g2_ui.popup.is_none() {
 		return;
 	}
 	if let Some(bar) = app.g2_ui.bar.filter(|_| !phone) {
-		let model = g2::model(app);
-		let (live, muted, wearing) = (model.live, model.muted, model.wearing);
-		let time = live.then(|| clock(model.elapsed_sec));
-		let wear = model.wear.clone();
-		let target = live.then(|| model.target.clone());
+		let m = g2::model(app);
+		let pill = hw_pill_text(m);
+		let show_bar = m.live || (m.online && pill.is_some());
 		let open = app.g2_ui.popup.is_some();
-		let settings = app.g2_ui.settings;
-		let doc = &mut app.ui;
-		ui!(retain doc, bar =>
-			<div class="g2-strip" class:live={live} on:pointerdown={|_, ev| ev.keep_focus()}>
-				<button class="g2-badge" class:on={wearing} type="button" aria-haspopup="dialog"
-					aria-expanded={flag(open && settings)} title="Even G2 · Проекция и настройки" on:click={Click::Settings}>
-					<span>"G2"</span>
-					if !wear.is_empty() { <span class="g2-wear">{wear}</span> }
-				</button>
-				<button class="g2-line" type="button" aria-haspopup="dialog" aria-expanded={flag(open && !settings)}
-					title="Звонок с Carly" on:click={Click::Call}>
-					<i:sparkle/><span>"Carly"</span>
-					if let Some(target) = target.filter(|t| !t.is_empty()) { <span class="g2-target">{target}</span> }
-					if let Some(time) = time { <span>{time}</span> }
-				</button>
-				if live {
-					<button type="button" class="g2-mic" class:off={muted} title={mute_label(muted)}
-						aria-label={mute_label(muted)} aria-pressed={flag(muted)} on:click={Click::Act(Action::Mute(!muted))}><i:mic/></button>
-					<button type="button" class="g2-end" title="Завершить звонок" aria-label="Завершить звонок"
-						on:click={Click::Act(Action::End)}><i:stop/></button>
-				}
-			</div>
-		);
+		let stamp = BarStamp {
+			show: show_bar,
+			live: m.live,
+			muted: m.muted,
+			wearing: m.wearing,
+			open,
+			elapsed: if m.live { m.elapsed_sec } else { 0 },
+			target: if m.live { m.target.clone() } else { String::new() },
+			pill,
+		};
+		if !show_bar && app.g2_ui.popup.is_some() {
+			close_popup(app);
+		}
+		if app.g2_ui.bar_stamp.as_ref() != Some(&stamp) {
+			if !stamp.show {
+				app.ui.set_attr(bar, "hidden", true);
+			} else {
+				app.ui.set_attr(bar, "hidden", false);
+				let (live, muted, wearing) = (stamp.live, stamp.muted, stamp.wearing);
+				let time = live.then(|| clock(stamp.elapsed));
+				let target = live.then(|| stamp.target.clone());
+				let pill = stamp.pill.clone();
+				let doc = &mut app.ui;
+				ui!(retain doc, bar =>
+					<div class="g2-strip" class:live={live} on:pointerdown={|_, ev| ev.keep_focus()}>
+						if let Some(pill) = pill {
+							<button class="g2-badge" class:on={wearing} type="button" aria-haspopup="dialog"
+								aria-expanded={flag(open)} title="Even G2" on:click={Click::Call}>
+								<span>{pill}</span>
+							</button>
+						}
+						if live {
+							<button class="g2-line" type="button" aria-haspopup="dialog" aria-expanded={flag(open)}
+								title="Звонок с Carly" on:click={Click::Call}>
+								<i:sparkle/><span>"Carly"</span>
+								if let Some(target) = target.filter(|t| !t.is_empty()) { <span class="g2-target">{target}</span> }
+								if let Some(time) = time { <span>{time}</span> }
+							</button>
+							<button type="button" class="g2-mic" class:off={muted} title={mute_label(muted)}
+								aria-label={mute_label(muted)} aria-pressed={flag(muted)} on:click={Click::Act(Action::Mute(!muted))}><i:mic/></button>
+							<button type="button" class="g2-end" title="Завершить звонок" aria-label="Завершить звонок"
+								on:click={Click::Act(Action::End)}><i:stop/></button>
+						}
+					</div>
+				);
+			}
+			app.g2_ui.bar_stamp = Some(stamp);
+		}
 	}
 	if let Some(entry) = app.g2_ui.entry {
 		let m = g2::model(app);
@@ -267,29 +314,32 @@ pub(super) fn sync(app: &mut Tern) {
 		);
 	}
 	if let Some(pop) = app.g2_ui.popup {
-		if phone || widgets::hidden(app) != Some(false) || widgets::editing(app) {
+		let visible = bar_visible(g2::model(app));
+		if phone || !visible || widgets::hidden(app) != Some(false) || widgets::editing(app) {
 			close_popup(app);
 			return;
 		}
 		let m = g2::model(app).clone();
 		let held = app.ui.focused_within(pop.root).is_some();
-		panel::desktop(&mut app.ui, pop.root, &m, app.g2_ui.settings);
+		panel::desktop(&mut app.ui, pop.root, &m);
 		if held && app.ui.focused().is_none() {
 			app.ui.focus(pop.root);
 		}
 	}
-	if let Some((root, page, foot)) = app.g2_ui.call {
+	if let Some((root, page, foot, gear)) = app.g2_ui.call {
 		let held = app.ui.focused_within(root).is_some();
 		let m = g2::model(app).clone();
+		let in_settings = app.g2_ui.preferences.is_some();
+		app.ui.set_attr(gear, "hidden", in_settings);
 		panel::call(&mut app.ui, page, &m, true);
-		let controls = m.live || app.g2_ui.preferences.is_none();
+		let controls = m.live || !in_settings;
 		app.ui.set_attr(foot, "hidden", !controls);
 		app.ui.toggle_class(root, "has-foot", controls);
 		if controls {
 			panel::controls(&mut app.ui, foot, &m, true);
 		}
 		if let Some(settings) = app.g2_ui.preferences {
-			panel::settings(&mut app.ui, settings, &m, true);
+			panel::settings(&mut app.ui, settings, &m);
 		}
 		if held && app.ui.focused().is_none() {
 			app.ui.focus(root);

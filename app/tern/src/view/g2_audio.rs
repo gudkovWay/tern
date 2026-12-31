@@ -1,4 +1,5 @@
-//! Android's foreground call and the separate dictation activity indicator.
+//! Android's full-duplex 48 kHz voice call service, dictation indicator, and
+//! RAM-only AyuGram/Telegram notification listener JNI bindings.
 
 use std::{ffi::c_void, sync::OnceLock};
 
@@ -8,7 +9,7 @@ use jni::{
 };
 use stencil_platform::android;
 
-pub(super) use super::g2::audio::{Recording, Status};
+pub(super) use super::g2::audio::{Recording, Status, TelegramNotice};
 
 fn with_activity<T>(
 	f: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
@@ -35,22 +36,32 @@ extern "system" fn wake(_env: EnvUnowned<'_>, _class: JClass<'_>) {
 	}
 }
 
+/// Ensures `nativeCarlyCallWake` is registered even before a call starts
+/// (e.g. so incoming AyuGram notices wake the G2 bridge promptly).
+pub fn register_wake(waker: stencil_thread::Wake) {
+	if WAKE.get().is_some() {
+		return;
+	}
+	let _ = with_activity(|env, activity| {
+		let class = env.get_object_class(activity)?;
+		// SAFETY: StencilActivity.nativeCarlyCallWake is static void, no args.
+		unsafe {
+			env.register_native_methods(class, &[NativeMethod::from_raw_parts(
+				jni_str!("nativeCarlyCallWake"),
+				jni_str!("()V"),
+				wake as *mut c_void,
+			)])?;
+		}
+		let _ = WAKE.set(waker);
+		Ok(())
+	});
+}
+
 /// Requests a new call from the visible unlocked activity. The service reports
 /// asynchronous capture or routing failures in `status`.
 pub fn start(waker: stencil_thread::Wake) -> Result<(), String> {
+	register_wake(waker);
 	let reply = with_activity(|env, activity| {
-		if WAKE.get().is_none() {
-			let class = env.get_object_class(activity)?;
-			// SAFETY: StencilActivity.nativeCarlyCallWake is static void, no args.
-			unsafe {
-				env.register_native_methods(class, &[NativeMethod::from_raw_parts(
-					jni_str!("nativeCarlyCallWake"),
-					jni_str!("()V"),
-					wake as *mut c_void,
-				)])?;
-			}
-			let _ = WAKE.set(waker);
-		}
 		let raw = env
 			.call_method(activity, jni_str!("carlyCallStart"), jni_sig!("()Ljava/lang/String;"), &[])?
 			.l()?;
@@ -84,28 +95,23 @@ pub fn mute(on: bool) {
 	control("mute", i32::from(on), "");
 }
 
-pub fn speak(text: &str) {
-	control("speak", 0, text);
-}
-
-pub fn silence() {
-	control("silence", 0, "");
-}
-
-pub fn volume(delta: i32) {
-	control("volume", delta, "");
-}
-
-pub fn cue() {
-	control("cue", 0, "");
-}
-
-pub fn selection(revision: u64) {
-	control("selection", 0, &revision.to_string());
+/// Instant barge-in flush of Android's streaming `AudioTrack` playback buffer.
+pub fn flush() {
+	control("flush", 0, "");
 }
 
 pub fn quiet_notices(quiet: bool) {
 	control("quiet", i32::from(quiet), "");
+}
+
+/// Immediately wipes the RAM-only AyuGram/Telegram notification ring.
+pub fn clear_telegram() {
+	control("clear_telegram", 0, "");
+}
+
+/// Tells `TelegramNoticeService` whether Even G2 lens mirroring is active.
+pub fn telegram_active(on: bool) {
+	control("telegram_active", i32::from(on), "");
 }
 
 /// Only explicit taps on the unlocked Android setup page call this.
@@ -116,14 +122,6 @@ pub fn copy_even(value: &str) -> bool {
 			JValue::Object(&value),
 		])?
 		.z()
-	})
-	.unwrap_or(false)
-}
-
-pub fn headset_available() -> bool {
-	with_activity(|env, activity| {
-		env.call_method(activity, jni_str!("carlyHeadsetAvailable"), jni_sig!("()Z"), &[])?
-			.z()
 	})
 	.unwrap_or(false)
 }
@@ -159,11 +157,11 @@ pub fn recording() -> Option<Recording> {
 	snapshot(true).ok().flatten()
 }
 
-/// Consumes one completed 16 kHz mono signed PCM16LE utterance, oldest first.
-pub fn take_pcm() -> Option<Vec<u8>> {
+/// Drains queued 48 kHz mono 20 ms PCM16LE capture frames (concatenated).
+pub fn take_frames() -> Option<Vec<u8>> {
 	with_activity(|env, activity| {
 		let raw = env
-			.call_method(activity, jni_str!("carlyCallTakePcm"), jni_sig!("()[B"), &[])?
+			.call_method(activity, jni_str!("carlyCallTakeFrames"), jni_sig!("()[B"), &[])?
 			.l()?;
 		if raw.is_null() {
 			return Ok(None);
@@ -173,4 +171,74 @@ pub fn take_pcm() -> Option<Vec<u8>> {
 	})
 	.ok()
 	.flatten()
+}
+
+/// Writes decoded 48 kHz mono PCM16LE frames to Android's low-latency playback
+/// buffer.
+pub fn write_playback(pcm: &[u8]) {
+	if pcm.is_empty() {
+		return;
+	}
+	let result = with_activity(|env, activity| {
+		let arr = env.byte_array_from_slice(pcm)?;
+		env.call_method(
+			activity,
+			jni_str!("carlyCallWritePlayback"),
+			jni_sig!("([B)V"),
+			&[JValue::Object(&arr)],
+		)?;
+		Ok(())
+	});
+	if let Err(error) = result {
+		tracing::warn!(%error, "Android call writePlayback failed");
+	}
+}
+
+/// Reads the RAM-only AyuGram/Telegram notices (newest first).
+pub fn telegram_notices() -> Vec<TelegramNotice> {
+	let json = with_activity(|env, activity| {
+		let raw = env
+			.call_method(
+				activity,
+				jni_str!("g2TelegramNotices"),
+				jni_sig!("()Ljava/lang/String;"),
+				&[],
+			)?
+			.l()?;
+		if raw.is_null() {
+			return Ok(None);
+		}
+		Ok(Some(env.cast_local::<JString>(raw)?.to_string()))
+	})
+	.ok()
+	.flatten();
+	json
+		.and_then(|text| serde_json::from_str::<Vec<TelegramNotice>>(&text).ok())
+		.unwrap_or_default()
+}
+
+pub fn telegram_enabled() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("g2TelegramEnabled"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Monotonic change counter for the RAM-only AyuGram/Telegram notice ring.
+pub fn telegram_epoch() -> u64 {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("g2TelegramEpoch"), jni_sig!("()J"), &[])?
+			.j()
+	})
+	.map(|v| v.max(0) as u64)
+	.unwrap_or(0)
+}
+
+pub fn open_telegram_settings() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("g2OpenTelegramSettings"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
 }

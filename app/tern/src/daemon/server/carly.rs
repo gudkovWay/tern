@@ -259,6 +259,18 @@ impl Daemon {
 			say(CarlyReply::Opened { workspace, fresh: false, state });
 			carly_catch_up(hosted, &tx, seen);
 			hosted.worker.send(CarlyRequest::Open(open));
+			#[cfg(desktop)]
+			if self
+				.carly_voices
+				.active
+				.get(&key)
+				.is_some_and(|entry| entry.holder.0 != from)
+			{
+				self.carly_voice_stop_key(
+					&key,
+					Some(String::from("Carly was taken by another window")),
+				);
+			}
 			self.carly_events(&key);
 			return;
 		}
@@ -348,17 +360,76 @@ impl Daemon {
 
 	/// Sends the holder of hosted Carly `key` what her worker queued, each
 	/// [`Reply::Events`](tern_carly::remote::Reply::Events) numbered and
-	/// kept in her backlog.
+	/// kept in her backlog. Voice answers and voice events also drive any
+	/// active headless voice bridge for `key`.
 	#[cfg(hosts)]
 	pub(super) fn carly_events(&mut self, key: &CarlyKey) {
-		let Some(hosted) = self.agents.carlys.get_mut(key) else {
-			return;
-		};
-		let Some(client) = self.clients.get(&hosted.holder.0) else {
-			return;
-		};
-		for reply in hosted.worker.take() {
-			carly_deliver(hosted, &client.conn.tx, reply);
+		#[cfg(desktop)]
+		let mut answers = Vec::new();
+		#[cfg(desktop)]
+		let mut voice_events = Vec::new();
+
+		if let Some(hosted) = self.agents.carlys.get_mut(key)
+			&& let Some(client) = self.clients.get(&hosted.holder.0)
+		{
+			let tx = client.conn.tx.clone();
+			for mut reply in hosted.worker.take() {
+				#[cfg(desktop)]
+				let mut deliver = true;
+				#[cfg(desktop)]
+				if let tern_carly::remote::Reply::Events { events, .. } = &mut reply {
+					let had_events = !events.is_empty();
+					events.retain(|event| match event {
+						tern_carly::Event::Voice(tern_carly::Voice::Answer(sdp)) => {
+							answers.push(sdp.clone());
+							false
+						},
+						tern_carly::Event::Voice(tern_carly::Voice::Phase(phase)) => {
+							voice_events
+								.push(crate::daemon::omp::VoiceBridgeEvent::Phase(phase.clone()));
+							true
+						},
+						tern_carly::Event::Voice(tern_carly::Voice::Heard(text, done)) => {
+							voice_events.push(crate::daemon::omp::VoiceBridgeEvent::Heard(
+								text.clone(),
+								*done,
+							));
+							true
+						},
+						tern_carly::Event::Voice(tern_carly::Voice::Said(text, done)) => {
+							voice_events.push(crate::daemon::omp::VoiceBridgeEvent::Said(
+								text.clone(),
+								*done,
+							));
+							true
+						},
+						tern_carly::Event::Voice(tern_carly::Voice::Ended(error)) => {
+							voice_events
+								.push(crate::daemon::omp::VoiceBridgeEvent::Ended(error.clone()));
+							true
+						},
+						_ => true,
+					});
+					if had_events && events.is_empty() {
+						deliver = false;
+					}
+				}
+				#[cfg(desktop)]
+				if !deliver {
+					continue;
+				}
+				carly_deliver(hosted, &tx, reply);
+			}
+		}
+
+		#[cfg(desktop)]
+		{
+			for sdp in answers {
+				self.carly_voice_answer(key, sdp);
+			}
+			for event in voice_events {
+				self.carly_voice_event(key, event);
+			}
 		}
 	}
 
@@ -366,6 +437,19 @@ impl Daemon {
 	/// (`park`) for a reconnect to adopt, releasing her lease, or is retired.
 	#[cfg(hosts)]
 	pub(super) fn carly_release(&mut self, held: impl Fn((u64, u64)) -> bool, park: bool) {
+		#[cfg(desktop)]
+		{
+			let keys: Vec<CarlyKey> = self
+				.agents
+				.carlys
+				.iter()
+				.filter(|(_, hosted)| held(hosted.holder))
+				.map(|(key, _)| key.clone())
+				.collect();
+			for key in keys {
+				self.carly_voice_stop_key(&key, None);
+			}
+		}
 		for (key, mut hosted) in self
 			.agents
 			.carlys

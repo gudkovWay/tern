@@ -27,6 +27,8 @@ prost.workspace = true
 dunce.workspace = true
 # Canvas blocks: the canvas editor's view and page points.
 jiff.workspace = true
+# Live Carly voice on mobile/shared targets: pure-Rust 48 kHz Opus codec.
+opus-rs.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -172,6 +174,10 @@ stencil-thread = { workspace = true, features = ["ureq"] }
 
 # Desktop windows only.
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+# Headless WebRTC↔Opus bridge for hosted Carly voice (`daemon::server::carly_voice`).
+async-trait.workspace = true
+rtc.workspace = true
+webrtc.workspace = true
 # The live audio a viewer hosts for an omp on another machine (`live_audio`).
 omp-voice.workspace = true
 # omp-voice's libopus, built without SIMD: its NEON paths fail under clang-cl

@@ -11,23 +11,22 @@ use std::{
 	rc::Rc,
 };
 
-use source::{Message, OptionRow, Target, Version};
+use source::{OptionRow, Target, Version};
 
 use super::{Tern, inbox};
 use crate::{
-	attention::{AttentionState, Prompt},
+	attention::Prompt,
 	daemon::{
 		client::OmpSession,
 		omp::prompt::{self, Reply},
 	},
-	needs::{Group, Key},
+	needs::Key,
 	session::hosts::{self, HostState},
 };
 
 const LINES: usize = 4;
 const WIDTH: usize = 36;
 const MAX_HOLES: usize = 64;
-const SNOOZE: u64 = 600_000;
 const STALE: &str = "Вопрос уже закрыт или изменился. Обнови список.";
 const ACCEPTED: &str = "ПК принял ответ.";
 const PENDING: &str = "Жду квитанцию от ПК.";
@@ -37,29 +36,27 @@ const NO_RECEIPT: &str = "Нет квитанции от ПК. Статус не
 /// `page` is one-based. `alert` is an opaque, content-free deduplication key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-	pub waiting:      usize,
-	pub list:         bool,
+	pub waiting:   usize,
+	pub list:      bool,
 	/// True only while a live, bound choice awaits confirmation.
-	pub review:       bool,
-	pub target:       String,
-	pub title:        String,
-	pub lines:        Vec<String>,
-	pub page:         usize,
-	pub pages:        usize,
-	pub choices:      usize,
+	pub review:    bool,
+	pub target:    String,
+	pub title:     String,
+	pub lines:     Vec<String>,
+	pub page:      usize,
+	pub pages:     usize,
+	pub choices:   usize,
 	/// Zero-based highlighted option, never a confirmation.
-	pub selected:     Option<usize>,
-	pub revision:     u64,
-	pub alert:        Option<String>,
-	/// Latest eligible transition (never a pane title or the agent's text).
-	pub signal:       Option<String>,
-	pub signal_label: Option<&'static str>,
-	pub sensitive:    bool,
+	pub selected:  Option<usize>,
+	pub revision:  u64,
+	pub alert:     Option<String>,
+	pub sensitive: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
 	Say(String),
+	#[allow(dead_code)]
 	Ask { text: String, context: String, pane: Option<u64> },
 	None,
 }
@@ -69,7 +66,6 @@ struct Agent {
 	target: Target,
 	name:   String,
 	label:  usize,
-	state:  AttentionState,
 }
 
 impl Agent {
@@ -79,18 +75,16 @@ impl Agent {
 }
 
 struct Wait {
-	serial:      u64,
-	target:      Target,
-	title:       String,
-	prompt:      Option<Prompt>,
-	version:     Option<Version>,
-	watch:       Option<prompt::Key>,
-	choices:     Vec<OptionRow>,
-	minutes:     u64,
-	quiet_until: Option<u64>,
-	critical:    bool,
-	muted:       bool,
-	audible:     bool,
+	serial:  u64,
+	target:  Target,
+	title:   String,
+	prompt:  Option<Prompt>,
+	version: Option<Version>,
+	watch:   Option<prompt::Key>,
+	choices: Vec<OptionRow>,
+	minutes: u64,
+	muted:   bool,
+	audible: bool,
 }
 
 /// Retain the original addressee even after a row goes stale. A later wait
@@ -106,19 +100,10 @@ struct Row {
 enum Mode {
 	#[default]
 	List,
-	Agent,
 	Question,
 	Review {
 		lines: Rc<Vec<String>>,
 		page:  usize,
-	},
-	Read {
-		message: Rc<Message>,
-		quote:   bool,
-	},
-	Report {
-		title: &'static str,
-		lines: Rc<Vec<String>>,
 	},
 }
 
@@ -127,7 +112,7 @@ struct Position {
 	mode:     Mode,
 	target:   Option<Target>,
 	question: Option<u64>,
-	// List/choice index, report page, or byte offset in a versioned message.
+	// List/choice index or byte offset in a versioned message.
 	cursor:   usize,
 }
 
@@ -169,42 +154,28 @@ impl Post {
 	}
 }
 
-// Waiting is a transition, not a count. Closing one row of a previously
-// announced group must not chime again for the remaining rows.
-struct Signal {
-	key:        String,
-	wait:       Option<u64>,
-	completion: Option<(Target, AttentionState)>,
-	label:      &'static str,
-}
-
 #[derive(Default)]
 pub struct Queue {
-	labels:      HashMap<u64, usize>,
-	agents:      Vec<Agent>,
-	waiting:     Vec<Wait>,
-	shown:       Vec<Row>,
-	list_stale:  bool,
-	next:        u64,
-	position:    Position,
-	back:        VecDeque<Position>,
-	bookmark:    Option<Position>,
-	history:     VecDeque<String>,
-	changes:     VecDeque<String>,
-	quiet_until: Option<u64>,
-	alert:       Option<String>,
-	alert_seq:   u64,
-	signal:      Option<Signal>,
-	last_post:   Option<u64>,
-	post:        Option<Post>,
-	receipts:    VecDeque<String>,
+	labels:     HashMap<u64, usize>,
+	agents:     Vec<Agent>,
+	waiting:    Vec<Wait>,
+	shown:      Vec<Row>,
+	list_stale: bool,
+	next:       u64,
+	position:   Position,
+	back:       VecDeque<Position>,
+	alert:      Option<String>,
+	alert_seq:  u64,
+	last_post:  Option<u64>,
+	post:       Option<Post>,
+	receipts:   VecDeque<String>,
 	// A reconnect gives the same ask a fresh watch, not a fresh right
 	// to answer. Only a different server question can clear this latch.
-	sent:        HashMap<u64, prompt::Key>,
+	sent:       HashMap<u64, prompt::Key>,
 	// One in-flight structured answer per pane. A fresh notification for
 	// the same surface node is not a receipt and cannot authorize a retry.
-	posted:      HashMap<u64, source::DeliveryId>,
-	snapshot:    Snapshot,
+	posted:     HashMap<u64, source::DeliveryId>,
+	snapshot:   Snapshot,
 }
 
 impl Queue {
@@ -212,11 +183,19 @@ impl Queue {
 		self.receipts.pop_front()
 	}
 
+	#[cfg(desktop)]
+	pub fn has_pending_post(&self) -> bool {
+		self.post.as_ref().is_some_and(|p| p.pending.is_some())
+	}
+
 	fn result(&self) -> &'static str {
 		self.post.as_ref().map_or(NO_RECEIPT, |p| p.result)
 	}
 
-	fn check_status(&mut self, app: &Tern, now: u64) -> Effect {
+	fn poll_status(&mut self, app: &Tern, now: u64) -> Effect {
+		if self.last_post.is_none() {
+			return say("В этом разговоре ещё нет ответа.");
+		}
 		let Some(post) = self.post.as_mut() else {
 			return say(NO_RECEIPT);
 		};
@@ -266,17 +245,6 @@ impl Queue {
 		}
 	}
 
-	fn note(&mut self, text: String, change: bool) {
-		if change {
-			self.changes.push_back(text.clone());
-			if self.changes.len() > 64 {
-				self.changes.pop_front();
-			}
-		}
-		self.history.push_front(text);
-		self.history.truncate(64);
-	}
-
 	fn ring(&mut self) {
 		self.alert_seq += 1;
 		self.alert = Some(format!("wait-{}", self.alert_seq));
@@ -290,15 +258,10 @@ impl Queue {
 			&& let Some(result) = post.poll(app, now_ms)
 		{
 			let record = format!("A{} · {result}", self.labels[&post.pane]);
-			self.receipts.push_back(record.clone());
-			self.note(record, false);
+			self.receipts.push_back(record);
 		}
 		let mut agents = Vec::new();
 		let mut waits = Vec::new();
-		let mut completed = None;
-		if self.quiet_until.is_some_and(|t| now_ms >= t) {
-			self.quiet_until = None;
-		}
 		let mut previous = std::mem::take(&mut self.waiting);
 		for pane in &app.session.panes {
 			let item = app
@@ -315,24 +278,7 @@ impl Queue {
 			let label = self.labels.len() + 1;
 			let label = *self.labels.entry(pane.id).or_insert(label);
 			let name = inbox::label(&app.session, pane.id).unwrap_or_else(|| format!("A{label}"));
-			let state = AttentionState::of(pane.state());
-			if matches!(state, AttentionState::Finished | AttentionState::Failed)
-				&& self.agent(&target).is_none_or(|a| a.state != state)
-			{
-				let event = if state == AttentionState::Finished {
-					"результат готов"
-				} else {
-					"ошибка"
-				};
-				if self.agent(&target).is_some()
-					&& self.quiet_until.is_none()
-					&& app.session.settings.agents.notify_turn_finished
-				{
-					completed = Some((target.clone(), state));
-				}
-				self.note(format!("A{label} · {name}: {event}"), true);
-			}
-			agents.push(Agent { target: target.clone(), name: name.clone(), label, state });
+			agents.push(Agent { target: target.clone(), name: name.clone(), label });
 			let Some(item) = item else { continue };
 			let watch = app.needs.model.question(pane.id);
 			if app.needs.model.watch_id(pane.id).is_some() {
@@ -349,7 +295,6 @@ impl Queue {
 			let version = item.prompt.as_ref().and_then(|p| source::version(pane, p));
 			let minutes = (item.waited(app.ui.now) / 60_000.0) as u64;
 			let muted = item.later || item.snoozed.is_some();
-			let critical = matches!(item.group, Group::SignIns | Group::Approvals);
 			if let Some(index) = previous.iter().position(|w| {
 				w.target == target
 					&& w.title == item.title
@@ -358,13 +303,12 @@ impl Queue {
 					&& w.watch == watch
 			}) {
 				let mut wait = previous.swap_remove(index);
-				wait.critical = critical;
 				wait.minutes = minutes;
 				wait.muted = muted;
 				waits.push(wait);
 				continue;
 			}
-			// Edits invalidate a draft, but not the snooze on the same ask.
+			// Edits invalidate a draft.
 			let amended = previous
 				.iter()
 				.position(|w| {
@@ -374,7 +318,6 @@ impl Queue {
 						&& w.prompt.as_ref().map(|p| &p.action) == item.prompt.as_ref().map(|p| &p.action)
 				})
 				.map(|i| previous.swap_remove(i));
-			let quiet_until = amended.as_ref().and_then(|w| w.quiet_until);
 			self.next += 1;
 			let choices = item
 				.prompt
@@ -390,41 +333,17 @@ impl Queue {
 				watch,
 				choices,
 				minutes,
-				quiet_until,
-				critical,
 				muted,
 				audible: amended.as_ref().is_some_and(|w| w.audible),
 			});
-			if amended.is_none() {
-				self.note(format!("A{label} · {name}: ждёт ответа"), true);
-			}
 		}
 		// The key describes the whole audible cohort. A pending cue for a
 		// removed question must not survive merely because another is open.
 		let mut changed = previous.iter().any(|w| w.audible);
-		let mut added = None;
 		for wait in &mut waits {
-			if wait.quiet_until.is_some_and(|t| now_ms >= t) {
-				wait.quiet_until = None;
-			}
-			let audible = !wait.muted
-				&& wait.quiet_until.is_none()
-				&& (wait.critical || self.quiet_until.is_none());
+			let audible = !wait.muted;
 			changed |= wait.audible != audible;
-			if !wait.audible && audible {
-				added = Some(wait.serial);
-			}
 			wait.audible = audible;
-		}
-		for old in previous {
-			if let Some(agent) = self.agent(&old.target) {
-				let event = if agents.iter().any(|a| a.target == old.target) {
-					"больше не ждёт этот ответ"
-				} else {
-					"вопрос недоступен"
-				};
-				self.note(format!("{}: {event}", agent.title()), true);
-			}
 		}
 		self.agents = agents;
 		waits.sort_by_key(|w| w.serial);
@@ -442,37 +361,6 @@ impl Queue {
 			self.alert = None;
 		} else if changed || self.alert.is_none() {
 			self.ring();
-		}
-		let settings = &app.session.settings.agents;
-		if let Some(wait) = added.filter(|_| settings.notify_needs_attention) {
-			self.signal = Some(Signal {
-				key:        format!("wait-{}", self.alert_seq),
-				wait:       Some(wait),
-				completion: None,
-				label:      "Ждут ответа",
-			});
-		} else if let Some((target, state)) = completed {
-			self.alert_seq += 1;
-			self.signal = Some(Signal {
-				key:        format!("turn-{}", self.alert_seq),
-				wait:       None,
-				completion: Some((target, state)),
-				label:      if state == AttentionState::Failed {
-					"Ошибка агента"
-				} else {
-					"Результат готов"
-				},
-			});
-		} else if self.signal.as_ref().is_some_and(|event| {
-			event.wait.is_some_and(|id| {
-				!settings.notify_needs_attention || !self.wait(id).is_some_and(|w| w.audible)
-			}) || event.completion.as_ref().is_some_and(|(target, state)| {
-				!settings.notify_turn_finished
-					|| self.quiet_until.is_some()
-					|| self.agent(target).is_none_or(|a| a.state != *state)
-			})
-		}) {
-			self.signal = None;
 		}
 		self.publish(app);
 	}
@@ -495,26 +383,7 @@ impl Queue {
 		{
 			return false;
 		}
-		if let Mode::Read { message, .. } = &pos.mode {
-			return pos
-				.target
-				.as_ref()
-				.and_then(|t| app.session.pane(t.pane))
-				.is_some_and(|pane| source::current(pane, message));
-		}
 		true
-	}
-
-	fn message(&self, app: &Tern, pos: &Position) -> Option<Message> {
-		let pane = app.session.pane(pos.target.as_ref()?.pane)?;
-		let ask = match pos.question {
-			Some(id) => {
-				let wait = self.wait(id)?;
-				Some((wait.prompt.as_ref()?, wait.choices.as_slice()))
-			},
-			None => None,
-		};
-		source::message(pane, ask)
 	}
 
 	fn publish(&mut self, app: &Tern) {
@@ -524,8 +393,6 @@ impl Queue {
 			page: 1,
 			pages: 1,
 			alert: self.alert.clone(),
-			signal: self.signal.as_ref().map(|e| e.key.clone()),
-			signal_label: self.signal.as_ref().map(|e| e.label),
 			revision: self.snapshot.revision,
 			sensitive: true,
 			..Snapshot::default()
@@ -551,7 +418,7 @@ impl Queue {
 					out.title = format!("Ждут ответа: {}", out.waiting);
 					out.sensitive = out.waiting != 0;
 					if self.list_stale {
-						out.lines = lines("Список устарел. Скажи «обнови список».", LINES);
+						out.lines = lines("Список устарел. Обнови список.", LINES);
 					} else if out.waiting != 0 {
 						out.page = pos.cursor / LINES + 1;
 						out.pages = self.shown.len().div_ceil(LINES);
@@ -576,10 +443,6 @@ impl Queue {
 							out.lines.push(short(&line));
 						}
 					}
-				},
-				Mode::Agent => {
-					out.title = "Адресат".into();
-					out.lines.push(out.target.clone());
 				},
 				Mode::Question | Mode::Review { .. } => {
 					if let Some(wait) = self.selected() {
@@ -615,35 +478,6 @@ impl Queue {
 						}
 					}
 				},
-				Mode::Read { message, quote } => {
-					out.title = if *quote {
-						"Цитата"
-					} else {
-						"Оригинал"
-					}
-					.into();
-					let offsets = &message.starts;
-					out.pages = offsets.len().div_ceil(LINES);
-					out.page = offsets
-						.partition_point(|&x| x <= pos.cursor)
-						.saturating_sub(1)
-						/ LINES
-						+ 1;
-					let start = if *quote {
-						offsets.partition_point(|&x| x < pos.cursor)
-					} else {
-						(out.page - 1) * LINES
-					};
-					out.lines =
-						page_lines(&message.text, &offsets[start..], if *quote { 2 } else { LINES });
-				},
-				Mode::Report { title, lines } => {
-					out.title = (*title).into();
-					out.pages = lines.len().div_ceil(LINES).max(1);
-					out.page = pos.cursor + 1;
-					out.lines
-						.extend(lines.iter().skip(pos.cursor * LINES).take(LINES).cloned());
-				},
 			}
 		}
 		if self.snapshot != out {
@@ -675,7 +509,7 @@ impl Queue {
 		}
 	}
 
-	fn list(&mut self) {
+	fn reset_list(&mut self) {
 		self.shown.clear();
 		self.list_stale = false;
 		self.append_rows();
@@ -720,7 +554,6 @@ impl Queue {
 			return say(STALE);
 		}
 		let target = wait.target.clone();
-		let record = format!("A{} · {} · {}", self.labels[&pane_id], index + 1, short(&choice.label));
 		if let Some((key, session)) = app.needs.model.submit(&app.session, pane_id, choice.answer) {
 			self.sent.insert(pane_id, key);
 			self.post = Some(Post {
@@ -746,7 +579,6 @@ impl Queue {
 			return say("Нет привязки к вопросу на ПК. Ответ не отправлен.");
 		}
 		self.last_post = Some(id);
-		self.note(format!("{record} · {}", self.result()), false);
 		self.back.clear();
 		self.position = Position {
 			target:   Some(target),

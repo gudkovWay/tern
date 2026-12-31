@@ -987,6 +987,14 @@ public final class StencilActivity extends NativeActivity {
     private volatile boolean callWindowFocused;
     static native void nativeCarlyCallWake();
 
+    static void wakeCarlyCall() {
+        try {
+            nativeCarlyCallWake();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library or callback may not be registered yet (e.g. cold service bind or host tests).
+        }
+    }
+
     public boolean copyEvenSetting(String value) {
         if (activeInstance != this || !resumed || !callWindowFocused || appLocked
                 || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) return false;
@@ -1023,20 +1031,54 @@ public final class StencilActivity extends NativeActivity {
         return CarlyCallService.status();
     }
 
-    public boolean carlyHeadsetAvailable() {
-        return CarlyCallAudio.alertDevice(this) != null;
-    }
-
     public String carlyRecordingStatus() {
         return VoiceRecorder.recordingStatus();
     }
 
-    public byte[] carlyCallTakePcm() {
-        return CarlyCallService.takePcm();
+    public byte[] carlyCallTakeFrames() {
+        return CarlyCallService.takeFrames();
+    }
+
+    public void carlyCallWritePlayback(byte[] pcm) {
+        CarlyCallService.writePlayback(pcm);
     }
 
     public void carlyCallControl(String action, int value, String text) {
         CarlyCallService.control(this, action, value, text);
+    }
+
+    public String g2TelegramNotices() {
+        return TelegramNoticeService.noticesJson();
+    }
+
+    public long g2TelegramEpoch() {
+        return TelegramNoticeService.epoch();
+    }
+
+    public boolean g2TelegramEnabled() {
+        try {
+            ContentResolver cr = getContentResolver();
+            if (cr == null) return false;
+            String flat = Settings.Secure.getString(cr, "enabled_notification_listeners");
+            return TelegramNoticeService.isEnabledInSetting(flat, getPackageName());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    public boolean g2OpenTelegramSettings() {
+        if (activeInstance != this || !resumed || appLocked
+                || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) {
+            return false;
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return false;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     public String voiceStart() {
@@ -2516,6 +2558,9 @@ public final class StencilActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        if (isFinishing()) {
+            TelegramNoticeService.setActive(false);
+        }
         webPages.destroy();
         if (activeInstance == this) {
             activeInstance = null;

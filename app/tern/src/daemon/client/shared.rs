@@ -1276,8 +1276,12 @@ impl Shared {
 			Reply::Omp { id, json } => {
 				let inbox = self.subsystems().omps.get(id).cloned();
 				if let Some(inbox) = inbox {
-					inbox.file(id, &json);
-					self.notify(Capability::Carly);
+					if inbox.file(id, &json) {
+						#[cfg(target_os = "android")]
+						self.notify(Capability::Call);
+					} else {
+						self.notify(Capability::Carly);
+					}
 				}
 			},
 			Reply::Notebook { id, json } => {

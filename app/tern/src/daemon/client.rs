@@ -97,7 +97,7 @@ pub use listing::Listing;
 use notebook_session::NotebookTrack;
 pub use notebook_session::{HostKernel, NotebookSession};
 use omp_session::OmpInbox;
-pub use omp_session::OmpSession;
+pub use omp_session::{OmpSession, VoiceBridgeEvent};
 use procs_session::Sampled;
 pub use procs_session::{LoadSession, ProcsSession, VitalsSession};
 use profile_session::Followed;

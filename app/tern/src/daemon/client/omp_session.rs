@@ -1,10 +1,17 @@
-//! The daemon machine's omp: gateway posts and the hosted Carly
-//! ([`Client::omp_session`]).
+//! The daemon machine's omp: gateway posts, hosted Carly, lens projection,
+//! and host-bridged real-time live voice ([`Client::omp_session`]).
 
 use stencil_hash::HashSet;
 
 use super::*;
-use crate::daemon::omp::{lens::Message as Lens, prompt};
+pub use crate::daemon::omp::VoiceBridgeEvent;
+use crate::daemon::omp::{VoiceReply, VoiceRequest, lens::Message as Lens, prompt};
+
+/// Most downstream 20 ms Opus packets kept queued for playback (~640 ms).
+const MAX_VOICE_AUDIO: usize = 32;
+
+/// Most live voice bridge events kept queued before oldest are dropped.
+const MAX_VOICE_EVENTS: usize = 64;
 
 /// What an [`OmpSession`] shares with the reader.
 #[derive(Debug, Default)]
@@ -17,29 +24,38 @@ pub(super) struct OmpInbox {
 #[derive(Debug, Default)]
 struct OmpState {
 	/// Posts sent and not answered (nor cancelled), by ticket.
-	posts:      HashSet<u64>,
+	posts:        HashSet<u64>,
 	/// Answers not taken yet.
-	answers:    VecDeque<(u64, Result<serde_json::Value, OmpFailure>)>,
+	answers:      VecDeque<(u64, Result<serde_json::Value, OmpFailure>)>,
 	/// The hosted Carly's last
 	/// [`Request::Open`](tern_carly::remote::Request::Open) sent: sent
 	/// again on the next connection.
-	open:       Option<tern_carly::remote::Open>,
+	open:         Option<tern_carly::remote::Open>,
 	/// The newest hosted Carly reply number seen.
-	seen:       Option<u64>,
+	seen:         Option<u64>,
 	/// Hosted Carly replies not taken yet.
-	agent:      VecDeque<tern_carly::remote::Reply>,
+	agent:        VecDeque<tern_carly::remote::Reply>,
 	/// Desktop subscriptions survive a redial; pages and controls do not.
-	watching:   bool,
-	lens:       VecDeque<Lens>,
+	watching:     bool,
+	lens:         VecDeque<Lens>,
 	/// One observation or conditional submission per dedicated session.
-	prompt:     Option<prompt::Reply>,
-	generation: Option<u64>,
+	prompt:       Option<prompt::Reply>,
+	generation:   Option<u64>,
+	/// Whether a host-bridged live voice call is active on this session.
+	voice_active: bool,
+	/// Monotonic sequence number for upstream 20 ms Opus packets.
+	voice_seq:    u32,
+	/// Downstream 20 ms Opus packets waiting for client playback.
+	voice_audio:  VecDeque<Vec<u8>>,
+	/// Downstream voice lifecycle, phase, and transcript events.
+	voice_events: VecDeque<VoiceBridgeEvent>,
 }
 
 impl OmpInbox {
 	/// Files a reply ([`crate::daemon::omp::OmpReply`] JSON): an answer to a
-	/// post still waiting.
-	pub(super) fn file(&self, id: u64, json: &str) {
+	/// post still waiting. Returns `true` for audio-only downstream voice
+	/// packets so the 50 Hz audio path does not wake unrelated Carly/UI views.
+	pub(super) fn file(&self, id: u64, json: &str) -> bool {
 		use crate::daemon::omp::OmpReply;
 		match serde_json::from_str::<OmpReply>(json) {
 			Ok(OmpReply::Posted { ticket, result }) => {
@@ -47,25 +63,30 @@ impl OmpInbox {
 				if state.posts.remove(&ticket) {
 					state.answers.push_back((ticket, result));
 				}
+				false
 			},
 			Ok(OmpReply::Agent(reply)) => {
 				use tern_carly::remote::Reply;
 				let mut state = self.state.lock();
 				match &reply {
 					// A replay of what arrived already.
-					Reply::Events { seq, .. } if state.seen.is_some_and(|seen| *seq <= seen) => return,
+					Reply::Events { seq, .. } if state.seen.is_some_and(|seen| *seq <= seen) => {
+						return false;
+					},
 					Reply::Events { seq, .. } => state.seen = Some(*seq),
 					// A new agent numbers from the start.
 					Reply::Opened { fresh: true, .. } => state.seen = None,
 					_ => {},
 				}
 				state.agent.push_back(reply);
+				false
 			},
 			Ok(OmpReply::Prompt(reply)) => {
 				let mut state = self.state.lock();
 				if state.generation.is_some() {
 					state.prompt = Some(reply);
 				}
+				false
 			},
 			Ok(OmpReply::Lens(message)) => {
 				let mut state = self.state.lock();
@@ -80,8 +101,34 @@ impl OmpInbox {
 					state.lens.pop_front();
 				}
 				state.lens.push_back(message);
+				false
 			},
-			Err(error) => tracing::warn!(id, %error, "malformed omp reply"),
+			Ok(OmpReply::Voice(reply)) => {
+				let mut state = self.state.lock();
+				match reply {
+					VoiceReply::Audio { opus, .. } => {
+						if state.voice_audio.len() >= MAX_VOICE_AUDIO {
+							state.voice_audio.pop_front();
+						}
+						state.voice_audio.push_back(opus);
+						true
+					},
+					VoiceReply::Event(event) => {
+						if matches!(event, VoiceBridgeEvent::Ended(_)) {
+							state.voice_active = false;
+						}
+						if state.voice_events.len() >= MAX_VOICE_EVENTS {
+							state.voice_events.pop_front();
+						}
+						state.voice_events.push_back(event);
+						false
+					},
+				}
+			},
+			Err(error) => {
+				tracing::warn!(id, %error, "malformed omp reply");
+				false
+			},
 		}
 	}
 
@@ -89,7 +136,7 @@ impl OmpInbox {
 	/// fail as [`OmpFailure::Lost`] (inference is not asked again), and the
 	/// kept hosted Carly open goes out again, leaving her with a window that
 	/// took her meanwhile (`take: false`) and asking for the replies after
-	/// the last one seen.
+	/// the last one seen. Any active live voice call ends cleanly.
 	pub(super) fn reconnect(&self, shared: &Shared, id: u64) {
 		let (watching, open) = {
 			let mut state = self.state.lock();
@@ -98,6 +145,17 @@ impl OmpInbox {
 			}
 			state.lens.clear();
 			state.lens.push_back(Lens::Gone(0));
+			if std::mem::take(&mut state.voice_active) {
+				state.voice_audio.clear();
+				if state.voice_events.len() >= MAX_VOICE_EVENTS {
+					state.voice_events.pop_front();
+				}
+				state
+					.voice_events
+					.push_back(VoiceBridgeEvent::Ended(Some(String::from(
+						"Connection to host dropped",
+					))));
+			}
 			let OmpState { posts, answers, .. } = &mut *state;
 			answers.extend(posts.drain().map(|ticket| (ticket, Err(OmpFailure::Lost))));
 			(
@@ -230,9 +288,96 @@ impl OmpSession {
 		self.inbox.state.lock().lens.pop_front()
 	}
 
+	/// Whether any lens projection/control message is queued.
+	#[cfg(target_os = "android")]
+	pub fn has_lens(&self) -> bool {
+		!self.inbox.state.lock().lens.is_empty()
+	}
+
 	/// What the hosted Carly said since the last call, oldest first.
 	pub fn take_agent(&self) -> Vec<tern_carly::remote::Reply> {
 		self.inbox.state.lock().agent.drain(..).collect()
+	}
+
+	/// Starts a host-bridged headless WebRTC live voice call (`voice`: empty
+	/// to inherit the host/omp default).
+	pub fn voice_start(&self, voice: &str) {
+		{
+			let mut state = self.inbox.state.lock();
+			state.voice_active = true;
+			state.voice_seq = 0;
+			state.voice_audio.clear();
+			state.voice_events.clear();
+		}
+		send_omp(
+			&self.shared,
+			self.id,
+			&crate::daemon::omp::OmpRequest::Voice(VoiceRequest::Start {
+				voice: voice.to_owned(),
+			}),
+		);
+	}
+
+	/// Mutes or unmutes upstream microphone audio on the host voice bridge.
+	pub fn voice_mute(&self, muted: bool) {
+		send_omp(
+			&self.shared,
+			self.id,
+			&crate::daemon::omp::OmpRequest::Voice(VoiceRequest::Mute(muted)),
+		);
+	}
+
+	/// Stops the active host-bridged live voice call and drops queued playback.
+	pub fn voice_stop(&self) {
+		{
+			let mut state = self.inbox.state.lock();
+			state.voice_active = false;
+			state.voice_audio.clear();
+		}
+		send_omp(&self.shared, self.id, &crate::daemon::omp::OmpRequest::Voice(VoiceRequest::Stop));
+	}
+
+	/// Interrupts Carly's current spoken reply and flushes queued downstream
+	/// Opus frames immediately.
+	pub fn voice_interrupt(&self) {
+		self.inbox.state.lock().voice_audio.clear();
+		send_omp(
+			&self.shared,
+			self.id,
+			&crate::daemon::omp::OmpRequest::Voice(VoiceRequest::Interrupt),
+		);
+	}
+
+	/// Sends one 20 ms raw Opus microphone frame to the host voice bridge.
+	pub fn send_voice_opus(&self, opus: Vec<u8>) {
+		if opus.is_empty() {
+			return;
+		}
+		let seq = {
+			let mut state = self.inbox.state.lock();
+			if !state.voice_active {
+				return;
+			}
+			let seq = state.voice_seq;
+			state.voice_seq = state.voice_seq.wrapping_add(1);
+			seq
+		};
+		send_omp(
+			&self.shared,
+			self.id,
+			&crate::daemon::omp::OmpRequest::Voice(VoiceRequest::Audio { seq, opus }),
+		);
+	}
+
+	/// Takes one downstream 20 ms raw Opus packet from the host voice bridge.
+	pub fn take_voice_opus(&self) -> Option<Vec<u8>> {
+		self.inbox.state.lock().voice_audio.pop_front()
+	}
+
+	/// Takes one lifecycle, phase, transcript, or error event from the host
+	/// voice bridge.
+	pub fn take_voice_event(&self) -> Option<VoiceBridgeEvent> {
+		self.inbox.state.lock().voice_events.pop_front()
 	}
 
 	/// Moves the session to `client`, a new connection to the same daemon

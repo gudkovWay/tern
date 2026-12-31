@@ -201,6 +201,8 @@ pub struct Agent {
 	/// The user stopped the voice: whatever omp then says failed (a start it
 	/// cut short, the session it could not close cleanly) is no news.
 	voice_quit:   bool,
+	/// The active voice session uses `live_connect` (caller-owned WebRTC peer).
+	voice_remote: bool,
 	/// Voice choice to restore across an orderly child replacement.
 	voice_name:   String,
 	voice_resume: Option<String>,
@@ -230,6 +232,7 @@ impl Agent {
 			active: Instant::now(),
 			voice: false,
 			voice_quit: false,
+			voice_remote: false,
 			voice_name: String::new(),
 			voice_resume: None,
 			dictation: None,
@@ -412,10 +415,39 @@ impl Agent {
 		}
 		self.voice = true;
 		self.voice_quit = false;
+		self.voice_remote = false;
 		voice.clone_into(&mut self.voice_name);
 		self.ensure_child();
 		let id = self.id();
 		let mut frame = json!({ "id": id, "type": "live_start", "instructions": prompt::LIVE });
+		if !voice.trim().is_empty() {
+			frame["voice"] = json!(voice.trim());
+		}
+		if let Some(child) = &mut self.child {
+			child.process.send(&frame);
+			child.live = Some(id);
+		}
+	}
+
+	/// Starts a caller-owned WebRTC realtime voice session (`live_connect`),
+	/// opening no host microphone or speaker; omp answers with
+	/// [`Voice::Answer`].
+	pub fn voice_connect(&mut self, sdp_offer: &str, voice: &str) {
+		if self.voice {
+			return;
+		}
+		self.voice = true;
+		self.voice_quit = false;
+		self.voice_remote = true;
+		voice.clone_into(&mut self.voice_name);
+		self.ensure_child();
+		let id = self.id();
+		let mut frame = json!({
+			"id": id,
+			"type": "live_connect",
+			"sdpOffer": sdp_offer,
+			"instructions": prompt::LIVE,
+		});
 		if !voice.trim().is_empty() {
 			frame["voice"] = json!(voice.trim());
 		}
@@ -583,6 +615,7 @@ impl Agent {
 		self.queue.clear();
 		self.calls.clear();
 		self.voice = false;
+		self.voice_remote = false;
 		self.voice_resume = None;
 		self.dictation = None;
 		self.refresh = false;
@@ -620,6 +653,7 @@ impl Agent {
 				|| child.live.is_some()
 				|| child.stopping.is_some()
 				|| self.dictation.is_some()
+				|| self.voice_remote
 			{
 				return;
 			}
@@ -718,6 +752,7 @@ impl Agent {
 		}
 		let said = dropped || dictated;
 		if std::mem::take(&mut self.voice) {
+			self.voice_remote = false;
 			self.voice_resume = None;
 			self.events.push(Event::Voice(Voice::Ended(Some(why))));
 		} else if !said {
@@ -901,6 +936,7 @@ impl Agent {
 					return;
 				}
 				self.voice = false;
+				self.voice_remote = false;
 				let error = frame
 					.get("error")
 					.and_then(Value::as_str)
@@ -981,10 +1017,32 @@ impl Agent {
 		}
 		if child.live.as_deref() == Some(id) {
 			child.live = None;
-			// A start that ended before its answer (`live_end` came first)
-			// was reported then; this failure only says it was cut short.
-			if !ok && self.voice {
+			if ok {
+				if self.voice_remote && self.voice {
+					if self.voice_quit {
+						child.process.send(&json!({ "type": "live_stop" }));
+					} else if let Some(sdp) = frame
+						.pointer("/data/sdpAnswer")
+						.and_then(Value::as_str)
+						.filter(|s| !s.trim().is_empty())
+					{
+						self
+							.events
+							.push(Event::Voice(Voice::Answer(sdp.to_owned())));
+					} else {
+						self.voice = false;
+						self.voice_remote = false;
+						child.process.send(&json!({ "type": "live_stop" }));
+						self.events.push(Event::Voice(Voice::Ended(Some(String::from(
+							"omp did not return an SDP answer for live_connect",
+						)))));
+					}
+				}
+			} else if self.voice {
+				// A start that ended before its answer (`live_end` came first)
+				// was reported then; this failure only says it was cut short.
 				self.voice = false;
+				self.voice_remote = false;
 				let error = error();
 				let error = if error.starts_with("Unknown command") {
 					String::from(stencil_i18n::tr!("status.voice_update"))
@@ -1338,6 +1396,7 @@ impl Agent {
 		}
 		if self.voice {
 			self.voice = false;
+			self.voice_remote = false;
 			self
 				.events
 				.push(Event::Voice(Voice::Ended(Some(why.to_owned()))));
@@ -1379,6 +1438,7 @@ impl Agent {
 		}
 		if self.voice {
 			self.voice = false;
+			self.voice_remote = false;
 			self
 				.events
 				.push(Event::Voice(Voice::Ended(Some(why.clone()))));
@@ -1645,6 +1705,14 @@ while IFS= read -r line; do
 				call read_block '{"block":"3"}'
 				echo '{"type":"agent_end","isTerminal":true}' ;;
 			esac ;;
+		esac ;;
+	*'"type":"live_connect"'*)
+		case $line in
+		*host-only*)
+			echo "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"live_connect\",\"success\":false,\"error\":\"Grok Voice calls use this machine's microphone and speaker only; set live.model to GPT-Live for audio on a remote viewer.\"}" ;;
+		*)
+			echo "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"live_connect\",\"success\":true,\"data\":{\"voice\":\"sol\",\"sdpAnswer\":\"v=0\\r\\nfake-answer\\r\\n\"}}"
+			echo '{"type":"live_phase","phase":"listening"}' ;;
 		esac ;;
 	*'"type":"live_mute"'*)
 		case $line in
@@ -2683,5 +2751,54 @@ done
 		let why = fake.unstartable();
 		fake.carly.history();
 		assert_eq!(fake.carly.poll(Instant::now()), [Event::History(Err(why))]);
+	}
+
+	#[test]
+	fn voice_connect_emits_sdp_answer_and_handles_mute_and_stop() {
+		let mut fake = Fake::new();
+		fake.carly.voice_connect("v=0\r\nfake-offer\r\n", "sol");
+		let events = fake.until(|_, events| {
+			events
+				.iter()
+				.any(|e| matches!(e, Event::Voice(Voice::Answer(_))))
+		});
+		assert!(
+			events
+				.iter()
+				.any(|e| *e == Event::Voice(Voice::Answer(String::from("v=0\r\nfake-answer\r\n")))),
+			"{events:?}"
+		);
+		let log = fake.log();
+		assert!(log.contains(r#""type":"live_connect""#), "{log}");
+		assert!(log.contains(r#""sdpOffer":"v=0\r\nfake-offer\r\n""#), "{log}");
+
+		fake.carly.voice_mute(true);
+		let events = fake.until(|_, events| {
+			events
+				.iter()
+				.any(|e| *e == Event::Voice(Voice::Phase(String::from("muted"))))
+		});
+		assert!(
+			events.contains(&Event::Voice(Voice::Phase(String::from("muted")))),
+			"{events:?}"
+		);
+
+		fake.carly.voice_stop();
+		let events = fake.until(|agent, _| !agent.voice());
+		assert!(events.contains(&Event::Voice(Voice::Ended(None))), "{events:?}");
+	}
+
+	#[test]
+	fn voice_connect_rejection_surfaces_clear_error() {
+		let mut fake = Fake::new();
+		fake.carly.voice_connect("v=0\r\nfake-offer\r\n", "host-only");
+		let events = fake.until(|agent, _| !agent.voice());
+		assert!(
+			events.iter().any(|e| matches!(
+				e,
+				Event::Voice(Voice::Ended(Some(msg))) if msg.contains("GPT-Live")
+			)),
+			"{events:?}"
+		);
 	}
 }

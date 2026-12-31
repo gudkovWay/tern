@@ -131,6 +131,8 @@ const fn surfaces_of(settings: &Settings) -> SurfaceEnv {
 mod attention;
 mod bundled;
 mod carly;
+#[cfg(desktop)]
+mod carly_voice;
 mod cast;
 mod cc;
 mod client;
@@ -352,6 +354,10 @@ enum Note {
 	/// A hosted Carly queued replies ([`Daemon::carly_events`]).
 	#[cfg(hosts)]
 	Carly(CarlyKey),
+	/// A headless Carly live voice bridge completed an offer or failed
+	/// ([`Daemon::carly_voice_note`]).
+	#[cfg(desktop)]
+	CarlyVoice(carly_voice::BridgeNote),
 	/// A kernel ([`notebooks::Kernels`]) queued events, or its start
 	/// answered ([`Daemon::notebook_events`]).
 	#[cfg(hosts)]
@@ -500,6 +506,9 @@ struct Daemon {
 	/// The user's omp gateway and the hosted Carlys.
 	#[cfg(hosts)]
 	agents:       Agents,
+	/// Active headless WebRTC↔Opus voice bridges for hosted Carlys.
+	#[cfg(desktop)]
+	carly_voices: carly_voice::Bridges,
 	/// The kernels notebook sessions run, live, starting and parked.
 	#[cfg(hosts)]
 	kernels:      notebooks::Kernels,
@@ -1180,6 +1189,8 @@ impl Daemon {
 						cache:     cache.join("carly"),
 					}),
 			},
+			#[cfg(desktop)]
+			carly_voices: carly_voice::Bridges::default(),
 			#[cfg(hosts)]
 			kernels: notebooks::Kernels::default(),
 			sqlites: sqlite::Feeds::default(),
@@ -2367,8 +2378,10 @@ impl Daemon {
 					client.sessions.end();
 					// Its recordings go on, followed by others or none.
 					self.recordings.leave(id);
-					// Its hosted Carly parks, or ends with a window closed
-					// for good.
+					// Its hosted Carly voice bridge ends, and Carly parks or
+					// ends with a window closed for good.
+					#[cfg(desktop)]
+					self.carly_voice_close_holder(|holder| holder.0 == id, None);
 					#[cfg(hosts)]
 					self.carly_release(|holder| holder.0 == id, !client.key.closed);
 					// Its kernels park, or end with a window closed for good.
@@ -2478,6 +2491,8 @@ impl Daemon {
 			Note::TrayIcon(on) => self.tray.want(on),
 			#[cfg(hosts)]
 			Note::Carly(key) => self.carly_events(&key),
+			#[cfg(desktop)]
+			Note::CarlyVoice(note) => self.carly_voice_note(note),
 			#[cfg(hosts)]
 			Note::Notebook { kernel } => self.notebook_events(kernel),
 			Note::Sqlite { feed } => self.sqlite_events(feed),

@@ -710,10 +710,10 @@ fn lens_only_routes_the_current_page_to_a_local_window_and_never_replays_a_contr
 	}
 	let mut model = Box::new(Model {
 		live: true,
-		mirror: true,
 		pin: "123456".into(),
 		transcript: "not shared".into(),
 		title: "A1".into(),
+		right_lines: vec!["Claude 80%".into()],
 		..Model::default()
 	});
 	send(&mut daemon, 2, Message::Page { from: 3, revision: 4, model: model.clone() });
@@ -726,7 +726,10 @@ fn lens_only_routes_the_current_page_to_a_local_window_and_never_replays_a_contr
 		(3, 4, Action::Mute(true)),
 		(4, 4, Action::End),
 		(1, 4, Action::Start),
+		(1, 4, Action::Pair),
+		(1, 4, Action::Lens(false)),
 		(1, 4, Action::Command("arbitrary speech".into())),
+		(1, 4, Action::Command("очередь".into())),
 	] {
 		send(&mut daemon, from, command(rev, action));
 	}
@@ -736,9 +739,9 @@ fn lens_only_routes_the_current_page_to_a_local_window_and_never_replays_a_contr
 	send(&mut daemon, 1, Message::Watch);
 	assert_eq!(read(&pc), [shown]);
 	assert!(read(&phone).is_empty());
-	model.mirror = false;
+	model.right_lines = vec!["x".into(); 9];
 	send(&mut daemon, 2, Message::Page { from: 0, revision: 5, model });
-	assert!(matches!(&read(&pc)[..], [Message::Page { model, .. }] if model.title.is_empty()));
+	assert!(read(&pc).is_empty(), "pages with >8 right_lines are rejected");
 	daemon.note(Note::Gone(2));
 	assert_eq!(read(&pc), [Message::Gone(2)]);
 }
@@ -752,7 +755,10 @@ fn carly_heard(rx: &Frames) -> Vec<tern_carly::remote::Reply> {
 		.filter_map(|reply| match reply {
 			Reply::Omp { json, .. } => match serde_json::from_str(&json).expect("a reply") {
 				OmpReply::Agent(reply) => Some(reply),
-				OmpReply::Posted { .. } | OmpReply::Lens(_) | OmpReply::Prompt(_) => None,
+				OmpReply::Posted { .. }
+				| OmpReply::Lens(_)
+				| OmpReply::Prompt(_)
+				| OmpReply::Voice(_) => None,
 			},
 			_ => None,
 		})

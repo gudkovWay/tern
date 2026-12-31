@@ -1,6 +1,5 @@
 package so.stencil.platform;
 
-import android.app.NotificationManager;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
@@ -8,54 +7,416 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioRouting;
 import android.media.AudioTrack;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.os.SystemClock;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
-import android.speech.tts.Voice;
-import java.io.File;
-import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.function.Consumer;
 
-/** Speech is synthesized to an unlinked private descriptor, never to the default
- * player. Only API 36 can prove the entire set of routed outputs. Older systems
- * retain microphone + text rather than trusting a single preferred device. */
+/**
+ * Full-duplex 48 kHz voice-call audio routing and low-latency streaming playback.
+ *
+ * Works across Android 10-16+ (minSdkVersion 28): prefers Bluetooth SCO/BLE or
+ * wired/USB headsets when connected, and gracefully reroutes between headset and
+ * built-in earpiece/speakerphone on connect/disconnect without terminating the call.
+ */
 final class CarlyCallAudio {
+    static final int SAMPLE_RATE = 48000;
+    static final int FRAME_SAMPLES = 960; // 20 ms at 48 kHz
+    static final int FRAME_BYTES = FRAME_SAMPLES * 2; // 1920 bytes PCM16LE
+    static final int MAX_PLAYBACK_FRAMES = 16; // 320 ms
+    static final int PREBUFFER_FRAMES = 2; // 40 ms pre-buffer before AudioTrack.play()
+    static final long SPEAKING_WINDOW_MS = 250L;
+    static final long BT_DROP_WINDOW_MS = 2000L;
+    static final long BT_COOLDOWN_MS = 3000L;
+
+    interface Clock {
+        long nowMs();
+    }
+
+    /** Bounded circular queue of PCM frames that drops the oldest frame on overflow. */
+    static final class FrameRing {
+        private final byte[][] slots;
+        private int head;
+        private int tail;
+        private int size;
+        private long dropped;
+
+        FrameRing(int capacity) {
+            if (capacity <= 0) throw new IllegalArgumentException("capacity <= 0");
+            this.slots = new byte[capacity][];
+        }
+
+        synchronized void offer(byte[] src, int offset, int length) {
+            if (src == null || length <= 0) return;
+            byte[] copy = Arrays.copyOfRange(src, offset, offset + length);
+            if (size == slots.length) {
+                if (slots[head] != null) Arrays.fill(slots[head], (byte) 0);
+                slots[head] = null;
+                head = (head + 1) % slots.length;
+                size--;
+                dropped++;
+            }
+            slots[tail] = copy;
+            tail = (tail + 1) % slots.length;
+            size++;
+        }
+
+        synchronized byte[] poll() {
+            if (size == 0) return null;
+            byte[] frame = slots[head];
+            slots[head] = null;
+            head = (head + 1) % slots.length;
+            size--;
+            return frame;
+        }
+
+        synchronized byte[] drainConcatenated() {
+            if (size == 0) return null;
+            int total = 0;
+            for (int i = 0; i < size; i++) {
+                total += slots[(head + i) % slots.length].length;
+            }
+            byte[] out = new byte[total];
+            int pos = 0;
+            for (int i = 0; i < size; i++) {
+                int idx = (head + i) % slots.length;
+                byte[] frame = slots[idx];
+                System.arraycopy(frame, 0, out, pos, frame.length);
+                pos += frame.length;
+                Arrays.fill(frame, (byte) 0);
+                slots[idx] = null;
+            }
+            head = 0;
+            tail = 0;
+            size = 0;
+            return out;
+        }
+
+        synchronized void clear() {
+            for (int i = 0; i < size; i++) {
+                int idx = (head + i) % slots.length;
+                if (slots[idx] != null) {
+                    Arrays.fill(slots[idx], (byte) 0);
+                    slots[idx] = null;
+                }
+            }
+            head = 0;
+            tail = 0;
+            size = 0;
+        }
+
+        synchronized int size() {
+            return size;
+        }
+
+        synchronized boolean isEmpty() {
+            return size == 0;
+        }
+
+        synchronized long dropped() {
+            return dropped;
+        }
+    }
+
+    static final class PlaybackItem {
+        final byte[] pcm;
+        final long generation;
+
+        PlaybackItem(byte[] pcm, long generation) {
+            this.pcm = pcm;
+            this.generation = generation;
+        }
+    }
+
+    /** Bounded playback queue with 40 ms pre-buffer, 250 ms speaking window, and barge-in flush. */
+    static final class PlaybackBuffer {
+        private final FrameRing ring;
+        private final Clock clock;
+        private long lastActiveMs;
+        private long flushGeneration;
+        private boolean primed;
+        private boolean flushRequested;
+        private boolean closed;
+
+        PlaybackBuffer(int maxFrames, Clock clock) {
+            this.ring = new FrameRing(maxFrames);
+            this.clock = clock;
+        }
+
+        synchronized boolean write(byte[] pcm) {
+            if (closed || pcm == null || pcm.length < 2) return false;
+            boolean wasSpeaking = isSpeakingLocked();
+            int len = pcm.length & ~1; // PCM16LE: even byte count
+            for (int offset = 0; offset < len; offset += FRAME_BYTES) {
+                int chunk = Math.min(FRAME_BYTES, len - offset);
+                ring.offer(pcm, offset, chunk);
+            }
+            if (!primed && ring.size() >= PREBUFFER_FRAMES) {
+                primed = true;
+            }
+            lastActiveMs = clock.nowMs();
+            notifyAll();
+            return !wasSpeaking;
+        }
+
+        synchronized boolean flush() {
+            boolean wasSpeaking = isSpeakingLocked();
+            ring.clear();
+            flushGeneration++;
+            primed = false;
+            flushRequested = true;
+            lastActiveMs = 0L;
+            notifyAll();
+            return wasSpeaking;
+        }
+
+        synchronized boolean consumeFlush() {
+            if (!flushRequested) return false;
+            flushRequested = false;
+            return true;
+        }
+
+        synchronized boolean isPrimed() {
+            return primed;
+        }
+
+        synchronized boolean expireStaleUnprimed() {
+            if (closed || primed || ring.isEmpty()) return false;
+            long delta = clock.nowMs() - lastActiveMs;
+            if (delta < 0L || delta > SPEAKING_WINDOW_MS) {
+                ring.clear();
+                lastActiveMs = 0L;
+                return true;
+            }
+            return false;
+        }
+
+        synchronized boolean markIdleIfSilent() {
+            if (closed) return true;
+            if (!ring.isEmpty()) return false;
+            if (isSpeakingLocked()) return false;
+            primed = false;
+            lastActiveMs = 0L;
+            return true;
+        }
+
+        synchronized long idleWaitMs() {
+            if (closed || flushRequested) return 0L;
+            if (primed && !ring.isEmpty()) return 0L;
+            if (ring.isEmpty() && lastActiveMs <= 0L) return 0L;
+            if (lastActiveMs <= 0L) return SPEAKING_WINDOW_MS + 1L;
+            long delta = clock.nowMs() - lastActiveMs;
+            if (delta < 0L || delta > SPEAKING_WINDOW_MS) return 1L;
+            return (SPEAKING_WINDOW_MS + 1L) - delta;
+        }
+
+        synchronized void waitForSpaceOrChange(long expectedGeneration, long waitMs)
+                throws InterruptedException {
+            if (closed || flushRequested || flushGeneration != expectedGeneration) return;
+            wait(waitMs);
+        }
+
+        synchronized void close() {
+            closed = true;
+            ring.clear();
+            flushGeneration++;
+            primed = false;
+            flushRequested = true;
+            lastActiveMs = 0L;
+            notifyAll();
+        }
+
+        synchronized PlaybackItem pollNext(long waitTimeoutMs) throws InterruptedException {
+            if (closed || flushRequested) return null;
+            if (!primed && ring.size() >= PREBUFFER_FRAMES) {
+                primed = true;
+            }
+            while (!closed && !flushRequested && (ring.isEmpty() || !primed)) {
+                if (waitTimeoutMs > 0L) {
+                    long deadline = System.nanoTime() + waitTimeoutMs * 1_000_000L;
+                    long remMs = waitTimeoutMs;
+                    while (!closed && !flushRequested
+                            && (ring.isEmpty() || !primed) && remMs > 0L) {
+                        wait(remMs);
+                        if (!primed && ring.size() >= PREBUFFER_FRAMES) {
+                            primed = true;
+                            break;
+                        }
+                        long leftNs = deadline - System.nanoTime();
+                        remMs = (leftNs + 999_999L) / 1_000_000L;
+                    }
+                    if (closed || flushRequested || ring.isEmpty() || !primed) {
+                        return null;
+                    }
+                    break;
+                } else {
+                    if (!ring.isEmpty() && !primed) {
+                        // A single unprimed frame arrived while idle: return null so the
+                        // playback loop switches to a bounded wait instead of parking forever.
+                        return null;
+                    }
+                    wait();
+                    if (!primed && ring.size() >= PREBUFFER_FRAMES) {
+                        primed = true;
+                    }
+                }
+            }
+            if (closed || flushRequested) return null;
+            byte[] frame = ring.poll();
+            if (frame == null) return null;
+            lastActiveMs = clock.nowMs();
+            return new PlaybackItem(frame, flushGeneration);
+        }
+
+        synchronized long generation() {
+            return flushGeneration;
+        }
+
+        synchronized int queuedFrames() {
+            return ring.size();
+        }
+
+        synchronized long droppedFrames() {
+            return ring.dropped();
+        }
+
+        synchronized boolean isSpeaking() {
+            return isSpeakingLocked();
+        }
+
+        private boolean isSpeakingLocked() {
+            if (closed) return false;
+            if (!ring.isEmpty()) return true;
+            if (lastActiveMs <= 0L) return false;
+            long delta = clock.nowMs() - lastActiveMs;
+            return delta >= 0L && delta <= SPEAKING_WINDOW_MS;
+        }
+    }
+
+    /** Per-device BT cooldown preventing unbounded oscillation when SCO/BLE drops immediately. */
+    static final class RouteCooldown {
+        private final Clock clock;
+        private final HashMap<Integer, Long> cooldownUntil = new HashMap<Integer, Long>();
+        private int lastBtDeviceId = -1;
+        private long lastBtSetAtMs;
+
+        RouteCooldown(Clock clock) {
+            this.clock = clock;
+        }
+
+        synchronized void noteSet(int deviceId, int deviceType) {
+            if (isBluetooth(deviceType)) {
+                lastBtDeviceId = deviceId;
+                lastBtSetAtMs = clock.nowMs();
+            } else {
+                lastBtDeviceId = -1;
+                lastBtSetAtMs = 0L;
+            }
+        }
+
+        synchronized void onDeviceChanged(boolean nowPersonal, int currentId) {
+            if (lastBtDeviceId < 0) return;
+            if (!nowPersonal) {
+                long now = clock.nowMs();
+                long elapsed = now - lastBtSetAtMs;
+                if (elapsed >= 0L && elapsed <= BT_DROP_WINDOW_MS) {
+                    cooldownUntil.put(lastBtDeviceId, now + BT_COOLDOWN_MS);
+                }
+                lastBtDeviceId = -1;
+                lastBtSetAtMs = 0L;
+            } else if (currentId != lastBtDeviceId) {
+                lastBtDeviceId = -1;
+                lastBtSetAtMs = 0L;
+            }
+        }
+
+        synchronized boolean isInCooldown(int deviceId) {
+            Long until = cooldownUntil.get(deviceId);
+            if (until == null) return false;
+            if (clock.nowMs() < until) return true;
+            cooldownUntil.remove(deviceId);
+            return false;
+        }
+
+        synchronized void clear() {
+            cooldownUntil.clear();
+            lastBtDeviceId = -1;
+            lastBtSetAtMs = 0L;
+        }
+    }
+
+    /** RFC 8259 JSON string quoting without depending on android.jar org.json stubs. */
+    static String quoteJson(String value) {
+        if (value == null) return "null";
+        StringBuilder sb = new StringBuilder(value.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else if (Character.isHighSurrogate(c)) {
+                        if (i + 1 < value.length() && Character.isLowSurrogate(value.charAt(i + 1))) {
+                            sb.append(c);
+                            sb.append(value.charAt(++i));
+                        } else {
+                            sb.append('\uFFFD');
+                        }
+                    } else if (Character.isLowSurrogate(c)) {
+                        sb.append('\uFFFD');
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
     private final Handler main = new Handler(Looper.getMainLooper());
-    private static final String LOST = "Гарнитура отключена";
-    private static final String NO_VOICE = "Офлайн-голос недоступен · ответ текстом";
     private final Context context;
     private final AudioManager manager;
-    private final Consumer<String> end, report;
+    private final Consumer<String> end;
+    private final Consumer<String> report;
+    private final PlaybackBuffer playback =
+            new PlaybackBuffer(MAX_PLAYBACK_FRAMES, SystemClock::elapsedRealtime);
+    private final RouteCooldown routeCooldown = new RouteCooldown(SystemClock::elapsedRealtime);
+    private final Object trackLock = new Object();
+
     private AudioFocusRequest focus;
-    private AudioDeviceInfo target;
     private Runnable clearRoute;
-    private TextToSpeech tts;
-    private RandomAccessFile file;
-    private String pending;
-    private long pendingId;
-    private boolean ready;
-    private volatile boolean confirmed, closed;
-    volatile boolean speaking;
-    // Incremented synchronously even on the capture thread. A late engine callback
-    // can neither resurrect interrupted speech nor play a subsequent file.
-    private volatile long generation;
-    private AudioTrack playing;
+    private AudioTrack track;
+    private Thread playbackThread;
+    private boolean pinnedPersonal;
+    private boolean scoStarted;
+    private volatile boolean headset;
+    private volatile boolean closed;
 
     CarlyCallAudio(Context context, Consumer<String> end, Consumer<String> report) {
         this.context = context;
         this.manager = context.getSystemService(AudioManager.class);
         this.end = end;
         this.report = report;
+    }
+
+    static boolean isBluetooth(int type) {
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
     }
 
     static boolean personal(int type) {
@@ -66,20 +427,36 @@ final class CarlyCallAudio {
                 || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
     }
 
-    private boolean selected(AudioDeviceInfo device) {
-        return target != null && device != null && device.isSink()
-                && device.getId() == target.getId() && device.getType() == target.getType();
+    static int routePriority(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+                return 3;
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                return 2;
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                return 1;
+            default:
+                return 0;
+        }
     }
 
-    private final AudioDeviceCallback devices = new AudioDeviceCallback() {
-        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
-            for (AudioDeviceInfo device : removed) if (selected(device)) lost();
+    private final AudioDeviceCallback deviceCallback = new AudioDeviceCallback() {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+            if (!closed) updateRoute();
+        }
+
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+            if (!closed) updateRoute();
         }
     };
 
-    private static AudioAttributes attributes(boolean call) {
+    private static AudioAttributes callAttributes() {
         AudioAttributes.Builder builder = new AudioAttributes.Builder()
-                .setUsage(call ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH);
         if (Build.VERSION.SDK_INT >= 29) {
             builder.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE);
@@ -88,334 +465,433 @@ final class CarlyCallAudio {
     }
 
     void open() {
+        if (manager == null) {
+            end.accept("Аудиосервис недоступен");
+            return;
+        }
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(attributes(true)).setWillPauseWhenDucked(true)
+                .setAudioAttributes(callAttributes())
+                .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(change -> {
-                    if (!closed && change < 0) end.accept("Звонок прерван другим аудиоприложением");
-                }, main).build();
+                    if (!closed && (change == AudioManager.AUDIOFOCUS_LOSS
+                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) {
+                        end.accept("Звонок прерван другим аудиоприложением");
+                    }
+                }, main)
+                .build();
         if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            focus = null;
             end.accept("Аудиоканал занят");
             return;
         }
-        if (Build.VERSION.SDK_INT < 36) return;
-        AudioDeviceInfo current = manager.getCommunicationDevice();
-        for (AudioDeviceInfo device : manager.getAvailableCommunicationDevices()) {
-            if (!personal(device.getType()) || !device.isSink()) continue;
-            if (target == null) target = device;
-            if (current != null && device.getId() == current.getId()) {
-                target = device;
-                break;
-            }
-        }
-        if (target == null) return;
-        manager.registerAudioDeviceCallback(devices, main);
-        AudioManager.OnCommunicationDeviceChangedListener listener = device -> {
-            if (closed) return;
-            if (selected(device)) confirm();
-            else if (confirmed) lost();
-        };
-        manager.addOnCommunicationDeviceChangedListener(context.getMainExecutor(), listener);
-        clearRoute = () -> {
-            manager.unregisterAudioDeviceCallback(devices);
-            manager.removeOnCommunicationDeviceChangedListener(listener);
-            manager.clearCommunicationDevice();
-            manager.setMode(AudioManager.MODE_NORMAL);
-        };
-        manager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-        if (!manager.setCommunicationDevice(target)) {
-            lost();
-            return;
-        }
-        if (selected(manager.getCommunicationDevice())) confirm();
-        main.postDelayed(() -> { if (!closed && !confirmed) lost(); }, 5000);
-    }
-
-    private void confirm() {
-        if (confirmed || closed || !selected(manager.getCommunicationDevice())) return;
-        confirmed = true;
-        StencilActivity.nativeCarlyCallWake();
-        tts = new TextToSpeech(context, status -> main.post(() -> prepare(status)));
-    }
-
-    boolean headset() { return confirmed && !closed; }
-
-    private void lost() {
-        if (closed) return;
-        confirmed = false;
-        silence();
-        end.accept(LOST);
-    }
-
-    private void prepare(int status) {
-        if (closed) return;
         try {
-            if (status == TextToSpeech.SUCCESS && tts.getVoices() != null) {
-                for (Voice voice : tts.getVoices()) {
-                    if (!voice.getLocale().getLanguage().equals("ru") || voice.isNetworkConnectionRequired()
-                            || voice.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
-                    if (tts.setVoice(voice) != TextToSpeech.SUCCESS || !voice.equals(tts.getVoice())) continue;
-                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                        @Override public void onStart(String id) {}
-                        @Override public void onDone(String id) { main.post(() -> synthesized(id, true)); }
-                        @Override public void onError(String id) { main.post(() -> synthesized(id, false)); }
-                    });
-                    ready = true;
-                    if (pending != null) synthesize(pending, pendingId);
+            manager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+        } catch (RuntimeException ignored) {
+        }
+        setupRouting();
+        startPlaybackThread();
+    }
+
+    private void setupRouting() {
+        manager.registerAudioDeviceCallback(deviceCallback, main);
+        if (Build.VERSION.SDK_INT >= 31) {
+            final AudioManager.OnCommunicationDeviceChangedListener commListener = device -> {
+                if (closed) return;
+                boolean nowHeadset = device != null && personal(device.getType());
+                routeCooldown.onDeviceChanged(nowHeadset, device != null ? device.getId() : -1);
+                setHeadset(nowHeadset);
+                if (!nowHeadset) {
+                    // Check if another headset is available; if not, stay cleanly on earpiece/speaker.
+                    updateRoute();
+                }
+            };
+            try {
+                manager.addOnCommunicationDeviceChangedListener(context.getMainExecutor(), commListener);
+            } catch (RuntimeException ignored) {
+            }
+            clearRoute = () -> {
+                routeCooldown.clear();
+                try { manager.unregisterAudioDeviceCallback(deviceCallback); } catch (RuntimeException ignored) {}
+                try { manager.removeOnCommunicationDeviceChangedListener(commListener); } catch (RuntimeException ignored) {}
+                try { manager.clearCommunicationDevice(); } catch (RuntimeException ignored) {}
+                try { manager.setMode(AudioManager.MODE_NORMAL); } catch (RuntimeException ignored) {}
+            };
+        } else {
+            clearRoute = () -> {
+                try { manager.unregisterAudioDeviceCallback(deviceCallback); } catch (RuntimeException ignored) {}
+                stopLegacySco();
+                try { manager.setSpeakerphoneOn(false); } catch (RuntimeException ignored) {}
+                try { manager.setMode(AudioManager.MODE_NORMAL); } catch (RuntimeException ignored) {}
+            };
+        }
+        updateRoute();
+    }
+
+    private void setHeadset(boolean active) {
+        if (headset != active) {
+            headset = active;
+            StencilActivity.wakeCarlyCall();
+        }
+    }
+
+    private void updateRoute() {
+        if (closed || manager == null) return;
+        if (Build.VERSION.SDK_INT >= 31) {
+            updateRouteApi31();
+        } else {
+            updateRouteLegacy();
+        }
+    }
+
+    private void updateRouteApi31() {
+        try {
+            AudioDeviceInfo current = manager.getCommunicationDevice();
+            List<AudioDeviceInfo> available = manager.getAvailableCommunicationDevices();
+            AudioDeviceInfo preferred = null;
+            int bestPriority = 0;
+            for (AudioDeviceInfo device : available) {
+                if (!device.isSink() || !personal(device.getType())) continue;
+                if (isBluetooth(device.getType()) && routeCooldown.isInCooldown(device.getId())) {
+                    continue;
+                }
+                if (current != null && device.getId() == current.getId()) {
+                    preferred = device;
+                    break;
+                }
+                int prio = routePriority(device.getType());
+                if (prio > bestPriority) {
+                    bestPriority = prio;
+                    preferred = device;
+                }
+            }
+            if (preferred != null) {
+                if (current == null || current.getId() != preferred.getId()) {
+                    if (manager.setCommunicationDevice(preferred)) {
+                        routeCooldown.noteSet(preferred.getId(), preferred.getType());
+                        pinnedPersonal = true;
+                        setHeadset(true);
+                        return;
+                    }
+                } else {
+                    pinnedPersonal = true;
+                    setHeadset(true);
                     return;
                 }
             }
-        } catch (RuntimeException unavailable) {
-            // Fail closed: no network voice or engine-managed playback fallback.
-        }
-        pending = null;
-        tts.shutdown();
-        tts = null;
-        report.accept(NO_VOICE);
-    }
-
-    void speak(String text) {
-        if (!headset() || text.isEmpty()) return;
-        long id = interrupt();
-        main.post(() -> {
-            if (!valid(id)) return;
-            if (tts == null || text.length() > TextToSpeech.getMaxSpeechInputLength()) {
-                report.accept(NO_VOICE);
-            } else if (ready) synthesize(text, id);
-            else {
-                pendingId = id;
-                pending = text;
+            if (pinnedPersonal) {
+                pinnedPersonal = false;
+                manager.clearCommunicationDevice();
             }
-        });
-    }
-
-    private void synthesize(String text, long id) {
-        pending = null;
-        if (!valid(id)) return;
-        try {
-            Voice voice = tts.getVoice();
-            if (voice == null || voice.isNetworkConnectionRequired()) throw new IOException();
-            File path = File.createTempFile("call-", ".wav", context.getCacheDir());
-            file = new RandomAccessFile(path, "rw");
-            if (!path.delete()) throw new IOException();
-            Bundle options = new Bundle();
-            options.putString(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS, "true");
-            try (ParcelFileDescriptor fd = ParcelFileDescriptor.dup(file.getFD())) {
-                if (tts.synthesizeToFile(text, options, fd, Long.toString(id)) == TextToSpeech.SUCCESS) return;
-            }
-        } catch (RuntimeException | IOException unavailable) {
-            // No private bytes are ever written to a named file.
-        }
-        closeFile();
-        report.accept(NO_VOICE);
-    }
-
-    private void synthesized(String key, boolean success) {
-        long id = generation;
-        if (!valid(id) || !Long.toString(id).equals(key) || file == null) return;
-        try {
-            if (!success) throw new IOException();
-            CarlyCallWave wave = new CarlyCallWave(file);
-            startTrack(wave.rate, wave.pcm, id);
-        } catch (IOException | RuntimeException error) {
-            report.accept(NO_VOICE);
-        } finally {
-            closeFile();
+            AudioDeviceInfo active = manager.getCommunicationDevice();
+            setHeadset(active != null && personal(active.getType()));
+        } catch (RuntimeException ignored) {
+            // Never kill an active call on a vendor routing quirk.
+            setHeadset(false);
         }
     }
 
-    private void closeFile() {
-        if (file == null) return;
-        try { file.close(); } catch (IOException ignored) {}
-        file = null;
-    }
-
-    private boolean valid(long id) { return headset() && generation == id; }
-
-    private synchronized long interrupt() {
-        long id = ++generation;
-        speaking = false;
-        if (playing != null) stopTrack(playing);
-        main.post(() -> {
-            if (generation != id) return;
-            pending = null;
-            if (tts != null) tts.stop();
-            closeFile();
-        });
-        return id;
-    }
-
-    void silence() { interrupt(); }
-
-    void volume(int delta) {
-        if (delta == 0) return;
+    private void updateRouteLegacy() {
         try {
-            manager.adjustStreamVolume(headset() ? AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC,
-                    delta > 0 ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, 0);
-        } catch (SecurityException denied) {
-            report.accept("Android запрещает изменение громкости");
-        }
-    }
-
-    private static boolean alertsAllowed(Context context, AudioManager audio) {
-        return audio.getRingerMode() == AudioManager.RINGER_MODE_NORMAL
-                && context.getSystemService(NotificationManager.class).getCurrentInterruptionFilter()
-                == NotificationManager.INTERRUPTION_FILTER_ALL;
-    }
-
-    // Outside a call, never seize a communication device to emit a cue. Use
-    // only an already selected personal media route and recheck the live track.
-    static AudioDeviceInfo alertDevice(Context context) {
-        if (Build.VERSION.SDK_INT < 36) return null;
-        AudioManager audio = context.getSystemService(AudioManager.class);
-        try {
-            if (!alertsAllowed(context, audio) || audio.isMusicActive()) return null;
-            List<AudioDeviceInfo> routes = audio.getAudioDevicesForAttributes(attributes(false));
-            if (routes.size() != 1) return null;
-            AudioDeviceInfo selected = routes.get(0);
-            // An A2DP speaker isn't a headset. Only cue a classic Bluetooth
-            // media route if it is also an available communication headset.
-            if (selected.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
-                String address = selected.getAddress();
-                if (address.isEmpty()) return null;
-                for (AudioDeviceInfo device : audio.getAvailableCommunicationDevices()) {
-                    if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                            && address.equals(device.getAddress())) return selected;
+            boolean hasWiredOrUsb = false;
+            boolean hasSco = false;
+            for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int type = device.getType();
+                if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                        || type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                    hasWiredOrUsb = true;
+                } else if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                    hasSco = true;
                 }
-                return null;
             }
-            return personal(selected.getType()) ? selected : null;
-        } catch (RuntimeException unavailable) {
-            return null;
-        }
-    }
-
-    static void alert(Context context) {
-        AudioDeviceInfo device = alertDevice(context);
-        if (device == null) return;
-        CarlyCallAudio alert = new CarlyCallAudio(context, ignored -> {}, ignored -> {});
-        alert.target = device;
-        alert.confirmed = true;
-        alert.cue();
-    }
-
-    void cue() {
-        if (!headset() || speaking || !alertsAllowed(context, manager)) return;
-        long id = generation;
-        main.post(() -> {
-            if (!valid(id) || speaking || file != null || pending != null) return;
-            byte[] tone = new byte[3200];
-            for (int i = 0; i < tone.length / 2; i++) {
-                int value = (int) (2400 * Math.sin(i * Math.PI / 10) * Math.sin(i * Math.PI / 1600));
-                tone[2 * i] = (byte) value;
-                tone[2 * i + 1] = (byte) (value >> 8);
-            }
-            startTrack(16000, tone, id);
-        });
-    }
-
-    private boolean routed(AudioTrack track) {
-        List<AudioDeviceInfo> routes = track.getRoutedDevices();
-        return routes.size() == 1 && selected(routes.get(0))
-                && (focus == null || selected(manager.getCommunicationDevice()));
-    }
-
-    private static void stopTrack(AudioTrack track) {
-        try {
-            track.setVolume(0);
-            track.pause();
-            track.flush();
-        } catch (IllegalStateException disconnected) {
-            // A dead AudioTrack must not prevent microphone teardown.
-            track.release();
-        }
-    }
-
-    private synchronized void startTrack(int rate, byte[] pcm, long id) {
-        if (!valid(id)) {
-            Arrays.fill(pcm, (byte) 0);
-            return;
-        }
-        speaking = true;
-        new Thread(() -> play(rate, pcm, id), "tern-private-audio").start();
-    }
-
-    private void play(int rate, byte[] pcm, long id) {
-        AudioTrack track = null;
-        AudioRouting.OnRoutingChangedListener listener = router -> {
-            synchronized (this) {
-                if (playing != router || !valid(id) || routed(playing)) return;
-                stopTrack(playing);
-            }
-            lost();
-        };
-        try {
-            if (!valid(id)) return;
-            int quantum = rate / 200 * 2;
-            int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT);
-            if (min <= 0) throw new IllegalStateException();
-            track = new AudioTrack.Builder().setAudioAttributes(attributes(focus != null))
-                    .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(Math.max(min, quantum * 2)).build();
-            if (!track.setPreferredDevice(target)) throw new IllegalStateException();
-            track.setStartThresholdInFrames(quantum / 2);
-            track.addOnRoutingChangedListener(listener, main);
-            // Prime with silence. setPreferredDevice is a hint, not evidence.
-            track.setVolume(0);
-            if (track.write(new byte[quantum], 0, quantum) != quantum) throw new IllegalStateException();
-            track.play();
-            long deadline = SystemClock.elapsedRealtime() + 1000;
-            while (valid(id) && track.getRoutedDevices().isEmpty()
-                    && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(5);
-            synchronized (this) {
-                if (!valid(id)) return;
-                if (!routed(track)) throw new IllegalStateException();
-                playing = track;
-                track.setVolume(1);
-            }
-            int sent = 0;
-            deadline = SystemClock.elapsedRealtime() + pcm.length * 500L / rate + 3000;
-            while (valid(id)) {
-                int wrote = 0;
-                synchronized (this) {
-                    if (!valid(id)) return;
-                    if (!routed(track) || SystemClock.elapsedRealtime() > deadline) throw new IllegalStateException();
-                    int queued = sent + quantum - 2 * track.getPlaybackHeadPosition();
-                    if (sent == pcm.length && queued <= 0) return;
-                    if (sent < pcm.length && queued < quantum * 2) {
-                        wrote = track.write(pcm, sent, Math.min(quantum, pcm.length - sent), AudioTrack.WRITE_NON_BLOCKING);
-                        if (wrote < 0) throw new IllegalStateException();
-                        sent += wrote;
+            if (hasWiredOrUsb) {
+                stopLegacySco();
+                manager.setSpeakerphoneOn(false);
+                setHeadset(true);
+            } else if (hasSco) {
+                if (!scoStarted) {
+                    try {
+                        manager.startBluetoothSco();
+                        manager.setBluetoothScoOn(true);
+                        scoStarted = true;
+                    } catch (RuntimeException ignored) {
+                        scoStarted = false;
                     }
                 }
-                if (wrote == 0) SystemClock.sleep(2);
+                setHeadset(scoStarted);
+            } else {
+                stopLegacySco();
+                manager.setSpeakerphoneOn(false);
+                setHeadset(false);
             }
-        } catch (RuntimeException unsafe) {
-            if (valid(id)) lost();
-        } finally {
-            Arrays.fill(pcm, (byte) 0);
-            synchronized (this) {
-                if (playing == track) playing = null;
-                if (generation == id) speaking = false;
-            }
-            if (track != null) {
-                track.removeOnRoutingChangedListener(listener);
-                track.release();
-            }
-            if (focus != null) StencilActivity.nativeCarlyCallWake();
+        } catch (RuntimeException ignored) {
+            setHeadset(false);
         }
+    }
+
+    private void stopLegacySco() {
+        if (!scoStarted) return;
+        scoStarted = false;
+        try { manager.setBluetoothScoOn(false); } catch (RuntimeException ignored) {}
+        try { manager.stopBluetoothSco(); } catch (RuntimeException ignored) {}
+    }
+
+    boolean headset() {
+        return !closed && headset;
+    }
+
+    boolean isSpeaking() {
+        return !closed && playback.isSpeaking();
+    }
+
+    void writePlayback(byte[] pcm) {
+        if (closed) return;
+        if (playback.write(pcm)) {
+            StencilActivity.wakeCarlyCall();
+        }
+    }
+
+    void flush() {
+        boolean wasSpeaking = playback.flush();
+        if (wasSpeaking) {
+            StencilActivity.wakeCarlyCall();
+        }
+    }
+
+    private AudioTrack buildTrack(boolean lowLatency) {
+        int minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) return null;
+        int bufSize = Math.max(minBuf, FRAME_BYTES * 4);
+        AudioFormat format = new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build();
+        AudioTrack.Builder builder = new AudioTrack.Builder()
+                .setAudioAttributes(callAttributes())
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(bufSize);
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder.setPerformanceMode(lowLatency
+                    ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                    : AudioTrack.PERFORMANCE_MODE_NONE);
+        }
+        AudioTrack built = builder.build();
+        if (built.getState() != AudioTrack.STATE_INITIALIZED) {
+            built.release();
+            return null;
+        }
+        return built;
+    }
+
+    private AudioTrack openTrack() {
+        AudioTrack built = null;
+        try {
+            built = buildTrack(true);
+        } catch (RuntimeException ignored) {
+        }
+        if (built == null) {
+            try {
+                built = buildTrack(false);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return built;
+    }
+
+    private void startPlaybackThread() {
+        Thread t = new Thread(this::playbackLoop, "tern-carly-playback");
+        playbackThread = t;
+        t.start();
+    }
+
+    private void playbackLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (RuntimeException ignored) {
+        }
+        AudioTrack localTrack = openTrack();
+        synchronized (trackLock) {
+            if (closed) {
+                releaseTrackQuietly(localTrack);
+                return;
+            }
+            track = localTrack;
+        }
+        if (localTrack == null) {
+            report.accept("Не удалось открыть аудиовыход");
+            return;
+        }
+        boolean speakingNotified = false;
+        boolean trackPlaying = false;
+        try {
+            while (!closed) {
+                if (playback.consumeFlush()) {
+                    if (trackPlaying) {
+                        pauseAndFlushTrack(localTrack);
+                        trackPlaying = false;
+                    }
+                    if (speakingNotified && !playback.isSpeaking()) {
+                        speakingNotified = false;
+                        StencilActivity.wakeCarlyCall();
+                    }
+                }
+
+                long waitMs = (trackPlaying || speakingNotified || playback.queuedFrames() > 0)
+                        ? playback.idleWaitMs()
+                        : 0L;
+                PlaybackItem item = playback.pollNext(waitMs);
+                if (closed) break;
+
+                if (playback.consumeFlush()) {
+                    if (trackPlaying) {
+                        pauseAndFlushTrack(localTrack);
+                        trackPlaying = false;
+                    }
+                    if (speakingNotified && !playback.isSpeaking()) {
+                        speakingNotified = false;
+                        StencilActivity.wakeCarlyCall();
+                    }
+                    if (item != null) {
+                        Arrays.fill(item.pcm, (byte) 0);
+                    }
+                    continue;
+                }
+
+                if (item == null) {
+                    if (playback.expireStaleUnprimed()) {
+                        if (speakingNotified && !playback.isSpeaking()) {
+                            speakingNotified = false;
+                            StencilActivity.wakeCarlyCall();
+                        }
+                    }
+                    if (playback.markIdleIfSilent()) {
+                        if (trackPlaying) {
+                            pauseAndFlushTrack(localTrack);
+                            trackPlaying = false;
+                        }
+                        if (speakingNotified) {
+                            speakingNotified = false;
+                            StencilActivity.wakeCarlyCall();
+                        }
+                    }
+                    continue;
+                }
+
+                speakingNotified = true;
+                try {
+                    if (item.generation != playback.generation()) continue;
+                    if (!trackPlaying) {
+                        localTrack.play();
+                        trackPlaying = true;
+                    }
+                    int offset = 0;
+                    int stallWaits = 0;
+                    while (!closed && offset < item.pcm.length
+                            && item.generation == playback.generation()) {
+                        int wrote = localTrack.write(
+                                item.pcm, offset, item.pcm.length - offset,
+                                AudioTrack.WRITE_NON_BLOCKING);
+                        if (wrote == AudioTrack.ERROR_DEAD_OBJECT) {
+                            // Reroute (e.g. BT headset hot-swap) can invalidate an active track; recreate cleanly.
+                            localTrack = recreateTrack(localTrack);
+                            trackPlaying = false;
+                            if (localTrack == null) return;
+                            break;
+                        }
+                        if (wrote < 0) break;
+                        if (wrote == 0) {
+                            if (++stallWaits > 100) {
+                                localTrack = recreateTrack(localTrack);
+                                trackPlaying = false;
+                                if (localTrack == null) return;
+                                break;
+                            }
+                            playback.waitForSpaceOrChange(item.generation, 5L);
+                            continue;
+                        }
+                        stallWaits = 0;
+                        offset += wrote;
+                    }
+                } catch (IllegalStateException ignored) {
+                    // Concurrent reroute or close can interrupt an in-flight write.
+                    trackPlaying = false;
+                } finally {
+                    Arrays.fill(item.pcm, (byte) 0);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            synchronized (trackLock) {
+                if (track == localTrack) track = null;
+            }
+            releaseTrackQuietly(localTrack);
+        }
+    }
+
+    private AudioTrack recreateTrack(AudioTrack dead) {
+        releaseTrackQuietly(dead);
+        if (closed) return null;
+        AudioTrack fresh = openTrack();
+        synchronized (trackLock) {
+            if (closed) {
+                releaseTrackQuietly(fresh);
+                return null;
+            }
+            track = fresh;
+        }
+        return fresh;
+    }
+
+    private static void pauseAndFlushTrack(AudioTrack t) {
+        if (t == null) return;
+        try { t.pause(); } catch (RuntimeException ignored) {}
+        try { t.flush(); } catch (RuntimeException ignored) {}
+    }
+
+    private static void releaseTrackQuietly(AudioTrack t) {
+        if (t == null) return;
+        try { t.pause(); } catch (RuntimeException ignored) {}
+        try { t.flush(); } catch (RuntimeException ignored) {}
+        try { t.release(); } catch (RuntimeException ignored) {}
     }
 
     void close() {
         closed = true;
-        silence();
-        pending = null;
-        closeFile();
-        if (tts != null) tts.shutdown();
-        tts = null;
-        if (clearRoute != null) clearRoute.run();
-        if (focus != null) manager.abandonAudioFocusRequest(focus);
+        playback.close();
+        Thread t = playbackThread;
+        playbackThread = null;
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try {
+                t.join(500);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        AudioTrack activeTrack;
+        synchronized (trackLock) {
+            activeTrack = track;
+            track = null;
+        }
+        releaseTrackQuietly(activeTrack);
+        if (clearRoute != null) {
+            Runnable cleanup = clearRoute;
+            clearRoute = null;
+            cleanup.run();
+        }
+        if (focus != null && manager != null) {
+            try {
+                manager.abandonAudioFocusRequest(focus);
+            } catch (RuntimeException ignored) {
+            }
+            focus = null;
+        }
     }
 }

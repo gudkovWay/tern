@@ -10,32 +10,74 @@
 </head>
 <body>
    <main>
-      <header>
-         <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <header class="topbar">
+         <svg class="logo" width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="16" cy="16" r="11"/><path d="M16 2v7m0 14v7M2 16h7m14 0h7"/>
             <circle cx="16" cy="16" r="3" fill="currentColor"/>
          </svg>
-         Tern <span>/</span> Even G2
-         <button id="language" type="button" lang="en">English</button>
+         <span class="brand">Tern <span class="sep">/</span> Even G2</span>
+         <span id="ring-pill" class="pill ring" hidden>● R1</span>
+         <button id="language" type="button" lang="en">EN</button>
       </header>
-      <section>
-         <h1 data-en="Glasses display">Проекция на линзы</h1>
-         <p id="status" role="status">Ожидание Even Hub…</p>
-         <form hidden autocomplete="off">
-            <label for="code" data-en="Pairing code">Код подключения</label>
-            <p id="hint" data-en="Open Tern on this phone and enter the six digits from Even G2 settings.">Откройте Tern на этом телефоне и введите шесть цифр из настроек Even G2.</p>
+
+      <section id="pair-card" class="card">
+         <h1 data-en="Connect Tern">Подключить Tern</h1>
+         <p id="pair-status" class="status" role="status">Ожидание Even Hub…</p>
+         <form id="pair-form" hidden autocomplete="off">
+            <label class="sr-only" for="code" data-en="Pairing code">Код подключения</label>
             <input id="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off" aria-describedby="hint" placeholder="······">
-            <button type="submit" data-en="Pair with Tern">Подключить Tern</button>
+            <p id="hint" class="helper" data-en="Enter the 6-digit code from Tern → Even G2 on this phone.">Введите 6 цифр из Tern → Even G2 на этом телефоне.</p>
+            <button id="pair-submit" class="btn-primary" type="submit" data-en="Connect Tern">Подключить Tern</button>
          </form>
       </section>
-      <dl>
-         <dt data-en="Controls">Управление</dt>
-         <dd data-en="Swipe to navigate. Tap to select. Double tap to go back or open the exit dialog.">Свайп — перемещение, касание — выбор. Двойное касание — назад или к выходу.</dd>
-         <dt data-en="Sound">Звук</dt>
-         <dd data-en="Tern captures audio on the phone. This plugin does not use the glasses microphone.">Записью управляет Tern на телефоне. Плагин не использует микрофон очков.</dd>
-         <dt data-en="Dashboard widget">Виджет Dashboard</dt>
-         <dd data-en="A snapshot, not a live timer. Updates at most once a minute and can go stale.">Сводка, а не живой таймер. Обновляется не чаще раза в минуту и может устареть.</dd>
-      </dl>
+
+      <div id="live-view" hidden>
+         <section class="card status-card">
+            <div class="live-head">
+               <span id="live-dot" class="dot" aria-hidden="true"></span>
+               <p id="live-status" class="live-title" role="status">Неизвестно</p>
+            </div>
+            <div class="hw-grid">
+               <div class="hw-row">
+                  <span class="hw-label" data-en="Glasses G2">Очки G2</span>
+                  <span id="hw-glasses" class="hw-val">Неизвестно</span>
+               </div>
+               <div class="hw-row">
+                  <span class="hw-label" data-en="Tern link">Связь с Tern</span>
+                  <span id="hw-link" class="hw-val">Откройте Tern</span>
+               </div>
+            </div>
+         </section>
+
+         <section class="hud-shell" aria-label="Even G2 HUD">
+            <div id="hud-screen" class="hud-screen" data-mode="idle" data-review="false">
+               <div id="hud-hdr" class="hud-hdr" hidden></div>
+               <div id="hud-body" class="hud-body" hidden>
+                  <pre id="hud-left" class="hud-col"></pre>
+                  <pre id="hud-right" class="hud-col" hidden></pre>
+               </div>
+               <div id="hud-foot" class="hud-foot" hidden></div>
+               <p id="hud-empty" class="hud-empty" data-en="Lens idle">Линза пуста</p>
+            </div>
+         </section>
+
+         <section class="card legend">
+            <div class="legend-row">
+               <kbd data-en="Swipe">Свайп</kbd>
+               <span data-en="Navigate & scroll">Список и прокрутка</span>
+            </div>
+            <div class="legend-row">
+               <kbd data-en="Tap · 2×">Тап · 2×</kbd>
+               <span data-en="Open, barge-in / back">Открыть, перебить / назад</span>
+            </div>
+            <div class="legend-row">
+               <kbd data-en="Hold">Удерж.</kbd>
+               <span data-en="Switch HUD / mute in call">Смена экрана / мьют</span>
+            </div>
+         </section>
+
+         <button id="unpair" class="btn-quiet" type="button" data-en="Unpair">Отвязать</button>
+      </div>
    </main>
 </body>
 </html>

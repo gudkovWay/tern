@@ -1,43 +1,66 @@
-use stencil_ui::{Document, NodeId, css::Length, ui};
+use stencil_ui::{Document, NodeId, css::Transform, ui};
 use tern_icons::Icon;
 
-use super::{Action, Click, Model, clock, flag, mute_label};
+use super::{Action, Click, Model, clock, flag, hw_pill_text, mute_label};
 
-pub(super) fn desktop(doc: &mut Document, root: NodeId, m: &Model, prefs: bool) {
+fn desktop_wear_note(m: &Model) -> String {
+	let state = status(m);
+	let mut parts = Vec::new();
+	if !m.wear.is_empty() && m.wear != "Выключены" {
+		parts.push(m.wear.clone());
+	} else {
+		parts.push(String::from("Очки сняты"));
+	}
+	if let Some(pct) = m.battery {
+		parts.push(format!("{pct}%"));
+	}
+	if m.ring {
+		parts.push(String::from("R1"));
+	}
+	if !state.is_empty() {
+		parts.push(state.to_owned());
+	}
+	parts.join(" · ")
+}
+
+/// Streamlined single-view desktop popover (384px, no tab bar, no desktop switches).
+pub(super) fn desktop(doc: &mut Document, root: NodeId, m: &Model) {
+	let pill = hw_pill_text(m);
 	ui!(retain doc, root =>
 		<div class="g2-content">
-			<div class="g2-head">
-				<button type="button" class="g2-tab" disabled={!prefs} aria-pressed={flag(!prefs)} on:click={Click::Call}>
-					<i:sparkle/>"Carly"
-				</button>
-				<button type="button" class="g2-tab" disabled={prefs} aria-pressed={flag(prefs)} on:click={Click::Settings}>
-					<i:gear/>"Even G2 и голос"
-				</button>
+			<div class="g2-pop-head">
+				<span class="g2-title">
+					if m.live { "Carly" } else { "Even G2" }
+				</span>
+				if let Some(pill) = pill {
+					<span class="g2-hw-pill" class:on={m.wearing}>{pill}</span>
+				}
 				<button class="g2-close" type="button" aria-label="Закрыть" on:click={Click::Close}><i:x/></button>
 			</div>
-			if prefs {
-				{|doc, parent| settings(doc, parent, m, false)}
-			} else {
+			if m.wearing {
+				{|doc, parent| projection(doc, parent, m)}
+			}
+			if m.live {
 				{|doc, parent| call(doc, parent, m, false)}
-				if m.live || !m.online {
-					{|doc, parent| controls(doc, parent, m, false)}
-				}
+				{|doc, parent| controls(doc, parent, m, false)}
+			} else if !m.wearing {
+				<p class="g2-idle-copy">{desktop_wear_note(m)}</p>
 			}
 		</div>
 	);
 }
 
+/// Bottom dock: single Start CTA when idle, or exactly 3 buttons when live
+/// (Микрофон, Перебить, Отбой).
 pub(super) fn controls(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -> NodeId {
 	ui!(retain doc, parent =>
 		<div class="g2-controls">
 			if m.live {
 				<button class="g2-key g2-mic tp-press" class:off={m.muted} type="button"
 					aria-label={mute_label(m.muted)} title={mute_label(m.muted)} aria-pressed={flag(m.muted)}
-					on:click={Click::Act(Action::Mute(!m.muted))}><i:mic/>{if m.muted { "Вкл." } else { "Выкл." }}</button>
-				if phone || m.online {
-					<button class="g2-key tp-press" type="button" disabled={!m.speaking}
-						on:click={Click::Act(Action::Silence)}>"Перебить"</button>
-				}
+					on:click={Click::Act(Action::Mute(!m.muted))}><i:mic/>"Микрофон"</button>
+				<button class="g2-key g2-interrupt tp-press" type="button" disabled={!m.speaking}
+					on:click={Click::Act(Action::Silence)}>"Перебить"</button>
 				<button class="g2-key g2-end tp-press" type="button" aria-label="Завершить звонок"
 					on:click={Click::Act(Action::End)}>"Отбой"</button>
 			} else {
@@ -50,8 +73,7 @@ pub(super) fn controls(doc: &mut Document, parent: NodeId, m: &Model, phone: boo
 }
 
 fn status(m: &Model) -> &str {
-	// A pairing response may also set a human-readable status. Never echo
-	// the code into the call, the desktop or the Attention row.
+	// Never echo a pairing code into the call surface or desktop popover.
 	if !m.pin.is_empty() && m.status.contains(m.pin.as_str()) {
 		"Код доступен в настройках на телефоне"
 	} else {
@@ -59,13 +81,35 @@ fn status(m: &Model) -> &str {
 	}
 }
 
+fn bar_scale(level: u8, slot: usize) -> Transform {
+	// 5-bar symmetric envelope: center bar tallest, edges softer.
+	let weight = match slot {
+		0 | 4 => 0.55_f32,
+		1 | 3 => 0.82_f32,
+		_ => 1.0_f32,
+	};
+	let scale = (f32::from(level.min(100)) * weight / 100.0).clamp(0.18, 1.0);
+	Transform::scale3d(1.0, scale, 1.0)
+}
+
 pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -> NodeId {
-	let show = phone || (!m.online && !m.sensitive) || m.mirror;
 	let state = status(m);
-	// An empty queue repeats the phone header on the lens.
-	let lens_clock = phone && m.list && m.waiting == 0;
+	let pill = phone.then(|| hw_pill_text(m)).flatten();
+	let phase_label = if !state.is_empty() {
+		state
+	} else if !m.live {
+		"Готова"
+	} else if m.muted {
+		"Микрофон выключен"
+	} else if m.speaking {
+		"Carly отвечает"
+	} else {
+		"Слушаю"
+	};
+	let show_card = m.live
+		&& (m.waiting > 0 || (!m.list && (!m.title.is_empty() || !m.lines.is_empty())));
 	let spoken_page = phone
-		&& !lens_clock
+		&& show_card
 		&& !m.answer.is_empty()
 		&& (m.answer == m.title
 			|| m.answer.lines().eq(m.lines.iter().map(String::as_str))
@@ -82,248 +126,219 @@ pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -
 								.filter_map(|line| line.split_once(" · ").map(|(_, label)| label)),
 						)
 					})));
+
 	ui!(retain doc, parent =>
-		<div class="g2-panel">
-			<div class="g2-head">
-				<span class="g2-orbit" class:on={m.live && !m.muted}><i:sparkle/></span>
-				<div class="g2-who">
-					<span class="g2-title">"Carly" if m.live && !m.target.is_empty() { " · "{&m.target} }</span>
-					if !m.route.is_empty() { <span class="g2-sub">{&m.route}</span> }
-				</div>
-				if m.live { <span class="g2-clock">{clock(m.elapsed_sec)}</span> }
-				if phone {
-					<button class="g2-key g2-gear tp-press" type="button" aria-label="Even G2 и голос"
-						on:click={Click::Settings}><i:gear/></button>
-				}
-			</div>
-			if m.live && m.muted { <span class="g2-muted">"Микрофон выключен"</span> }
-			if m.live && !m.muted && m.recording {
-				<div class="g2-meter" aria-hidden="true"><div style:width={Length::Percent(f32::from(m.level.min(100)))}/></div>
-			}
-			if !state.is_empty() && !(m.live && m.muted && state == "Микрофон выключен") {
-				<span class="g2-state" role="status">{state}</span>
-			}
-			if !m.live {
-				<p class="g2-copy">"Скажи, кому передать задачу, или спроси: «Кто ждёт ответа?»"</p>
-				if phone {
-					<p class="g2-sub">"Экран можно погасить. В наушниках Carly отвечает голосом, без них — текстом на телефоне и в очках."</p>
-					if !m.online { <p class="g2-sub">"Подключи компьютер в Tern для работы с агентами."</p> }
-				} else {
-					<p class="g2-sub">"Для звонка с телефона открой Внимание → Звонок в Tern на телефоне."</p>
-				}
-			} else {
-				if show && !m.transcript.is_empty() { <p class="g2-said">{&m.transcript}</p> }
-				if show && !m.answer.is_empty() && !spoken_page { <p class="g2-copy">{&m.answer}</p> }
-				if phone || !m.lens || !m.wearing {
-					if show && !lens_clock && (!m.title.is_empty() || !m.lines.is_empty()) {
-						<div class="g2-page">
-							if !m.title.is_empty() { <span class="g2-title">{&m.title}</span> }
-							for (i, line) in m.lines.iter().enumerate(), key = i {
-								<div class="g2-row" class:cursor={line.starts_with('›')}>
-									if let Some(click) = row_click(m, i) {
-										<button type="button" class="g2-pick" on:click={click}>{line}</button>
-									} else {
-										<span>{line}</span>
+		<div class="g2-panel" class:idle={!m.live}>
+			<div class="g2-hero" class:idle={!m.live}>
+				<span class="g2-orb"
+					class:listening={m.live && !m.muted && !m.speaking}
+					class:speaking={m.live && m.speaking}
+					class:muted={m.live && m.muted}
+					aria-hidden="true">
+					<i:sparkle/>
+				</span>
+				<div class="g2-hero-meta">
+					<span class="g2-phase" role="status">{phase_label}</span>
+					if m.live {
+						<div class="g2-hero-sub">
+							<span class="g2-clock">{clock(m.elapsed_sec)}</span>
+							if !m.muted {
+								<div class="g2-bars" aria-hidden="true">
+									for slot in 0..5usize, key = slot {
+										<i style:transform={bar_scale(m.level, slot)}/>
 									}
 								</div>
 							}
 						</div>
 					}
-				} else {
-					{|doc, parent| projection(doc, parent, m)}
+				</div>
+				if let Some(pill) = pill {
+					<span class="g2-hw-pill" class:on={m.wearing}>{pill}</span>
 				}
-				if show {
-					{|doc, parent| navigation(doc, parent, m)}
-				} else {
-					<button class="g2-key" type="button" on:click={Click::Settings}>"Настроить показ на ПК"</button>
+			</div>
+
+			if !m.live {
+				<p class="g2-idle-copy">
+					{if m.online || !phone {
+						"Нажмите, чтобы поговорить с Carly"
+					} else {
+						"Подключите компьютер в Tern"
+					}}
+				</p>
+			} else {
+				if !m.transcript.is_empty() {
+					<p class="g2-said">{&m.transcript}</p>
+				}
+				if !m.answer.is_empty() && !spoken_page {
+					<p class="g2-reply">{&m.answer}</p>
+				}
+				if show_card {
+					<div class="g2-card">
+						if !m.list {
+							<button type="button" class="g2-crumb tp-press" on:click={Click::Act(Action::Queue)}>
+								"← Очередь"
+							</button>
+						}
+						if !m.title.is_empty() {
+							<span class="g2-card-title">{&m.title}</span>
+						}
+						for (i, line) in m.lines.iter().enumerate(), key = i {
+							<div class="g2-row" class:cursor={line.starts_with('›')}>
+								if let Some(click) = row_click(m, i) {
+									<button type="button" class="g2-pick tp-press" on:click={click}>
+										{clean_row_text(line)}
+									</button>
+								} else {
+									<span>{clean_row_text(line)}</span>
+								}
+							</div>
+						}
+						if m.review {
+							<button type="button" class="g2-key g2-start g2-confirm tp-press"
+								on:click={Click::Act(Action::Confirm)}>"Подтвердить"</button>
+						}
+					</div>
 				}
 			}
 		</div>
 	)
 }
 
-// The lens carries a four-row page, and agent labels (A1, A2…) aren't
-// question ordinals. Only the cursor-bearing list and option pages have
-// tappable rows. Never send arbitrary text from a row as a command.
+fn clean_row_text(line: &str) -> &str {
+	line.trim_start_matches(['›', ' '])
+}
+
+/// Only cursor-bearing list and option pages have tappable rows.
+/// Never auto-confirms an answer on row tap.
 fn row_click(m: &Model, i: usize) -> Option<Click> {
 	if m.waiting == 0 || !m.lines.iter().any(|line| line.starts_with('›')) {
 		return None;
 	}
-	let line = m.lines.get(i)?.trim_start_matches(['›', ' ']);
-	let index = m.page.checked_sub(1)?.checked_mul(4)?.checked_add(i + 1)?;
+	let line = clean_row_text(m.lines.get(i)?);
+	let index = m.page.checked_sub(1)?.checked_mul(4)?.checked_add(i)?;
 	if m.list && line.starts_with('A') {
-		return Some(Click::Question(index));
+		return Some(Click::Act(Action::Question(index)));
 	}
-	if m.review || index > m.choices {
+	if m.review || index >= m.choices {
 		return None;
 	}
 	let (number, _) = line.split_once(" · ")?;
-	(number.parse::<usize>() == Ok(index)).then_some(Click::Option(index))
+	(number.parse::<usize>() == Ok(index + 1)).then_some(Click::Act(Action::Option(index)))
 }
 
-fn navigation(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
-	let review = m.review;
-	let queue = m.waiting > 0;
-	let pages = m.pages > 1;
-	ui!(retain doc, parent =>
-		<div class="g2-nav">
-			if review {
-				<button type="button" class="g2-key g2-start" on:click={Click::Command("подтвердить")}>"Подтвердить"</button>
-			}
-			if pages || (!review && queue) {
-				<div class="g2-step">
-					<button type="button" class="g2-key" aria-label="Вверх" on:click={Click::Command("вверх")}><i:arrow-up/></button>
-					if pages { <span class="g2-sub">{m.page}" / "{m.pages}</span> }
-					<button type="button" class="g2-key" aria-label="Вниз" on:click={Click::Command("вниз")}><i:arrow-down/></button>
-					if !review && (m.list || m.choices > 0) {
-						<button type="button" class="g2-key g2-open" on:click={Click::Command("открыть")}>"Открыть"</button>
-					}
-				</div>
-			}
-			<div class="g2-wrap">
-				if !m.list {
-					<button type="button" class="g2-key" on:click={Click::Command("назад")}>"Назад"</button>
-					<button type="button" class="g2-key" on:click={Click::Command("очередь")}>"Очередь · "{m.waiting}</button>
-				}
-				if queue && !review {
-					<button type="button" class="g2-key" on:click={Click::Command("расскажи про первый вопрос")}>"Первый вопрос"</button>
-					<button type="button" class="g2-key" on:click={Click::Command("варианты")}>"Варианты"</button>
-				}
-			</div>
-			<div class="g2-wrap">
-				if queue {
-					<button type="button" class="g2-key" on:click={Click::Command("на что это повлияет")}>"Объяснить"</button>
-				}
-				if !m.list {
-					<button type="button" class="g2-key" on:click={Click::Command("покажи цитату")}>"Цитата"</button>
-					<button type="button" class="g2-key" on:click={Click::Command("весь ответ")}>"Весь текст"</button>
-				}
-				<button type="button" class="g2-key" on:click={Click::Command("что изменилось")}>"Что изменилось?"</button>
-				<button type="button" class="g2-key" on:click={Click::Command("история")}>"История"</button>
-			</div>
-			<div class="g2-wrap">
-				if queue {
-					<button type="button" class="g2-key" on:click={Click::Command("отложить")}>"Отложить"</button>
-					if m.waiting > 1 {
-						<button type="button" class="g2-key" on:click={Click::Command("отложить все")}>"Отложить все"</button>
-					}
-					<button type="button" class="g2-key" on:click={Click::Command("закладка")}>"Закладка"</button>
-				}
-				<button type="button" class="g2-key" on:click={Click::Command("к закладке")}>"К закладке"</button>
-				<button type="button" class="g2-key" on:click={Click::Command("статус ответа")}>"Статус ответа"</button>
-			</div>
-		</div>
-	)
-}
-
+/// Auto 576×288 green-monochrome Even G2 lens preview SVG (renders both left
+/// and right columns when Dashboard is active, plus footer).
 fn projection(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
+	let two_col = !m.right_lines.is_empty();
 	ui!(retain doc, parent =>
 		<div class="g2-projection">
-			if !m.mirror {
-				<span class="g2-sub">"Показ на ПК выключен"</span>
-			} else if !m.lens || !m.wearing || (m.sensitive && !m.live) || (m.title.is_empty() && m.lines.is_empty()) {
-				<span class="g2-sub">"Нет проекции"</span>
-			} else {
-				<svg class="g2-lens" viewBox="0 0 576 288" role="img" aria-label="Проекция Even G2">
-					<text class="g2-caption" x="20" y="42">{&m.title}</text>
-					for (i, line) in m.lines.iter().enumerate(), key = i {
-						<text class="g2-pixel" x="20" y={(92 + 46 * i).to_string()}>{line}</text>
+			<svg class="g2-lens" viewBox="0 0 576 288" role="img" aria-label="Проекция Even G2">
+				<text class="g2-caption" x="16" y="34">{&m.title}</text>
+				for (i, line) in m.lines.iter().take(6).enumerate(), key = i {
+					<text class="g2-pixel" x="16" y={(76 + 34 * i).to_string()}>{line}</text>
+				}
+				if two_col {
+					<line class="g2-div" x1="288" y1="48" x2="288" y2="244"/>
+					for (i, line) in m.right_lines.iter().take(6).enumerate(), key = i {
+						<text class="g2-pixel" x="300" y={(76 + 34 * i).to_string()}>{line}</text>
 					}
-				</svg>
-				<span class="g2-sub">"Even G2 · 576 × 288"</span>
-			}
+				}
+				if !m.footer.is_empty() {
+					<text class="g2-foot-px" x="16" y="274">{&m.footer}</text>
+				}
+			</svg>
 		</div>
 	)
 }
 
-fn switches<const N: usize>(
-	doc: &mut Document,
-	parent: NodeId,
-	available: bool,
-	rows: [(&str, bool, Action); N],
-) -> NodeId {
-	ui!(retain doc, parent =>
-		<div class="g2-group">
-			for (i, (label, value, action)) in rows.into_iter().enumerate(), key = i {
-				<button type="button" role="switch" class="g2-switch ps-row tp-press" disabled={!available}
-					aria-checked={flag(value)} on:click={Click::Act(action)}>
-					<span class="ps-lbl">{label}</span><span class="ps-sw" aria-hidden="true"><i/></span>
-				</button>
-			}
-		</div>
-	)
+fn master_note(m: &Model) -> String {
+	if !m.lens {
+		return String::from("Локальный мост и проекция выключены");
+	}
+	let mut parts = Vec::new();
+	if m.wearing {
+		parts.push(String::from("Надеты"));
+	} else if !m.wear.is_empty() && m.wear != "Выключены" {
+		parts.push(m.wear.clone());
+	}
+	if let Some(pct) = m.battery {
+		parts.push(format!("{pct}%"));
+	}
+	if m.ring {
+		parts.push(String::from("R1"));
+	}
+	if parts.is_empty() || !m.paired {
+		parts.push(String::from("127.0.0.1:47621 готов"));
+	}
+	parts.join(" · ")
 }
 
-pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -> NodeId {
+/// Native phone-sheet Even G2 settings: 1 master toggle, pairing section with
+/// 6-slot `3 · 3` PIN tumbler, and opt-in AyuGram RAM-only notification access.
+pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
 	let state = status(m);
+	let note = master_note(m);
+	let pin_chars: Vec<String> = m.pin.chars().take(6).map(|c| c.to_string()).collect();
+	let has_pin = pin_chars.len() == 6;
+
 	ui!(retain doc, parent =>
-		<div class="g2-panel">
-			<div class="g2-head">
-				<span class="g2-title">"Even G2"</span>
-				if !m.wear.is_empty() { <span class="g2-sub">{&m.wear}</span> }
+		<div class="g2-settings">
+			<div class="ps-group">
+				<button type="button" role="switch" class="ps-row lg tp-press g2-master"
+					aria-checked={flag(m.lens)} on:click={Click::Act(Action::Lens(!m.lens))}>
+					<span class="ps-lbl">"Even G2"</span>
+					<span class="ps-sw" aria-hidden="true"><i/></span>
+				</button>
 			</div>
-			if !state.is_empty() { <span class="g2-state" role="status">{state}</span> }
-			if !phone { {|doc, parent| projection(doc, parent, m)} }
-			<div>
-				{|doc, parent| switches(doc, parent, phone || m.online, [
-					("Текст на линзах", m.lens, Action::Lens(!m.lens)),
-					("Показ на ПК", m.mirror, Action::Mirror(!m.mirror)),
-				])}
-			</div>
-			if phone {
-				<div class="g2-group g2-pair">
-					<span class="g2-title">"Плагин Even G2"</span>
-					<p class="g2-sub">"Получи код. Открой Tern в Even Hub и введи шесть цифр. Для первого запуска отсканируй QR в Even Hub."</p>
-					if !m.pin.is_empty() { <span class="g2-code">{&m.pin}</span> }
-					<div class="g2-wrap">
-						<button type="button" class="g2-key" on:click={Click::Act(Action::Pair)}>
-							{if m.pin.is_empty() { "Получить код" } else { "Новый код" }}
-						</button>
-						<button type="button" class="g2-key g2-end" on:click={Click::Act(Action::Unpair)}>"Отвязать"</button>
-					</div>
-				</div>
-			} else if !m.online {
-				<p class="g2-sub">"Телефон не подключён. Для сопряжения открой на телефоне Внимание → Звонок → Even G2 и голос."</p>
+			<p class="ps-note">{note}</p>
+			if !state.is_empty() {
+				<p class="ps-note g2-state" role="status">{state}</p>
 			}
-			<span class="g2-title">"Сигнал"</span>
-			<div>
-				{|doc, parent| switches(doc, parent, phone || m.online, [
-					("Сигнал о вопросах", m.signals, Action::Signals(!m.signals)),
-					("Не беспокоить", m.dnd, Action::Dnd(!m.dnd)),
-				])}
-			</div>
-			if !m.next_signal.is_empty() { <p class="g2-sub">"Следующий сигнал · "{&m.next_signal}</p> }
-			<button type="button" class="g2-key" disabled={!phone && !m.online} on:click={Click::Act(Action::TestSignal)}>"Пробный сигнал"</button>
-			<span class="g2-title">"Голос"</span>
-			<div>
-				{|doc, parent| switches(doc, parent, phone || m.online, [
-					("Озвучивать в наушниках", m.voice, Action::Voice(!m.voice)),
-				])}
-			</div>
-			if !m.route.is_empty() { <p class="g2-sub">{&m.route}</p> }
-			if m.live && m.voice && m.headset {
-				<div class="g2-step">
-					<button type="button" class="g2-key" aria-label="Тише" on:click={Click::Act(Action::Volume(-1))}>"−"</button>
-					<span>"Громкость"</span>
-					<button type="button" class="g2-key" aria-label="Громче" on:click={Click::Act(Action::Volume(1))}>"+"</button>
-				</div>
-			}
-			if phone {
-				<div class="g2-group g2-pair">
-					<span class="g2-title">"Hey Even · Сводка"</span>
-					<p class="g2-sub">"Без звонка: сколько агентов ждут ответа. В Even AI → Custom agent укажи имя Carly, адрес и токен. Тексты чатов не передаются."</p>
-					if !m.lens { <p class="g2-sub">"Сначала включи «Текст на линзах»."</p> }
-					if !m.summary_notice.is_empty() { <span class="g2-state" role="status">{&m.summary_notice}</span> }
-					<div class="g2-wrap">
-						<button type="button" class="g2-key" on:click={Click::Act(Action::SummaryUrl)}>"Копировать адрес"</button>
-						<button type="button" class="g2-key g2-token" disabled={!m.lens} on:click={Click::Act(Action::SummaryKey(true))}>
-							{if m.summary_enabled { "Заменить токен" } else { "Создать и скопировать токен" }}
+
+			if m.lens {
+				<div class="ps-section">"Сопряжение"</div>
+				<div class="ps-group">
+					if has_pin {
+						<div class="g2-pin-wrap" aria-label={format!("Код сопряжения {}", m.pin)}>
+							<div class="g2-pin-slots">
+								for i in 0..3usize, key = i {
+									<span class="g2-pin-slot">{&pin_chars[i]}</span>
+								}
+								<span class="g2-pin-dot" aria-hidden="true">"·"</span>
+								for i in 3..6usize, key = i {
+									<span class="g2-pin-slot">{&pin_chars[i]}</span>
+								}
+							</div>
+						</div>
+					}
+					<button type="button" class="ps-row tp-press" on:click={Click::Act(Action::Pair)}>
+						<i:link/>
+						<span class="ps-lbl">{if m.pin.is_empty() { "Получить код" } else { "Новый код" }}</span>
+					</button>
+					<button type="button" class="ps-row tp-press" on:click={Click::Act(Action::CopyBridgeUrl)}>
+						<i:copy/>
+						<span class="ps-lbl">"Копировать http://127.0.0.1:47621"</span>
+					</button>
+					if m.paired {
+						<button type="button" class="ps-row bad tp-press g2-unpair" on:click={Click::Act(Action::Unpair)}>
+							<i:x/>
+							<span class="ps-lbl">"Отвязать"</span>
 						</button>
-						if m.summary_enabled {
-							<button type="button" class="g2-key g2-end" on:click={Click::Act(Action::SummaryKey(false))}>"Отозвать токен"</button>
-						}
-					</div>
+					}
 				</div>
+				<p class="ps-note">"Для первого запуска отсканируйте QR в Even Hub и введите 6 цифр."</p>
+
+				<div class="ps-section">"Уведомления"</div>
+				<div class="ps-group">
+					<button type="button" class="ps-row tp-press g2-tg-row"
+						on:click={Click::Act(Action::OpenTelegramSettings)}>
+						<i:bell/>
+						<span class="ps-lbl">"AyuGram на линзах"</span>
+						<span class="ps-val">{if m.telegram_enabled { "Подключено" } else { "Настроить" }}</span>
+						<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+					</button>
+				</div>
+				<p class="ps-note">"Только в RAM, без записи на диск. Отключите AyuGram в стандартном зеркале Even App, чтобы не было дублей."</p>
 			}
 		</div>
 	)

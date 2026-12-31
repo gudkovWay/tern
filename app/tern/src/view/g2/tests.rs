@@ -1,144 +1,149 @@
-use display::alerts::{
-	Alerts, Route, accepts_turn, gesture_command, recording_status, voice_preview,
-};
+use audio::TelegramNotice;
+use display::hud::{GestureCtx, Hud, HudCmd, HudView, recording_status};
 
 use super::*;
 
+fn ctx(live: bool, muted: bool, speaking: bool, waiting: usize, now_ms: u64) -> GestureCtx {
+	GestureCtx {
+		live,
+		muted,
+		speaking,
+		waiting,
+		list: true,
+		review: false,
+		reading: false,
+		limits_pages: 3,
+		now_ms,
+	}
+}
+
 #[test]
-fn a_tap_without_a_call_only_opens_a_content_free_glance() {
-	let mut m = Model {
-		lens: true,
-		wearing: true,
-		online: true,
-		waiting: 2,
-		route: "Ответ текстом".into(),
-		pin: "623441".into(),
-		transcript: "Не показывать".into(),
-		..Model::default()
+fn hud_cycles_views_on_hold_and_back_never_hangs_up_a_live_call() {
+	let mut hud = Hud::default();
+	assert_eq!(hud.view, HudView::Dashboard);
+
+	// Idle hold_start cycles Dashboard -> Queue -> Call -> Telegram -> Dashboard.
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 100)),
+		HudCmd::QueueList
+	);
+	assert_eq!(hud.view, HudView::Queue);
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 200)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Call);
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 300)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Telegram);
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 400)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Dashboard);
+
+	// Select on Dashboard refreshes limits when waiting == 0, jumps to Queue when waiting > 0.
+	assert_eq!(
+		hud.on_gesture("select", "glasses_r", None, ctx(false, false, false, 0, 500)),
+		HudCmd::RefreshLimits
+	);
+	assert_eq!(
+		hud.on_gesture("select", "glasses_r", None, ctx(false, false, false, 2, 600)),
+		HudCmd::QueueList
+	);
+	assert_eq!(hud.view, HudView::Queue);
+
+	// Menu direct view jump & call controls.
+	assert_eq!(
+		hud.on_gesture("menu", "ring", Some(2), ctx(true, false, false, 0, 700)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Call);
+	// Back from Call returns to Dashboard and NEVER ends the active call.
+	assert_eq!(
+		hud.on_gesture("back", "glasses_r", None, ctx(true, false, false, 0, 800)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Dashboard);
+	assert_eq!(
+		hud.on_gesture("menu", "ring", Some(6), ctx(true, false, false, 0, 900)),
+		HudCmd::EndCall
+	);
+}
+
+#[test]
+fn live_call_hold_mutes_or_runs_push_to_talk_on_release() {
+	let mut hud = Hud { view: HudView::Call, ..Hud::default() };
+	// Unmuted -> hold_start mutes.
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(true, false, false, 0, 100)),
+		HudCmd::Mute(true)
+	);
+	assert!(!hud.ptt_active);
+	// Hold end after a mute-toggle does not emit redundant mute.
+	assert_eq!(
+		hud.on_gesture("hold_end", "ring", None, ctx(true, true, false, 0, 200)),
+		HudCmd::None
+	);
+	// Muted -> hold_start starts PTT (unmutes), hold_end re-mutes immediately.
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(true, true, false, 0, 300)),
+		HudCmd::Mute(false)
+	);
+	assert!(hud.ptt_active);
+	assert_eq!(
+		hud.on_gesture("hold_end", "ring", None, ctx(true, false, false, 0, 400)),
+		HudCmd::Mute(true)
+	);
+	assert!(!hud.ptt_active);
+	// Tap while speaking interrupts (barge-in).
+	assert_eq!(
+		hud.on_gesture("select", "glasses_r", None, ctx(true, false, true, 0, 500)),
+		HudCmd::Interrupt
+	);
+}
+
+#[test]
+fn incoming_telegram_toast_shows_for_4500ms_and_suppresses_during_review_or_speech() {
+	let mut hud = Hud::default();
+	let first = TelegramNotice {
+		id:      "n1".into(),
+		sender:  "Alice".into(),
+		preview: "Initial".into(),
+		time_ms: 1000,
 	};
-	let mut g = display::alerts::Glance::default();
-	assert!(!g.render(&mut m, false));
-	g.gesture("select");
-	assert!(g.render(&mut m, false));
-	assert!(m.lines[0].contains('2'));
-	assert!(!m.live && !m.recording && !m.sensitive);
-	assert!(!m.lines.join(" ").contains(&m.pin));
-	assert!(!m.lines.join(" ").contains(&m.transcript));
-	g.gesture("back");
-	assert!(!g.render(&mut m, false));
-	g.gesture("select");
-	assert!(!g.render(&mut m, true));
-	assert!(!g.render(&mut m, false));
-	g.gesture("select");
-	m.wearing = false;
-	assert!(!g.render(&mut m, false));
-	m.wearing = true;
-	assert!(!g.render(&mut m, false));
-}
+	// Initial seed never fires a toast.
+	hud.sync_telegram(vec![first.clone()], 1000);
+	assert!(hud.toast_banner(1100, false, false).is_none());
 
-#[test]
-fn one_signal_per_wait_lens_then_headset_then_card() {
-	let mut m = Model { signals: true, lens: true, wearing: true, ..Model::default() };
-	let mut cues = Alerts::default();
-	let route = Route::select(&m, false, true);
-	assert_eq!(route, Route::Lens);
-	assert_eq!(cues.update(Some("one"), route, 8, false), Some(route));
-	assert!(cues.widget().is_none());
-	assert!(cues.active(9));
-	cues.presented(70);
-	cues.acknowledge(70);
-	assert!(!cues.active(4008));
-	m.wearing = false;
-	let route = Route::select(&m, false, true);
-	assert_eq!(route, Route::Headset);
-	assert_eq!(cues.update(Some("one"), route, 5000, false), None);
-	assert_eq!(cues.update(Some("two"), route, 5001, false), Some(route));
-	assert_eq!(cues.update(Some("two"), Route::Card, 5002, false), None);
-	assert!(cues.widget().is_none());
-	let route = Route::select(&m, false, false);
-	assert_eq!(route, Route::Card);
-	assert_eq!(cues.update(Some("three"), route, 5003, false), Some(route));
-	assert_eq!(cues.widget(), Some("5003-three"));
-	assert_eq!(cues.update(None, route, 5004, false), None);
-	assert!(cues.widget().is_none());
-	assert!(!route.label().is_empty());
-}
-
-#[test]
-fn unacknowledged_lens_delivery_falls_back_once_but_a_withdrawn_one_never_does() {
-	let mut cues = Alerts::default();
-	let key = Some("turn-4");
-	assert_eq!(cues.update(key, Route::Lens, 10, false), Some(Route::Lens));
-	cues.presented(40);
-	cues.acknowledge(39);
-	assert_eq!(cues.update(key, Route::Lens, 11, false), None);
-	assert_eq!(cues.update(key, Route::Headset, 12, false), Some(Route::Headset));
-	assert!(!cues.active(13));
-	assert_eq!(cues.update(key, Route::Headset, 13, false), None);
-	assert_eq!(cues.update(Some("wait-5"), Route::Lens, 15, false), Some(Route::Lens));
-	cues.presented(42);
-	assert_eq!(cues.update(None, Route::Headset, 16, false), None);
-	assert!(!cues.active(17));
-	assert!(cues.widget().is_none());
-}
-
-#[test]
-fn dictation_or_speech_defer_one_active_signal_never_a_cancelled_one() {
-	let mut m = Model { signals: true, ..Model::default() };
-	let mut cues = Alerts::default();
-	assert_eq!(Route::select(&m, true, true), Route::Wait);
-	assert_eq!(cues.update(Some("one"), Route::Wait, 0, false), None);
-	assert_eq!(cues.update(None, Route::Wait, 5, false), None);
-	assert_eq!(cues.update(None, Route::Headset, 6, false), None);
-	m.speaking = true;
-	assert_eq!(Route::select(&m, false, true), Route::Wait);
-	assert_eq!(cues.update(Some("two"), Route::Wait, 7, false), None);
-	assert_eq!(cues.update(Some("three"), Route::Wait, 8, false), None);
-	assert_eq!(cues.update(Some("three"), Route::Headset, 9, false), Some(Route::Headset));
-	assert_eq!(cues.update(Some("three"), Route::Headset, 10, false), None);
-	m.dnd = true;
-	assert_eq!(Route::select(&m, false, true), Route::Silent);
-	assert_eq!(cues.update(Some("four"), Route::Silent, 11, true), None);
-	assert_eq!(cues.update(Some("four"), Route::Headset, 12, false), None);
-	assert_eq!(cues.update(Some("four"), Route::Headset, 13, true), Some(Route::Headset));
-	m.dnd = false;
-	m.muted = true;
-	assert_eq!(Route::select(&m, false, true), Route::Silent);
-	m.muted = false;
-	m.signals = false;
-	assert_eq!(Route::select(&m, false, true), Route::Silent);
-}
-
-#[test]
-fn action_requires_a_live_worn_typed_review_not_similar_looking_agent_text() {
-	let mut m = Model {
-		live: true,
-		wearing: true,
-		lens: true,
-		lines: vec!["Выбрано · не отправлено".into(), "да".into(), "Подтвердить?".into()],
-		..Model::default()
+	let second = TelegramNotice {
+		id:      "n2".into(),
+		sender:  "Bob".into(),
+		preview: "Деплой готов".into(),
+		time_ms: 2000,
 	};
-	assert_eq!(gesture_command(&m, "select"), Some("открыть"));
-	m.review = true;
-	assert_eq!(gesture_command(&m, "select"), Some("подтвердить"));
-	assert_eq!(gesture_command(&m, "exit"), None);
-	assert_eq!(gesture_command(&m, "voice"), None);
-	m.wearing = false;
-	assert_eq!(gesture_command(&m, "select"), None);
-	m.wearing = true;
-	m.live = false;
-	assert_eq!(gesture_command(&m, "select"), None);
-}
+	hud.sync_telegram(vec![second, first], 2000);
+	let banner = hud.toast_banner(2500, false, false).unwrap();
+	assert!(banner.contains("Bob") && banner.contains("Деплой готов"));
+	// Suppressed during review or while speaking.
+	assert!(hud.toast_banner(2500, true, false).is_none());
+	assert!(hud.toast_banner(2500, false, true).is_none());
+	// Expires after 4.5s.
+	assert!(hud.toast_banner(6500, false, false).is_none());
 
-#[test]
-fn turn_is_discarded_after_hangup_muting_restart_or_mismatched_echo() {
-	let captured = (7, 2);
-	assert!(accepts_turn(captured, captured, true, 8, Some(8)));
-	assert!(accepts_turn(captured, captured, true, 8, None));
-	assert!(!accepts_turn(captured, captured, true, 8, Some(7)));
-	assert!(!accepts_turn(captured, captured, false, 8, Some(8)));
-	assert!(!accepts_turn(captured, (8, 2), true, 8, Some(8)));
-	assert!(!accepts_turn(captured, (7, 4), true, 8, Some(8)));
+	// Tapping Dashboard while toast is active opens Telegram detail directly.
+	assert_eq!(
+		hud.on_gesture("select", "glasses_r", None, ctx(false, false, false, 2, 3000)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Telegram);
+	assert!(hud.tg_detail);
+	let mut m = Model::default();
+	hud.render_telegram(&mut m, true);
+	assert_eq!(m.title, "Bob");
+	assert!(m.lines.join(" ").contains("Деплой готов"));
 }
 
 #[test]
@@ -160,13 +165,12 @@ fn clock_follows_capture_samples_and_never_claims_stale_audio() {
 }
 
 #[test]
-fn short_spoken_intro_does_not_truncate_the_paged_russian_explanation() {
+fn paged_russian_reading_preserves_every_word() {
 	let text = format!(
-		"**Только в фоне** — после сворачивания.\n{} {}",
+		"Только в фоне — после сворачивания.\n{} {}",
 		"абвгдеёжз".repeat(42),
 		"несколько слов. ".repeat(25)
 	);
-	assert_eq!(voice_preview(&text), "Только в фоне — после сворачивания.");
 	let mut book = Reading::new(&text);
 	let mut m = Model::default();
 	let mut read = String::new();
@@ -192,10 +196,14 @@ fn short_spoken_intro_does_not_truncate_the_paged_russian_explanation() {
 }
 
 #[test]
-fn the_mirror_projects_one_page_not_pairing_or_unabridged_speech() {
-	let mut m = Model {
+fn projection_never_leaks_pin_or_unabridged_speech_and_rejects_deleted_commands() {
+	let m = Model {
 		live: true,
-		mirror: true,
+		lens: true,
+		wearing: true,
+		paired: true,
+		ring: true,
+		battery: Some(82),
 		review: true,
 		choices: 2,
 		target: "A1".into(),
@@ -203,20 +211,68 @@ fn the_mirror_projects_one_page_not_pairing_or_unabridged_speech() {
 		transcript: "private input".into(),
 		answer: "private reply".into(),
 		lines: vec!["one page".into()],
+		right_lines: vec!["RUN 2 · TAB 4".into()],
+		footer: "Tap: Подтвердить".into(),
 		..Model::default()
 	};
 	let page = m.projection();
 	assert!(page.pin.is_empty() && page.transcript.is_empty() && page.answer.is_empty());
 	assert_eq!(page.lines, m.lines);
-	assert!(page.review);
+	assert_eq!(page.right_lines, m.right_lines);
+	assert_eq!(page.footer, m.footer);
+	assert_eq!(page.battery, Some(82));
+	assert!(page.ring && page.paired && page.review);
 	assert!(!Action::Start.from_desktop(&page) && !Action::Pair.from_desktop(&page));
+	assert!(!Action::OpenTelegramSettings.from_desktop(&page));
+	assert!(!Action::CopyBridgeUrl.from_desktop(&page));
 	assert!(!Action::Command("запусти процесс".into()).from_desktop(&page));
-	assert!(Action::Command("подтвердить".into()).from_desktop(&page));
-	m.mirror = false;
-	let page = m.projection();
-	assert!(page.lines.is_empty() && page.target.is_empty() && !page.review && page.choices == 0);
-	assert!(!Action::Command("подтвердить".into()).from_desktop(&page));
+	assert!(!Action::Command("история".into()).from_desktop(&page));
+	assert!(!Action::Command("закладка".into()).from_desktop(&page));
+	assert!(!Action::Command("очередь".into()).from_desktop(&page));
+	assert!(!Action::Command("вопрос 1".into()).from_desktop(&page));
+	assert!(Action::Confirm.from_desktop(&page));
 	assert!(Action::End.from_desktop(&page));
+	assert!(Action::Queue.from_desktop(&page));
+	assert!(Action::Question(0).from_desktop(&page));
+	assert!(Action::Option(0).from_desktop(&page));
+}
+
+#[test]
+fn telegram_text_is_scrubbed_from_desktop_projection_and_opus_frames_are_bounded() {
+	use crate::daemon::omp::{OmpRequest, VoiceRequest};
+
+	let mut tg = Model {
+		title: "Alice".into(),
+		lines: vec!["Секретное сообщение".into()],
+		telegram_unread: 3,
+		..Model::default()
+	}
+	.projection();
+	scrub_telegram_projection(&mut tg, "telegram", None);
+	assert_eq!(tg.title, "TELEGRAM · 3");
+	assert_eq!(tg.lines, vec!["Скрыто на ПК"]);
+
+	let mut dash = Model {
+		title: "TG · Bob: секретный тост".into(),
+		lines: vec!["CLAUDE   72% 5h".into()],
+		..Model::default()
+	}
+	.projection();
+	scrub_telegram_projection(&mut dash, "dashboard", Some("TERN · LIVE"));
+	assert_eq!(dash.title, "TERN · LIVE");
+	assert!(!dash.title.contains("Bob") && !dash.title.contains("секретный"));
+
+	// Opus base64 wire frame bounds: >2048 encoded or >1275 decoded rejected.
+	let valid = OmpRequest::Voice(VoiceRequest::Audio { seq: 1, opus: vec![0xAA; 1_275] });
+	let valid_json = serde_json::to_string(&valid).unwrap();
+	assert_eq!(serde_json::from_str::<OmpRequest>(&valid_json).unwrap(), valid);
+
+	let too_big_decoded = OmpRequest::Voice(VoiceRequest::Audio { seq: 2, opus: vec![0xBB; 1_276] });
+	let too_big_json = serde_json::to_string(&too_big_decoded).unwrap();
+	assert!(serde_json::from_str::<OmpRequest>(&too_big_json).is_err());
+
+	let huge_b64 = format!(r#"{{"Voice":{{"Audio":{{"seq":3,"opus":"{}"}}}}}}"#, "A".repeat(2_052));
+	assert!(serde_json::from_str::<OmpRequest>(&huge_b64).is_err());
 }
 
 #[cfg(desktop)]
@@ -262,7 +318,7 @@ fn a_deferred_desktop_click_is_not_resigned_for_a_newer_phone_page() {
 			json: serde_json::to_string(&OmpReply::Lens(Message::Page {
 				from: 17,
 				revision,
-				model: Box::new(Model { live: true, mirror: true, review: true, ..Model::default() }),
+				model: Box::new(Model { live: true, review: true, ..Model::default() }),
 			}))
 			.unwrap(),
 		})
@@ -289,13 +345,12 @@ fn a_deferred_desktop_click_is_not_resigned_for_a_newer_phone_page() {
 	let earlier = app.g2.driver.as_ref().unwrap().selection();
 	assert_eq!(earlier.revision, 41);
 	publish(42);
-	let confirm = Action::Command("подтвердить".into());
-	act(&mut app, earlier, confirm.clone());
+	act(&mut app, earlier, Action::Confirm);
 	assert!(controls().is_empty());
 	let current = app.g2.driver.as_ref().unwrap().selection();
 	assert_eq!(current.revision, 42);
-	act(&mut app, current, confirm.clone());
-	assert_eq!(controls(), [(17, 42, confirm)]);
+	act(&mut app, current, Action::Confirm);
+	assert_eq!(controls(), [(17, 42, Action::Confirm)]);
 }
 
 #[cfg(desktop)]
@@ -304,21 +359,22 @@ fn returning_to_options_preserves_the_queue_and_hangup_clears_the_reader() {
 	use crate::{session::Session, settings::Settings};
 	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
 	let mut d = Driver { started: Some(Instant::now()), ..Driver::default() };
-	d.command(&mut app, "Кто ждёт ответа?");
+	let Effect::Say(msg) = d.queue.list(&mut app, 0) else {
+		panic!("expected empty queue summary");
+	};
+	d.reply = msg;
 	assert!(d.queue.current().list);
 	assert_eq!(d.reply, "Сейчас никто не ждёт.");
-	d.command(&mut app, "Статус ответа");
+	let Effect::Say(status) = d.queue.check_status(&mut app, 1) else {
+		panic!("expected status reply");
+	};
+	d.reply = status;
 	assert!(d.reply.contains("ещё нет ответа"));
-	let feedback = d.compose(&app);
-	assert!(feedback.lines.join(" ").contains("ещё нет ответа"));
-	assert!(!feedback.review);
-	d.command(&mut app, "Подтверждаю");
-	assert!(d.compose(&app).list && d.reply.is_empty());
 	d.reading = Some(Reading::new(&"Очень длинная заметка. ".repeat(50)));
-	d.command(&mut app, "дальше");
+	d.reading.as_mut().unwrap().step(true);
 	assert_eq!(d.compose(&app).page, 2);
-	d.command(&mut app, "к вариантам");
-	assert!(d.compose(&app).list);
+	d.act(&mut app, Action::Queue);
+	assert!(d.compose(&app).list && d.reading.is_none());
 	d.transcript = "не публиковать".into();
 	d.finish("Отбой");
 	let idle = d.compose(&app);

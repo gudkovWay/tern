@@ -295,8 +295,7 @@ pub fn sync(app: &mut Tern) {
 			let m = super::g2::model(app);
 			// Preserve the native card and its bound actions. Its chime is
 			// redundant while the call or wearable owns the single cue.
-			notification.silent |= m.dnd
-				|| m.live
+			notification.silent |= m.live
 				|| m.lens
 				|| (cfg!(target_os = "android") && super::phone_voice::active(app));
 		}

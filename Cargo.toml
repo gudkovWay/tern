@@ -168,6 +168,9 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "al
 # with the loader opened at run time (`loaded`) so a system without a Vulkan
 # driver still starts and draws with another API.
 ash = "0.38.0"
+# tern (desktop): async trait impl for headless WebRTC PeerConnectionEventHandler
+# (already in Cargo.lock via omp-voice).
+async-trait = "0.1.92"
 # stencil-encoding (its SIMD engines; every other member goes through it) and
 # tern-sdk, which stays standalone.
 base64 = "0.23.1"
@@ -582,6 +585,9 @@ rqrr = { version = "0.11.0", default-features = false }
 # Tern remoting: `rsa-sha2-512` SSH signatures (key files sign, hosts verify).
 # `getrandom`: the private-key operation's blinding takes the OS's randomness.
 rsa = { version = "0.9.10", default-features = false, features = ["getrandom", "std", "sha2"] }
+# tern (desktop): headless WebRTC Opus media types for hosted Carly voice
+# bridge (already in Cargo.lock via omp-voice).
+rtc = { version = "0.21.4", default-features = false }
 regex = "1.13.1"
 # One build: logos-codegen (prost-reflect's lexer, under protox) takes the
 # defaults; runtime regex enables the same engines one by one.
@@ -779,6 +785,9 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging", "uns
 # (`Level::Status` windows) on the overlay layer of KDE, wlroots compositors,
 # Hyprland and COSMIC.
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+# tern (desktop): headless WebRTC peer for hosted Carly voice bridge
+# (already in Cargo.lock via omp-voice).
+webrtc = "0.21.4"
 web-sys = { version = "0.3", features = [
 	"AddEventListenerOptions",
 	"BinaryType",

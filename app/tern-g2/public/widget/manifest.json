@@ -39,9 +39,9 @@
          "binding": ""
       },
       "response": {
-         "title": "Tern",
-         "summary": "Нет сводки",
-         "detail": "Откройте Tern на телефоне"
+         "title": "Tern · Сводка",
+         "summary": "Лимиты · Сессии · Очередь · TG",
+         "detail": "Откройте Tern на телефоне для обновления"
       }
    },
    "bindings": {

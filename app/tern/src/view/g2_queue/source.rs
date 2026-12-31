@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 use stencil_term::surface::{
-	Document, EpochId, InstanceUid, Kind, Node,
+	Document, EpochId, InstanceUid, Node,
 	part::{self, Chat},
 };
 
@@ -122,8 +122,6 @@ pub(super) fn delivery_id(pane: &Pane, prompt: &Prompt) -> Option<DeliveryId> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OptionRow {
 	pub label:  String,
-	pub detail: Option<String>,
-	pub id:     String,
 	pub answer: Answer,
 }
 
@@ -131,28 +129,24 @@ pub(super) fn options(pane: &Pane, prompt: &Prompt) -> Vec<OptionRow> {
 	let Some(doc) = document(pane) else {
 		return Vec::new();
 	};
-	fn row(answer: Answer, label: &str, id: &str) -> OptionRow {
-		OptionRow { label: label.to_owned(), detail: None, id: id.to_owned(), answer }
+	fn row(answer: Answer, label: &str) -> OptionRow {
+		OptionRow { label: label.to_owned(), answer }
 	}
 	let ids = match &prompt.action {
 		PromptAction::DisplayOnly => return Vec::new(),
 		PromptAction::ToolApproval { scopes, .. } => {
-			let mut rows = vec![row(Answer::Once, "Разрешить один раз", "allow-once")];
+			let mut rows = vec![row(Answer::Once, "Разрешить один раз")];
 			if *scopes {
-				rows.push(row(Answer::Session, "Разрешить на сеанс", "allow-session"));
+				rows.push(row(Answer::Session, "Разрешить на сеанс"));
 			}
-			rows.push(row(Answer::Deny, "Отклонить", "deny"));
+			rows.push(row(Answer::Deny, "Отклонить"));
 			return rows;
 		},
 		PromptAction::PlanReview { approve_btn_id, deny_btn_id, .. } => {
 			return approve_btn_id
 				.iter()
-				.map(|id| row(Answer::Once, "Одобрить план", id))
-				.chain(
-					deny_btn_id
-						.iter()
-						.map(|id| row(Answer::Deny, "Отклонить", id)),
-				)
+				.map(|_| row(Answer::Once, "Одобрить план"))
+				.chain(deny_btn_id.iter().map(|_| row(Answer::Deny, "Отклонить")))
 				.collect();
 		},
 		PromptAction::Questions { choice_values, .. } => choice_values,
@@ -163,30 +157,25 @@ pub(super) fn options(pane: &Pane, prompt: &Prompt) -> Vec<OptionRow> {
 		.zip(&prompt.options)
 		.enumerate()
 		.filter_map(|(index, (id, short))| {
-			let (label, detail) = match &prompt.action {
+			let label = match &prompt.action {
 				PromptAction::Questions { .. } => {
 					let choice = item(doc, prompt)?
 						.get("choices")?
 						.as_array()?
 						.iter()
 						.find(|v| v["value"].as_str() == Some(id.as_str()))?;
-					(
-						choice["label"].as_str()?.to_owned(),
-						choice["description"].as_str().map(str::to_owned),
-					)
+					choice["label"].as_str()?.to_owned()
 				},
 				_ => {
 					let node = doc.get(id)?;
 					if disabled(node) {
 						return None;
 					}
-					(node_text(doc, node), crate::attention::option_detail(node))
+					node_text(doc, node)
 				},
 			};
 			Some(OptionRow {
-				label: if label.is_empty() { short.clone() } else { label },
-				detail,
-				id: id.clone(),
+				label:  if label.is_empty() { short.clone() } else { label },
 				answer: Answer::Option(u8::try_from(index).ok()?),
 			})
 		})
@@ -219,28 +208,6 @@ fn item<'a>(doc: &'a Document, prompt: &Prompt) -> Option<&'a Value> {
 		.find(|v| v["id"].as_str() == Some(item_id.as_str()))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Message {
-	pub node:     String,
-	pub revision: EpochId,
-	pub text:     String,
-	pub starts:   Vec<usize>,
-}
-
-impl Message {
-	fn new(doc: &Document, node: &Node, text: String) -> Option<Self> {
-		if text.trim().is_empty() {
-			return None;
-		}
-		Some(Self {
-			node: node.id().to_owned(),
-			revision: doc.subtree_epoch(node),
-			starts: super::offsets(&text),
-			text,
-		})
-	}
-}
-
 // Attention's title is a summary. Read the actual bound question on demand,
 // without collecting an unrelated reply or copying it on every UI refresh.
 pub(super) fn question(pane: &Pane, prompt: &Prompt) -> Option<String> {
@@ -250,113 +217,4 @@ pub(super) fn question(pane: &Pane, prompt: &Prompt) -> Option<String> {
 	}
 	let node = find_node(doc, root(doc, prompt)?, &|n| role(n) == "omp.ask.question")?;
 	Some(node_text(doc, node)).filter(|s| !s.is_empty())
-}
-
-pub(super) fn current(pane: &Pane, message: &Message) -> bool {
-	let Some(doc) = document(pane) else {
-		return false;
-	};
-	doc.get(&message.node)
-		.is_some_and(|node| doc.subtree_epoch(node) == message.revision)
-}
-
-fn collect(doc: &Document, node: &Node, out: &mut String) {
-	if matches!(node.kind(), Kind::Tool | Kind::Questions)
-		|| matches!(part::chat(node), Some(Chat::Prompt | Chat::Thought | Chat::Note))
-		|| node.props().get("hidden").and_then(Value::as_bool) == Some(true)
-	{
-		return;
-	}
-	let props = node.props();
-	let before = out.len();
-	if let Some(text) = props
-		.get("text")
-		.or_else(|| props.get("md"))
-		.or_else(|| props.get("content"))
-		.and_then(Value::as_str)
-	{
-		out.push_str(text);
-	} else if let Some(spans) = props.get("spans").and_then(Value::as_array) {
-		for span in spans {
-			if let Some(text) = span["t"].as_str() {
-				out.push_str(text);
-			}
-		}
-	}
-	if out.len() > before && !out.ends_with('\n') {
-		out.push('\n');
-	}
-	for child in doc.children(node) {
-		collect(doc, child, out);
-	}
-}
-
-fn latest<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a Node> {
-	if matches!(part::chat(node), Some(Chat::Prompt | Chat::Reply)) {
-		return Some(node);
-	}
-	if node.kind() == Kind::Tool {
-		return None;
-	}
-	node
-		.children()
-		.iter()
-		.rev()
-		.filter_map(|id| doc.get(id))
-		.find_map(|child| latest(doc, child))
-}
-
-/// A question belongs to its enclosing assistant turn, or to the question
-/// node itself. Never substitute the pane's unrelated last reply for a modal.
-pub(super) fn message(pane: &Pane, ask: Option<(&Prompt, &[OptionRow])>) -> Option<Message> {
-	let doc = document(pane)?;
-	let mut text = String::new();
-	let node = if let Some((prompt, choices)) = ask {
-		let question = root(doc, prompt)?;
-		let mut ancestor = Some(question);
-		while let Some(node) = ancestor {
-			if part::chat(node) == Some(Chat::Reply) {
-				collect(doc, node, &mut text);
-				if !text.trim().is_empty() {
-					return Message::new(doc, node, text);
-				}
-				break;
-			}
-			ancestor = node.parent().and_then(|id| doc.get(id));
-		}
-		if let Some(value) = item(doc, prompt) {
-			text = value["prompt"].as_str()?.to_owned();
-			if let Some(detail) = value["description"].as_str() {
-				text.push('\n');
-				text.push_str(detail);
-			}
-			question
-		} else {
-			let node = find_node(doc, question, &|n| role(n) == "omp.ask.question")?;
-			text = node_text(doc, node);
-			if matches!(prompt.action, PromptAction::AskOverlay { docked: true, .. }) {
-				// The dock isn't an assistant reply. Read the original options
-				// and their explanations, never an unrelated last chat turn.
-				for option in choices {
-					text.push('\n');
-					text.push_str(&option.label);
-					if let Some(detail) = &option.detail {
-						text.push_str(" — ");
-						text.push_str(detail);
-					}
-				}
-				question
-			} else {
-				node
-			}
-		}
-	} else {
-		let node = latest(doc, doc.get("main")?)?;
-		if part::chat(node) != Some(Chat::Reply) {
-			return None;
-		}
-		collect(doc, node, &mut text);
-		node
-	};
-	Message::new(doc, node, text)
 }

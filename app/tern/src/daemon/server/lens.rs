@@ -29,6 +29,7 @@ impl Daemon {
 			Message::Page { revision, model, .. } if client.conn.kind == ClientKind::Remote => {
 				if revision == 0
 					|| model.lines.len() > 8
+					|| model.right_lines.len() > 8
 					|| model.level > 100
 					|| model.page > model.pages
 				{

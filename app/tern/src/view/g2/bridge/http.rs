@@ -1,5 +1,6 @@
 //! One bounded HTTP/1.1 request per socket. No URL resolution, forwarding,
-//! cookies, transfer codings or connection reuse.
+//! transfer codings or connection reuse. Preview GETs ignore browser cookies;
+//! POST API endpoints remain strict.
 
 use std::{
 	sync::Arc,
@@ -26,15 +27,14 @@ pub(super) struct Request {
 	pub action:    Action,
 	pub bearer:    Option<Hash>,
 	pub recipient: Option<Hash>,
+	pub origin:    Option<String>,
 }
 
 pub(super) enum Action {
 	Preflight,
-	Models,
-	Summary,
 	Pair { code: String },
-	Frame { wear: String, ready: bool, seen: u64 },
-	Gesture { revision: u64, gesture: String },
+	Frame { wear: String, ready: bool, seen: u64, battery: Option<u8>, ring: bool },
+	Gesture { revision: u64, gesture: String, source: String, index: Option<usize> },
 	Widget { binding: String },
 	Notify { received_ids: Vec<String> },
 }
@@ -57,27 +57,6 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 		}};
 	}
 	Ok(match path {
-		"/v1/chat/completions" => {
-			// Even AI sends one user message. It is neither a call command nor
-			// a request to send text to a pane. Discard it at this boundary.
-			#[derive(Deserialize)]
-			struct Message {
-				role:    String,
-				content: String,
-			}
-			#[derive(Deserialize)]
-			struct Chat {
-				messages: [Message; 1],
-				#[serde(default)]
-				stream:   bool,
-			}
-			let Chat { messages: [request], stream } =
-				serde_json::from_slice(body).map_err(|_| 400u16)?;
-			if request.role != "user" || request.content.trim().is_empty() || stream {
-				return Err(400);
-			}
-			Action::Summary
-		},
 		"/pair" => {
 			let code = decode!(code: String);
 			if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
@@ -86,21 +65,28 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 			Action::Pair { code }
 		},
 		"/frame" => {
-			let (wear, ready, seen) = decode!(wear: String, ready: bool, seen: u64);
+			let (wear, ready, seen, battery, ring) =
+				decode!(wear: String, ready: bool, seen: u64, battery: Option<u8>, ring: bool);
 			if !matches!(
 				wear.as_str(),
 				"worn" | "off" | "case" | "charging" | "unknown" | "disconnected" | "background"
-			) {
+			) || battery.is_some_and(|pct| pct > 100)
+			{
 				return Err(400);
 			}
-			Action::Frame { wear, ready, seen }
+			Action::Frame { wear, ready, seen, battery, ring }
 		},
 		"/gesture" => {
-			let (revision, gesture) = decode!(revision: u64, gesture: String);
-			if !matches!(gesture.as_str(), "up" | "down" | "select" | "back" | "exit") {
+			let (revision, gesture, source, index) =
+				decode!(revision: u64, gesture: String, source: String, index: Option<usize>);
+			if !matches!(
+				gesture.as_str(),
+				"up" | "down" | "select" | "back" | "exit" | "hold_start" | "hold_end" | "menu"
+			) || !matches!(source.as_str(), "glasses_r" | "glasses_l" | "ring" | "unknown")
+			{
 				return Err(400);
 			}
-			Action::Gesture { revision, gesture }
+			Action::Gesture { revision, gesture, source, index }
 		},
 		"/widget" => Action::Widget { binding: decode!(binding: String) },
 		"/notify" => {
@@ -130,6 +116,17 @@ struct Head<'a> {
 	length:    usize,
 	bearer:    Option<Hash>,
 	recipient: Option<Hash>,
+	origin:    Option<&'a str>,
+}
+
+fn allowed_origin(origin: &str) -> bool {
+	matches!(
+		origin,
+		"null"
+			| "http://127.0.0.1:47621"
+			| "http://localhost"
+			| "https://appassets.androidplatform.net"
+	)
 }
 
 fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
@@ -155,24 +152,13 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	};
 	if get("Host")? != Some(host)
 		|| get("Transfer-Encoding")?.is_some()
-		|| get("Cookie")?.is_some()
 		|| get("Content-Encoding")?.is_some()
 	{
 		return Err(400);
 	}
 	let path = request.path.ok_or(400u16)?;
 	let asset = Asset::lookup(path);
-	if asset.is_none()
-		&& !matches!(
-			path,
-			"/pair"
-				| "/frame"
-				| "/gesture"
-				| "/widget"
-				| "/notify"
-				| "/v1/models"
-				| "/v1/chat/completions"
-		) {
+	if asset.is_none() && !matches!(path, "/pair" | "/frame" | "/gesture" | "/widget" | "/notify") {
 		return Err(404);
 	}
 	let length = get("Content-Length")?.unwrap_or("0");
@@ -183,22 +169,10 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	if length > MAX_BODY {
 		return Err(413);
 	}
-	// These two routes are for the native Even App, not a web origin.
-	if path.starts_with("/v1/") {
-		if get("Origin")?.is_some() || get("X-EvenHub-Recipient-Id")?.is_some() {
-			return Err(400);
-		}
-		if path == "/v1/models" {
-			if request.method != Some("GET") || length != 0 {
-				return Err(405);
-			}
-		} else if request.method != Some("POST") {
-			return Err(405);
-		}
-	}
-	let preflight = match request.method {
-		Some("GET") if path == "/v1/models" => false,
+	let (preflight, origin) = match request.method {
 		Some("GET") if asset.is_some() => {
+			// Browsers/WebViews may attach cookies to localhost GETs; ignore
+			// cookies on public preview assets while keeping POST API strict.
 			if length != 0
 				|| get("Authorization")?.is_some()
 				|| get("X-EvenHub-Recipient-Id")?.is_some()
@@ -207,19 +181,40 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 			{
 				return Err(400);
 			}
-			return Ok(Head { path, asset, preflight: false, length, bearer: None, recipient: None });
+			return Ok(Head {
+				path,
+				asset,
+				preflight: false,
+				length,
+				bearer: None,
+				recipient: None,
+				origin: None,
+			});
 		},
 		_ if asset.is_some() => return Err(405),
 		Some("OPTIONS") => {
 			if length != 0
+				|| get("Cookie")?.is_some()
 				|| get("Access-Control-Request-Method")? != Some("POST")
-				|| get("Origin")?.is_none()
 			{
 				return Err(400);
 			}
-			true
+			let origin = get("Origin")?.ok_or(400u16)?;
+			if !allowed_origin(origin) {
+				return Err(403);
+			}
+			(true, Some(origin))
 		},
 		Some("POST") => {
+			if get("Cookie")?.is_some() {
+				return Err(400);
+			}
+			let origin = get("Origin")?;
+			if let Some(origin) = origin
+				&& !allowed_origin(origin)
+			{
+				return Err(403);
+			}
 			let mut parts = get("Content-Type")?
 				.unwrap_or_default()
 				.split(';')
@@ -232,7 +227,7 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 			{
 				return Err(415);
 			}
-			false
+			(false, origin)
 		},
 		_ => return Err(405),
 	};
@@ -245,7 +240,7 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	{
 		return Err(400);
 	}
-	Ok(Head { path, asset, preflight, length, bearer, recipient: recipient.map(hash) })
+	Ok(Head { path, asset, preflight, length, bearer, recipient: recipient.map(hash), origin })
 }
 
 async fn receive(stream: &mut TcpStream, host: &str, accepted: Instant) -> Result<Incoming, u16> {
@@ -269,9 +264,7 @@ async fn receive(stream: &mut TcpStream, host: &str, accepted: Instant) -> Resul
 	if let Some(asset) = head.asset {
 		return Ok(Incoming::Preview(asset));
 	}
-	let action = if head.path == "/v1/models" {
-		Action::Models
-	} else if head.preflight {
+	let action = if head.preflight {
 		Action::Preflight
 	} else if n - end == head.length {
 		action(head.path, &bytes[end..n])?
@@ -284,7 +277,13 @@ async fn receive(stream: &mut TcpStream, host: &str, accepted: Instant) -> Resul
 			.map_err(|_| 400u16)?;
 		action(head.path, &body)?
 	};
-	Ok(Incoming::Api(Request { accepted, action, bearer: head.bearer, recipient: head.recipient }))
+	Ok(Incoming::Api(Request {
+		accepted,
+		action,
+		bearer: head.bearer,
+		recipient: head.recipient,
+		origin: head.origin.map(str::to_owned),
+	}))
 }
 
 pub(super) struct Reply {
@@ -304,13 +303,22 @@ impl Reply {
 		}
 	}
 
-	pub fn send(self, stream: &TcpStream) -> bool {
+	pub fn send(self, stream: &TcpStream, origin: Option<&str>) -> bool {
 		let status = self.status;
 		let body = self.body;
+		let allow_origin = origin
+			.map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+			.unwrap_or_default();
 		let extra = if status == 204 {
-			"Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: \
-			 Content-Type, Authorization\r\nAccess-Control-Allow-Private-Network: true\r\n"
-				.to_owned()
+			let pna = if origin.is_some() {
+				"Access-Control-Allow-Private-Network: true\r\n"
+			} else {
+				""
+			};
+			format!(
+				"Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: \
+				 Content-Type, Authorization\r\n{pna}"
+			)
 		} else {
 			format!(
 				"Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n",
@@ -319,7 +327,7 @@ impl Reply {
 		};
 		let response = format!(
 			"HTTP/1.1 {status} \r\nConnection: close\r\nCache-Control: \
-			 no-store\r\nAccess-Control-Allow-Origin: *\r\n{extra}\r\n{body}"
+			 no-store\r\n{allow_origin}{extra}\r\n{body}"
 		);
 		stream
 			.try_write(response.as_bytes())
@@ -365,7 +373,7 @@ pub(super) async fn serve(
 							}
 							Err(status) => {
 								if stream.writable().await.is_ok() {
-									Reply::empty(status).send(&stream);
+									Reply::empty(status).send(&stream, None);
 								}
 							}
 						}

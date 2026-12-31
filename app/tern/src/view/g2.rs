@@ -54,8 +54,50 @@ struct Driver {
 	clock_armed:  bool,
 	#[cfg(desktop)]
 	first_spoken: u64,
+	#[cfg(desktop)]
+	last_phase:   String,
 	#[cfg(target_os = "android")]
 	phone:        phone::Phone,
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn scrub_telegram_projection(
+	page: &mut Model,
+	hud_mode: &str,
+	non_toast_title: Option<&str>,
+) {
+	if hud_mode == "telegram" {
+		page.title = format!("TELEGRAM · {}", page.telegram_unread);
+		page.lines = vec![String::from("Скрыто на ПК")];
+	} else if let Some(title) = non_toast_title {
+		page.title = title.to_owned();
+	}
+}
+
+#[cfg(desktop)]
+fn desktop_levels_only(app: &Tern, d: &Driver) -> bool {
+	if d.started.is_none() || d.turn.is_some() || d.queue.has_pending_post() {
+		return false;
+	}
+	let (active, phase, _, error) = carly::live_state(app);
+	if !active || error.is_some() || d.last_phase != phase {
+		return false;
+	}
+	let m = &app.g2.model;
+	if !m.live || m.speaking != (phase == "speaking") || m.muted != (phase == "muted") {
+		return false;
+	}
+	if let Some((heard, spoken)) = carly::spoken_turn(app, d.first_spoken)
+		&& (heard != m.transcript || (d.reply.is_empty() && spoken != m.answer))
+	{
+		return false;
+	}
+	true
+}
+
+#[cfg(not(desktop))]
+fn desktop_levels_only(_app: &Tern, _d: &Driver) -> bool {
+	false
 }
 
 fn now_ms() -> u64 {
@@ -72,9 +114,9 @@ pub(super) fn install(app: &mut Tern) {
 	}
 	app.g2.driver = Some(Box::default());
 	let owner = app.ui.body();
-	// OmpSession replies use the same wake as Carly. Session changes also
-	// cover a question arriving without the user ever opening Attention.
-	super::services::after_views(app, owner, &[Capability::Session, Capability::Carly], |app| {
+	// Session changes cover a question arriving without the user ever opening
+	// Attention; Carly wakes cover OmpSession replies and local desktop voice.
+	super::services::after_views(app, owner, &[Capability::Session], |app| {
 		// Apply the session poll first. A final change (including the only
 		// question) needn't be followed by any more frames or output.
 		if let Some(d) = &mut app.g2.driver {
@@ -82,8 +124,21 @@ pub(super) fn install(app: &mut Tern) {
 		}
 		update(app, None);
 	});
+	super::services::after_views(app, owner, &[Capability::Carly], |app| {
+		let reset_queue = app
+			.g2
+			.driver
+			.as_ref()
+			.is_some_and(|d| !desktop_levels_only(app, d));
+		if reset_queue
+			&& let Some(d) = &mut app.g2.driver
+		{
+			d.last_queue = None;
+		}
+		update(app, None);
+	});
 	#[cfg(target_os = "android")]
-	app.subscribe_tracked(owner, &[Capability::Call], |app| update(app, None));
+	app.subscribe_tracked(owner, &[Capability::Call], phone_tick);
 	g2_ui::mount(app);
 	update(app, None);
 }
@@ -126,6 +181,18 @@ pub(super) fn draft_ready(app: &mut Tern, capture: u64) {
 }
 
 #[cfg(target_os = "android")]
+fn phone_tick(app: &mut Tern) {
+	let Some(mut driver) = app.g2.driver.take() else {
+		return;
+	};
+	let need_full = driver.started.is_none() || driver.pump_voice_fast(app);
+	app.g2.driver = Some(driver);
+	if need_full {
+		update(app, None);
+	}
+}
+
+#[cfg(target_os = "android")]
 pub(super) fn phone_poll(app: &mut Tern) {
 	if app
 		.g2
@@ -133,7 +200,7 @@ pub(super) fn phone_poll(app: &mut Tern) {
 		.as_ref()
 		.is_some_and(|d| d.phone.due(app, d.started.is_some()))
 	{
-		update(app, None);
+		phone_tick(app);
 	}
 }
 
@@ -159,7 +226,7 @@ fn update(app: &mut Tern, action: Option<(Selection, Action)>) {
 	if live || (cfg!(target_os = "android") && app.session.settings.carly.g2_lens) {
 		if driver
 			.last_queue
-			.is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+			.is_none_or(|at| at.elapsed() >= Duration::from_millis(200))
 		{
 			driver.queue.refresh(app, now_ms());
 			driver.last_queue = Some(Instant::now());
@@ -276,6 +343,8 @@ impl Driver {
 		self.transcript.clear();
 		self.reply.clear();
 		reason.clone_into(&mut self.notice);
+		#[cfg(desktop)]
+		self.last_phase.clear();
 		#[cfg(target_os = "android")]
 		self.phone.finish();
 	}
@@ -292,35 +361,45 @@ impl Driver {
 			}
 			return;
 		}
-		let settings = &mut app.session.settings.carly;
 		match action {
-			Action::Dnd(on) => settings.g2_dnd = on,
-			Action::Signals(on) => settings.g2_signals = on,
-			Action::Voice(on) => {
-				settings.g2_voice = on;
-				#[cfg(target_os = "android")]
-				if !on {
-					super::g2_audio::silence();
-				}
-			},
 			Action::Lens(on) => {
-				settings.g2_lens = on;
+				app.session.settings.carly.g2_lens = on;
 				#[cfg(target_os = "android")]
 				self.phone.enable_lens(on);
-			},
-			Action::Mirror(on) => settings.g2_mirror = on,
-			Action::Command(command) => {
-				if self.started.is_some() {
-					self.command(app, &command);
-				}
-				return;
-			},
-			_ => {
+				app.session.save_settings();
 				#[cfg(target_os = "android")]
-				self.phone_action(app, action);
+				self.phone.configure(app);
+			},
+			Action::Confirm => {
+				self.reading = None;
+				let effect = self.queue.confirm(app, now_ms());
+				self.last_queue = Some(Instant::now());
+				self.apply_effect(app, effect);
+			},
+			Action::Queue => {
+				self.reading = None;
+				self.queue.list(app, now_ms());
+				self.last_queue = Some(Instant::now());
+			},
+			Action::Question(index) => {
+				self.reading = None;
+				let effect = self.queue.open_index(app, index, now_ms());
+				self.last_queue = Some(Instant::now());
+				self.apply_effect(app, effect);
+			},
+			Action::Option(index) => {
+				self.reading = None;
+				let effect = self.queue.select_option(app, index, now_ms());
+				self.last_queue = Some(Instant::now());
+				self.apply_effect(app, effect);
+			},
+			Action::Command(_) => {},
+			other => {
+				#[cfg(target_os = "android")]
+				self.phone_action(app, other);
 				#[cfg(desktop)]
 				{
-					match action {
+					match other {
 						Action::Start => {
 							self.notice.clear();
 							carly::live_control(app, true, None);
@@ -330,97 +409,19 @@ impl Driver {
 						},
 						Action::End => carly::live_control(app, false, None),
 						Action::Mute(on) => carly::live_control(app, true, Some(on)),
-						_ => self.notice = "Подключи Tern на телефоне".into(),
+						Action::Silence => {},
+						_ => {},
 					}
 					self.advance_desktop(app);
 				}
-				return;
 			},
 		}
-		app.session.save_settings();
-		#[cfg(target_os = "android")]
-		self.phone.configure(app);
 	}
 
-	fn command(&mut self, app: &mut Tern, raw: &str) {
-		self.command_from(app, raw, None);
-	}
-
-	fn command_from(&mut self, app: &mut Tern, raw: &str, seen: Option<u64>) {
-		let clean = raw.trim().trim_end_matches(['.', '!', '?']).trim();
-		if clean.is_empty() {
-			return;
-		}
-		let lower = clean.to_lowercase().replace('ё', "е");
-		let text = lower
-			.strip_prefix("карли, ")
-			.or_else(|| lower.strip_prefix("карли "))
-			.unwrap_or(&lower);
-		let control = match text {
-			"отбой" | "заверши звонок" | "закончи разговор" | "повесь трубку" => {
-				Some(Action::End)
-			},
-			"выключи микрофон" | "заглуши микрофон" => {
-				Some(Action::Mute(true))
-			},
-			"тише" | "сделай тише" | "сделай потише" => {
-				Some(Action::Volume(-1))
-			},
-			"громче" | "сделай громче" => Some(Action::Volume(1)),
-			"хватит читать" | "замолчи" | "стоп" => Some(Action::Silence),
-			"не беспокоить" | "выключи уведомления" => {
-				Some(Action::Dnd(true))
-			},
-			"включи уведомления" => Some(Action::Dnd(false)),
-			_ => None,
-		};
-		if let Some(action) = control {
-			self.act(app, action);
-			return;
-		}
-		self.notice.clear();
-		if let Some(reading) = &mut self.reading {
-			match text {
-				"вверх" | "предыдущая страница" => {
-					reading.step(false);
-					return;
-				},
-				"вниз" | "дальше" | "следующая страница" => {
-					reading.step(true);
-					return;
-				},
-				"назад" | "к вариантам" | "открыть" | "подтверди" | "подтверждаю" | "подтвердить" =>
-				{
-					// An explanation may have replaced the review on the lens.
-					// Don't confirm an option behind it.
-					self.reading = None;
-					self.reply.clear();
-					return;
-				},
-				_ => {},
-			}
-		}
-		self.reading = None;
-		self.turn = None;
-		self.reply.clear();
-		let before = self.queue.current().revision;
-		let effect = self.queue.act_at(app, raw, now_ms(), seen);
-		self.last_queue = Some(Instant::now());
+	fn apply_effect(&mut self, app: &mut Tern, effect: Effect) {
 		match effect {
 			Effect::Say(words) => {
-				// A local acknowledgement (bookmark, postpone, stale choice…)
-				// must be readable without headphones. Never cover the actual
-				// question, choice or receipt that this same command just opened.
-				let page = self.queue.current();
-				if before == page.revision
-					&& !page.review
-					&& !words.is_empty()
-					&& !Queue::opens_list(text)
-					&& !Queue::opens_options(text)
-				{
-					self.reading = Some(Reading::new(&words));
-				}
-				self.say(app, words);
+				self.reply = words;
 			},
 			Effect::Ask { text, context, pane } => match carly::call_ask(app, text, &context, pane) {
 				Ok(id) => self.turn = Some(id),
@@ -433,7 +434,7 @@ impl Driver {
 	fn results(&mut self, app: &Tern) {
 		while let Some(result) = self.queue.take_receipt() {
 			if self.started.is_some() {
-				self.say(app, result);
+				self.reply = result;
 			}
 		}
 		let Some(id) = self.turn else { return };
@@ -447,16 +448,8 @@ impl Driver {
 			self.notice = "Нет текста ответа".into();
 		} else {
 			self.reading = Some(Reading::new(text));
-			self.say(app, text.into());
+			self.reply = text.into();
 		}
-	}
-
-	fn say(&mut self, _app: &Tern, words: String) {
-		#[cfg(target_os = "android")]
-		if self.started.is_some() && _app.session.settings.carly.g2_voice {
-			self.phone.speak(&words);
-		}
-		self.reply = words;
 	}
 
 	fn compose(&mut self, app: &Tern) -> Model {
@@ -469,10 +462,6 @@ impl Driver {
 		let prefs = &app.session.settings.carly;
 		let mut m = Model {
 			lens: prefs.g2_lens,
-			dnd: prefs.g2_dnd,
-			mirror: prefs.g2_mirror,
-			signals: prefs.g2_signals,
-			voice: prefs.g2_voice,
 			live: self.started.is_some(),
 			elapsed_sec: self.started.map_or(0, |s| s.elapsed().as_secs()),
 			status: self.notice.clone(),
@@ -482,18 +471,17 @@ impl Driver {
 		};
 		let snapshot = self.queue.current();
 		m.waiting = snapshot.waiting;
-		if m.live {
+		if m.live || (cfg!(target_os = "android") && m.lens) {
 			m.transcript.clone_from(&self.transcript);
 			m.answer.clone_from(&self.reply);
 			self.content(&mut m, snapshot);
 		}
 		#[cfg(desktop)]
 		{
-			m.wear = "Нет телефона".into();
-			m.route = "Аудио ПК".into();
-			m.next_signal = "В Tern".into();
 			if m.live {
 				let (_, phase, level, _) = carly::live_state(app);
+				self.last_phase.clear();
+				self.last_phase.push_str(phase);
 				if let Some((heard, spoken)) = carly::spoken_turn(app, self.first_spoken) {
 					heard.clone_into(&mut m.transcript);
 					if m.answer.is_empty() {

@@ -13,169 +13,126 @@ pub(crate) const MAX_PAGE: usize = 24 * 1024;
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Model {
-	pub(crate) status:          String,
-	pub(crate) route:           String,
-	pub(crate) wear:            String,
-	pub(crate) target:          String,
-	pub(crate) title:           String,
-	pub(crate) transcript:      String,
-	pub(crate) answer:          String,
+	pub(crate) live:             bool,
+	pub(crate) online:           bool,
+	pub(crate) wearing:          bool,
+	pub(crate) lens:             bool,
+	pub(crate) paired:           bool,
+	pub(crate) ring:             bool,
+	pub(crate) battery:          Option<u8>,
+	pub(crate) muted:            bool,
+	pub(crate) recording:        bool,
+	pub(crate) speaking:         bool,
+	pub(crate) level:            u8,
+	pub(crate) elapsed_sec:      u64,
+	pub(crate) waiting:          usize,
+	pub(crate) list:             bool,
+	pub(crate) review:           bool,
+	pub(crate) choices:          usize,
+	pub(crate) sensitive:        bool,
+	pub(crate) page:             usize,
+	pub(crate) pages:            usize,
+	pub(crate) wear:             String,
+	pub(crate) status:           String,
+	pub(crate) target:           String,
+	pub(crate) transcript:       String,
+	pub(crate) answer:           String,
+	pub(crate) title:            String,
+	pub(crate) lines:            Vec<String>,
+	pub(crate) right_lines:      Vec<String>,
+	pub(crate) footer:           String,
 	#[serde(skip)]
-	pub(crate) pin:             String,
-	#[serde(skip)]
-	pub(crate) summary_enabled: bool,
-	#[serde(skip)]
-	pub(crate) summary_notice:  String,
-	pub(crate) next_signal:     String,
-	pub(crate) lines:           Vec<String>,
-	pub(crate) page:            usize,
-	pub(crate) pages:           usize,
-	pub(crate) waiting:         usize,
-	pub(crate) list:            bool,
-	pub(crate) review:          bool,
-	pub(crate) choices:         usize,
-	pub(crate) headset:         bool,
-	pub(crate) elapsed_sec:     u64,
-	pub(crate) level:           u8,
-	pub(crate) live:            bool,
-	pub(crate) muted:           bool,
-	pub(crate) speaking:        bool,
-	pub(crate) online:          bool,
-	pub(crate) wearing:         bool,
-	pub(crate) lens:            bool,
-	pub(crate) dnd:             bool,
-	pub(crate) signals:         bool,
-	pub(crate) voice:           bool,
-	pub(crate) mirror:          bool,
-	pub(crate) recording:       bool,
-	pub(crate) sensitive:       bool,
+	pub(crate) pin:              String,
+	pub(crate) telegram_enabled: bool,
+	pub(crate) telegram_unread:  usize,
 }
 
 impl Model {
 	/// Keep only what the active lens page would show. Captured speech,
 	/// pairing codes and unabridged replies never cross this channel.
 	pub(crate) fn projection(&self) -> Self {
-		let mut page = Self {
-			status: self.status.clone(),
-			route: self.route.clone(),
-			wear: self.wear.clone(),
-			next_signal: self.next_signal.clone(),
-			waiting: self.waiting,
-			elapsed_sec: self.elapsed_sec,
-			level: self.level,
+		Self {
 			live: self.live,
-			muted: self.muted,
-			speaking: self.speaking,
 			online: true,
 			wearing: self.wearing,
 			lens: self.lens,
-			dnd: self.dnd,
-			signals: self.signals,
-			voice: self.voice,
-			mirror: self.mirror,
+			paired: self.paired,
+			ring: self.ring,
+			battery: self.battery,
+			muted: self.muted,
 			recording: self.recording,
-			headset: self.headset,
+			speaking: self.speaking,
+			level: self.level,
+			elapsed_sec: self.elapsed_sec,
+			waiting: self.waiting,
+			list: self.list,
+			review: self.review,
+			choices: self.choices,
+			sensitive: self.sensitive,
+			page: self.page,
+			pages: self.pages,
+			wear: self.wear.clone(),
+			status: self.status.clone(),
+			target: self.target.clone(),
+			title: self.title.clone(),
+			lines: self.lines.clone(),
+			right_lines: self.right_lines.clone(),
+			footer: self.footer.clone(),
+			telegram_enabled: self.telegram_enabled,
+			telegram_unread: self.telegram_unread,
 			..Self::default()
-		};
-		if self.mirror {
-			page.target.clone_from(&self.target);
-			page.title.clone_from(&self.title);
-			page.lines.clone_from(&self.lines);
-			page.page = self.page;
-			page.pages = self.pages;
-			page.sensitive = self.sensitive;
-			page.list = self.list;
-			page.review = self.review;
-			page.choices = self.choices;
 		}
-		page
 	}
 }
 
-/// Native controls. Pairing, new calls and arbitrary speech are local only.
+/// Native controls. Pairing and phone-only settings stay local to the phone.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Action {
-	/// Start from the foreground app.
+	/// Start a live voice call.
 	Start,
 	/// Hang up the current call.
 	End,
 	/// Mute or resume capture.
 	Mute(bool),
-	/// Interrupt playback.
+	/// Interrupt playback (barge-in).
 	Silence,
-	/// One volume step.
-	Volume(i32),
-	/// Allow the paired lens to collect frames.
+	/// Enable or disable the paired Even G2 lens integration.
 	Lens(bool),
-	/// Silence new agent alerts.
-	Dnd(bool),
-	/// Send neutral attention cues.
-	Signals(bool),
-	/// Speak answers over a private route.
-	Voice(bool),
-	/// Share this page with local windows.
-	Mirror(bool),
-	/// Show or play a single neutral cue.
-	TestSignal,
 	/// Pair the installed Even Hub app.
 	Pair,
 	/// Revoke its local credential.
 	Unpair,
-	/// Copy the Custom Agent address on the phone.
-	#[serde(skip)]
-	SummaryUrl,
-	/// Issue or revoke the separate, read-only Even AI token on the phone.
-	#[serde(skip)]
-	SummaryKey(bool),
-	/// Navigate the queue or interpret an utterance.
+	/// Open Android Notification Listener settings for AyuGram/Telegram.
+	OpenTelegramSettings,
+	/// Copy the loopback Even Hub bridge address to clipboard.
+	CopyBridgeUrl,
+	/// Confirm the currently reviewed choice.
+	Confirm,
+	/// Return to the waiting queue list.
+	Queue,
+	/// Open a waiting question by index.
+	Question(usize),
+	/// Select a choice option by index.
+	Option(usize),
+	/// Legacy text command (always rejected from desktop).
 	Command(String),
 }
 
 impl Action {
-	/// A toolbar can control an existing call, never start recording or
-	/// inject dictated text. Navigation is bound to the page on display.
+	/// A desktop toolbar/popover can control the active call and queue, never
+	/// change phone-only pairing/settings or inject arbitrary speech.
 	pub(crate) fn from_desktop(&self, page: &Model) -> bool {
 		match self {
-			Self::Pair | Self::Unpair | Self::Start | Self::SummaryUrl | Self::SummaryKey(_) => false,
-			Self::Volume(step) => page.live && page.headset && matches!(step, -1 | 1),
-			Self::Mute(_) | Self::End | Self::Silence => page.live,
-			Self::Command(action) => {
-				let numbered = action
-					.strip_prefix("вопрос ")
-					.or_else(|| action.strip_prefix("выбрать вариант "))
-					.is_some_and(|n| n.parse::<u16>().is_ok_and(|index| index > 0));
-				page.live
-					&& page.mirror
-					&& (numbered
-						|| matches!(
-							action.as_str(),
-							"расскажи про первый вопрос"
-								| "открыть"
-								| "вверх"
-								| "вниз"
-								| "назад"
-								| "на что это повлияет"
-								| "покажи цитату"
-								| "весь ответ"
-								| "подтвердить"
-								| "отложить"
-								| "что изменилось"
-								| "закладка"
-								| "к закладке"
-								| "к списку"
-								| "очередь"
-								| "варианты"
-								| "статус ответа"
-								| "история"
-								| "отложить все"
-						))
-			},
+			Self::Start => !page.live,
+			Self::End | Self::Mute(_) | Self::Silence => page.live,
+			Self::Confirm => page.review,
+			Self::Queue | Self::Question(_) | Self::Option(_) => page.live || page.waiting > 0,
 			Self::Lens(_)
-			| Self::Dnd(_)
-			| Self::Voice(_)
-			| Self::Signals(_)
-			| Self::Mirror(_)
-			| Self::TestSignal => true,
+			| Self::Pair
+			| Self::Unpair
+			| Self::OpenTelegramSettings
+			| Self::CopyBridgeUrl
+			| Self::Command(_) => false,
 		}
 	}
 }

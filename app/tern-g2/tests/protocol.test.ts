@@ -1,5 +1,10 @@
+import { DeviceConnectType, type DeviceStatus } from '@evenrealities/even_hub_sdk';
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
-import { companion, HttpError, pair, TOKEN, WIDGET, type StorageBridge } from '../src/protocol';
+import { battery } from '../src/even';
+import {
+   companion, HttpError, pair, TOKEN, WIDGET,
+   type Frame, type Gesture, type InputSource, type Mode, type Status, type StorageBridge,
+} from '../src/protocol';
 
 function storage() {
    const values = new Map<string, string>();
@@ -24,33 +29,95 @@ test('six digits including a leading zero; rejected pairing is not repeated or s
    expect(values.size).toBe(0);
 });
 
-test('widget capability is distinct from plugin bearer and never used for a gesture', async () => {
+test('widget capability is distinct from plugin bearer; gestures include source and index', async () => {
    const { bridge, values } = storage();
    const request = spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(Response.json({ token: 'a', widget: 'b' }))
+      .mockResolvedValueOnce(Response.json({ ok: true }))
       .mockResolvedValueOnce(Response.json({ ok: true }));
    const token = await pair(bridge, '123456');
    expect(values.get(TOKEN)).toBe('a');
    expect(values.get(WIDGET)).toBe('b');
-   await companion(token).gesture(7, 'select');
+
+   const link = companion(token);
+   await link.gesture(7, 'select', 'ring', null);
    expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/gesture', expect.objectContaining({
-      method: 'POST', redirect: 'error', body: '{"revision":7,"gesture":"select"}',
+      method: 'POST', redirect: 'error',
+      body: '{"revision":7,"gesture":"select","source":"ring","index":null}',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a' },
+   }));
+
+   await link.gesture(8, 'menu', 'glasses_l', 3);
+   expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/gesture', expect.objectContaining({
+      method: 'POST', redirect: 'error',
+      body: '{"revision":8,"gesture":"menu","source":"glasses_l","index":3}',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a' },
    }));
 });
 
-test('phone frame modes retain millisecond revisions, page counters and Cyrillic lines', async () => {
+test('all gesture kinds and input sources serialize to the wire contract', async () => {
+   const request = spyOn(globalThis, 'fetch');
+   const link = companion('tok');
+   const gestures: Gesture[] = ['up', 'down', 'select', 'back', 'exit', 'hold_start', 'hold_end', 'menu'];
+   const sources: InputSource[] = ['glasses_r', 'glasses_l', 'ring', 'unknown'];
+   for (let i = 0; i < gestures.length; i++) {
+      const gesture = gestures[i]!;
+      const source = sources[i % sources.length]!;
+      const index = gesture === 'menu' ? 2 : null;
+      request.mockResolvedValueOnce(Response.json({ ok: true }));
+      await link.gesture(i + 1, gesture, source, index);
+      expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/gesture', expect.objectContaining({
+         body: JSON.stringify({ revision: i + 1, gesture, source, index }),
+      }));
+   }
+});
+
+test('frame wire contract covers all modes, battery, ring, rightLines, footer, and review', async () => {
    const request = spyOn(globalThis, 'fetch');
    const link = companion('token');
-   const status = { wear: 'worn', ready: true, seen: 1_798_000_000_001 } as const;
-   for (const mode of ['idle', 'call', 'pulse', 'list', 'read'] as const) {
-      const frame = { revision: status.seen + 1, mode, title: 'Запись', lines: ['Сообщение'], page: 1, pages: 2 };
+   const status: Status = { wear: 'worn', ready: true, seen: 1_798_000_000_001, battery: 84, ring: true };
+   const modes: Mode[] = ['dashboard', 'queue', 'call', 'telegram', 'pulse', 'idle'];
+   for (const mode of modes) {
+      const frame: Frame = {
+         revision: status.seen + 1,
+         mode,
+         title: 'Сводка',
+         lines: ['CLAUDE 72%'],
+         ...(mode === 'dashboard' ? { rightLines: ['АГЕНТЫ 3'] } : {}),
+         ...(mode === 'queue' ? { review: true } : {}),
+         ...(mode !== 'idle' && mode !== 'pulse' ? { footer: 'Тап: открыть' } : {}),
+         page: 1,
+         pages: 2,
+      };
       request.mockResolvedValueOnce(Response.json(frame));
       expect(await link.frame(status)).toEqual(frame);
       expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/frame', expect.objectContaining({
          method: 'POST', body: JSON.stringify(status), credentials: 'omit', redirect: 'error',
       }));
    }
+});
+
+test('frame validation rejects legacy or malformed payloads and tolerates null optionals', async () => {
+   const request = spyOn(globalThis, 'fetch');
+   const link = companion('token');
+   const status: Status = { wear: 'worn', ready: true, seen: 0, battery: null, ring: false };
+
+   request.mockResolvedValueOnce(Response.json({
+      revision: 1, mode: 'read', title: 'Old', lines: [], page: 1, pages: 1,
+   }));
+   await expect(link.frame(status)).rejects.toThrow('frame');
+
+   request.mockResolvedValueOnce(Response.json({
+      revision: 2, mode: 'dashboard', title: 'Ok', lines: ['A'], rightLines: [123], page: 1, pages: 1,
+   }));
+   await expect(link.frame(status)).rejects.toThrow('frame');
+
+   request.mockResolvedValueOnce(Response.json({
+      revision: 3, mode: 'queue', title: 'Ok', lines: ['A'], rightLines: null, footer: null, review: null, page: 1, pages: 1,
+   }));
+   expect(await link.frame(status)).toEqual({
+      revision: 3, mode: 'queue', title: 'Ok', lines: ['A'], page: 1, pages: 1,
+   });
 });
 
 test('invalid capability pair and SDK write refusal fail closed', async () => {
@@ -67,4 +134,37 @@ test('invalid capability pair and SDK write refusal fail closed', async () => {
    };
    await expect(pair(bridge, '123456')).rejects.toThrow('storage');
    expect(values.get(WIDGET)).toBe('');
+});
+
+test('clamped integer battery levels serialize cleanly over /frame and /gesture surfaces HTTP 409', async () => {
+   const request = spyOn(globalThis, 'fetch');
+   const link = companion('token');
+   const okFrame: Frame = {
+      revision: 1, mode: 'idle', title: '', lines: [], page: 1, pages: 1,
+   };
+
+   for (const [raw, expected] of [
+      [83.6, 84],
+      [-12.4, 0],
+      [140.9, 100],
+      [Number.NaN, null],
+   ] as const) {
+      const level = battery({ sn: 'g2', connectType: DeviceConnectType.Connected, batteryLevel: raw } as DeviceStatus);
+      expect(level).toBe(expected);
+      const status: Status = { wear: 'worn', ready: true, seen: 0, battery: level, ring: false };
+      request.mockResolvedValueOnce(Response.json(okFrame));
+      await link.frame(status);
+      expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/frame', expect.objectContaining({
+         body: JSON.stringify(status),
+      }));
+   }
+
+   request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+   try {
+      await link.gesture(1, 'select', 'glasses_r', null);
+      throw new Error('expected 409');
+   } catch (error) {
+      expect(error).toBeInstanceOf(HttpError);
+      expect((error as HttpError).status).toBe(409);
+   }
 });

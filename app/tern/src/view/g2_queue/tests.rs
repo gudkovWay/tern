@@ -109,31 +109,13 @@ fn docked_omp_question_keeps_every_detail_and_sends_the_native_tap_events() {
 	p.sent.0.lock().clear();
 
 	let mut queue = Queue::default();
-	queue.act(&mut app, "Расскажи про первый вопрос", 1);
+	queue.open_index(&mut app, 0, 1);
 	let question = queue.current();
 	assert_eq!(question.choices, 3, "Other is not a radio answer");
 	assert!(question.lines[1].contains("Park in a bounded replay buffer"));
-	let Effect::Ask { context, .. } = queue.act(&mut app, "На что это повлияет?", 2)
-	else {
-		panic!("expected an explanation");
-	};
-	for detail in ["Simplest;", "Keep up to 8 frames", "Apply backpressure"] {
-		assert!(context.contains(detail), "{context}");
-	}
-	queue.act(&mut app, "весь ответ", 3);
-	let Mode::Read { message, .. } = &queue.position.mode else {
-		panic!("the docked question has a readable original");
-	};
-	assert!(
-		message
-			.text
-			.contains("Block the connection — Apply backpressure")
-	);
-	assert!(!message.text.contains("Session::recv"));
-	queue.act(&mut app, "к вариантам", 4);
-	queue.act(&mut app, "выбери второй вариант", 5);
+	queue.select_option(&mut app, 1, 5);
 	assert!(queue.current().review && p.output().is_empty());
-	queue.act(&mut app, "подтвердить", 6);
+	queue.confirm(&mut app, 6);
 	let sent = p.output();
 	let events: Vec<serde_json::Value> = sent
 		.split("\x1b\\")
@@ -144,7 +126,7 @@ fn docked_omp_question_keeps_every_detail_and_sends_the_native_tap_events() {
 		json!({"ev":"select","id":"2.q0","item":"2.q0/option:1","sf":"s:1"}),
 		json!({"ev":"action","id":"2.actions/submit","act":"submit","sf":"s:1"}),
 	]);
-	queue.act(&mut app, "подтвердить", 7);
+	queue.confirm(&mut app, 7);
 	assert_eq!(p.output(), sent);
 }
 
@@ -155,23 +137,18 @@ fn voice_addresses_the_displayed_question_not_the_active_tab() {
 	programs[2].question(&mut app, "Запустить?", ["Нет", "Да"]);
 	let focus = app.session.focus_id();
 	let mut q = Queue::default();
-	q.act(&mut app, "Кто меня ждёт?", 0);
+	q.list(&mut app, 0);
 	let list = q.snapshot();
 	assert_eq!(list.waiting, 2);
 	assert!(list.lines[0].contains("A1") && list.lines[1].contains("A3"));
-	q.act(&mut app, "Расскажи про первый вопрос.", 1);
+	q.open_index(&mut app, 0, 1);
 	assert_eq!(q.snapshot().choices, 2);
-	let Effect::Ask { pane, context, .. } = q.act(&mut app, "А на что это повлияет?", 2)
-	else {
-		panic!("Carly should explain")
-	};
-	assert_eq!(pane, Some(programs[0].pane));
-	assert!(context.contains("Что показывать?") && context.contains("Только ошибки"));
+	q.select_option(&mut app, 0, 2);
 	assert!(programs[0].output().is_empty());
-	assert_eq!(q.act(&mut app, "Лире оба режима.", 3), say(NO_RECEIPT));
+	assert_eq!(q.confirm(&mut app, 3), say(NO_RECEIPT));
 	let sent = programs[0].output();
 	assert!(sent.contains("choice.red") && sent.contains("ask.actions.submit"), "{sent}");
-	assert_eq!(q.act(&mut app, "Лире оба режима.", 4), say(NO_RECEIPT));
+	assert_eq!(q.confirm(&mut app, 4), say(NO_RECEIPT));
 	assert_eq!(programs[0].output(), sent);
 	assert!(programs[2].output().is_empty());
 	assert_eq!(app.session.focus_id(), focus);
@@ -266,15 +243,16 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 			watch: *watch,
 		};
 		reply(key.watch, Reply::Bound(key));
-		q.act(&mut app, "вопрос 1", 1);
-		assert_eq!(q.act(&mut app, "да", 2), say(PENDING));
+		q.open_index(&mut app, 0, 1);
+		q.select_option(&mut app, 0, 1);
+		assert_eq!(q.confirm(&mut app, 2), say(PENDING));
 		let messages = requests();
 		let (ticket, prompt::Request::Answer { key: observed, answer, .. }) = &messages[1] else {
 			panic!("answer")
 		};
 		assert_eq!((*observed, *answer), (key, crate::attention::Answer::Option(0)));
 		assert!(q.take_receipt().is_none() && p.output().is_empty());
-		assert_eq!(q.act(&mut app, "да", 3), say(PENDING));
+		assert_eq!(q.confirm(&mut app, 3), say(PENDING));
 		assert_eq!(requests().len(), 2);
 		if lost {
 			q.refresh(&mut app, 6000);
@@ -282,7 +260,7 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 			reply(*ticket, Reply::Accepted);
 			q.refresh(&mut app, 6001);
 			assert!(q.take_receipt().is_none());
-			assert_eq!(q.act(&mut app, "статус ответа", 6002), say(PENDING));
+			assert_eq!(q.check_status(&mut app, 6002), say(PENDING));
 			let lookup = requests();
 			assert_eq!(lookup.len(), 3);
 			assert_eq!(lookup[2].1, prompt::Request::Status { key, ticket: *ticket });
@@ -490,7 +468,7 @@ fn a_desktop_answer_leaves_a_hole_until_a_new_list_is_requested() {
 		p.question(&mut app, "Выбор", ["Да", "Нет"]);
 	}
 	let mut q = Queue::default();
-	q.act(&mut app, "очередь", 0);
+	q.list(&mut app, 0);
 	let key = Key::Waits(programs[0].pane);
 	assert!(app.needs.model.answer(
 		&mut app.session,
@@ -499,81 +477,12 @@ fn a_desktop_answer_leaves_a_hole_until_a_new_list_is_requested() {
 		app.ui.now
 	));
 	let posted = programs[0].output();
-	assert_eq!(q.act(&mut app, "Расскажи про первый вопрос", 1), say(STALE));
-	assert_eq!(q.act(&mut app, "Северу да", 2), say(STALE));
+	assert_eq!(q.open_index(&mut app, 0, 1), say(STALE));
 	assert_eq!(programs[0].output(), posted);
 	assert!(programs[1].output().is_empty());
-	q.act(&mut app, "очередь", 3);
-	q.act(&mut app, "вопрос 1", 4);
+	q.list(&mut app, 3);
+	q.open_index(&mut app, 0, 4);
 	assert!(q.snapshot().target.contains("Восток"));
-}
-
-#[test]
-fn voice_navigation_and_selection_are_local_until_confirmation() {
-	let (mut app, programs) = fixture(&["Лира", "Юг"]);
-	let p = &programs[0];
-	let question = format!("{} А если отменить, сохранится черновик?", "Контекст. ".repeat(18));
-	p.question(&mut app, &question, ["Сохранить", "Удалить"]);
-	let mut q = Queue::default();
-	q.refresh(&mut app, 0);
-	assert!(q.current().list && !q.current().review);
-	let Effect::Say(brief) = q.act(&mut app, "Расскажи про первый вопрос.", 1)
-	else {
-		panic!()
-	};
-	assert!(brief.contains(&question));
-	assert!(!q.current().list && !q.current().review);
-	let Effect::Ask { context, pane, .. } =
-		q.act(&mut app, "Так, а коротко на что это повлияет?", 2)
-	else {
-		panic!()
-	};
-	assert_eq!(pane, Some(p.pane));
-	assert!(context.contains("Read only") && context.contains(&question));
-	for command in ["вниз", "вверх", "закладка", "что изменилось", "к закладке", "подтвердить"]
-	{
-		assert!(!matches!(q.act(&mut app, command, 3), Effect::Ask { .. }));
-		assert!(!q.current().review);
-		assert!(p.output().is_empty());
-	}
-	for command in
-		["выбери второй вариант", "выбрать вариант 2", "вариант два", "второй вариант", "Удалить"]
-	{
-		assert!(matches!(q.act(&mut app, command, 4), Effect::Say(_)));
-		assert!(q.current().review && !q.current().list);
-		assert_eq!(q.current().selected, Some(1));
-		assert!(p.output().is_empty());
-	}
-	q.act(&mut app, "назад", 5);
-	q.act(&mut app, "подтвердить", 6);
-	assert!(!q.current().review && p.output().is_empty());
-	q.act(&mut app, "Карли, выбери второй вариант!", 7);
-	assert_eq!(q.act(&mut app, "подтвердить", 8), say(NO_RECEIPT));
-	assert!(!q.current().review && !q.current().list);
-	assert!(p.output().contains("choice.blue") && programs[1].output().is_empty());
-}
-
-#[test]
-fn a_delayed_spoken_confirmation_cannot_follow_a_new_selection_or_return_to_the_old_page() {
-	let (mut app, programs) = fixture(&["Лира"]);
-	let p = &programs[0];
-	p.question(&mut app, "Выбор", ["Первый", "Второй"]);
-	let mut q = Queue::default();
-	for cmd in ["вопрос 1", "выбери первый вариант"] {
-		q.act(&mut app, cmd, 0);
-	}
-	assert!(q.current().review);
-	let captured = q.current().revision;
-	q.act(&mut app, "выбери второй вариант", 1);
-	assert_eq!(q.current().selected, Some(1));
-	let stale = say("Выбор изменился. Фраза не отправлена.");
-	assert_eq!(q.act_at(&mut app, "подтверждаю", 2, Some(captured)), stale);
-	q.act(&mut app, "выбери первый вариант", 3);
-	assert_eq!(q.act_at(&mut app, "подтверждаю", 4, Some(captured)), stale);
-	assert!(p.output().is_empty());
-	let active = q.current().revision;
-	q.act_at(&mut app, "подтверждаю", 5, Some(active));
-	assert!(p.output().contains("choice.red"));
 }
 
 #[test]
@@ -582,16 +491,15 @@ fn review_pages_keep_the_exact_choice_and_utf8_text() {
 	let label = format!("{}\nВторая часть", "я".repeat(WIDTH));
 	programs[0].question(&mut app, "Выбор", ["Да", &label]);
 	let mut q = Queue::default();
-	for cmd in ["вопрос 1", "выбери второй вариант"] {
-		q.act(&mut app, cmd, 0);
-	}
+	q.open_index(&mut app, 0, 0);
+	q.select_option(&mut app, 1, 0);
 	assert_eq!(q.current().pages, 2);
 	assert_eq!(q.current().lines[1], "я".repeat(WIDTH));
-	q.act(&mut app, "вниз", 1);
+	q.step(&mut app, true, 1);
 	assert_eq!(q.current().lines[1], "Вторая часть");
 	assert_eq!(q.current().selected, Some(1));
 	assert!(q.current().review && programs[0].output().is_empty());
-	q.act(&mut app, "подтвердить", 2);
+	q.confirm(&mut app, 2);
 	assert!(programs[0].output().contains("choice.blue"));
 }
 
@@ -606,10 +514,10 @@ fn expired_ordinal_history_requires_an_explicit_fresh_list() {
 		q.refresh(&mut app, now as u64);
 	}
 	assert!(q.shown.is_empty());
-	q.act(&mut app, "вопрос 1", 100);
+	q.open_index(&mut app, 0, 100);
 	assert!(q.current().list && p.output().is_empty());
-	q.act(&mut app, "обнови список", 101);
-	q.act(&mut app, "вопрос 1", 102);
+	q.list(&mut app, 101);
+	q.open_index(&mut app, 0, 102);
 	assert_eq!(q.current().choices, 2);
 }
 
@@ -619,71 +527,73 @@ fn gestures_are_a_draft_until_separately_confirmed() {
 	let p = &programs[0];
 	p.question(&mut app, "Выбор", ["Первое", "Второе"]);
 	let mut q = Queue::default();
-	for command in ["открыть", "вниз", "подтвердить", "открыть", "открыть"]
-	{
-		q.act(&mut app, command, 0);
-		assert!(p.output().is_empty());
-	}
+	q.open_selected(&mut app, 0);
+	assert!(p.output().is_empty());
+	q.step(&mut app, true, 0);
+	assert!(p.output().is_empty());
+	q.confirm(&mut app, 0);
+	assert!(p.output().is_empty());
+	q.open_selected(&mut app, 0);
+	assert!(p.output().is_empty());
+	q.open_selected(&mut app, 0);
+	assert!(p.output().is_empty());
 	assert_eq!(q.snapshot().selected, Some(1));
-	q.act(&mut app, "подтвердить", 1);
+	q.confirm(&mut app, 1);
 	assert!(p.output().contains("choice.blue"));
 	let sent = p.output();
-	q.act(&mut app, "подтвердить", 2);
+	q.confirm(&mut app, 2);
 	assert_eq!(p.output(), sent);
 }
 
 #[test]
-fn stale_panel_or_edited_question_cannot_consume_a_draft_or_bookmark() {
+fn typed_queue_actions_stage_review_and_confirm_safely() {
+	let (mut app, programs) = fixture(&["Тест"]);
+	let p = &programs[0];
+	p.question(&mut app, "Выбор", ["Первое", "Второе"]);
+	let mut q = Queue::default();
+	q.list(&mut app, 0);
+	assert!(q.current().list && q.current().waiting == 1);
+	q.open_index(&mut app, 0, 1);
+	assert!(!q.current().list && q.current().choices == 2 && !q.current().review);
+	q.step(&mut app, true, 2);
+	assert_eq!(q.snapshot().selected, Some(1));
+	assert!(p.output().is_empty());
+	q.open_selected(&mut app, 3);
+	assert!(q.current().review && p.output().is_empty());
+	q.back(&mut app, 4);
+	assert!(!q.current().review && p.output().is_empty());
+	q.select_option(&mut app, 1, 5);
+	assert!(q.current().review && p.output().is_empty());
+	q.confirm(&mut app, 6);
+	assert!(p.output().contains("choice.blue"));
+	let sent = p.output();
+	q.confirm(&mut app, 7);
+	assert_eq!(p.output(), sent);
+}
+
+#[test]
+fn stale_panel_or_edited_question_cannot_consume_a_draft() {
 	for replace in [false, true] {
 		let (mut app, programs) = fixture(&["Север"]);
 		let p = &programs[0];
 		p.question(&mut app, "Выбор", ["Да", "Нет"]);
 		let mut q = Queue::default();
-		for cmd in ["вопрос 1", "закладка", "выбрать вариант 2"] {
-			q.act(&mut app, cmd, 0);
-		}
+		q.open_index(&mut app, 0, 0);
+		q.select_option(&mut app, 1, 0);
 		if replace {
 			app.session.pane_mut(p.pane).unwrap().instance += 1;
 		} else {
 			let frame = json!({"sf":"s1", "s":2, "ops":[["set", "ask.q", {"md":"Другой выбор"}]]});
 			p.feed(&mut app, format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
 		}
-		assert_eq!(q.act(&mut app, "подтвердить", 1), say(STALE));
+		assert_eq!(q.confirm(&mut app, 1), say(STALE));
 		assert!(!q.current().review);
-		assert_eq!(q.act(&mut app, "к закладке", 2), say(STALE));
 		assert!(p.output().is_empty());
 	}
 }
 
 #[test]
-fn quote_and_carly_context_keep_the_original_byte_position() {
-	let (mut app, programs) = fixture(&["Север"]);
-	let text = format!("{}\nЗдесь описан обрыв.\nИ ещё строка.", "строка\n".repeat(7));
-	programs[0].question(&mut app, &text, ["Да", "Нет"]);
-	let mut q = Queue::default();
-	for cmd in ["вопрос 1", "весь ответ", "вниз"] {
-		q.act(&mut app, cmd, 0);
-	}
-	let page = q.snapshot();
-	assert_eq!(page.page, 2);
-	q.act(&mut app, "Только где она пишет про обрыв", 1);
-	assert!(q.snapshot().lines[0].contains("Здесь описан обрыв."));
-	q.act(&mut app, "покажи в контексте", 2);
-	assert_eq!(q.snapshot().page, 3);
-	let Effect::Ask { context, .. } = q.act(&mut app, "Объясни этот абзац проще", 3)
-	else {
-		panic!()
-	};
-	assert!(context.contains("Здесь описан обрыв."));
-	q.act(&mut app, "назад", 4);
-	q.act(&mut app, "назад", 5);
-	assert_eq!(q.snapshot().lines, page.lines);
-	assert_eq!(q.snapshot().page, page.page);
-	assert!(programs[0].output().is_empty());
-}
-
-#[test]
-fn unstructured_waits_never_receive_input_and_snooze_is_not_an_answer() {
+fn unstructured_waits_never_receive_input() {
 	let (mut app, programs) = fixture(&["Север"]);
 	let p = &programs[0];
 	p.feed(&mut app, WAITING);
@@ -693,137 +603,27 @@ fn unstructured_waits_never_receive_input_and_snooze_is_not_an_answer() {
 	assert!(original.alert.is_some());
 	q.refresh(&mut app, 2);
 	assert_eq!(q.snapshot(), original);
-	q.act(&mut app, "Отложи на десять минут", 3);
-	assert_eq!(q.snapshot().alert, None);
-	assert_eq!(q.snapshot().waiting, 1);
-	q.refresh(&mut app, 3 + SNOOZE);
-	assert!(q.snapshot().alert.is_some() && q.snapshot().alert != original.alert);
-	for cmd in ["вопрос 1", "Северу да", "открыть", "подтвердить"] {
-		q.act(&mut app, cmd, 4 + SNOOZE);
-	}
+	q.open_index(&mut app, 0, 4);
+	q.open_selected(&mut app, 4);
+	q.confirm(&mut app, 4);
 	assert!(p.output().is_empty());
 	assert_eq!(q.snapshot().waiting, 1);
 }
 
 #[test]
-fn a_finished_or_failed_turn_reports_one_neutral_signal_only_when_enabled() {
-	for (bytes, label) in [
-		(b"\x1b]7501;state=done:app=omp\x07".as_slice(), "Результат готов"),
-		(b"\x1b]7501;state=error:app=omp\x07".as_slice(), "Ошибка агента"),
-	] {
-		let (mut app, programs) = fixture(&["Скрытое имя"]);
-		let p = &programs[0];
-		let mut q = Queue::default();
-		p.feed(&mut app, WORKING);
-		q.refresh(&mut app, 1);
-		p.feed(&mut app, bytes);
-		q.refresh(&mut app, 2);
-		assert!(q.current().signal.is_none());
-		app.session.settings.agents.notify_turn_finished = true;
-		p.feed(&mut app, WORKING);
-		q.refresh(&mut app, 3);
-		p.feed(&mut app, bytes);
-		q.refresh(&mut app, 4);
-		let cue = q.current().signal.clone().unwrap();
-		assert_eq!(q.current().signal_label, Some(label));
-		assert!(cue.starts_with("turn-") && !cue.contains("Скрытое"));
-		q.refresh(&mut app, 5);
-		assert_eq!(q.current().signal.as_deref(), Some(cue.as_str()));
-		p.feed(&mut app, WORKING);
-		q.refresh(&mut app, 6);
-		assert!(q.current().signal.is_none());
-	}
-}
-
-#[test]
-fn alert_tracks_only_the_remaining_audible_questions_and_manual_resume() {
-	let (mut app, programs) = fixture(&["Север", "Юг", "Запад"]);
+fn alert_tracks_only_the_remaining_audible_questions() {
+	let (mut app, programs) = fixture(&["Север", "Юг"]);
 	for p in &programs {
 		p.feed(&mut app, WAITING);
 	}
 	let mut q = Queue::default();
 	q.refresh(&mut app, 0);
 	let all = q.snapshot().alert.unwrap();
-	let first = q.current().signal.clone().unwrap();
-	q.act(&mut app, "отложить", 1);
-	let two = q.snapshot().alert.unwrap();
-	assert_ne!(all, two);
-	programs[1].feed(&mut app, WORKING);
+	programs[0].feed(&mut app, WORKING);
 	q.refresh(&mut app, 2);
 	let last = q.snapshot().alert.unwrap();
-	assert_ne!(two, last);
-	assert_eq!(
-		q.current().signal.as_deref(),
-		Some(first.as_str()),
-		"closing a row is not a new interruption"
-	);
+	assert_ne!(all, last);
+	programs[1].feed(&mut app, WORKING);
 	q.refresh(&mut app, 3);
-	assert_eq!(q.current().alert.as_ref(), Some(&last));
-	q.act(&mut app, "отложить все", 4);
 	assert!(q.current().alert.is_none());
-	q.act(&mut app, "я вернулся", 5);
-	let resumed = q.snapshot().alert.unwrap();
-	assert_ne!(last, resumed);
-	programs[2].feed(&mut app, WORKING);
-	q.refresh(&mut app, 6);
-	assert_eq!(q.current().waiting, 1);
-	assert!(q.current().alert.is_none());
-	q.refresh(&mut app, SNOOZE + 1);
-	assert!(q.current().alert.is_some());
-}
-
-#[test]
-fn quiet_period_coalesces_changed_waits_and_summary_has_a_checkpoint() {
-	let (mut app, programs) = fixture(&["Север", "Юг"]);
-	let mut q = Queue::default();
-	q.act(&mut app, "Вернусь после подхода", 0);
-	for p in &programs {
-		p.feed(&mut app, WAITING);
-	}
-	q.refresh(&mut app, 1);
-	assert_eq!(q.snapshot().alert, None);
-	programs[0].feed(&mut app, WORKING);
-	q.refresh(&mut app, SNOOZE);
-	assert_eq!(q.snapshot().waiting, 1);
-	let key = q.snapshot().alert.unwrap();
-	q.refresh(&mut app, SNOOZE + 1);
-	assert_eq!(q.snapshot().alert.as_deref(), Some(key.as_str()));
-	let Effect::Say(summary) = q.act(&mut app, "Что изменилось с прошлого раза?", SNOOZE + 2)
-	else {
-		panic!()
-	};
-	assert!(summary.contains("Север") && summary.contains("Юг"));
-	assert_eq!(q.act(&mut app, "Что изменилось?", SNOOZE + 3), say("Новых событий нет."));
-}
-
-#[test]
-fn ambiguous_names_and_options_require_disambiguation_but_wire_ids_work() {
-	let (mut app, programs) = fixture(&["Север", "Север"]);
-	for p in &programs {
-		p.question(&mut app, "Выбор", ["Да", "Да"]);
-	}
-	let mut q = Queue::default();
-	q.act(&mut app, "Северу да", 0);
-	q.act(&mut app, "A1 да", 1);
-	assert!(programs.iter().all(|p| p.output().is_empty()));
-	q.act(&mut app, "А1 choice.blue", 2);
-	assert!(programs[0].output().contains("choice.blue"));
-	assert!(programs[1].output().is_empty());
-}
-
-#[test]
-fn switching_the_voice_target_does_not_move_desktop_focus() {
-	let (mut app, programs) = fixture(&["Вектор", "Юг"]);
-	let mut q = Queue::default();
-	let focus = app.session.focus_id();
-	for cmd in ["А что у Вектора?", "Скажи ему проверить правки"]
-	{
-		let Effect::Ask { pane, text, .. } = q.act(&mut app, cmd, 0) else {
-			panic!()
-		};
-		assert_eq!(pane, Some(programs[0].pane));
-		assert_eq!(text, cmd);
-	}
-	assert_eq!(app.session.focus_id(), focus);
-	assert!(programs.iter().all(|p| p.output().is_empty()));
 }

@@ -1,58 +1,148 @@
 import { getTextWidth } from '@evenrealities/pretext';
-import { HttpError, type Frame, type Gesture, type Link, type Status, type Wear } from './protocol';
+import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Status, type Wear } from './protocol';
 
-export type Device = { sn: string; wear: Wear };
+export type DeviceKind = 'glasses' | 'ring' | 'unknown';
+export type Device = {
+   sn: string;
+   wear: Wear;
+   battery: number | null;
+   kind?: DeviceKind;
+};
+
 export type Page = {
    snapshot(): Promise<Device | null>;
    start(): Promise<boolean>;
    show(frame: Frame | null): Promise<boolean>;
    exit(): void;
 };
+
+export type Topology = 'blank' | 'dashboard' | 'pane' | 'pulse';
+
+export type ContainerSpec = {
+   id: number;
+   name: string;
+   x: number;
+   y: number;
+   w: number;
+   h: number;
+   textColor: number;
+   capture: boolean;
+   border: boolean;
+   content: string;
+};
+
+export type PageLayout = {
+   topology: Topology;
+   review: boolean;
+   containers: ContainerSpec[];
+};
+
+export type LensAction = 'up' | 'down' | 'select' | 'double' | 'hold_start' | 'hold_end' | 'menu';
+
 const FRESH = 3000;
-
-// Limit Unicode code points, not UTF-16 units. Embedded line breaks must not add HUD rows.
+export const ACTIVE_POLL_MS = 1000;
+export const IDLE_POLL_MS = 5000;
 export const WIDTH = 560;
+export const HALF_WIDTH = 274;
+const REVIEW_INSET = 14; // 2 * (borderWidth:1 + paddingLength:6)
+const MAX_ROWS = 6;
+const MAX_PULSE_ROWS = 3;
 
-function row(text: string, suffix = '') {
-   const chars = Array.from(text.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '));
-   const limit = 36 - suffix.length;
-   if (chars.length <= limit && getTextWidth(chars.join('') + suffix) <= WIDTH) return chars.join('') + suffix;
-   // 36 wide Cyrillic capitals can exceed the physical width even at the character limit.
-   let end = Math.min(chars.length - 1, limit - 1);
-   while (end > 0 && getTextWidth(chars.slice(0, end).join('') + '…' + suffix) > WIDTH) end--;
-   return chars.slice(0, end).join('') + '…' + suffix;
+function sanitize(text: string): string {
+   return text.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ');
 }
 
-export function layout(frame: Frame | null) {
-   if (!frame || frame.mode === 'idle') return { full: false, content: '' };
-   const full = frame.mode === 'list' || frame.mode === 'read';
-   const counter = frame.pages > 1 && frame.page > 0 && frame.page <= frame.pages ? `  ${frame.page}/${frame.pages}` : '';
-   const title = row(frame.title, counter);
-   if (frame.mode === 'read') {
-      // Tern binds each logical page to four rows of at most 36 code
-      // points. Reuse the spare baseline between rows for wide Cyrillic
-      // or CJK instead of silently ellipsizing the middle of the answer.
-      const content = [title, ...frame.lines.slice(0, 4).map(line => {
-         const clean = line.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ');
-         if (getTextWidth(clean) <= WIDTH) return `\n${clean}`;
-         const chars = Array.from(clean);
-         let cut = Math.ceil(chars.length / 2);
-         while (cut > 1 && getTextWidth(chars.slice(0, cut).join('')) > WIDTH) cut--;
-         while (cut < chars.length && getTextWidth(chars.slice(cut).join('')) > WIDTH &&
-            getTextWidth(chars.slice(0, cut + 1).join('')) <= WIDTH) cut++;
-         return `${chars.slice(0, cut).join('')}\n${chars.slice(cut).join('')}`;
-      })];
-      return { full, content: content.join('\n') };
+// Clamp by pixel width using @evenrealities/pretext without splitting Unicode surrogate pairs.
+export function clampRow(text: string, maxWidth: number, suffix = ''): string {
+   const clean = sanitize(text);
+   if (getTextWidth(clean + suffix) <= maxWidth) return clean + suffix;
+   const chars = Array.from(clean);
+   let lo = 0;
+   let hi = chars.length;
+   while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (getTextWidth(chars.slice(0, mid).join('') + '…' + suffix) <= maxWidth) lo = mid;
+      else hi = mid - 1;
    }
-   const rows = [title, ...frame.lines.slice(0, 4).map(line => row(line))];
-   const content = full ? rows.join('\n\n') : '\n'.repeat(5 - rows.length) + rows.join('\n');
-   return { full, content };
+   const candidate = chars.slice(0, lo).join('') + '…' + suffix;
+   if (getTextWidth(candidate) <= maxWidth) return candidate;
+   const tail = Array.from('…' + suffix);
+   let end = tail.length;
+   while (end > 0 && getTextWidth(tail.slice(0, end).join('')) > maxWidth) end--;
+   return tail.slice(0, end).join('');
+}
+
+function formatHeader(frame: Frame): string {
+   const pageTag = `${frame.page}/${frame.pages}`;
+   const showCounter = frame.pages > 1 && frame.page > 0 && frame.page <= frame.pages && !frame.title.includes(pageTag);
+   return clampRow(frame.title, WIDTH, showCounter ? `  ${pageTag}` : '');
+}
+
+function formatLines(lines: readonly string[], maxRows: number, maxWidth: number): string {
+   return lines.slice(0, maxRows).map(line => clampRow(line, maxWidth)).join('\n');
+}
+
+export function layout(frame: Frame | null): PageLayout {
+   if (!frame || frame.mode === 'idle') {
+      return {
+         topology: 'blank',
+         review: false,
+         containers: [{
+            id: 1, name: 'tern', x: 8, y: 126, w: WIDTH, h: 140,
+            textColor: 4, capture: true, border: false, content: '',
+         }],
+      };
+   }
+   const header = formatHeader(frame);
+   if (frame.mode === 'dashboard') {
+      const left = formatLines(frame.lines, MAX_ROWS, HALF_WIDTH);
+      const right = formatLines(frame.rightLines ?? [], MAX_ROWS, HALF_WIDTH);
+      const footer = clampRow(frame.footer ?? '', WIDTH);
+      return {
+         topology: 'dashboard',
+         review: false,
+         containers: [
+            { id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 36, textColor: 3, capture: false, border: false, content: header },
+            { id: 2, name: 'left', x: 8, y: 46, w: HALF_WIDTH, h: 196, textColor: 4, capture: true, border: false, content: left },
+            { id: 3, name: 'right', x: 294, y: 46, w: HALF_WIDTH, h: 196, textColor: 4, capture: false, border: false, content: right },
+            { id: 4, name: 'foot', x: 8, y: 248, w: WIDTH, h: 34, textColor: 2, capture: false, border: false, content: footer },
+         ],
+      };
+   }
+   if (frame.mode === 'pulse') {
+      const body = formatLines(frame.lines, MAX_PULSE_ROWS, WIDTH);
+      return {
+         topology: 'pulse',
+         review: false,
+         containers: [
+            { id: 1, name: 'hdr', x: 8, y: 126, w: WIDTH, h: 42, textColor: 4, capture: false, border: false, content: header },
+            { id: 2, name: 'body', x: 8, y: 176, w: WIDTH, h: 100, textColor: 3, capture: true, border: false, content: body },
+         ],
+      };
+   }
+   // 'queue' | 'call' | 'telegram'
+   const review = frame.review === true;
+   const bodyWidth = review ? WIDTH - REVIEW_INSET : WIDTH;
+   const body = formatLines(frame.lines, MAX_ROWS, bodyWidth);
+   const footer = clampRow(frame.footer ?? '', WIDTH);
+   return {
+      topology: 'pane',
+      review,
+      containers: [
+         { id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 36, textColor: 3, capture: false, border: false, content: header },
+         { id: 2, name: 'body', x: 8, y: 46, w: WIDTH, h: 196, textColor: 4, capture: true, border: review, content: body },
+         { id: 3, name: 'foot', x: 8, y: 248, w: WIDTH, h: 34, textColor: 2, capture: false, border: false, content: footer },
+      ],
+   };
 }
 
 export class Lens {
-   private sn = '';
+   private glassesSn = '';
+   private ringSn = '';
    private sample = 0;
    private wear: Wear = 'unknown';
+   private battery: number | null = null;
+   private ring = false;
    private sampledAt = -Infinity;
    private confirmedAt = -Infinity;
    private started = false;
@@ -65,27 +155,72 @@ export class Lens {
    private writing = false;
    private clearing = false;
    private acting = false;
+   private pendingRelease: { source: InputSource; index: number | null } | null = null;
+   private pollListener: ((ms: number) => void) | null = null;
+   private lastPollMs = IDLE_POLL_MS;
 
    constructor(
       private page: Page,
       private expired: () => void,
-      private report: (status: Status, fresh: boolean) => void,
+      private report: (status: Status, fresh: boolean, frame: Frame | null) => void,
       private now = Date.now,
    ) {}
+
+   pollIntervalMs(): number {
+      if (this.wear === 'worn' || this.shown !== null || this.clearing) return ACTIVE_POLL_MS;
+      if (this.link !== null && this.sampledAt === -Infinity) return ACTIVE_POLL_MS;
+      return IDLE_POLL_MS;
+   }
+
+   onPollIntervalChange(listener: ((ms: number) => void) | null) {
+      this.pollListener = listener;
+      this.lastPollMs = this.pollIntervalMs();
+   }
+
+   private syncPollInterval() {
+      const next = this.pollIntervalMs();
+      if (next !== this.lastPollMs) {
+         this.lastPollMs = next;
+         this.pollListener?.(next);
+      }
+   }
 
    connect(link: Link) {
       this.link = link;
       this.highest = -1;
+      this.syncPollInterval();
       this.tick();
+   }
+
+   disconnect() {
+      this.link = null;
+      this.highest = -1;
+      this.sampledAt = -Infinity;
+      this.invalidate();
+   }
+
+   noteRing(sn?: string) {
+      if (sn) this.ringSn = sn;
+      if (!this.ring) {
+         this.ring = true;
+         this.update();
+      }
    }
 
    private status(): Status {
       const ready = this.started && this.wear === 'worn' && !this.clearing && this.now() - this.sampledAt < FRESH;
-      return { wear: this.wear, ready, seen: ready ? this.shown?.revision ?? 0 : 0 };
+      return {
+         wear: this.wear,
+         ready,
+         seen: ready ? this.shown?.revision ?? 0 : 0,
+         battery: this.battery,
+         ring: this.ring,
+      };
    }
 
    private update() {
-      this.report(this.status(), this.now() - this.confirmedAt < FRESH);
+      this.syncPollInterval();
+      this.report(this.status(), this.now() - this.confirmedAt < FRESH, this.shown);
    }
 
    // SDK writes are serial. A privacy clear outranks any pending redraw and is retried on failure.
@@ -112,15 +247,35 @@ export class Lens {
       if (active === (this.wear !== 'background')) return;
       this.sample++;
       this.wear = active ? 'unknown' : 'background';
+      if (active) this.sampledAt = -Infinity;
       this.invalidate();
       if (active) this.tick();
       else void this.poll(); // One final negative acknowledgement, never a background timer.
    }
 
    changed(device: Device) {
-      if (this.wear === 'background' || (this.sn && device.sn && device.sn !== this.sn)) return;
-      this.sample++; // A callback wins over every older getDeviceInfo, including the initial one.
-      this.observe(this.sn && device.sn === this.sn ? device.wear : 'unknown');
+      if (device.kind === 'ring') {
+         if (device.sn) this.ringSn = device.sn;
+         const nextRing = device.wear !== 'disconnected';
+         if (this.ring !== nextRing) {
+            this.ring = nextRing;
+            this.update();
+         }
+         return;
+      }
+      if (this.ringSn && device.sn && device.sn === this.ringSn) {
+         const nextRing = device.wear !== 'disconnected';
+         if (this.ring !== nextRing) {
+            this.ring = nextRing;
+            this.update();
+         }
+         return;
+      }
+      // Never overwrite G2 wear or cancel an in-flight getDeviceInfo() until glassesSn is known and matches.
+      if (this.wear === 'background' || !this.glassesSn || !device.sn || device.sn !== this.glassesSn) return;
+      this.sample++; // A verified G2 callback wins over every older getDeviceInfo.
+      this.battery = device.wear === 'disconnected' ? null : (device.battery ?? this.battery);
+      this.observe(device.wear);
    }
 
    private observe(wear: Wear) {
@@ -152,8 +307,18 @@ export class Lens {
       const before = this.now();
       void this.page.snapshot().catch(() => null).then(device => {
          if (id !== this.sample || this.now() - before >= FRESH) return;
-         if (this.sn && this.sn !== device?.sn) this.invalidate();
-         this.sn = device?.sn ?? '';
+         if (device?.kind === 'ring') {
+            if (device.sn) this.ringSn = device.sn;
+            this.ring = device.wear !== 'disconnected';
+            if (this.glassesSn) this.invalidate();
+            this.glassesSn = '';
+            this.battery = null;
+            this.observe('unknown');
+            return;
+         }
+         if (this.glassesSn && this.glassesSn !== device?.sn) this.invalidate();
+         this.glassesSn = device?.sn ?? '';
+         this.battery = !device || device.wear === 'disconnected' ? null : device.battery;
          this.observe(device?.wear ?? 'unknown');
       });
       void this.poll();
@@ -199,25 +364,32 @@ export class Lens {
       this.update();
    }
 
-   async input(action: 'up' | 'down' | 'select' | 'double') {
+   async input(action: LensAction, source: InputSource = 'unknown', index: number | null = null) {
+      if (source === 'ring') this.noteRing();
       this.checkFreshness();
       const link = this.link;
       const current = this.shown;
-      const subpage = current?.mode === 'read' || current?.mode === 'list';
-      const gesture: Gesture = action === 'double' ? (subpage ? 'back' : 'exit') : action;
+      const atRoot = !current || current.mode === 'dashboard' || current.mode === 'idle';
+      const gesture: Gesture = action === 'double' ? (atRoot ? 'exit' : 'back') : action;
       if (gesture === 'exit' && this.wear !== 'background') this.page.exit();
-      if (!link || !current || this.writing || this.acting || !this.status().ready) return;
+      if (!link || !current || this.writing || !this.status().ready) return;
+      if (this.acting) {
+         if (action === 'hold_end') this.pendingRelease = { source, index };
+         return;
+      }
       this.acting = true;
       try {
-         await link.gesture(current.revision, gesture);
+         await link.gesture(current.revision, gesture, source, index);
       } catch (error) {
          this.denied(link, error);
          if (link === this.link && error instanceof HttpError && error.status === 409 && this.wear !== 'background') {
-            this.invalidate();
             this.tick();
          }
       } finally {
          this.acting = false;
+         const release = this.pendingRelease;
+         this.pendingRelease = null;
+         if (release) void this.input('hold_end', release.source, release.index);
       }
    }
 }

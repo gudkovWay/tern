@@ -1,80 +1,108 @@
-//! Android call controller. Audio never passes through a Tern pane, the
-//! WebView, or Even Hub. Only a single utterance is in transit to Companion.
+//! Android call & Even G2 HUD controller.
+//!
+//! Full-duplex 48 kHz mono 20 ms Opus audio streams directly over the active
+//! host's `OmpSession` (`voice_start`/`voice_mute`/`voice_stop`/`voice_interrupt`
+//! + `send_voice_opus`/`take_voice_opus`/`take_voice_event`). No GigaAM HTTP
+//! STT and no offline Android TTS.
 
-use std::time::{Duration, Instant};
-
-use stencil_thread::{Builder, Qos};
+use std::{
+	collections::VecDeque,
+	time::{Duration, Instant},
+};
 
 use super::{
 	Action, Capability, Driver, Message, Model, OmpSession, Snapshot, Tern,
-	bridge::{Bridge, Frame},
+	audio::OpusCodec,
+	bridge::{Bridge, Frame, WidgetSummary},
 	carly,
 	display::{
 		self,
-		alerts::{
-			Alerts, Glance, Route, accepts_turn, gesture_command, recording_status, voice_preview,
-		},
+		hud::{GestureCtx, Hud, HudCmd, HudView, recording_status},
 	},
-	now_ms,
+	now_ms, scrub_telegram_projection,
 };
 use crate::{
+	daemon::omp::VoiceBridgeEvent,
 	session::hosts::HostId,
-	view::{
-		companion::{self, Credentials, Endpoint},
-		g2_audio as audio, phone_voice,
-	},
+	view::{g2_audio as audio, g2_dashboard, phone_voice},
 };
 
 struct Call {
-	host:        (HostId, u64),
-	claiming:    Option<Instant>,
-	epoch:       u64,
-	endpoint:    Endpoint,
-	bearer:      String,
-	recognizing: Option<flume::Receiver<Result<companion::SttResp, String>>>,
-	number:      u64,
-	selection:   u64,
+	host:          (HostId, u64),
+	claiming:      Option<Instant>,
+	epoch:         u64,
+	voice_started: bool,
+	codec:         OpusCodec,
+	phase:         String,
 }
+
+const TG_ENABLED_TTL: Duration = Duration::from_secs(30);
+const FULL_CALL_SYNC: Duration = Duration::from_millis(200);
+const WIDGET_CACHE_TTL: Duration = Duration::from_secs(5);
+const BRIDGE_KEEPALIVE: Duration = Duration::from_secs(1);
+const RECENT_REV_CAP: usize = 3;
 
 #[derive(Default)]
 pub(super) struct Phone {
-	bridge:         Option<Bridge>,
-	fault:          Option<String>,
-	last:           Option<Instant>,
-	call:           Option<Call>,
-	audio:          audio::Status,
-	last_route:     Option<(Instant, bool)>,
-	last_level:     Option<(u64, u64, Instant)>,
-	last_draft:     Option<(u64, String, Instant)>,
-	alerts:         Alerts,
-	glance:         Glance,
-	test_signal:    bool,
-	previous:       Option<Model>,
-	revision:       u64,
-	queue_rev:      u64,
-	quiet:          bool,
-	summary_notice: String,
-	last_sent:      Option<Instant>,
+	bridge:            Option<Bridge>,
+	fault:             Option<String>,
+	last:              Option<Instant>,
+	last_full:         Option<Instant>,
+	call:              Option<Call>,
+	audio:             audio::Status,
+	last_level:        Option<(u64, u64, Instant)>,
+	last_draft:        Option<(u64, String, Instant)>,
+	hud:               Hud,
+	previous:          Option<Model>,
+	revision:          u64,
+	interaction_epoch: u64,
+	interaction_key:   Option<(String, bool, bool, bool, usize, u64, usize, bool)>,
+	recent_revs:       VecDeque<u64>,
+	queue_rev:         u64,
+	quiet:             bool,
+	last_sent:         Option<Instant>,
+	last_tg_poll:      Option<Instant>,
+	tg_enabled:        bool,
+	tg_epoch:          Option<u64>,
+	tg_active:         bool,
+	limits_pages:      usize,
+	dash:              g2_dashboard::Dashboard,
+	dash_at:           Option<Instant>,
+	dash_key:          (usize, usize, bool),
+	widget_summary:    WidgetSummary,
+	last_bridge:       Option<(Frame, usize, Option<String>, WidgetSummary)>,
+	last_bridge_at:    Option<Instant>,
 }
 
 impl Phone {
 	pub(super) fn draft(&mut self, capture: u64, target: String) {
 		self.last_draft = Some((capture, target, Instant::now()));
 		self.last = None;
+		self.last_full = None;
 	}
 
 	pub(super) fn due(&self, app: &Tern, live: bool) -> bool {
 		(live || self.bridge.is_some() || self.last_draft.is_some() || phone_voice::active(app))
 			&& self.last.is_none_or(|when| {
-				when.elapsed() >= Duration::from_millis(if live { 120 } else { 450 })
+				when.elapsed() >= Duration::from_millis(if live { 20 } else { 450 })
 			})
 	}
 
 	pub(super) fn enable_lens(&mut self, enabled: bool) {
 		self.fault = None;
-		if !enabled {
+		if enabled {
+			self.last_tg_poll = None;
+		} else {
+			audio::telegram_active(false);
+			self.tg_active = false;
+			audio::clear_telegram();
+			self.hud.clear_telegram();
+			self.tg_epoch = None;
 			self.bridge = None;
 			self.last_draft = None;
+			self.last_bridge = None;
+			self.last_bridge_at = None;
+			self.recent_revs.clear();
 		}
 	}
 
@@ -84,6 +112,7 @@ impl Phone {
 			&& self.fault.is_none()
 			&& !app.session.ephemeral()
 		{
+			audio::register_wake(app.service_wake(Capability::Call));
 			match Bridge::open(app.service_wake(Capability::Call)) {
 				Ok(bridge) => self.bridge = Some(bridge),
 				Err(reason) => self.fault = Some(format!("Нет связи с Even Hub: {reason}")),
@@ -99,27 +128,35 @@ impl Phone {
 	pub(super) fn finish(&mut self) {
 		self.call = None;
 		self.audio = audio::Status::default();
-		self.last_route = None;
+		self.hud.ptt_active = false;
+		self.last_full = None;
 	}
 
-	pub(super) fn speak(&self, text: &str) {
-		if self.audio.headset && !self.audio.talking && !self.audio.silenced && !self.audio.muted {
-			audio::speak(&voice_preview(text));
+	fn poll_telegram(&mut self, lens_enabled: bool, now: u64) {
+		if !lens_enabled {
+			self.tg_enabled = false;
+			self.tg_epoch = None;
+			return;
 		}
-	}
-
-	fn private_route(&mut self) -> bool {
-		if self.call.is_some() {
-			return self.audio.headset;
-		}
-		if let Some((when, ready)) = self.last_route
-			&& when.elapsed() < Duration::from_secs(2)
+		if self
+			.last_tg_poll
+			.is_none_or(|t| t.elapsed() >= TG_ENABLED_TTL)
 		{
-			return ready;
+			self.last_tg_poll = Some(Instant::now());
+			self.tg_enabled = audio::telegram_enabled();
+			if !self.tg_enabled {
+				self.hud.clear_telegram();
+				self.tg_epoch = None;
+				return;
+			}
 		}
-		let ready = audio::headset_available();
-		self.last_route = Some((Instant::now(), ready));
-		ready
+		if self.tg_enabled {
+			let epoch = audio::telegram_epoch();
+			if self.tg_epoch != Some(epoch) {
+				self.tg_epoch = Some(epoch);
+				self.hud.sync_telegram(audio::telegram_notices(), now);
+			}
+		}
 	}
 
 	fn dictation(&mut self, app: &Tern, m: &mut Model) -> bool {
@@ -129,7 +166,9 @@ impl Phone {
 				&& current.as_ref().is_none_or(|(id, ..)| id == capture)
 			{
 				m.title = "Черновик готов".into();
-				m.lines.push(format!("{target} · Не отправлено"));
+				m.lines = vec![format!("{target} · Не отправлено")];
+				m.right_lines.clear();
+				m.footer.clear();
 				return true;
 			}
 			self.last_draft = None;
@@ -140,6 +179,9 @@ impl Phone {
 		};
 		m.target.clone_from(&target);
 		m.title = phase.into();
+		m.lines.clear();
+		m.right_lines.clear();
+		m.footer.clear();
 		if phase == "Запись" {
 			if let Some(sample) = audio::recording().filter(|r| r.capture_id == id) {
 				let t = sample.captured_ms;
@@ -169,23 +211,17 @@ impl Phone {
 		link: Option<&OmpSession>,
 		thinking: bool,
 	) {
-		self.last = Some(Instant::now());
+		let now_inst = Instant::now();
+		self.last = Some(now_inst);
+		self.last_full = Some(now_inst);
 		let now = now_ms();
 		m.online = link.is_some() || carly::call_host(app).is_some_and(|(_, held)| held);
-		let headset = self.private_route();
-		m.headset = headset;
-		m.route = if headset && m.voice && self.audio.error.is_none() {
-			"Наушники"
-		} else {
-			"Ответ текстом"
-		}
-		.into();
-		let mut mode = "idle";
+
 		if let Some(bridge) = &self.bridge {
 			let status = bridge.status();
-			m.summary_enabled = status.summary_enabled;
-			m.summary_notice.clone_from(&self.summary_notice);
-			self.alerts.acknowledge(status.seen);
+			m.paired = status.paired;
+			m.battery = status.battery;
+			m.ring = status.ring;
 			if !status.pin.is_empty() {
 				m.pin = status.pin;
 			}
@@ -196,8 +232,7 @@ impl Phone {
 				"Не подключены"
 			} else {
 				match status.wear.as_str() {
-					"worn" if status.ready && status.seen != 0 => "Надеты",
-					"worn" if status.ready => "Надеты · ждём линзу",
+					"worn" if status.ready => "Надеты",
 					"worn" => "Подключение…",
 					"case" => "В футляре",
 					"off" => "Сняты",
@@ -208,26 +243,38 @@ impl Phone {
 			}
 			.into();
 		} else {
-			m.wear = if m.lens {
-				"Нет связи"
-			} else {
-				"Выключены"
-			}
-			.into();
+			m.paired = false;
+			m.battery = None;
+			m.ring = false;
+			m.wearing = false;
+			m.wear = if m.lens { "Нет связи" } else { "Выключены" }.into();
 		}
+
+		let tg_active = m.lens && m.paired;
+		if tg_active != self.tg_active {
+			audio::telegram_active(tg_active);
+			self.tg_active = tg_active;
+		}
+		self.poll_telegram(m.lens, now);
+		m.telegram_enabled = self.tg_enabled;
+		m.telegram_unread = self.hud.tg_notices.len();
+
 		let dictation = !m.live && self.dictation(app, m);
-		let busy = self.audio.talking || self.call.as_ref().is_some_and(|c| c.recognizing.is_some());
-		// Ordinary push and local Android notifications keep their actions,
-		// but cannot emit another audible cue alongside this controller.
-		let quiet = m.dnd || m.live || m.lens || dictation;
+		let quiet = m.live || m.lens || dictation;
 		if quiet != self.quiet {
 			audio::quiet_notices(quiet);
 			self.quiet = quiet;
 		}
+
 		if m.live {
-			m.recording = !self.audio.muted && !self.audio.silenced && self.audio.captured_ms > 0;
+			let phase = self
+				.call
+				.as_ref()
+				.map(|c| c.phase.as_str())
+				.unwrap_or("connecting");
 			m.muted = self.audio.muted;
-			m.speaking = self.audio.speaking;
+			m.speaking = self.audio.speaking || phase == "speaking";
+			m.recording = !self.audio.muted && !self.audio.silenced && self.audio.captured_ms > 0;
 			m.level = display::level(self.audio.level);
 			if m.status.is_empty() {
 				m.status = if m.muted {
@@ -236,127 +283,278 @@ impl Phone {
 					"Подключаю Carly…"
 				} else if self.audio.silenced {
 					"Микрофон заглушён Android"
-				} else if busy {
-					"Слушаю…"
 				} else if thinking {
 					"Carly работает…"
 				} else if m.speaking {
 					"Carly отвечает"
-				} else if !m.recording {
-					"Подключаю микрофон…"
 				} else {
-					self.audio.error.as_deref().unwrap_or("Слушаю")
+					self.audio.error.as_deref().unwrap_or_else(|| display::phase(phase))
 				}
 				.into();
 			}
-			mode = if m.list {
-				if m.waiting == 0 {
-					m.title = format!("Carly  {:02}:{:02}", m.elapsed_sec / 60, m.elapsed_sec % 60);
-					m.lines = vec![m.status.clone()];
-					"call"
-				} else {
-					"list"
-				}
-			} else {
-				"read"
-			};
-		} else if dictation {
-			mode = "pulse";
 		}
+
 		if let Some(fault) = &self.fault
 			&& m.lens
 		{
 			m.status.clone_from(fault);
 		}
-		let route = Route::select(m, dictation || busy || thinking, headset);
-		m.next_signal = route.label().into();
-		let test = std::mem::take(&mut self.test_signal);
-		let key = if m.live || m.lens {
-			snapshot.signal.as_deref()
-		} else {
-			None
-		};
-		let cue = self.alerts.update(key, route, now, test);
-		if cue == Some(Route::Headset) {
-			audio::cue();
-		}
-		if test {
-			m.status = format!("Проба · {}", m.next_signal);
-		}
-		if self.glance.render(m, dictation) {
-			mode = "read";
-		} else if !dictation && self.alerts.active(now) && m.wearing {
-			let label = match snapshot.signal_label {
-				Some("Ждут ответа") => format!("Ждут ответа: {}", m.waiting),
-				Some(label) => label.to_owned(),
-				None => String::from("Пробный сигнал"),
+
+		let dash_key = (m.waiting, m.telegram_unread, m.online);
+		let refresh_dash = self.hud.view == HudView::Dashboard
+			|| self.dash_at.is_none_or(|t| t.elapsed() >= WIDGET_CACHE_TTL)
+			|| self.dash_key != dash_key;
+		if refresh_dash {
+			self.dash = g2_dashboard::collect(app, m.waiting, m.telegram_unread, m.online);
+			self.dash_at = Some(now_inst);
+			self.dash_key = dash_key;
+			self.widget_summary = WidgetSummary {
+				title:   if m.online { "Tern" } else { "Tern · Офлайн" }.into(),
+				summary: self.dash.summary.clone(),
+				detail:  self.dash.detail.clone(),
 			};
-			if !m.live {
-				mode = "pulse";
-				m.title = "Tern".into();
-				m.lines = vec![label];
-			} else if mode != "list" || snapshot.signal_label != Some("Ждут ответа") {
-				m.title = format!("{label} · {}", m.title);
-			}
 		}
+		self.limits_pages = self.dash.pages();
+		if self.hud.limits_page >= self.limits_pages {
+			self.hud.limits_page = self.limits_pages.saturating_sub(1);
+		}
+
+		let mut non_toast_title: Option<String> = None;
+		let hud_mode = if dictation {
+			"pulse"
+		} else {
+			match self.hud.view {
+				HudView::Dashboard => {
+					let (left, page, pages) = self.dash.page_lines(self.hud.limits_page);
+					let base_title = if m.live {
+						format!(
+							"TERN · CALL {:02}:{:02}",
+							m.elapsed_sec / 60,
+							m.elapsed_sec % 60
+						)
+					} else if m.online {
+						String::from("TERN · LIVE")
+					} else {
+						String::from("TERN · OFFLINE")
+					};
+					non_toast_title = Some(base_title.clone());
+					m.title = self
+						.hud
+						.toast_banner(now, false, m.speaking)
+						.unwrap_or(base_title);
+					m.lines = left;
+					m.right_lines = self.dash.right_lines.clone();
+					m.page = page;
+					m.pages = pages;
+					m.review = false;
+					m.list = true;
+					m.footer = if m.live {
+						if m.muted {
+							"● CALL (MUTE) · Hold: PTT"
+						} else {
+							"● CALL · Hold: Мик"
+						}
+					} else if m.waiting > 0 {
+						"Tap: Очередь · Hold: Вид"
+					} else {
+						"Tap: Обновить · Hold: Вид"
+					}
+					.into();
+					"dashboard"
+				},
+				HudView::Queue => {
+					// Keep queue snapshot content from Driver::compose / content()
+					m.right_lines.clear();
+					non_toast_title = Some(m.title.clone());
+					if let Some(banner) = self.hud.toast_banner(now, m.review, m.speaking) {
+						m.title = banner;
+					}
+					m.footer = if m.review {
+						"Tap: Подтвердить · 2×: Назад"
+					} else if m.list {
+						"Tap: Открыть · Hold: Вид"
+					} else {
+						"Tap: Выбрать · 2×: Назад"
+					}
+					.into();
+					"queue"
+				},
+				HudView::Call => {
+					m.right_lines.clear();
+					if !m.live {
+						m.title = "CARLY · Звонок".into();
+						let hint = if !m.status.is_empty() {
+							m.status.clone()
+						} else if m.online {
+							"Готова к голосовому звонку".into()
+						} else {
+							"Подключите компьютер в Tern".into()
+						};
+						m.lines = display::wrap_lines(&hint, 36).into_iter().take(3).collect();
+						m.lines.push("Tap: Начать звонок".into());
+						m.page = 1;
+						m.pages = 1;
+						m.review = false;
+						m.footer = "Tap: Старт · 2×: Дашборд".into();
+					} else if m.review {
+						m.footer = "Tap: Подтвердить · 2×: Назад".into();
+					} else {
+						let clock = format!("{:02}:{:02}", m.elapsed_sec / 60, m.elapsed_sec % 60);
+						m.title = format!("CARLY · {}  {clock}", if m.muted { "MUTE" } else if m.speaking { "SPEAK" } else { "LIVE" });
+						let mut body = Vec::new();
+						if !m.transcript.is_empty() {
+							body.extend(display::wrap_lines(&format!("> {}", m.transcript), 36));
+						}
+						if !m.answer.is_empty() {
+							body.extend(display::wrap_lines(&m.answer, 36));
+						}
+						if body.is_empty() {
+							body.push(m.status.clone());
+						}
+						let pages = body.len().div_ceil(4).max(1);
+						self.hud.call_scroll = self.hud.call_scroll.min(pages - 1);
+						m.lines = body
+							.into_iter()
+							.skip(self.hud.call_scroll * 4)
+							.take(4)
+							.collect();
+						m.page = self.hud.call_scroll + 1;
+						m.pages = pages;
+						m.footer = if m.speaking {
+							"Tap: Перебить · Hold: Мик"
+						} else if m.muted {
+							"Hold: PTT · 2×: Дашборд"
+						} else if m.waiting > 0 {
+							"Tap: Очередь · Hold: Мик"
+						} else {
+							"Hold: Мик · 2×: Дашборд"
+						}
+						.into();
+					}
+					"call"
+				},
+				HudView::Telegram => {
+					self.hud.render_telegram(m, self.tg_enabled);
+					"telegram"
+				},
+			}
+		};
+
+		let show = m.wearing && m.lens;
+		let frame_mode = if show { hud_mode } else { "idle" };
+		let ik = (
+			frame_mode.to_owned(),
+			show && m.review,
+			m.list,
+			m.live,
+			m.page,
+			snapshot.revision,
+			self.hud.tg_cursor,
+			self.hud.tg_detail,
+		);
+		let interaction_changed = self.interaction_key.as_ref() != Some(&ik);
+		if interaction_changed {
+			self.interaction_epoch = self.interaction_epoch.saturating_add(1).max(1);
+			self.interaction_key = Some(ik);
+			self.recent_revs.clear();
+		}
+
 		let mut page = m.projection();
-		// Never send the speaker meter at the PCM callback rate. A timer or
-		// volume change is not a new decision and must not lose a gesture.
+		// Never let raw AyuGram/Telegram text leave the phone over QUIC.
+		scrub_telegram_projection(&mut page, hud_mode, non_toast_title.as_deref());
+		// Never flood the host link at the audio callback rate.
 		page.level = page.level / 20 * 20;
-		let changed = self.queue_rev != snapshot.revision
+
+		let frame_changed = self.last_bridge.as_ref().is_none_or(|(prev, ..)| {
+			prev.mode != frame_mode
+				|| prev.interaction_epoch != self.interaction_epoch
+				|| prev.review != (show && m.review)
+				|| prev.page != m.page
+				|| prev.pages != m.pages
+				|| (show
+					&& (prev.title != m.title
+						|| prev.lines != m.lines
+						|| prev.right_lines != m.right_lines
+						|| prev.footer != m.footer))
+		});
+		let page_changed = self.queue_rev != snapshot.revision
 			|| self.previous.as_ref().is_none_or(|prev| {
 				prev.live != page.live
 					|| prev.muted != page.muted
 					|| prev.wearing != page.wearing
-					|| prev.mirror != page.mirror
 					|| prev.lens != page.lens
+					|| prev.paired != page.paired
+					|| prev.ring != page.ring
+					|| prev.battery != page.battery
 					|| prev.target != page.target
-					|| prev.dnd != page.dnd
-					|| prev.voice != page.voice
-					|| prev.signals != page.signals
 					|| prev.page != page.page
 					|| prev.review != page.review
 					|| prev.title != page.title
 					|| prev.lines != page.lines
-					|| (!page.mirror && (app.g2.model.title != m.title || app.g2.model.lines != m.lines))
+					|| prev.right_lines != page.right_lines
+					|| prev.footer != page.footer
+					|| prev.telegram_unread != page.telegram_unread
 			});
-		if changed {
+		let changed = interaction_changed || frame_changed || page_changed;
+		if changed || self.revision == 0 {
 			self.revision = self.revision.saturating_add(1).max(now);
-		}
-		if m.live && (self.queue_rev != snapshot.revision || !app.g2.model.live) {
-			audio::selection(snapshot.revision);
+			if !self.recent_revs.contains(&self.revision) {
+				if self.recent_revs.len() >= RECENT_REV_CAP {
+					self.recent_revs.pop_front();
+				}
+				self.recent_revs.push_back(self.revision);
+			}
 		}
 		self.queue_rev = snapshot.revision;
+
 		if let Some(bridge) = &self.bridge {
-			let show = m.wearing && m.lens;
-			if show {
-				self.alerts.presented(self.revision);
-			}
-			bridge.present(
-				Frame {
-					revision: self.revision,
-					mode:     if show { mode } else { "idle" }.into(),
-					title:    if show { m.title.clone() } else { String::new() },
-					lines:    if show { m.lines.clone() } else { Vec::new() },
-					page:     m.page,
-					pages:    m.pages,
-				},
-				m.waiting,
-				if m.lens
-					&& !m.wearing
-					&& !dictation
-					&& !m.live
-					&& snapshot.signal_label == Some("Ждут ответа")
+			let alert = if m.lens && !m.wearing && !dictation && !m.live {
+				snapshot.alert.as_deref()
+			} else {
+				None
+			};
+			let needs_present = frame_changed
+				|| self.last_bridge.as_ref().is_none_or(|(_, waiting, prev_alert, prev_widget)| {
+					*waiting != m.waiting
+						|| prev_alert.as_deref() != alert
+						|| prev_widget != &self.widget_summary
+				});
+			if needs_present {
+				let frame = Frame {
+					revision:          self.revision,
+					interaction_epoch: self.interaction_epoch,
+					mode:              frame_mode.into(),
+					title:             if show { m.title.clone() } else { String::new() },
+					lines:             if show { m.lines.clone() } else { Vec::new() },
+					right_lines:       if show { m.right_lines.clone() } else { Vec::new() },
+					footer:            if show { m.footer.clone() } else { String::new() },
+					review:            show && m.review,
+					page:              m.page,
+					pages:             m.pages,
+				};
+				bridge.present(frame.clone(), m.waiting, alert, self.widget_summary.clone());
+				self.last_bridge = Some((
+					frame,
+					m.waiting,
+					alert.map(str::to_owned),
+					self.widget_summary.clone(),
+				));
+				self.last_bridge_at = Some(now_inst);
+			} else if self
+				.last_bridge_at
+				.is_none_or(|t| t.elapsed() >= BRIDGE_KEEPALIVE)
+			{
+				if !bridge.touch()
+					&& let Some((frame, waiting, prev_alert, widget)) = &self.last_bridge
 				{
-					self.alerts.widget()
-				} else {
-					None
-				},
-				m.online,
-			);
+					bridge.present(frame.clone(), *waiting, prev_alert.as_deref(), widget.clone());
+				}
+				self.last_bridge_at = Some(now_inst);
+			}
 		}
+
 		if self.previous.as_ref() != Some(&page)
-			&& (changed
+			&& (page_changed
 				|| self
 					.last_sent
 					.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)))
@@ -367,7 +565,7 @@ impl Phone {
 					revision: self.revision,
 					model:    Box::new(page.clone()),
 				});
-				self.last_sent = Some(Instant::now());
+				self.last_sent = Some(now_inst);
 			}
 			self.previous = Some(page);
 		}
@@ -384,17 +582,27 @@ impl Driver {
 			},
 			Action::End if self.started.is_some() => {
 				audio::end();
+				if let Some(link) = &self.link {
+					link.voice_stop();
+				}
 				self.finish("Звонок завершён");
 			},
 			Action::Mute(on) if self.started.is_some() => {
 				audio::mute(on);
+				if let Some(link) = &self.link {
+					link.voice_mute(on);
+				}
+				if on && let Some(call) = &mut self.phone.call {
+					call.codec.clear_capture();
+				}
 				self.phone.audio = audio::status();
-				if let Some(call) = &mut self.phone.call {
-					call.recognizing = None;
+			},
+			Action::Silence if self.started.is_some() => {
+				audio::flush();
+				if let Some(link) = &self.link {
+					link.voice_interrupt();
 				}
 			},
-			Action::Silence => audio::silence(),
-			Action::Volume(step) if self.phone.audio.headset => audio::volume(step),
 			Action::Pair => {
 				app.session.settings.carly.g2_lens = true;
 				app.session.save_settings();
@@ -414,48 +622,33 @@ impl Driver {
 					self.notice = e;
 					return;
 				}
+				audio::telegram_active(false);
+				self.phone.tg_active = false;
+				audio::clear_telegram();
+				self.phone.hud.clear_telegram();
+				self.phone.tg_epoch = None;
 				self.phone.bridge = None;
-				self.phone.summary_notice.clear();
+				self.phone.last_bridge = None;
+				self.phone.last_bridge_at = None;
+				self.phone.recent_revs.clear();
 				self.phone.fault = None;
 				self.notice.clear();
 				app.session.settings.carly.g2_lens = false;
 				app.session.save_settings();
 			},
-			Action::SummaryUrl => {
-				self.phone.summary_notice =
-					if audio::copy_even("http://127.0.0.1:47621/v1/chat/completions") {
-						"Адрес Even AI скопирован"
-					} else {
-						"Не удалось скопировать адрес"
-					}
-					.into();
+			Action::OpenTelegramSettings => {
+				self.phone.last_tg_poll = None;
+				if !audio::open_telegram_settings() {
+					self.notice = "Не удалось открыть настройки уведомлений".into();
+				}
 			},
-			Action::SummaryKey(enable) => {
-				let Some(bridge) = &self.phone.bridge else {
-					self.notice = "Включи связь с Even G2".into();
-					return;
-				};
-				self.phone.summary_notice = if enable {
-					match bridge.issue_summary() {
-						Ok(key) if audio::copy_even(&key) => {
-							"Новый токен скопирован. Вставь его в Even AI.".into()
-						},
-						Ok(_) => bridge
-							.revoke_summary()
-							.err()
-							.unwrap_or_else(|| "Не удалось скопировать токен. Создай новый.".into()),
-						Err(e) => e,
-					}
+			Action::CopyBridgeUrl => {
+				self.notice = if audio::copy_even("http://127.0.0.1:47621") {
+					"Адрес 127.0.0.1:47621 скопирован"
 				} else {
-					bridge
-						.revoke_summary()
-						.err()
-						.unwrap_or_else(|| "Доступ Even AI отозван".into())
-				};
-			},
-			Action::TestSignal => {
-				self.phone.test_signal = true;
-				self.phone.last_route = None;
+					"Не удалось скопировать адрес"
+				}
+				.into();
 			},
 			_ => {},
 		}
@@ -463,12 +656,10 @@ impl Driver {
 
 	fn begin_phone(&mut self, app: &mut Tern) -> Result<(), String> {
 		let host = self.host.ok_or("Подключи компьютер в Tern")?;
-		let endpoint = phone_voice::resolve_endpoint(app, host.0)?;
-		let key = phone_voice::host_identity_key(app, host.0);
-		let credentials = Credentials::paired_for(&key);
-		if credentials.bearer.is_empty() {
-			return Err("Подключи Companion в настройках этого ПК".into());
+		if self.link.is_none() {
+			return Err("Нет активной сессии с ПК".into());
 		}
+		let codec = OpusCodec::new()?;
 		audio::start(app.service_wake(Capability::Call))?;
 		let status = audio::status();
 		if !status.active || status.epoch == 0 {
@@ -480,28 +671,65 @@ impl Driver {
 			);
 		}
 		let held = carly::claim_call(app).inspect_err(|_| audio::end())?;
+		let mut voice_started = false;
+		if held && let Some(link) = &self.link {
+			link.voice_start(&app.session.settings.carly.voice);
+			voice_started = true;
+		}
 		self.started = Some(Instant::now());
 		self.phone.call = Some(Call {
 			host,
 			claiming: (!held).then(Instant::now),
 			epoch: status.epoch,
-			endpoint,
-			bearer: credentials.bearer,
-			recognizing: None,
-			number: 0,
-			selection: 0,
+			voice_started,
+			codec,
+			phase: String::from("connecting"),
 		});
 		self.phone.audio = status;
 		self.phone.last_draft = None;
+		self.phone.last_full = None;
+		self.phone.hud.view = HudView::Call;
+		self.phone.hud.call_scroll = 0;
 		self.notice.clear();
-		self.queue.act(app, "очередь", now_ms());
+		self.queue.list(app, now_ms());
 		Ok(())
+	}
+
+	/// 20 ms audio fast-path: drains mic PCM → Opus → host and batches all
+	/// downstream Opus → PCM → single `write_playback` JNI call without
+	/// running `audio::status()`, `queue.refresh()`, `dashboard::collect()`,
+	/// `bridge.present()`, or `g2_ui::sync()`. Returns `true` when a full sync
+	/// is due (every 200 ms or immediately on discrete events/gestures).
+	pub(super) fn pump_voice_fast(&mut self, _app: &mut Tern) -> bool {
+		self.phone.last = Some(Instant::now());
+		let events = self.drain_voice_events();
+		self.pump_voice_audio();
+		if events || self.started.is_none() {
+			return true;
+		}
+		if self
+			.phone
+			.call
+			.as_ref()
+			.is_none_or(|c| !c.voice_started || c.claiming.is_some())
+		{
+			return true;
+		}
+		if self.link.as_ref().is_some_and(OmpSession::has_lens) {
+			return true;
+		}
+		if self.phone.bridge.as_ref().is_some_and(Bridge::take_dirty) {
+			return true;
+		}
+		self.phone
+			.last_full
+			.is_none_or(|t| t.elapsed() >= FULL_CALL_SYNC)
 	}
 
 	pub(super) fn advance_phone(&mut self, app: &mut Tern) {
 		self.phone.configure(app);
 		if self.started.is_some() {
-			self.utterances(app);
+			self.pump_voice(app);
 		}
 		while let Some(message) = self.link.as_ref().and_then(OmpSession::take_lens) {
 			match message {
@@ -514,43 +742,167 @@ impl Driver {
 							.as_ref()
 							.is_some_and(|p| action.from_desktop(p)) =>
 				{
-					if !matches!(action, Action::Command(_))
-						|| self.phone.queue_rev == self.queue.current().revision
-					{
-						self.act(app, action);
-					}
+					self.act(app, action);
 					return;
 				},
 				_ => {},
 			}
 		}
-		let Some((revision, gesture)) = self.phone.bridge.as_ref().and_then(Bridge::take_gesture)
+		let Some((revision, gesture, source, index)) =
+			self.phone.bridge.as_ref().and_then(Bridge::take_gesture)
 		else {
 			return;
 		};
-		if revision != self.phone.revision || !app.session.settings.carly.g2_lens {
+		if !self.phone.recent_revs.contains(&revision) || !app.session.settings.carly.g2_lens {
 			return;
 		}
-		if self.started.is_none() {
-			self.phone.glance.gesture(&gesture);
-		} else if self.phone.queue_rev == self.queue.current().revision
-			&& let Some(command) = gesture_command(&app.g2.model, &gesture)
-		{
-			self.command(app, command);
+		let snap = self.queue.current();
+		let ctx = GestureCtx {
+			live:         self.started.is_some(),
+			muted:        self.phone.audio.muted,
+			speaking:     self.phone.audio.speaking
+				|| self
+					.phone
+					.call
+					.as_ref()
+					.is_some_and(|c| c.phase == "speaking"),
+			waiting:      snap.waiting,
+			list:         snap.list,
+			review:       snap.review,
+			reading:      self.reading.is_some(),
+			limits_pages: self.phone.limits_pages.max(1),
+			now_ms:       now_ms(),
+		};
+		let cmd = self.phone.hud.on_gesture(&gesture, &source, index, ctx);
+		self.run_hud_cmd(app, cmd);
+	}
+
+	fn run_hud_cmd(&mut self, app: &mut Tern, cmd: HudCmd) {
+		match cmd {
+			HudCmd::None => {},
+			HudCmd::StartCall => self.act(app, Action::Start),
+			HudCmd::EndCall => self.act(app, Action::End),
+			HudCmd::Mute(on) => self.act(app, Action::Mute(on)),
+			HudCmd::Interrupt => self.act(app, Action::Silence),
+			HudCmd::RefreshLimits => {
+				self.phone.dash_at = None;
+				if !g2_dashboard::refresh_limits(app) {
+					self.notice = "Нет плагина ai-limits".into();
+				}
+			},
+			HudCmd::QueueList => {
+				self.reading = None;
+				self.queue.list(app, now_ms());
+			},
+			HudCmd::QueueOpenSelected => {
+				self.reading = None;
+				let effect = self.queue.open_selected(app, now_ms());
+				self.apply_effect(app, effect);
+			},
+			HudCmd::QueueConfirm => {
+				self.reading = None;
+				let effect = self.queue.confirm(app, now_ms());
+				self.apply_effect(app, effect);
+			},
+			HudCmd::QueueBack => {
+				self.reading = None;
+				self.queue.back(app, now_ms());
+			},
+			HudCmd::QueueStep(down) => {
+				self.queue.step(app, down, now_ms());
+			},
+			HudCmd::StepReading(down) => {
+				if let Some(reading) = &mut self.reading {
+					reading.step(down);
+				}
+			},
+			HudCmd::ClearReading => {
+				self.reading = None;
+			},
 		}
 	}
 
-	fn utterances(&mut self, app: &mut Tern) {
+	fn drain_voice_events(&mut self) -> bool {
+		let Some(link) = &self.link else {
+			return false;
+		};
+		let mut any = false;
+		while let Some(event) = link.take_voice_event() {
+			any = true;
+			match event {
+				VoiceBridgeEvent::Phase(phase) => {
+					if let Some(call) = &mut self.phone.call {
+						call.phase = phase;
+					}
+				},
+				VoiceBridgeEvent::Heard(text, _is_final) => {
+					let clean = text.trim();
+					if !clean.is_empty() {
+						self.transcript = clean.to_owned();
+						self.phone.hud.call_scroll = 0;
+					}
+				},
+				VoiceBridgeEvent::Said(text, _is_final) => {
+					let clean = text.trim();
+					if !clean.is_empty() {
+						self.reply = clean.to_owned();
+						self.phone.hud.call_scroll = 0;
+					}
+				},
+				VoiceBridgeEvent::Ended(reason) => {
+					audio::end();
+					self.finish(reason.as_deref().unwrap_or("Звонок завершён"));
+					return true;
+				},
+			}
+		}
+		any
+	}
+
+	fn pump_voice_audio(&mut self) {
+		let (Some(call), Some(link)) = (&mut self.phone.call, &self.link) else {
+			return;
+		};
+		if !call.voice_started {
+			return;
+		}
+		// 1. Encode captured 48 kHz mono 20 ms PCM frames → Opus → host bridge.
+		if !self.phone.audio.muted && !self.phone.audio.silenced {
+			if let Some(mut pcm) = audio::take_frames() {
+				for packet in call.codec.encode_pcm(&pcm) {
+					link.send_voice_opus(packet);
+				}
+				pcm.fill(0);
+			}
+		} else {
+			call.codec.clear_capture();
+		}
+
+		// 2. Decode ALL queued downstream 20 ms Opus packets into one contiguous
+		//    PCM batch → ONE audio::write_playback(&batch) JNI call.
+		let mut batch = Vec::new();
+		while let Some(packet) = link.take_voice_opus() {
+			if let Some(pcm) = call.codec.decode_opus(&packet) {
+				batch.extend_from_slice(&pcm);
+			}
+		}
+		if !batch.is_empty() {
+			audio::write_playback(&batch);
+		}
+	}
+
+	fn pump_voice(&mut self, app: &mut Tern) {
 		let Some(call) = &mut self.phone.call else {
 			return;
 		};
 		let status = audio::status();
 		if !status.active || call.epoch != status.epoch {
+			if let Some(link) = &self.link {
+				link.voice_stop();
+			}
 			self.finish(status.error.as_deref().unwrap_or("Звонок завершён"));
 			return;
 		}
-		// A Start can require the host's "Use here" handoff. Keep the
-		// original utterance parked until Opened, never send it to a new PC.
 		let owner = carly::call_host(app);
 		if self.host == Some(call.host)
 			&& owner == Some((call.host.0, false))
@@ -563,6 +915,9 @@ impl Driver {
 		}
 		if self.host != Some(call.host) || owner != Some((call.host.0, true)) {
 			audio::end();
+			if let Some(link) = &self.link {
+				link.voice_stop();
+			}
 			let reason = if call.claiming.is_some() {
 				"Не удалось подключить Carly · звонок завершён"
 			} else {
@@ -572,67 +927,23 @@ impl Driver {
 			return;
 		}
 		call.claiming = None;
-		let interrupted = status.muted || status.silenced;
-		if interrupted || status.revision != self.phone.audio.revision {
-			call.recognizing = None;
-		}
 		self.phone.audio = status;
-		if interrupted {
-			return;
-		}
-		if let Some(rx) = &call.recognizing {
-			let result = match rx.try_recv() {
-				Ok(result) => result,
-				Err(flume::TryRecvError::Empty) => return,
-				Err(flume::TryRecvError::Disconnected) => Err("Связь с распознаванием прервана".into()),
-			};
-			call.recognizing = None;
-			match result {
-				Ok(stt) if !stt.no_speech && !stt.text.trim().is_empty() => {
-					// An action on the lock-screen notification can race the
-					// receive. Fence it at dispatch too, not just on wakeup.
-					let guard = audio::status();
-					if !accepts_turn(
-						(call.epoch, self.phone.audio.revision),
-						(guard.epoch, guard.revision),
-						guard.active && !guard.muted && !guard.silenced,
-						call.number,
-						stt.epoch,
-					) {
-						return;
-					}
-					let selection = call.selection;
-					self.transcript.clone_from(&stt.text);
-					self.command_from(app, &stt.text, Some(selection));
-				},
-				Err(error) => self.notice = format!("Не удалось распознать фразу: {error}"),
-				_ => {},
-			}
-			return;
-		}
-		let Ok(selection) = u64::try_from(self.phone.audio.selection) else {
+
+		let Some(link) = &self.link else {
+			audio::end();
+			self.finish("Потеряна связь с ПК · звонок завершён");
 			return;
 		};
-		call.selection = selection;
-		let Some(mut pcm) = audio::take_pcm() else {
-			return;
-		};
-		call.number = call.number.wrapping_add(1);
-		let number = call.number;
-		let (tx, rx) = flume::bounded(1);
-		let wake = app.service_wake(Capability::Call);
-		let endpoint = call.endpoint.clone();
-		let bearer = call.bearer.clone();
-		let worker = Builder::new("tern-call-stt", Qos::User).spawn(move || {
-			let reply = companion::transcribe_pcm16_opts(&endpoint, &bearer, &pcm, None, Some(number));
-			pcm.fill(0);
-			if tx.send(reply).is_ok() {
-				wake.wake();
-			}
-		});
-		match worker {
-			Ok(_) => call.recognizing = Some(rx),
-			Err(error) => self.notice = format!("Нет распознавания: {error}"),
+
+		if !call.voice_started {
+			link.voice_start(&app.session.settings.carly.voice);
+			call.voice_started = true;
 		}
+
+		let _ = self.drain_voice_events();
+		if self.started.is_none() {
+			return;
+		}
+		self.pump_voice_audio();
 	}
 }

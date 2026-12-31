@@ -1,26 +1,32 @@
-//! Wire snapshots from the Android call service and the separate dictation
-//! recorder.
+//! Wire snapshots from the Android call service, the separate dictation
+//! recorder, the RAM-only AyuGram/Telegram notification listener, and the
+//! 48 kHz mono 20 ms pure-Rust Opus codec.
 
+use opus_rs::{Application, OpusDecoder, OpusEncoder};
 use serde::Deserialize;
 
-/// One atomic snapshot. `epoch` identifies a call even after hangup.
+/// 48 kHz mono 20 ms Opus frame constants matching `CarlyCallAudio.java`.
+pub const SAMPLE_RATE: i32 = 48_000;
+pub const CHANNELS: usize = 1;
+pub const FRAME_SAMPLES: usize = 960;
+pub const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
+const MAX_OPUS_BYTES: usize = 1_275;
+/// Keep at most 120 ms of unencoded PCM if capture bursts ahead.
+const MAX_PENDING_BYTES: usize = FRAME_BYTES * 6;
+
+/// One atomic snapshot from `CarlyCallService.statusJson()`.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
 	pub active:      bool,
+	pub epoch:       u64,
 	pub muted:       bool,
+	pub silenced:    bool,
 	pub headset:     bool,
 	pub speaking:    bool,
-	pub captured_ms: u64,
 	pub level:       f32,
-	pub silenced:    bool,
+	pub captured_ms: u64,
 	pub error:       Option<String>,
-	pub epoch:       u64,
-	#[serde(default)]
-	pub revision:    u64,
-	#[serde(default)]
-	pub selection:   i64,
-	#[serde(default)]
-	pub talking:     bool,
 }
 
 /// Dictation only, excluding overlay and call audio.
@@ -33,21 +39,134 @@ pub struct Recording {
 	pub silenced:    bool,
 }
 
+/// One RAM-only notification snapshot from `TelegramNoticeService.noticesJson()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramNotice {
+	pub id:      String,
+	pub sender:  String,
+	pub preview: String,
+	pub time_ms: u64,
+}
+
+/// Full-duplex 48 kHz mono 20 ms PCM16LE ↔ Opus codec for host-bridged calls.
+pub struct OpusCodec {
+	encoder: OpusEncoder,
+	decoder: OpusDecoder,
+	pending: Vec<u8>,
+	pcm_in:  [f32; FRAME_SAMPLES],
+	pcm_out: [f32; FRAME_SAMPLES],
+	packet:  [u8; MAX_OPUS_BYTES],
+}
+
+impl OpusCodec {
+	pub fn new() -> Result<Self, String> {
+		let mut encoder = OpusEncoder::new(SAMPLE_RATE, CHANNELS, Application::RestrictedLowDelay)
+			.map_err(|e| format!("Opus encoder init failed: {e:?}"))?;
+		encoder.bitrate_bps = 32_000;
+		let decoder = OpusDecoder::new(SAMPLE_RATE, CHANNELS)
+			.map_err(|e| format!("Opus decoder init failed: {e:?}"))?;
+		Ok(Self {
+			encoder,
+			decoder,
+			pending: Vec::with_capacity(FRAME_BYTES * 2),
+			pcm_in: [0.0; FRAME_SAMPLES],
+			pcm_out: [0.0; FRAME_SAMPLES],
+			packet: [0u8; MAX_OPUS_BYTES],
+		})
+	}
+
+	/// Drops buffered partial PCM samples (e.g. on mute or interruption).
+	pub fn clear_capture(&mut self) {
+		self.pending.fill(0);
+		self.pending.clear();
+	}
+
+	/// Appends PCM16LE bytes and encodes every complete 20 ms (1920-byte) frame
+	/// into raw Opus packets.
+	pub fn encode_pcm(&mut self, pcm: &[u8]) -> Vec<Vec<u8>> {
+		if pcm.is_empty() {
+			return Vec::new();
+		}
+		self.pending.extend_from_slice(pcm);
+		if self.pending.len() > MAX_PENDING_BYTES {
+			let drop_bytes = (self.pending.len() - MAX_PENDING_BYTES) & !1;
+			self.pending.drain(..drop_bytes);
+		}
+		let mut out = Vec::with_capacity(self.pending.len() / FRAME_BYTES);
+		let mut offset = 0;
+		while offset + FRAME_BYTES <= self.pending.len() {
+			let chunk = &self.pending[offset..offset + FRAME_BYTES];
+			for (slot, pair) in self.pcm_in.iter_mut().zip(chunk.chunks_exact(2)) {
+				let sample = i16::from_le_bytes([pair[0], pair[1]]);
+				*slot = f32::from(sample) / 32_768.0;
+			}
+			if let Ok(len) = self
+				.encoder
+				.encode(&self.pcm_in, FRAME_SAMPLES, &mut self.packet)
+				&& len > 0
+			{
+				out.push(self.packet[..len].to_vec());
+			}
+			offset += FRAME_BYTES;
+		}
+		if offset > 0 {
+			self.pending[..offset].fill(0);
+			self.pending.drain(..offset);
+		}
+		out
+	}
+
+	/// Decodes one 20 ms raw Opus packet into 1920 bytes of mono 48 kHz PCM16LE.
+	pub fn decode_opus(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+		if packet.is_empty() || packet.len() > MAX_OPUS_BYTES {
+			return None;
+		}
+		let samples = self
+			.decoder
+			.decode(packet, FRAME_SAMPLES, &mut self.pcm_out)
+			.ok()?;
+		if samples == 0 || samples > self.pcm_out.len() {
+			return None;
+		}
+		let mut pcm = Vec::with_capacity(samples * 2);
+		for &sample in &self.pcm_out[..samples] {
+			let clamped = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+			pcm.extend_from_slice(&clamped.to_le_bytes());
+		}
+		Some(pcm)
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{Recording, Status};
+	use super::{
+		FRAME_BYTES, FRAME_SAMPLES, MAX_OPUS_BYTES, OpusCodec, Recording, SAMPLE_RATE, Status,
+		TelegramNotice,
+	};
 
 	#[test]
-	fn snapshots_keep_call_and_dictation_identifiers_distinct() {
+	fn snapshots_parse_java_camel_case_and_telegram_notices() {
 		let call: Status = serde_json::from_str(
-			r#"{"active":true,"muted":false,"headset":true,"speaking":false,"captured_ms":301000,"level":0.5,"silenced":true,"error":null,"epoch":9007199254740993}"#,
+			r#"{"active":true,"epoch":9007199254740993,"muted":false,"silenced":true,"headset":true,"speaking":true,"level":0.5,"capturedMs":301000,"error":null}"#,
 		)
 		.unwrap();
 		assert_eq!(call.epoch, 9_007_199_254_740_993);
 		assert!(call.active && call.silenced && !call.muted);
 		assert_eq!(call.captured_ms, 301_000);
-		assert!(call.headset && !call.speaking && !call.talking && call.error.is_none());
-		assert_eq!((call.level, call.selection, call.revision), (0.5, 0, 0));
+		assert!(call.headset && call.speaking && call.error.is_none());
+		assert_eq!(call.level, 0.5);
+
+		let notices: Vec<TelegramNotice> = serde_json::from_str(
+			r#"[{"id":"0123456789abcdef","sender":"Alice","preview":"Привет","timeMs":1700000000000}]"#,
+		)
+		.unwrap();
+		assert_eq!(notices.len(), 1);
+		assert_eq!(notices[0].id, "0123456789abcdef");
+		assert_eq!(notices[0].sender, "Alice");
+		assert_eq!(notices[0].preview, "Привет");
+		assert_eq!(notices[0].time_ms, 1_700_000_000_000);
+
 		let json =
 			r#"{"capture_id":77,"captured_ms":150,"level":0.0,"paused":true,"silenced":false}"#;
 		let recording: Recording = serde_json::from_str(json).unwrap();
@@ -55,5 +174,32 @@ mod tests {
 		assert_eq!(recording.capture_id, 77);
 		assert_eq!((recording.captured_ms, recording.level), (150, 0.0));
 		assert!(serde_json::from_str::<Status>(json).is_err());
+	}
+
+	#[test]
+	fn opus_codec_round_trips_48khz_mono_20ms_pcm_frames() {
+		let mut codec = OpusCodec::new().unwrap();
+		let mut pcm = Vec::with_capacity(FRAME_BYTES * 2);
+		for i in 0..(FRAME_SAMPLES * 2) {
+			let phase = std::f32::consts::TAU * 440.0 * i as f32 / SAMPLE_RATE as f32;
+			let sample = (phase.sin() * 16_000.0).round() as i16;
+			pcm.extend_from_slice(&sample.to_le_bytes());
+		}
+		// Feed in unaligned chunks to verify internal buffering.
+		let first = codec.encode_pcm(&pcm[..1000]);
+		assert!(first.is_empty());
+		let packets = codec.encode_pcm(&pcm[1000..]);
+		assert_eq!(packets.len(), 2);
+		for packet in &packets {
+			let decoded = codec.decode_opus(packet).expect("decodes opus");
+			assert_eq!(decoded.len(), FRAME_BYTES);
+			let energy: f64 = decoded
+				.chunks_exact(2)
+				.map(|p| f64::from(i16::from_le_bytes([p[0], p[1]])).abs())
+				.sum();
+			assert!(energy > 0.0);
+		}
+		// Oversized packets must be rejected before touching the decoder.
+		assert!(codec.decode_opus(&[0u8; MAX_OPUS_BYTES + 1]).is_none());
 	}
 }

@@ -9840,6 +9840,7 @@ name = "tern"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.11.1",
+ "async-trait",
  "bytes",
  "dunce",
  "embed-resource",
@@ -9859,6 +9860,7 @@ dependencies = [
  "mlua",
  "noq",
  "omp-voice",
+ "opus-rs",
  "opusic-sys",
  "parking_lot",
  "prost",
@@ -9868,6 +9870,7 @@ dependencies = [
  "regex",
  "rqrr",
  "rsa",
+ "rtc",
  "rusqlite",
  "rustc-demangle",
  "rustls",
@@ -9965,6 +9968,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "webrtc",
  "windows-sys 0.61.2",
  "xutf",
  "xxhash-rust",

@@ -35,11 +35,6 @@
     <!-- Keep the capture thread alive while the display is off, also
          for builds without Play Services. The call owns and releases it. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <queries>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-    </queries>
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Optional self-heal for ScreenCaptureService after HyperOS SwipeUpClean pushes it into
@@ -137,6 +132,16 @@
             android:exported="false"
             android:foregroundServiceType="microphone"
             android:stopWithTask="true" />
+        <!-- Opt-in RAM-only AyuGram/Telegram notification listener for Even G2 HUD (main process). -->
+        <service
+            android:name="so.stencil.platform.TelegramNoticeService"
+            android:label="Уведомления Telegram для G2"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <!-- Temporary microphone foreground service and floating mascot pill active only while
              dictating a voice message into an agent chat across app switches. -->
         <service
