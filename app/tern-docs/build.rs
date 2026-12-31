@@ -9,7 +9,7 @@ use std::{
 	env,
 	fmt::Write as _,
 	fs,
-	path::{Path, PathBuf},
+	path::{Component, Path, PathBuf},
 };
 
 /// The book's source, from this crate.
@@ -32,20 +32,20 @@ struct Entry<'a> {
 }
 
 fn main() {
-	let manifest_dir = PathBuf::from(
-		env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
-	);
-	let book = manifest_dir.join(BOOK);
+	println!("cargo::rerun-if-changed=build.rs");
+	let manifest_dir =
+		PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+	let book = Path::new(BOOK);
 	let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
 	let pages = out.join("pages");
 	fs::create_dir_all(&pages).expect("creating OUT_DIR/pages");
-	let summary = read(&book.join("SUMMARY.md"));
+	let summary = read(&manifest_dir, &book.join("SUMMARY.md"));
 	let mut table = String::from("&[\n");
 	for (index, entry) in entries(&summary).into_iter().enumerate() {
-		let file = book.join(format!("{}.md", entry.path));
-		let text = expand(&file, &read(&file), 0);
+		let file = normalize_relative(&book.join(format!("{}.md", entry.path)));
+		let text = expand(&manifest_dir, &file, &read(&manifest_dir, &file), 0);
 		let name = format!("{index}.md");
-		fs::write(pages.join(&name), text).expect("writing an expanded page");
+		write_if_changed(&pages.join(&name), &text);
 		writeln!(
 			table,
 			"\tPage {{ path: {:?}, title: {:?}, part: {:?}, text: \
@@ -55,13 +55,45 @@ fn main() {
 		.expect("writing to a String");
 	}
 	table.push_str("]\n");
-	fs::write(out.join("pages.rs"), table).expect("writing OUT_DIR/pages.rs");
+	write_if_changed(&out.join("pages.rs"), &table);
 }
 
-/// File `path`, read, and watched: a change rebuilds the table.
-fn read(path: &Path) -> String {
-	println!("cargo::rerun-if-changed={}", path.display());
-	fs::read_to_string(path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
+/// Normalize a package-relative path lexically so `rerun-if-changed` stays
+/// portable across worktrees sharing `CARGO_TARGET_DIR`.
+fn normalize_relative(path: &Path) -> PathBuf {
+	let mut out = Vec::new();
+	for component in path.components() {
+		match component {
+			Component::CurDir => {},
+			Component::ParentDir => {
+				if matches!(out.last(), Some(Component::Normal(_))) {
+					out.pop();
+				} else {
+					out.push(Component::ParentDir);
+				}
+			},
+			other => out.push(other),
+		}
+	}
+	out.into_iter().collect()
+}
+
+/// Write `content` to `path` only when the existing bytes differ, preserving
+/// output timestamps on unchanged rebuilds.
+fn write_if_changed(path: &Path, content: &str) {
+	if fs::read(path).is_ok_and(|existing| existing == content.as_bytes()) {
+		return;
+	}
+	fs::write(path, content).unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+}
+
+/// File `rel` (relative to `manifest_dir`), read, and watched: a change
+/// rebuilds the table.
+fn read(manifest_dir: &Path, rel: &Path) -> String {
+	let rel = normalize_relative(rel);
+	println!("cargo::rerun-if-changed={}", rel.display());
+	let full = manifest_dir.join(&rel);
+	fs::read_to_string(&full).unwrap_or_else(|error| panic!("reading {}: {error}", full.display()))
 }
 
 /// The chapters `summary` links, in order. The first heading before any
@@ -101,7 +133,7 @@ fn entries(summary: &str) -> Vec<Entry<'_>> {
 /// `ANCHOR:` and `ANCHOR_END:` lines. The book includes whole files only:
 /// a line range or anchor fails the build rather than including the wrong
 /// text.
-fn expand(file: &Path, text: &str, depth: usize) -> String {
+fn expand(manifest_dir: &Path, file: &Path, text: &str, depth: usize) -> String {
 	assert!(depth <= MAX_DEPTH, "{}: includes nest deeper than {MAX_DEPTH}", file.display());
 	let dir = file.parent().expect("a page lives in a directory");
 	let mut out = String::with_capacity(text.len());
@@ -116,9 +148,9 @@ fn expand(file: &Path, text: &str, depth: usize) -> String {
 			"{}: `{{{{#include {target}}}}}`: only whole-file includes are supported",
 			file.display()
 		);
-		let included = dir.join(target);
-		let content = read(&included);
-		let content = expand(&included, &content, depth + 1);
+		let included = normalize_relative(&dir.join(target));
+		let content = read(manifest_dir, &included);
+		let content = expand(manifest_dir, &included, &content, depth + 1);
 		out.push_str(&rest[..at]);
 		let mut ended = false;
 		for line in content.lines() {
