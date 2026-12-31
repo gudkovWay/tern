@@ -13,7 +13,7 @@ use std::{
 use super::{
 	Action, Capability, Driver, Message, Model, OmpSession, Snapshot, Tern,
 	audio::OpusCodec,
-	bridge::{Bridge, Frame, WidgetSummary},
+	bridge::{Bridge, Frame, HudData, HudVoice, WidgetSummary},
 	carly,
 	display::{
 		self,
@@ -462,6 +462,40 @@ impl Phone {
 
 		let show = m.wearing && m.lens;
 		let frame_mode = if show { hud_mode } else { "idle" };
+		let hud_data: Option<HudData> = if show {
+			if dictation {
+				let mut h = self.dash.hud.clone();
+				h.kind = String::from("voice_dictate");
+				h.voice = Some(HudVoice {
+					chat:        m.target.clone(),
+					stage:       String::from("dictating"),
+					elapsed_sec: m.elapsed_sec as u32,
+					text:        m.lines.first().cloned().unwrap_or_default(),
+				});
+				Some(h)
+			} else {
+				match self.hud.view {
+					HudView::Dashboard => Some(self.dash.hud.clone()),
+					HudView::Queue => {
+						let mut h = self.dash.hud.clone();
+						h.kind = String::from("queue");
+						Some(h)
+					},
+					HudView::Call => {
+						let mut h = self.dash.hud.clone();
+						h.kind = String::from("call");
+						Some(h)
+					},
+					HudView::Telegram => Some(self.hud.build_telegram_hud(
+						self.dash.hud.clone(),
+						self.tg_enabled,
+						now,
+					)),
+				}
+			}
+		} else {
+			None
+		};
 		let (tg_depth, tg_cursor, tg_reply_stage, tg_review) = self.hud.tg_state_key();
 		let ik = (
 			frame_mode.to_owned(),
@@ -498,7 +532,8 @@ impl Phone {
 					&& (prev.title != m.title
 						|| prev.lines != m.lines
 						|| prev.right_lines != m.right_lines
-						|| prev.footer != m.footer))
+						|| prev.footer != m.footer
+						|| prev.hud != hud_data))
 		});
 		let page_changed = self.queue_rev != snapshot.revision
 			|| self.previous.as_ref().is_none_or(|prev| {
@@ -554,6 +589,7 @@ impl Phone {
 					review:            show && m.review,
 					page:              m.page,
 					pages:             m.pages,
+					hud:               hud_data,
 				};
 				bridge.present(frame.clone(), m.waiting, alert, self.widget_summary.clone());
 				self.last_bridge = Some((

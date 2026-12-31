@@ -74,6 +74,133 @@ struct Pin {
 	attempts: u8,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudData {
+	/// "dashboard" | "tree" | "thread" | "voice_dictate" | "voice_review" | "call" | "queue"
+	pub kind:          String,
+	pub date:          String,
+	pub time:          String,
+	pub battery:       Option<u8>,
+	pub unread_total:  usize,
+	pub week_pct:      Option<u8>,
+	pub limits_sub:    String,
+	pub usdt_rub:      String,
+	pub omp_count:     usize,
+	pub agy_count:     usize,
+	pub waiting_count: usize,
+	pub rtt:           String,
+	pub online:        bool,
+	pub sessions:      Vec<HudSession>,
+	pub chats:         Vec<HudChat>,
+	pub selected_chat: usize,
+	pub delivery:      Option<HudDelivery>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tree:          Option<HudTree>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub thread:        Option<HudThread>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub voice:         Option<HudVoice>,
+}
+
+impl HudData {
+	/// Scrubs private notification, delivery, tree, thread, and voice fields
+	/// so no private phone content ever leaves the local loopback bridge.
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub(crate) fn scrub_private(&mut self) {
+		self.chats.clear();
+		self.selected_chat = 0;
+		self.delivery = None;
+		self.tree = None;
+		self.thread = None;
+		self.voice = None;
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudSession {
+	pub harness: String,
+	pub name:    String,
+	pub state:   String,
+	pub urgent:  bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudChat {
+	pub id:      String,
+	pub name:    String,
+	pub count:   usize,
+	pub age:     String,
+	pub preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudDelivery {
+	pub app:  String,
+	pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudTree {
+	/// "apps" | "chats"
+	pub level: String,
+	pub apps:  Vec<HudTreeApp>,
+	pub chats: Vec<HudTreeChat>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudTreeApp {
+	pub id:     String,
+	pub label:  String,
+	pub sub:    String,
+	pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudTreeChat {
+	pub id:       String,
+	pub name:     String,
+	pub count:    usize,
+	pub age:      String,
+	pub preview:  String,
+	pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudThread {
+	pub app:       String,
+	pub chat:      String,
+	pub count:     usize,
+	pub can_reply: bool,
+	pub messages:  Vec<HudThreadMsg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudThreadMsg {
+	pub sender: String,
+	pub time:   String,
+	pub text:   String,
+	pub latest: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HudVoice {
+	pub chat:        String,
+	/// "dictating" | "review"
+	pub stage:       String,
+	pub elapsed_sec: u32,
+	pub text:        String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Frame {
@@ -88,6 +215,8 @@ pub(super) struct Frame {
 	pub review:            bool,
 	pub page:              usize,
 	pub pages:             usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub hud:               Option<HudData>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

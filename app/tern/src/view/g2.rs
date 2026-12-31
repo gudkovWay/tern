@@ -5,7 +5,7 @@
 #[cfg(any(test, target_os = "android"))]
 pub(super) mod audio;
 #[cfg(any(test, target_os = "android"))]
-mod bridge;
+pub(super) mod bridge;
 mod display;
 #[cfg(target_os = "android")]
 mod phone;
@@ -89,6 +89,14 @@ pub(super) fn scrub_telegram_projection(
 			});
 		}
 	}
+}
+
+/// Strips private notification/delivery/voice fields from a structured
+/// [`bridge::HudData`] snapshot before any non-local projection.
+#[cfg(any(test, target_os = "android"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn scrub_hud_projection(hud: &mut bridge::HudData) {
+	hud.scrub_private();
 }
 
 #[cfg(desktop)]

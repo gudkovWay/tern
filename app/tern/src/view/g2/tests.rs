@@ -501,6 +501,187 @@ fn telegram_text_is_scrubbed_from_desktop_projection_and_opus_frames_are_bounded
 
 	let huge_b64 = format!(r#"{{"Voice":{{"Audio":{{"seq":3,"opus":"{}"}}}}}}"#, "A".repeat(2_052));
 	assert!(serde_json::from_str::<OmpRequest>(&huge_b64).is_err());
+
+	// Structured HudData scrubber must wipe all private phone fields while preserving
+	// non-sensitive telemetry.
+	let mut hud = bridge::HudData {
+		kind:          "thread".into(),
+		date:          "ЧТ 31 ДЕК".into(),
+		time:          "20:27".into(),
+		battery:       Some(92),
+		unread_total:  3,
+		week_pct:      Some(64),
+		limits_sub:    "CLD 72% · CDX 37%".into(),
+		usdt_rub:      "88.1₽".into(),
+		omp_count:     2,
+		agy_count:     1,
+		waiting_count: 1,
+		rtt:           "OK <50ms".into(),
+		online:        true,
+		sessions:      vec![bridge::HudSession {
+			harness: "AGY".into(),
+			name:    "tern-g2".into(),
+			state:   "RUN".into(),
+			urgent:  false,
+		}],
+		chats:         vec![bridge::HudChat {
+			id:      "c1".into(),
+			name:    "Алекс".into(),
+			count:   2,
+			age:     "2м".into(),
+			preview: "Приватный текст".into(),
+		}],
+		selected_chat: 1,
+		delivery:      Some(bridge::HudDelivery {
+			app:  "OZON ДОСТАВКА".into(),
+			text: "Курьер у подъезда".into(),
+		}),
+		tree:          Some(bridge::HudTree {
+			level: "apps".into(),
+			apps:  vec![],
+			chats: vec![],
+		}),
+		thread:        Some(bridge::HudThread {
+			app:       "AyuGram".into(),
+			chat:      "Алекс".into(),
+			count:     2,
+			can_reply: true,
+			messages:  vec![],
+		}),
+		voice:         Some(bridge::HudVoice {
+			chat:        "Алекс".into(),
+			stage:       "review".into(),
+			elapsed_sec: 0,
+			text:        "Личный ответ".into(),
+		}),
+	};
+	scrub_hud_projection(&mut hud);
+	assert!(hud.chats.is_empty());
+	assert_eq!(hud.selected_chat, 0);
+	assert!(hud.delivery.is_none());
+	assert!(hud.tree.is_none());
+	assert!(hud.thread.is_none());
+	assert!(hud.voice.is_none());
+	assert_eq!(hud.date, "ЧТ 31 ДЕК");
+	assert_eq!(hud.sessions.len(), 1);
+}
+
+#[test]
+fn telegram_hud_data_populates_tree_thread_voice_dictate_and_voice_review() {
+	let mut hud = Hud::default();
+	let now = 1_735_661_640_000u64;
+	let n_alex = TelegramNotice {
+		id:        "tg1".into(),
+		app:       "ayugram".into(),
+		chat:      "Алекс".into(),
+		sender:    "Алекс".into(),
+		preview:   "Жду у входа".into(),
+		time_ms:   now - 120_000,
+		count:     2,
+		can_reply: true,
+		messages:  vec![
+			TelegramMessage {
+				sender:  "Алекс".into(),
+				text:    "Вышел из дома".into(),
+				time_ms: now - 180_000,
+			},
+			TelegramMessage {
+				sender:  "Алекс".into(),
+				text:    "Жду у входа".into(),
+				time_ms: now - 120_000,
+			},
+		],
+	};
+	let n_ozon = TelegramNotice {
+		id:        "oz1".into(),
+		app:       "ozon".into(),
+		chat:      "Ozon".into(),
+		sender:    "Ozon".into(),
+		preview:   "Курьер через 4 мин".into(),
+		time_ms:   now - 60_000,
+		count:     1,
+		can_reply: false,
+		messages:  vec![],
+	};
+	hud.sync_telegram(vec![n_alex, n_ozon], now);
+	hud.view = HudView::Telegram;
+
+	let base = bridge::HudData {
+		kind: "dashboard".into(),
+		date: "ЧТ 31 ДЕК".into(),
+		time: "20:27".into(),
+		battery: Some(100),
+		unread_total: 3,
+		..bridge::HudData::default()
+	};
+
+	// Level 1: Apps tree.
+	let apps_hud = hud.build_telegram_hud(base.clone(), true, now);
+	assert_eq!(apps_hud.kind, "tree");
+	let tree = apps_hud.tree.as_ref().expect("tree present");
+	assert_eq!(tree.level, "apps");
+	assert_eq!(tree.apps.len(), 2);
+	assert_eq!(tree.apps[0].id, "ayugram");
+	assert!(tree.apps[0].active);
+	assert_eq!(tree.apps[1].id, "ozon");
+	assert!(!tree.apps[1].active);
+	assert_eq!(tree.chats.len(), 1);
+	assert_eq!(tree.chats[0].name, "Алекс");
+	assert!(!tree.chats[0].selected);
+
+	// Level 2: Chats tree.
+	hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now));
+	let chats_hud = hud.build_telegram_hud(base.clone(), true, now);
+	assert_eq!(chats_hud.kind, "tree");
+	let tree2 = chats_hud.tree.as_ref().expect("chats tree");
+	assert_eq!(tree2.level, "chats");
+	assert_eq!(tree2.chats.len(), 1);
+	assert!(tree2.chats[0].selected);
+	assert_eq!(tree2.chats[0].age, "2м");
+
+	// Level 3: Thread.
+	hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now));
+	let thread_hud = hud.build_telegram_hud(base.clone(), true, now);
+	assert_eq!(thread_hud.kind, "thread");
+	let thread = thread_hud.thread.as_ref().expect("thread present");
+	assert_eq!(thread.app, "AyuGram");
+	assert_eq!(thread.chat, "Алекс");
+	assert_eq!(thread.count, 2);
+	assert!(thread.can_reply);
+	assert_eq!(thread.messages.len(), 2);
+	assert!(!thread.messages[0].latest);
+	assert!(thread.messages[1].latest);
+	assert_eq!(thread.messages[1].text, "Жду у входа");
+
+	// Voice Dictate.
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now));
+	let dict_hud = hud.build_telegram_hud(base.clone(), true, now + 3_000);
+	assert_eq!(dict_hud.kind, "voice_dictate");
+	let voice = dict_hud.voice.as_ref().expect("voice dictate");
+	assert_eq!(voice.chat, "Алекс");
+	assert_eq!(voice.stage, "dictating");
+	assert_eq!(voice.elapsed_sec, 3);
+
+	// Voice Review.
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 3_500));
+	hud.on_reply_stt(Ok("Буду через 5 минут".into()), now + 4_000);
+	let review_hud = hud.build_telegram_hud(base, true, now + 4_500);
+	assert_eq!(review_hud.kind, "voice_review");
+	let voice_rev = review_hud.voice.as_ref().expect("voice review");
+	assert_eq!(voice_rev.stage, "review");
+	assert_eq!(voice_rev.text, "Буду через 5 минут");
+
+	// Verify camelCase JSON serialization of voice review & thread.
+	let thread_json = serde_json::to_value(&thread_hud).unwrap();
+	assert_eq!(thread_json["kind"], "thread");
+	assert_eq!(thread_json["thread"]["canReply"], true);
+	assert!(thread_json.get("tree").is_none());
+	assert!(thread_json.get("voice").is_none());
+
+	let review_json = serde_json::to_value(&review_hud).unwrap();
+	assert_eq!(review_json["kind"], "voice_review");
+	assert_eq!(review_json["voice"]["elapsedSec"], 0);
+	assert_eq!(review_json["voice"]["text"], "Буду через 5 минут");
 }
 
 #[cfg(desktop)]

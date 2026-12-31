@@ -88,7 +88,12 @@ pub(super) mod hud {
 
 	use super::{Model, wrap_lines};
 	use crate::view::{
-		g2::audio::TelegramNotice,
+		g2::{
+			audio::TelegramNotice,
+			bridge::{
+				HudData, HudThread, HudThreadMsg, HudTree, HudTreeApp, HudTreeChat, HudVoice,
+			},
+		},
 		g2_dashboard::{format_hhmm, relative_age},
 	};
 
@@ -147,10 +152,11 @@ pub(super) mod hud {
 
 	#[derive(Clone, Debug, PartialEq, Eq)]
 	pub(crate) struct ReplySession {
-		pub notice_id: String,
-		pub chat:      String,
-		pub can_reply: bool,
-		pub phase:     ReplyPhase,
+		pub notice_id:  String,
+		pub chat:       String,
+		pub can_reply:  bool,
+		pub started_ms: u64,
+		pub phase:      ReplyPhase,
 	}
 
 	/// Outcome of classifying a spoken confirmation command in Review mode.
@@ -368,10 +374,11 @@ pub(super) mod hud {
 							self.set_reply_feedback(String::from("Речь не распознана"), now_ms);
 						} else {
 							self.tg_reply = Some(ReplySession {
-								notice_id: session.notice_id,
-								chat:      session.chat,
-								can_reply: session.can_reply,
-								phase:     ReplyPhase::Review { text, scroll: 0 },
+								notice_id:  session.notice_id,
+								chat:       session.chat,
+								can_reply:  session.can_reply,
+								started_ms: now_ms,
+								phase:      ReplyPhase::Review { text, scroll: 0 },
 							});
 						}
 						HudCmd::None
@@ -396,10 +403,11 @@ pub(super) mod hud {
 						},
 						ReviewVoiceDecision::KeepReview => {
 							self.tg_reply = Some(ReplySession {
-								notice_id: session.notice_id,
-								chat:      session.chat,
-								can_reply: session.can_reply,
-								phase:     ReplyPhase::Review { text, scroll: 0 },
+								notice_id:  session.notice_id,
+								chat:       session.chat,
+								can_reply:  session.can_reply,
+								started_ms: now_ms,
+								phase:      ReplyPhase::Review { text, scroll: 0 },
 							});
 							self.set_reply_feedback(
 								String::from("Скажите «устраивает» или «черновик»"),
@@ -410,20 +418,22 @@ pub(super) mod hud {
 					},
 					Err(_) => {
 						self.tg_reply = Some(ReplySession {
-							notice_id: session.notice_id,
-							chat:      session.chat,
-							can_reply: session.can_reply,
-							phase:     ReplyPhase::Review { text, scroll: 0 },
+							notice_id:  session.notice_id,
+							chat:       session.chat,
+							can_reply:  session.can_reply,
+							started_ms: now_ms,
+							phase:      ReplyPhase::Review { text, scroll: 0 },
 						});
 						HudCmd::None
 					},
 				},
 				ReplyPhase::Review { text, scroll } => {
 					self.tg_reply = Some(ReplySession {
-						notice_id: session.notice_id,
-						chat:      session.chat,
-						can_reply: session.can_reply,
-						phase:     ReplyPhase::Review { text, scroll },
+						notice_id:  session.notice_id,
+						chat:       session.chat,
+						can_reply:  session.can_reply,
+						started_ms: session.started_ms,
+						phase:      ReplyPhase::Review { text, scroll },
 					});
 					HudCmd::None
 				},
@@ -631,10 +641,11 @@ pub(super) mod hud {
 							let chat = notice.chat_title().to_owned();
 							let id = notice.id.clone();
 							self.tg_reply = Some(ReplySession {
-								notice_id: id.clone(),
-								chat:      chat.clone(),
-								can_reply: notice.can_reply,
-								phase:     ReplyPhase::Dictating,
+								notice_id:  id.clone(),
+								chat:       chat.clone(),
+								can_reply:  notice.can_reply,
+								started_ms: ctx.now_ms,
+								phase:      ReplyPhase::Dictating,
 							});
 							return HudCmd::TgReplyStart {
 								notice_id: id,
@@ -884,7 +895,7 @@ pub(super) mod hud {
 			}
 		}
 
-		fn on_reply_gesture(&mut self, gesture: &str, _ctx: GestureCtx) -> HudCmd {
+		fn on_reply_gesture(&mut self, gesture: &str, ctx: GestureCtx) -> HudCmd {
 			let Some(session) = self.tg_reply.take() else {
 				return HudCmd::None;
 			};
@@ -928,7 +939,8 @@ pub(super) mod hud {
 						let notice_id = session.notice_id.clone();
 						let chat = session.chat.clone();
 						self.tg_reply = Some(ReplySession {
-							phase: ReplyPhase::ConfirmDictating { text },
+							started_ms: ctx.now_ms,
+							phase:      ReplyPhase::ConfirmDictating { text },
 							..session
 						});
 						HudCmd::TgReplyStart { notice_id, chat, is_confirm: true }
@@ -1215,6 +1227,224 @@ pub(super) mod hud {
 					};
 				},
 			}
+		}
+
+		/// Populates the structured [`HudData`] payload for `HudView::Telegram`
+		/// (`tree`, `thread`, `voice_dictate`, or `voice_review`).
+		pub(crate) fn build_telegram_hud(
+			&self,
+			mut base: HudData,
+			enabled: bool,
+			now_ms: u64,
+		) -> HudData {
+			base.tree = None;
+			base.thread = None;
+			base.voice = None;
+
+			if let Some(session) = &self.tg_reply {
+				let chat = clamp(&session.chat, 24);
+				let elapsed_sec = ((now_ms.saturating_sub(session.started_ms)) / 1000) as u32;
+				match &session.phase {
+					ReplyPhase::Dictating => {
+						base.kind = String::from("voice_dictate");
+						base.voice = Some(HudVoice {
+							chat,
+							stage: String::from("dictating"),
+							elapsed_sec,
+							text: String::from("Говорите ответ…"),
+						});
+					},
+					ReplyPhase::Transcribing => {
+						base.kind = String::from("voice_dictate");
+						base.voice = Some(HudVoice {
+							chat,
+							stage: String::from("dictating"),
+							elapsed_sec,
+							text: String::from("Распознаю речь…"),
+						});
+					},
+					ReplyPhase::Review { text, .. } => {
+						base.kind = String::from("voice_review");
+						base.voice = Some(HudVoice {
+							chat,
+							stage: String::from("review"),
+							elapsed_sec: 0,
+							text: text.clone(),
+						});
+					},
+					ReplyPhase::ConfirmDictating { text } => {
+						base.kind = String::from("voice_review");
+						base.voice = Some(HudVoice {
+							chat,
+							stage: String::from("review"),
+							elapsed_sec,
+							text: text.clone(),
+						});
+					},
+					ReplyPhase::ConfirmTranscribing { text } => {
+						base.kind = String::from("voice_review");
+						base.voice = Some(HudVoice {
+							chat,
+							stage: String::from("review"),
+							elapsed_sec: 0,
+							text: text.clone(),
+						});
+					},
+				}
+				return base;
+			}
+
+			if !enabled || self.tg_notices.is_empty() {
+				base.kind = String::from("tree");
+				base.tree = Some(HudTree {
+					level: String::from("apps"),
+					apps:  Vec::new(),
+					chats: Vec::new(),
+				});
+				return base;
+			}
+
+			match &self.tg_level {
+				NoticeLevel::Apps => {
+					let groups = self.active_apps();
+					let cursor = self.tg_app_cursor.min(groups.len().saturating_sub(1));
+					let apps = groups
+						.iter()
+						.enumerate()
+						.map(|(i, (app, count))| HudTreeApp {
+							id:     (*app).to_owned(),
+							label:  app_display_name(app).to_owned(),
+							sub:    format_app_group_sub(app, *count),
+							active: i == cursor,
+						})
+						.collect();
+					let chats = groups
+						.get(cursor)
+						.map(|(app, _)| {
+							self
+								.app_notices(app)
+								.into_iter()
+								.take(TG_LINES)
+								.map(|n| make_tree_chat(n, now_ms, false))
+								.collect()
+						})
+						.unwrap_or_default();
+					base.kind = String::from("tree");
+					base.tree = Some(HudTree { level: String::from("apps"), apps, chats });
+				},
+				NoticeLevel::Chats { app } => {
+					let groups = self.active_apps();
+					let apps = groups
+						.iter()
+						.map(|(key, count)| HudTreeApp {
+							id:     (*key).to_owned(),
+							label:  app_display_name(key).to_owned(),
+							sub:    format_app_group_sub(key, *count),
+							active: *key == app.as_str(),
+						})
+						.collect();
+					let list = self.app_notices(app);
+					let cursor = self.tg_chat_cursor.min(list.len().saturating_sub(1));
+					let page = cursor / TG_LINES;
+					let chats = list
+						.iter()
+						.enumerate()
+						.skip(page * TG_LINES)
+						.take(TG_LINES)
+						.map(|(i, n)| make_tree_chat(n, now_ms, i == cursor))
+						.collect();
+					base.kind = String::from("tree");
+					base.tree = Some(HudTree { level: String::from("chats"), apps, chats });
+				},
+				NoticeLevel::Thread { app, notice_id } => {
+					if let Some(notice) = self.tg_notices.iter().find(|n| n.id == *notice_id) {
+						let chat_title = notice.chat_title();
+						let msgs = notice.thread_messages();
+						let total = msgs.len();
+						let messages = msgs
+							.iter()
+							.enumerate()
+							.map(|(idx, msg)| {
+								let sender = if !msg.sender.trim().is_empty() {
+									msg.sender.trim().to_owned()
+								} else {
+									chat_title.to_owned()
+								};
+								let time = if msg.time_ms > 0 {
+									format_hhmm(msg.time_ms)
+								} else {
+									String::new()
+								};
+								let text = if !msg.text.trim().is_empty() {
+									msg.text.trim().to_owned()
+								} else {
+									String::from("(без текста)")
+								};
+								HudThreadMsg { sender, time, text, latest: idx + 1 == total }
+							})
+							.collect();
+						base.kind = String::from("thread");
+						base.thread = Some(HudThread {
+							app:       app_display_name(app).to_owned(),
+							chat:      clamp(chat_title, 28),
+							count:     notice.message_count(),
+							can_reply: notice.can_reply,
+							messages,
+						});
+					} else {
+						base.kind = String::from("tree");
+						base.tree = Some(HudTree {
+							level: String::from("apps"),
+							apps:  Vec::new(),
+							chats: Vec::new(),
+						});
+					}
+				},
+			}
+			base
+		}
+	}
+
+	fn make_tree_chat(n: &TelegramNotice, now_ms: u64, selected: bool) -> HudTreeChat {
+		let preview = if !n.preview.trim().is_empty() {
+			n.preview.split_whitespace().collect::<Vec<_>>().join(" ")
+		} else {
+			n.messages
+				.last()
+				.map(|m| m.text.split_whitespace().collect::<Vec<_>>().join(" "))
+				.unwrap_or_default()
+		};
+		HudTreeChat {
+			id: n.id.clone(),
+			name: clamp(n.chat_title(), 22),
+			count: n.message_count(),
+			age: relative_age(n.time_ms, now_ms),
+			preview: clamp(&preview, 42),
+			selected,
+		}
+	}
+
+	fn format_app_group_sub(app: &str, count: usize) -> String {
+		match app {
+			"ayugram" => {
+				let word = match count % 100 {
+					11..=19 => "чатов",
+					n if n % 10 == 1 => "чат",
+					n if matches!(n % 10, 2..=4) => "чата",
+					_ => "чатов",
+				};
+				format!("{count} {word}")
+			},
+			"ozon" | "yandex" => {
+				let word = match count % 100 {
+					11..=19 => "заказов",
+					n if n % 10 == 1 => "заказ",
+					n if matches!(n % 10, 2..=4) => "заказа",
+					_ => "заказов",
+				};
+				format!("{count} {word}")
+			},
+			_ => count.to_string(),
 		}
 	}
 

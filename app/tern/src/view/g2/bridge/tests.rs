@@ -145,6 +145,7 @@ impl Server {
 				review,
 				page: 1,
 				pages: 2,
+				hud: None,
 			},
 			7,
 			alert,
@@ -649,4 +650,97 @@ fn clock_ticks_preserve_gestures_while_mode_or_review_changes_reject_409() {
 
 	s.present_epoch(104, 11, "queue", "Ждут ответа: 1", false, None);
 	s.gesture(&token, 103, 409);
+}
+
+#[test]
+fn frame_hud_serializes_exact_camel_case_contract_and_omits_optional_none_fields() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+
+	// Backward-compatible frame with hud: None must omit "hud".
+	s.present(10, None);
+	let legacy = s.poll(&token, 0);
+	assert!(legacy.get("hud").is_none());
+
+	let hud = HudData {
+		kind:          "dashboard".into(),
+		date:          "ЧТ 31 ДЕК".into(),
+		time:          "20:27".into(),
+		battery:       Some(100),
+		unread_total:  5,
+		week_pct:      Some(64),
+		limits_sub:    "CLD 72% · CDX 37%".into(),
+		usdt_rub:      "88.1₽".into(),
+		omp_count:     2,
+		agy_count:     1,
+		waiting_count: 1,
+		rtt:           "OK <50ms".into(),
+		online:        true,
+		sessions:      vec![HudSession {
+			harness: "AGY".into(),
+			name:    "tern-g2".into(),
+			state:   "ЖДЁТ".into(),
+			urgent:  true,
+		}],
+		chats:         vec![HudChat {
+			id:      "c1".into(),
+			name:    "Алекс".into(),
+			count:   3,
+			age:     "2м".into(),
+			preview: "Жду у входа".into(),
+		}],
+		selected_chat: 0,
+		delivery:      Some(HudDelivery {
+			app:  "OZON ДОСТАВКА".into(),
+			text: "Курьер через 4 мин".into(),
+		}),
+		tree:          None,
+		thread:        None,
+		voice:         None,
+	};
+
+	s.bridge.present(
+		Frame {
+			revision:          11,
+			interaction_epoch: 11,
+			mode:              "dashboard".into(),
+			title:             "TERN · LIVE".into(),
+			lines:             vec!["ЧТ 31 ДЕК · 100%".into()],
+			right_lines:       vec!["● AGY tern-g2 · ЖДЁТ".into()],
+			footer:            "Tap: Очередь · Hold: Вид".into(),
+			review:            false,
+			page:              1,
+			pages:             2,
+			hud:               Some(hud),
+		},
+		1,
+		None,
+		WidgetSummary::default(),
+	);
+
+	let shown = s.poll(&token, 10);
+	let h = &shown["hud"];
+	assert_eq!(h["kind"], "dashboard");
+	assert_eq!(h["date"], "ЧТ 31 ДЕК");
+	assert_eq!(h["time"], "20:27");
+	assert_eq!(h["battery"], 100);
+	assert_eq!(h["unreadTotal"], 5);
+	assert_eq!(h["weekPct"], 64);
+	assert_eq!(h["limitsSub"], "CLD 72% · CDX 37%");
+	assert_eq!(h["usdtRub"], "88.1₽");
+	assert_eq!(h["ompCount"], 2);
+	assert_eq!(h["agyCount"], 1);
+	assert_eq!(h["waitingCount"], 1);
+	assert_eq!(h["rtt"], "OK <50ms");
+	assert_eq!(h["online"], true);
+	assert_eq!(h["selectedChat"], 0);
+	assert_eq!(h["sessions"][0]["harness"], "AGY");
+	assert_eq!(h["sessions"][0]["urgent"], true);
+	assert_eq!(h["chats"][0]["id"], "c1");
+	assert_eq!(h["chats"][0]["preview"], "Жду у входа");
+	assert_eq!(h["delivery"]["app"], "OZON ДОСТАВКА");
+	assert!(h.get("tree").is_none());
+	assert!(h.get("thread").is_none());
+	assert!(h.get("voice").is_none());
 }

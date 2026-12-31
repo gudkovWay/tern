@@ -12,10 +12,22 @@ use jiff::{Timestamp, tz::TimeZone};
 use stencil_term::{ProgressState, status::State};
 use tern_plugins::widget::{HostWidget, WidgetAction, WidgetView};
 
-use super::{Tern, g2::audio::TelegramNotice, inbox};
-use crate::session::{
-	Pane,
-	hosts::{HostId, HostState},
+use super::{
+	Tern,
+	g2::{
+		audio::TelegramNotice,
+		bridge::{HudChat, HudData, HudDelivery, HudSession},
+	},
+	inbox,
+};
+use crate::{
+	daemon::{agent_kind_from_command, normalize_agent_kind},
+	program::Program,
+	session::{
+		Pane,
+		hosts::{HostId, HostState},
+		shell_events::SessionHandle,
+	},
 };
 
 /// Rows shown per page in the left column of the G2 Dashboard.
@@ -57,6 +69,8 @@ pub(super) struct Dashboard {
 	pub summary:      String,
 	/// Structured `/widget` summary line 2 (top AyuGram chats + courier tag).
 	pub detail:       String,
+	/// Structured Variant A HUD payload for the 576×288 Even G2 canvas renderer.
+	pub hud:          HudData,
 }
 
 impl Dashboard {
@@ -167,7 +181,50 @@ fn classify_agent_pane(pane: &Pane) -> Option<AgentKind> {
 	if pane.is_carly() {
 		return None;
 	}
+	let from_kind = |kind: &str| match kind {
+		"omp" => AgentKind::Omp,
+		"agy" => AgentKind::Agy,
+		_ => AgentKind::Other,
+	};
+	// 1. Live TSP surface app (`hello` app: "agy" / "omp" / ...), including
+	//    `agents.auto_acp` launching `tern-acpchat` inside a login shell.
+	if let Some(app) = pane
+		.term
+		.as_ref()
+		.and_then(|t| t.screen().surfaces().app())
+		.and_then(normalize_agent_kind)
+	{
+		return Some(from_kind(&app));
+	}
+	// 2. OSC 1337 chat session handle (`omp` or `tern acp <agent>:<id>`).
+	if let Some(handle) = pane.session_handle() {
+		return Some(match handle {
+			SessionHandle::Omp(_) => AgentKind::Omp,
+			SessionHandle::Acp(session) => session
+				.split_once(':')
+				.and_then(|(agent, _)| normalize_agent_kind(agent))
+				.map(|k| from_kind(&k))
+				.unwrap_or(AgentKind::Other),
+		});
+	}
+	// 3. OSC 7501 status report app.
+	if let Some(app) = pane.status_app().and_then(normalize_agent_kind) {
+		return Some(from_kind(&app));
+	}
+	// 4. Running command line (OSC 133;C: `agy`, `tern acp agy`, `omp`, ...).
+	if let Some(kind) = pane
+		.commands
+		.running
+		.as_ref()
+		.and_then(|r| agent_kind_from_command(&r.line))
+	{
+		return Some(from_kind(&kind));
+	}
+	// 5. Explicit agent block command (`pane.agent.command`).
 	if let Some(cmd) = pane.agent.command.as_deref() {
+		if let Some(kind) = agent_kind_from_command(cmd) {
+			return Some(from_kind(&kind));
+		}
 		let lower = cmd.to_ascii_lowercase();
 		if lower.contains("omp") {
 			return Some(AgentKind::Omp);
@@ -177,6 +234,31 @@ fn classify_agent_pane(pane: &Pane) -> Option<AgentKind> {
 		}
 		return Some(AgentKind::Other);
 	}
+	// 6. Live omp surface or hibernated/listed omp session.
+	if pane.shows_omp()
+		|| pane.agent.listed_omp_session.is_some()
+		|| pane
+			.hibernate_meta
+			.as_ref()
+			.is_some_and(|m| m.omp_session_file.is_some())
+	{
+		return Some(AgentKind::Omp);
+	}
+	// 7. Program catalog (catches title-based or OSC-based agents).
+	match Program::of(pane) {
+		Program::Omp => return Some(AgentKind::Omp),
+		Program::Antigravity => return Some(AgentKind::Agy),
+		Program::Claude
+		| Program::Codex
+		| Program::Hermes
+		| Program::Gemini
+		| Program::Copilot
+		| Program::CursorAgent
+		| Program::Opencode
+		| Program::Agent => return Some(AgentKind::Other),
+		_ => {},
+	}
+	// 8. Generic agent fallback.
 	if pane.is_agent() {
 		let title_l = pane.title.to_ascii_lowercase();
 		if title_l.contains("omp") {
@@ -249,9 +331,23 @@ fn format_local_date_clock(now_ms: u64) -> (String, String) {
 }
 
 struct GroupedChat {
+	id:      String,
 	title:   String,
 	count:   usize,
 	time_ms: u64,
+	preview: String,
+}
+
+fn notice_preview(notice: &TelegramNotice) -> String {
+	let direct = collapse_spaces(notice.preview.trim());
+	if !direct.is_empty() {
+		return direct;
+	}
+	notice
+		.messages
+		.last()
+		.map(|m| collapse_spaces(m.text.trim()))
+		.unwrap_or_default()
 }
 
 fn group_ayugram_chats(notices: &[TelegramNotice]) -> Vec<GroupedChat> {
@@ -262,14 +358,25 @@ fn group_ayugram_chats(notices: &[TelegramNotice]) -> Vec<GroupedChat> {
 		}
 		let title = notice.chat_title();
 		let key = title.to_lowercase();
+		let preview = notice_preview(notice);
 		if let Some(existing) = grouped.iter_mut().find(|g| g.title.to_lowercase() == key) {
 			existing.count = existing.count.saturating_add(notice.message_count());
-			existing.time_ms = existing.time_ms.max(notice.time_ms);
+			if notice.time_ms >= existing.time_ms {
+				existing.time_ms = notice.time_ms;
+				existing.id.clone_from(&notice.id);
+				if !preview.is_empty() {
+					existing.preview = preview;
+				}
+			} else if existing.preview.is_empty() && !preview.is_empty() {
+				existing.preview = preview;
+			}
 		} else {
 			grouped.push(GroupedChat {
+				id:      notice.id.clone(),
 				title:   title.to_owned(),
 				count:   notice.message_count(),
 				time_ms: notice.time_ms,
+				preview,
 			});
 		}
 	}
@@ -397,11 +504,17 @@ fn collect_hud_with_limits(
 	let grouped_chats = group_ayugram_chats(notices);
 	let delivery = active_delivery(notices);
 	let tg_unread: usize = grouped_chats.iter().map(|c| c.count).sum();
+	let delivery_unread: usize = notices
+		.iter()
+		.filter(|n| matches!(n.normalized_app(), "ozon" | "yandex"))
+		.map(TelegramNotice::message_count)
+		.sum();
+	let unread_total = tg_unread.saturating_add(delivery_unread);
 
 	// ── Left column (Page 1: Variant A Split Mirror, 6 compact rows for w=236) ──
 	let row1 = match battery {
 		Some(pct) => format!("{date_str} · {pct}%"),
-		None => date_str,
+		None => date_str.clone(),
 	};
 	let week_str = limits_snap
 		.week_pct
@@ -418,9 +531,9 @@ fn collect_hud_with_limits(
 		(None, None, None) => None,
 	};
 
-	let (row2, row3) = match breakdown {
-		Some(compact) => (format!("{clock_str} · WEEK {week_str}"), compact),
-		None => (clock_str, format!("WEEK {week_str}")),
+	let (row2, row3) = match &breakdown {
+		Some(compact) => (format!("{clock_str} · WEEK {week_str}"), compact.clone()),
+		None => (clock_str.clone(), format!("WEEK {week_str}")),
 	};
 
 	let row4 = match &limits_snap.usdt_rub {
@@ -444,7 +557,7 @@ fn collect_hud_with_limits(
 	let row6 = if tg_unread > 0 {
 		format!("{conn} · TG: {tg_unread}")
 	} else {
-		conn
+		conn.clone()
 	};
 
 	let page1 = vec![
@@ -571,6 +684,78 @@ fn collect_hud_with_limits(
 	}
 	let detail = detail_parts.join(" · ");
 
+	let hud_sessions: Vec<HudSession> = sessions
+		.iter()
+		.take(2)
+		.map(|(is_waiting, tag, name, pct)| {
+			let state = if *is_waiting {
+				String::from("ЖДЁТ")
+			} else if let Some(p) = pct {
+				format!("{p}%")
+			} else {
+				String::from("RUN")
+			};
+			HudSession {
+				harness: (*tag).to_owned(),
+				name:    clamp(name, 22),
+				state,
+				urgent:  *is_waiting,
+			}
+		})
+		.collect();
+
+	let hud_chats: Vec<HudChat> = grouped_chats
+		.iter()
+		.take(3)
+		.map(|chat| HudChat {
+			id:      chat.id.clone(),
+			name:    clamp(&chat.title, 22),
+			count:   chat.count,
+			age:     relative_age(chat.time_ms, now_ms),
+			preview: clamp(&chat.preview, 42),
+		})
+		.collect();
+
+	let hud_delivery = delivery.map(|del| {
+		let app = match del.normalized_app() {
+			"ozon" => String::from("OZON ДОСТАВКА"),
+			"yandex" => String::from("YANDEX GO"),
+			other => other.to_uppercase(),
+		};
+		let body = notice_preview(del);
+		let text = if body.is_empty() {
+			del.chat_title().to_owned()
+		} else {
+			body
+		};
+		HudDelivery { app, text: clamp(&text, 40) }
+	});
+
+	let hud = HudData {
+		kind:          String::from("dashboard"),
+		date:          date_str,
+		time:          clock_str,
+		battery,
+		unread_total,
+		week_pct:      limits_snap.week_pct.map(|p| p.min(100) as u8),
+		limits_sub:    breakdown.unwrap_or_default(),
+		usdt_rub:      limits_snap
+			.usdt_rub
+			.unwrap_or_else(|| String::from("—")),
+		omp_count,
+		agy_count,
+		waiting_count: waiting,
+		rtt:           conn,
+		online,
+		sessions:      hud_sessions,
+		chats:         hud_chats,
+		selected_chat: 0,
+		delivery:      hud_delivery,
+		tree:          None,
+		thread:        None,
+		voice:         None,
+	};
+
 	Dashboard {
 		left_pages,
 		limits: limits_snap.rows,
@@ -578,6 +763,7 @@ fn collect_hud_with_limits(
 		widget_title,
 		summary,
 		detail,
+		hud,
 	}
 }
 
@@ -1111,5 +1297,91 @@ mod tests {
 		assert_eq!(rtt_bucket(50), "50ms");
 		assert_eq!(rtt_bucket(140), "100ms");
 		assert_eq!(rtt_bucket(250), "200ms+");
+
+		// Structured Variant A HudData payload.
+		assert_eq!(dash.hud.kind, "dashboard");
+		assert_eq!(dash.hud.battery, Some(85));
+		assert_eq!(dash.hud.unread_total, 6); // 5 AyuGram + 1 Ozon
+		assert_eq!(dash.hud.week_pct, Some(64));
+		assert_eq!(dash.hud.limits_sub, "CLD 64% · CDX 41%");
+		assert_eq!(dash.hud.usdt_rub, "88.1₽");
+		assert_eq!(dash.hud.omp_count, 0);
+		assert_eq!(dash.hud.agy_count, 0);
+		assert_eq!(dash.hud.waiting_count, 1);
+		assert_eq!(dash.hud.rtt, "OK LIVE");
+		assert!(dash.hud.online);
+		assert_eq!(dash.hud.chats.len(), 3);
+		assert_eq!(dash.hud.chats[0].id, "a1");
+		assert_eq!(dash.hud.chats[0].name, "Алекс");
+		assert_eq!(dash.hud.chats[0].count, 3);
+		assert_eq!(dash.hud.chats[0].age, "2м");
+		assert_eq!(dash.hud.chats[0].preview, "Жду");
+		assert_eq!(dash.hud.delivery, Some(HudDelivery {
+			app:  "OZON ДОСТАВКА".into(),
+			text: "Курьер 4м".into(),
+		}));
+		assert!(dash.hud.tree.is_none());
+		assert!(dash.hud.thread.is_none());
+		assert!(dash.hud.voice.is_none());
+	}
+
+	#[test]
+	fn classifies_auto_acp_agy_and_omp_panes_accurately_for_counts_and_session_harness() {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut session = Session::new(settings, std::env::temp_dir(), true);
+		session.set_wake(stencil_thread::Wake::Noop);
+		let now = 1_735_661_640_000u64;
+
+		// Pane 1: auto_acp AGY running inside a regular login shell (pane.agent.command == None),
+		// announcing itself via TSP `hello` `app: "agy"` + inline chat surface (`role: "omp.session"`)
+		// + OSC 7501 working status.
+		let agy_id = session.focus_id().expect("initial pane");
+		if let Some(pane) = session.pane_mut(agy_id) {
+			pane.title = String::from("Tern Build Optimization");
+			let term = pane.term.as_mut().expect("agy terminal");
+			term.screen_mut().feed(
+				b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"agy\",\"features\":[\"edit\",\"send\"]}\x1b\\",
+			);
+			term.screen_mut().feed(
+				b"\x1b_tsp;o;{\"id\":\"acp\",\"mode\":\"inline\",\"role\":\"omp.session\",\"chat\":true}\x1b\\",
+			);
+			term.screen_mut().feed(b"\x1b]7501;state=working:app=agy\x07");
+		}
+
+		// Pane 2: OMP agent pane with blocked (waiting) status.
+		session.new_tab();
+		let omp_id = session.focus_id().expect("second pane");
+		if let Some(pane) = session.pane_mut(omp_id) {
+			pane.agent.command = Some(String::from("omp"));
+			pane.title = String::from("astra");
+			let term = pane.term.as_mut().expect("omp terminal");
+			term.screen_mut().feed(b"\x1b]7501;state=blocked:app=omp\x07");
+		}
+
+		let app = Tern::new(session);
+		let dash = collect_hud_with_limits(
+			&app,
+			LimitsSnapshot::default(),
+			1,
+			&[],
+			Some(99),
+			true,
+			now,
+		);
+		assert_eq!(dash.hud.agy_count, 1, "auto_acp AGY pane must increment agy_count");
+		assert_eq!(dash.hud.omp_count, 1, "OMP pane must increment omp_count");
+		assert_eq!(dash.hud.sessions.len(), 2);
+		// Urgent (waiting) session sorted first.
+		assert_eq!(dash.hud.sessions[0].harness, "OMP");
+		assert_eq!(dash.hud.sessions[0].state, "ЖДЁТ");
+		assert!(dash.hud.sessions[0].urgent);
+		assert_eq!(dash.hud.sessions[1].harness, "AGY");
+		assert_eq!(dash.hud.sessions[1].state, "RUN");
+		assert!(!dash.hud.sessions[1].urgent);
+		assert!(
+			dash.right_lines.iter().any(|l| l.starts_with("● AGY ")),
+			"right_lines={:?}",
+			dash.right_lines
+		);
 	}
 }
