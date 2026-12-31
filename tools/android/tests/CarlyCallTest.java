@@ -244,13 +244,9 @@ public final class CarlyCallTest {
         require(TelegramNoticeService.epoch() == epochBeforeClear + 1, "clear bumps epoch");
         require("[]".equals(TelegramNoticeService.noticesJson()), "empty telegram notices");
 
-        // Strict package allowlist (AyuGram/Telegram + Ozon + Yandex Go; never self)
+        // Strict package allowlist (AyuGram + Ozon + Yandex Go; never Telegram/self)
         for (String allowed : new String[] {
                 "com.radolyn.ayugram",
-                "org.telegram.messenger",
-                "org.telegram.messenger.web",
-                "org.telegram.plus",
-                "tw.nekomimi.nekogram",
                 "ru.ozon.app.android",
                 "ru.yandex.taxi"
         }) {
@@ -266,6 +262,7 @@ public final class CarlyCallTest {
                 "self package never allowed");
         for (String denied : new String[] {
                 null, "", "com.whatsapp", "com.android.systemui",
+                "org.telegram.messenger", "org.telegram.plus", "tw.nekomimi.nekogram",
                 "com.radolyn.ayugram.fake", "so.stencil.tern",
                 "ru.ozon.app.android.fake", "ru.yandex.taxi.fake"
         }) {
@@ -344,8 +341,8 @@ public final class CarlyCallTest {
                 "clamp trims split high surrogate and preceding space");
         require("".equals(TelegramNoticeService.clamp("\uD83D\uDE00", 1)),
                 "clamp of single emoji at maxChars=1 yields empty string");
-        require("ab\uD83D\uDE00".equals(TelegramNoticeService.clamp("ab\uD83D\uDE00", 4)),
-                "clamp preserves complete surrogate pair that fits");
+        require("ab".equals(TelegramNoticeService.clamp("ab\uD83D\uDE00", 4)),
+                "clamp strips G2-unsupported emoji surrogate pairs to prevent tofu boxes");
         String emojiBoundary = repeat('z', 47) + "\uD83D\uDE00";
         String clampedEmoji = TelegramNoticeService.clamp(emojiBoundary, TelegramNoticeService.MAX_SENDER_CHARS);
         require(clampedEmoji.length() == 47

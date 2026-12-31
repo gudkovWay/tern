@@ -54,6 +54,9 @@
          notification is due, or ahead of it (Android 13+; granted at install
          before). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Allow owner-launched agent notifications (`needs-you`, `turns`, delivery mirrors)
+         to bypass Do Not Disturb when explicitly allowed via DND policy. -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
     <!-- What a host's agents do, as a Live Update (Android 16+): the ongoing
          notification may ask for the status bar chip and its place atop the

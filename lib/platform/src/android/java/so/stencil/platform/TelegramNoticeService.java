@@ -1,6 +1,7 @@
 package so.stencil.platform;
 
 import android.app.Notification;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Person;
 import android.app.RemoteInput;
@@ -15,6 +16,12 @@ import android.os.Looper;
 import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -28,6 +35,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -58,11 +68,7 @@ public final class TelegramNoticeService extends NotificationListenerService {
 
     private static final Set<String> AYUGRAM_PACKAGES = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList(
-                    "com.radolyn.ayugram",
-                    "org.telegram.messenger",
-                    "org.telegram.messenger.web",
-                    "org.telegram.plus",
-                    "tw.nekomimi.nekogram"
+                    "com.radolyn.ayugram"
             )));
 
     private static final String[] PROMO_DENY_SUBSTRINGS = {
@@ -189,6 +195,10 @@ public final class TelegramNoticeService extends NotificationListenerService {
     private static volatile DeliveryMirrorSink mirrorSink = DEFAULT_MIRROR_SINK;
     private static volatile boolean active;
     private static final AtomicLong EPOCH = new AtomicLong(0);
+    private static final String RELAY_CONFIG_NAME = "g2-widget-relay.json";
+    private static final ScheduledExecutorService RELAY_EXEC =
+            Executors.newSingleThreadScheduledExecutor();
+    private static ScheduledFuture<?> pendingRelayPush;
 
     static void setDeliveryMirrorSinkForTest(DeliveryMirrorSink sink) {
         mirrorSink = sink == null ? DEFAULT_MIRROR_SINK : sink;
@@ -362,13 +372,22 @@ public final class TelegramNoticeService extends NotificationListenerService {
         return clamp(cleanSender + " — " + cleanPreview, MAX_PREVIEW_CHARS);
     }
 
+    private static boolean isUnsupportedG2Glyph(char c) {
+        return Character.isSurrogate(c)
+                || (c >= 0x2600 && c <= 0x27BF)
+                || (c >= 0xFE00 && c <= 0xFE0F)
+                || c == 0x200D
+                || c == 0x20E3
+                || c == 0xFEFF;
+    }
+
     static String clamp(String text, int maxChars) {
         if (text == null || text.isEmpty() || maxChars <= 0) return "";
         StringBuilder sb = new StringBuilder(Math.min(text.length(), maxChars));
         boolean lastSpace = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
-            if (Character.isWhitespace(c) || c < 0x20) {
+            if (isUnsupportedG2Glyph(c) || Character.isWhitespace(c) || c < 0x20) {
                 if (sb.length() > 0 && !lastSpace) {
                     if (sb.length() >= maxChars) break;
                     sb.append(' ');
@@ -381,8 +400,7 @@ public final class TelegramNoticeService extends NotificationListenerService {
             }
         }
         int end = sb.length();
-        while (end > 0 && (sb.charAt(end - 1) == ' '
-                || Character.isHighSurrogate(sb.charAt(end - 1)))) {
+        while (end > 0 && sb.charAt(end - 1) == ' ') {
             end--;
         }
         return sb.substring(0, end);
@@ -499,6 +517,14 @@ public final class TelegramNoticeService extends NotificationListenerService {
         }
         if (chat.isEmpty()) {
             chat = sender;
+        }
+        if (chat.isEmpty() && (!preview.isEmpty()
+                || (rawChat != null && !rawChat.trim().isEmpty())
+                || (rawSender != null && !rawSender.trim().isEmpty()))) {
+            chat = isDeliveryApp(resolvedApp) ? "Доставка" : "Чат";
+            if (sender.isEmpty()) {
+                sender = chat;
+            }
         }
         if (sender.isEmpty() && preview.isEmpty() && chat.isEmpty()) return false;
 
@@ -851,9 +877,32 @@ public final class TelegramNoticeService extends NotificationListenerService {
         return null;
     }
 
+    private boolean isMutedByRanking(StatusBarNotification sbn, String app) {
+        if (!APP_AYUGRAM.equals(app)) return false;
+        try {
+            RankingMap map = getCurrentRanking();
+            if (map == null) return false;
+            Ranking ranking = new Ranking();
+            if (!map.getRanking(sbn.getKey(), ranking)) return false;
+            int imp = ranking.getImportance();
+            if (imp != NotificationManager.IMPORTANCE_UNSPECIFIED
+                    && imp <= NotificationManager.IMPORTANCE_LOW) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= 28 && ranking.isSuspended()) {
+                return true;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return false;
+    }
+
     private boolean acceptPosted(StatusBarNotification sbn) {
         String pkg = sbn.getPackageName();
         if (pkg == null || pkg.equals(getPackageName())) return false;
+        String app = appForPackage(pkg);
+        if (app == null) return false;
+        if (isMutedByRanking(sbn, app)) return false;
         Notification notification = sbn.getNotification();
         if (notification == null) return false;
         Bundle extras = notification.extras;
@@ -890,10 +939,92 @@ public final class TelegramNoticeService extends NotificationListenerService {
                 notification.contentIntent);
     }
 
+    private static String extractJsonString(String json, String key) {
+        if (json == null || key == null) return "";
+        String needle = "\"" + key + "\"";
+        int idx = json.indexOf(needle);
+        if (idx < 0) return "";
+        int colon = json.indexOf(':', idx + needle.length());
+        if (colon < 0) return "";
+        int start = json.indexOf('"', colon + 1);
+        if (start < 0) return "";
+        StringBuilder out = new StringBuilder();
+        for (int i = start + 1; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (c == '\\' && i + 1 < json.length()) {
+                out.append(json.charAt(++i));
+            } else if (c == '"') {
+                return out.toString();
+            } else {
+                out.append(c);
+            }
+        }
+        return "";
+    }
+
+    private static void pushNoticesToRelayNow(Context context) {
+        if (context == null) return;
+        File dir = context.getExternalFilesDir(null);
+        if (dir == null) return;
+        File cfg = new File(dir, RELAY_CONFIG_NAME);
+        if (!cfg.isFile() || cfg.length() <= 0 || cfg.length() > 4096) return;
+        String raw;
+        try (FileInputStream fis = new FileInputStream(cfg)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return;
+        }
+        String urlStr = extractJsonString(raw, "url");
+        String token = extractJsonString(raw, "token");
+        if (!urlStr.startsWith("https://") || token.isEmpty()) return;
+
+        byte[] payload = noticesJson().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+            }
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static void scheduleWidgetRelayPush(final Context context) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext();
+        synchronized (RELAY_EXEC) {
+            if (pendingRelayPush != null) {
+                pendingRelayPush.cancel(false);
+            }
+            pendingRelayPush = RELAY_EXEC.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    pushNoticesToRelayNow(appCtx);
+                }
+            }, 900, TimeUnit.MILLISECONDS);
+        }
+    }
+
     @Override
     public void onListenerConnected() {
         if (!active) return;
         super.onListenerConnected();
+        clear();
         boolean changed = false;
         try {
             StatusBarNotification[] current = getActiveNotifications();
@@ -912,6 +1043,7 @@ public final class TelegramNoticeService extends NotificationListenerService {
             }
         } catch (RuntimeException ignored) {
         }
+        scheduleWidgetRelayPush(this);
         if (changed) {
             StencilActivity.wakeCarlyCall();
         }
@@ -923,6 +1055,10 @@ public final class TelegramNoticeService extends NotificationListenerService {
         String pkg = sbn.getPackageName();
         if (pkg == null || pkg.equals(getPackageName()) || !isAllowedPackage(pkg)) return;
         if (acceptPosted(sbn)) {
+            scheduleWidgetRelayPush(this);
+            StencilActivity.wakeCarlyCall();
+        } else if (handleRemoved(this, pkg, sbn.getKey())) {
+            scheduleWidgetRelayPush(this);
             StencilActivity.wakeCarlyCall();
         }
     }
@@ -933,6 +1069,7 @@ public final class TelegramNoticeService extends NotificationListenerService {
         String pkg = sbn.getPackageName();
         if (pkg == null || pkg.equals(getPackageName()) || !isAllowedPackage(pkg)) return;
         if (handleRemoved(this, pkg, sbn.getKey())) {
+            scheduleWidgetRelayPush(this);
             StencilActivity.wakeCarlyCall();
         }
     }

@@ -118,7 +118,7 @@ final class StencilNotifications {
             urgent = false;
         }
         // The system keeps an existing channel as the user set it up.
-        manager.createNotificationChannel(channel(channelId, name, urgent));
+        ensureChannel(manager, channel(channelId, name, urgent));
         Notification notification = build(activity, id, title, subtitle, body, actionIds,
                 actionLabels, actionUnlock, silent, channelId);
 
@@ -151,16 +151,35 @@ final class StencilNotifications {
         }
         NotificationChannel channel = channel(channelId, channelName, urgent);
         channel.setDescription(description);
-        manager.createNotificationChannel(channel);
+        ensureChannel(manager, channel);
         waiting.remove(id);
         manager.notify(id, 0, build(context, id, title, subtitle, body, NO_ACTIONS, NO_ACTIONS,
                 new boolean[0], quietAgentAlerts(), channelId));
         return true;
     }
 
+    private static boolean isOwnerPriorityChannel(String id) {
+        return "needs-you".equals(id) || "turns".equals(id) || DELIVERY_CHANNEL.equals(id);
+    }
+
     private static NotificationChannel channel(String id, CharSequence name, boolean urgent) {
-        return new NotificationChannel(id, name, urgent
+        boolean priority = isOwnerPriorityChannel(id);
+        NotificationChannel ch = new NotificationChannel(id, name, (urgent || priority)
                 ? NotificationManager.IMPORTANCE_HIGH : NotificationManager.IMPORTANCE_DEFAULT);
+        if (priority) {
+            ch.setBypassDnd(true);
+        }
+        return ch;
+    }
+
+    private static void ensureChannel(NotificationManager manager, NotificationChannel channel) {
+        if (isOwnerPriorityChannel(channel.getId())) {
+            NotificationChannel existing = manager.getNotificationChannel(channel.getId());
+            if (existing != null && !existing.canBypassDnd() && manager.isNotificationPolicyAccessGranted()) {
+                manager.deleteNotificationChannel(channel.getId());
+            }
+        }
+        manager.createNotificationChannel(channel);
     }
 
     /**
@@ -232,7 +251,7 @@ final class StencilNotifications {
         }
         NotificationChannel channel = channel(DELIVERY_CHANNEL, DELIVERY_CHANNEL_NAME, true);
         channel.setDescription(DELIVERY_CHANNEL_DESCRIPTION);
-        manager.createNotificationChannel(channel);
+        ensureChannel(manager, channel);
 
         String tag = deliveryMirrorTag(noticeId);
         PendingIntent tapIntent = contentIntent;
