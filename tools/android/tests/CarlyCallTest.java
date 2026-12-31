@@ -1,8 +1,12 @@
 package so.stencil.platform;
 
 import android.app.Notification;
+import android.app.PendingIntent;
+import android.content.Context;
 import android.media.AudioDeviceInfo;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /** Host-JVM tests against production code; no Android runtime or microphone. */
 public final class CarlyCallTest {
@@ -240,19 +244,30 @@ public final class CarlyCallTest {
         require(TelegramNoticeService.epoch() == epochBeforeClear + 1, "clear bumps epoch");
         require("[]".equals(TelegramNoticeService.noticesJson()), "empty telegram notices");
 
-        // Strict package allowlist
+        // Strict package allowlist (AyuGram/Telegram + Ozon + Yandex Go; never self)
         for (String allowed : new String[] {
                 "com.radolyn.ayugram",
                 "org.telegram.messenger",
                 "org.telegram.messenger.web",
                 "org.telegram.plus",
-                "tw.nekomimi.nekogram"
+                "tw.nekomimi.nekogram",
+                "ru.ozon.app.android",
+                "ru.yandex.taxi"
         }) {
             require(TelegramNoticeService.isAllowedPackage(allowed), "allowed: " + allowed);
         }
+        require("ayugram".equals(TelegramNoticeService.appForPackage("com.radolyn.ayugram")),
+                "ayugram app tag");
+        require("ozon".equals(TelegramNoticeService.appForPackage("ru.ozon.app.android")),
+                "ozon app tag");
+        require("yandex".equals(TelegramNoticeService.appForPackage("ru.yandex.taxi")),
+                "yandex app tag");
+        require(TelegramNoticeService.appForPackage("so.stencil.tern") == null,
+                "self package never allowed");
         for (String denied : new String[] {
                 null, "", "com.whatsapp", "com.android.systemui",
-                "com.radolyn.ayugram.fake", "so.stencil.tern"
+                "com.radolyn.ayugram.fake", "so.stencil.tern",
+                "ru.ozon.app.android.fake", "ru.yandex.taxi.fake"
         }) {
             require(!TelegramNoticeService.isAllowedPackage(denied), "denied: " + denied);
         }
@@ -261,6 +276,59 @@ public final class CarlyCallTest {
         require(TelegramNoticeService.isIgnoredFlags(Notification.FLAG_GROUP_SUMMARY), "group summary");
         require(TelegramNoticeService.isIgnoredFlags(Notification.FLAG_ONGOING_EVENT), "ongoing event");
         require(!TelegramNoticeService.isIgnoredFlags(Notification.FLAG_AUTO_CANCEL), "normal notice");
+        require(TelegramNoticeService.isIgnoredFlagsForApp("ayugram", Notification.FLAG_ONGOING_EVENT),
+                "ayugram ignores ongoing");
+        require(!TelegramNoticeService.isIgnoredFlagsForApp("yandex", Notification.FLAG_ONGOING_EVENT),
+                "yandex allows live ongoing tracking");
+        require(TelegramNoticeService.isIgnoredFlagsForApp("ozon", Notification.FLAG_GROUP_SUMMARY),
+                "ozon ignores group summary");
+
+        // Strict delivery-only filter (Russian + English edge cases)
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "ozon", "default", "Скидка 50% на доставку", "Только сегодня"),
+                "promo wins over generic delivery word");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "ozon", "default", "Ozon: −30% на товары дня", "Успейте купить"),
+                "reject ozon goods promo");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "ozon", "promo_channel", "Курьер уже рядом", "Заказ #4819"),
+                "reject promo channel regardless of copy");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "ozon", "default", "Кэшбэк 15% за заказ", "Получите баллы"),
+                "reject cashback on order");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "yandex", "default", "Дарим промокод на доставку", "Выгодная акция"),
+                "reject yandex promo code");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "yandex", "marketing", "Водитель в пути", "Подача через 3 мин"),
+                "reject marketing channel");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "ozon", "ads", "Ваш заказ готов", "ПВЗ #12"),
+                "reject ads channel");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "ozon", "orders", "Курьер уже рядом, заказ #4819", "Будет через 5 минут"),
+                "accept ozon courier nearby");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "ozon", "orders", "Ваш заказ передан курьеру, приедет через 15 мин", ""),
+                "accept ozon courier eta");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "ozon", "orders", "Заказ готов к выдаче в ПВЗ", "Код получения 4819"),
+                "accept ozon pvz pickup");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "ozon", "orders", "Заказ #4819 в пути", "Начислим 50 бонусов после доставки"),
+                "live tracking overrides bonus mention");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "yandex", "ride", "Водитель ожидает", "Kia Rio у подъезда"),
+                "accept yandex driver waiting");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "yandex", "lavka", "Курьер Лавки у двери", "Заказ #991"),
+                "accept yandex lavka courier");
+        require(TelegramNoticeService.isDeliveryNotification(
+                "yandex", "delivery", "Courier is arriving", "Order #55 at your door"),
+                "accept english courier arriving");
+        require(!TelegramNoticeService.isDeliveryNotification(
+                "ayugram", "messages", "Курьер уже рядом", "Заказ #4819"),
+                "isDeliveryNotification only accepts ozon/yandex");
 
         // Clamping, whitespace normalization, and UTF-16 emoji surrogate boundary safety
         String longSender = "A\n\t  " + repeat('x', 80);
@@ -290,30 +358,34 @@ public final class CarlyCallTest {
         require(id1.length() == 16 && id1.equals(id2) && id1.matches("[0-9a-f]{16}"),
                 "sha256 hex prefix: " + id1);
 
-        // Dedup, ordering, bounded max 12, epoch tracking, remove, clear
+        // Dedup, newest-first ordering, bounded max 24, epoch tracking, remove, clear
         long ep = TelegramNoticeService.epoch();
         require(!TelegramNoticeService.recordNotice("k0", "   ", "\n", 10L), "blank notice ignored");
         require(TelegramNoticeService.epoch() == ep, "ignored blank notice keeps epoch");
-        for (int i = 1; i <= 14; i++) {
+        for (int i = 1; i <= 26; i++) {
             require(TelegramNoticeService.recordNotice("key-" + i, "User " + i, "Msg " + i, i * 100L),
                     "record " + i);
             require(TelegramNoticeService.epoch() == ep + i, "record bumps epoch " + i);
         }
         ep = TelegramNoticeService.epoch();
-        String json14 = TelegramNoticeService.noticesJson();
-        require(!json14.contains("\"User 1\"") && !json14.contains("\"User 2\""),
-                "evicted oldest beyond 12");
-        require(json14.contains("\"User 3\"") && json14.contains("\"User 14\""),
-                "retained newest 12");
+        String json26 = TelegramNoticeService.noticesJson();
+        require(!json26.contains("\"User 1\"") && !json26.contains("\"User 2\""),
+                "evicted oldest beyond 24");
+        require(json26.contains("\"User 3\"") && json26.contains("\"User 26\""),
+                "retained newest 24");
         // Updating existing key moves it to front with updated text & timestamp
         require(TelegramNoticeService.recordNotice("key-3", "User 3", "Updated \"hi\"", 9999L),
                 "update existing key");
         require(TelegramNoticeService.epoch() == ep + 1, "update bumps epoch");
         ep = TelegramNoticeService.epoch();
         String updated = TelegramNoticeService.noticesJson();
-        require(updated.startsWith("[{\"id\":\"" + TelegramNoticeService.sha256HexPrefix("key-3")
-                + "\",\"sender\":\"User 3\",\"preview\":\"Updated \\\"hi\\\"\",\"timeMs\":9999}"),
-                "updated entry moved to front: " + updated);
+        String expectedPrefix = "[{\"id\":\"" + TelegramNoticeService.sha256HexPrefix("key-3")
+                + "\",\"app\":\"ayugram\",\"chat\":\"User 3\",\"sender\":\"User 3\","
+                + "\"preview\":\"Updated \\\"hi\\\"\",\"timeMs\":9999,\"count\":1,"
+                + "\"canReply\":false,\"messages\":[{\"sender\":\"User 3\","
+                + "\"text\":\"Updated \\\"hi\\\"\",\"timeMs\":9999}]}";
+        require(updated.startsWith(expectedPrefix),
+                "updated entry moved to front with full schema: " + updated);
         require(TelegramNoticeService.removeNotice("key-3"), "remove existing key");
         require(TelegramNoticeService.epoch() == ep + 1, "remove bumps epoch");
         ep = TelegramNoticeService.epoch();
@@ -321,7 +393,79 @@ public final class CarlyCallTest {
         require(TelegramNoticeService.epoch() == ep, "no-op remove keeps epoch");
         require(!TelegramNoticeService.noticesJson().contains("\"User 3\""), "removed from JSON");
 
+        // MessagingStyle extraction (clamping + max 8 most recent messages) & mirror sync
+        TelegramNoticeService.clear();
+        List<TelegramNoticeService.NoticeMessage> thread =
+                new ArrayList<TelegramNoticeService.NoticeMessage>();
+        for (int i = 1; i <= 10; i++) {
+            thread.add(new TelegramNoticeService.NoticeMessage("Алекс", "Сообщение " + i, 5000L + i));
+        }
+        require(TelegramNoticeService.recordNotice(
+                "chat-group", "ayugram", "Дизайн", "Алекс", "Сообщение 10", 5010L, thread, true),
+                "record multi-message group chat");
+        String threadJson = TelegramNoticeService.noticesJson();
+        require(threadJson.contains("\"chat\":\"Дизайн\""), "chat title uses conversation title");
+        require(threadJson.contains("\"count\":8"), "count capped at 8 messages: " + threadJson);
+        require(threadJson.contains("\"canReply\":true"), "canReply preserved");
+        require(!threadJson.contains("\"Сообщение 1\"") && !threadJson.contains("\"Сообщение 2\""),
+                "older messages beyond 8 trimmed");
+        require(threadJson.contains("\"Сообщение 3\"") && threadJson.contains("\"Сообщение 10\""),
+                "newest 8 messages retained");
+
+        final List<String> mirrorEvents = new ArrayList<String>();
+        TelegramNoticeService.setDeliveryMirrorSinkForTest(new TelegramNoticeService.DeliveryMirrorSink() {
+            @Override
+            public boolean post(
+                    Context context, String noticeId, String title, String body, PendingIntent contentIntent) {
+                mirrorEvents.add("post:" + noticeId + ":" + title + ":" + body);
+                return true;
+            }
+
+            @Override
+            public void cancel(Context context, String noticeId) {
+                mirrorEvents.add("cancel:" + noticeId);
+            }
+        });
+        try {
+            require(!TelegramNoticeService.handlePosted(
+                    null, "ru.ozon.app.android", "ozon-promo", 0, "default",
+                    "", "Скидка 50% на доставку", "Только сегодня", 6000L,
+                    null, null, null, null),
+                    "ozon promo rejected by handlePosted");
+            require(mirrorEvents.isEmpty(), "promo never posts delivery mirror");
+
+            require(TelegramNoticeService.handlePosted(
+                    null, "ru.ozon.app.android", "ozon-courier", 0, "orders",
+                    "", "Курьер уже рядом", "Заказ #4819 через 5 мин", 6100L,
+                    null, null, null, null),
+                    "ozon courier accepted by handlePosted");
+            String ozonId = TelegramNoticeService.sha256HexPrefix("ozon-courier");
+            require(mirrorEvents.size() == 1
+                    && mirrorEvents.get(0).equals(
+                            "post:" + ozonId + ":Ozon · Доставка:Курьер уже рядом — Заказ #4819 через 5 мин"),
+                    "ozon mirror posted: " + mirrorEvents);
+            require(TelegramNoticeService.noticesJson().contains("\"app\":\"ozon\""),
+                    "ozon notice in JSON");
+
+            require(TelegramNoticeService.handleRemoved(null, "ru.ozon.app.android", "ozon-courier"),
+                    "ozon removal returns true");
+            require(mirrorEvents.size() == 2
+                    && mirrorEvents.get(1).equals("cancel:" + ozonId),
+                    "ozon mirror canceled on removal: " + mirrorEvents);
+            require(!TelegramNoticeService.noticesJson().contains(ozonId),
+                    "ozon notice removed from JSON");
+        } finally {
+            TelegramNoticeService.setDeliveryMirrorSinkForTest(null);
+        }
+
+        // Fail-closed replyToNotice & openDraft checks on missing/null inputs
+        require(!TelegramNoticeService.replyToNotice(null, "deadbeef", "ok"),
+                "replyToNotice rejects null context");
+        require(!TelegramNoticeService.openDraft(null, "deadbeef", "ok"),
+                "openDraft rejects null context");
+
         // clear_telegram control clears RAM buffer and bumps epoch even without an active call
+        ep = TelegramNoticeService.epoch();
         CarlyCallService.control(null, "clear_telegram", 0, "");
         require("[]".equals(TelegramNoticeService.noticesJson()), "clear_telegram wiped buffer");
         require(TelegramNoticeService.epoch() == ep + 1, "clear_telegram bumps epoch");

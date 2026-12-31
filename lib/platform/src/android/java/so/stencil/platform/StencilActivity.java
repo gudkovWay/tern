@@ -1081,6 +1081,14 @@ public final class StencilActivity extends NativeActivity {
         }
     }
 
+    public boolean g2ReplyNotice(String noticeId, String text) {
+        return TelegramNoticeService.replyToNotice(this, noticeId, text);
+    }
+
+    public boolean g2OpenDraft(String noticeId, String text) {
+        return TelegramNoticeService.openDraft(this, noticeId, text);
+    }
+
     public String voiceStart() {
         return VoiceRecorder.start(this);
     }

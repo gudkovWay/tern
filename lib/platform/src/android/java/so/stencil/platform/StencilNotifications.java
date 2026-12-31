@@ -63,6 +63,12 @@ final class StencilNotifications {
     private static final String SILENT_GROUP = "silent";
     /** The flags of every PendingIntent of the app's notifications. */
     static final int PENDING = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+    /** Dedicated high-importance channel for mirrored Ozon / Yandex Go delivery alerts. */
+    static final String DELIVERY_CHANNEL = "tern_g2_delivery";
+    static final String DELIVERY_CHANNEL_NAME = "Tern · Доставка";
+    private static final String DELIVERY_CHANNEL_DESCRIPTION =
+            "Уведомления о курьерах и доставке Ozon и Yandex Go";
+    private static final String DELIVERY_TAG_PREFIX = "g2_delivery:";
     private static final String[] NO_ACTIONS = new String[0];
 
     // The permission dialog is open.
@@ -200,6 +206,67 @@ final class StencilNotifications {
     static synchronized void remove(Context context, String id) {
         waiting.remove(id);
         context.getSystemService(NotificationManager.class).cancel(id, 0);
+    }
+
+    /** Stable notification tag for a mirrored delivery alert derived from {@code noticeId}. */
+    static String deliveryMirrorTag(String noticeId) {
+        return DELIVERY_TAG_PREFIX + (noticeId == null ? "" : noticeId);
+    }
+
+    /**
+     * Posts or updates a high-importance mirror notification on {@link #DELIVERY_CHANNEL}
+     * for a filtered Ozon / Yandex Go delivery event. Never persists text or logs contents.
+     */
+    static synchronized boolean postDeliveryMirror(
+            Context context,
+            String noticeId,
+            String title,
+            String body,
+            PendingIntent contentIntent) {
+        if (context == null || noticeId == null || noticeId.isEmpty()) {
+            return false;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null || !manager.areNotificationsEnabled()) {
+            return false;
+        }
+        NotificationChannel channel = channel(DELIVERY_CHANNEL, DELIVERY_CHANNEL_NAME, true);
+        channel.setDescription(DELIVERY_CHANNEL_DESCRIPTION);
+        manager.createNotificationChannel(channel);
+
+        String tag = deliveryMirrorTag(noticeId);
+        PendingIntent tapIntent = contentIntent;
+        if (tapIntent == null) {
+            Intent open = new Intent(ACTION_OPEN, identity(tag, null), context, StencilActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(EXTRA_ID, tag);
+            tapIntent = PendingIntent.getActivity(context, 0, open, PENDING);
+        }
+
+        Notification notification = new Notification.Builder(context, DELIVERY_CHANNEL)
+                .setSmallIcon(icon(context))
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new Notification.BigTextStyle().bigText(body))
+                .setCategory(Notification.CATEGORY_STATUS)
+                .setShowWhen(true)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(tapIntent)
+                .build();
+        manager.notify(tag, 0, notification);
+        return true;
+    }
+
+    /** Cancels the delivery mirror notification previously posted for {@code noticeId}. */
+    static synchronized void cancelDeliveryMirror(Context context, String noticeId) {
+        if (context == null || noticeId == null || noticeId.isEmpty()) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager != null) {
+            manager.cancel(deliveryMirrorTag(noticeId), 0);
+        }
     }
 
     /** Asks the user to allow notifications ahead of the first one, unless answered. */

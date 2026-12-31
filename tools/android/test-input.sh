@@ -52,6 +52,7 @@ tools/android/file-media.sh "$work"
 "$javac" --release 8 -classpath "$android_jar" -d "$work" \
 	$(find lib/platform/src/android/java -name '*.java') \
 	tools/android/tests/CarlyCallTest.java \
+	tools/android/tests/TelegramNoticeServiceTest.java \
 	"$work/so/stencil/platform/FileMediaCatalog.java" \
 	"$work/so/stencil/platform/R.java" tools/android/tests/StencilActivityDispatchTest.java \
 	tools/android/tests/ReceivedShareTest.java tools/android/tests/BiometricSignerTest.java \
@@ -59,6 +60,7 @@ tools/android/file-media.sh "$work"
 "$java" -Xss512k -classpath "$work:$android_jar" \
 	so.stencil.platform.StencilActivityDispatchTest
 "$java" -classpath "$work:$android_jar" so.stencil.platform.CarlyCallTest
+"$java" -classpath "$work:$android_jar" so.stencil.platform.TelegramNoticeServiceTest
 "$java" -classpath "$work:$android_jar" so.stencil.platform.ReceivedShareTest
 "$java" -classpath "$work:$android_jar" so.stencil.platform.BiometricSignerTest
 "$java" -classpath "$work:$android_jar" so.stencil.platform.WebPagesTest
