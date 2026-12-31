@@ -36,11 +36,11 @@
    },
    "defaultData": {
       "config": {
-         "binding": ""
+         "binding": "preview"
       },
       "response": {
          "title": "Tern · Сводка",
-         "summary": "Лимиты · Сессии · Очередь · TG",
+         "summary": "OMP · AGY · Лимиты · USDT/RUB",
          "detail": "Откройте Tern на телефоне для обновления"
       }
    },

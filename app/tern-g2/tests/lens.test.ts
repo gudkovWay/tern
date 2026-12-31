@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
    DeviceConnectType, DeviceModel, DeviceStatus, evenHubEventFromJson, EventSourceType,
    OsEventTypeList as Event, StartUpPageCreateResult, validateEvenHubPageContainer,
@@ -6,7 +7,10 @@ import {
 import { getTextWidth, measureTextWrap } from '@evenrealities/pretext';
 import { expect, test } from 'bun:test';
 import { battery, display, handleEvent, observe, toPageContainers, wear, type PollTimers } from '../src/even';
-import { ACTIVE_POLL_MS, HALF_WIDTH, IDLE_POLL_MS, Lens, layout, WIDTH, type Device, type Page } from '../src/lens';
+import {
+   ACTIVE_POLL_MS, applyMirror, clampRow, IDLE_POLL_MS, LEFT_WIDTH, Lens, layout, MAX_ROWS,
+   mirrorState, REVIEW_INSET, RIGHT_WIDTH, WIDTH, type Device, type MirrorElements, type Page,
+} from '../src/lens';
 import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Status } from '../src/protocol';
 
 const worn: Device = { sn: 'g2', wear: 'worn', battery: 84, kind: 'glasses' };
@@ -569,45 +573,201 @@ test('display() detects Ring1 snapshot, validates SDK containers, and uses zero-
    expect(rebuilds[4]!.textObject![0]!.content).toBe('');
 });
 
-test('multi-container layout clamps wide Cyrillic, surrogate pairs, and pagination to exact pixel widths', () => {
+test('multi-container layout clamps wide Cyrillic, surrogate pairs, and pagination to Variant A pixel widths', () => {
    const dash = layout({
       revision: 1,
       mode: 'dashboard',
       title: 'Ж'.repeat(48),
-      lines: ['Ш'.repeat(30), 'i'.repeat(28) + '𐍈ещё', 'строка\nс переносом'],
-      rightLines: ['АГЕНТЫ ' + 'Ж'.repeat(25), 'СЕССИИ 6'],
+      lines: [
+         'Ш'.repeat(30),
+         'i'.repeat(28) + '𐍈ещё',
+         'строка\nс переносом',
+         'WEEK 64% · CLD 72%',
+         'USDT 88.1₽',
+         'OMP 2 · AGY 3 · 1W',
+         '7я строка отсекается',
+      ],
+      rightLines: [
+         '● AGY tern-g2 · ЖДЁТ',
+         'Алекс (3) · 2м',
+         'Дизайн команда (1) · 14м',
+         'АГЕНТЫ ' + 'Ж'.repeat(25),
+         'Мама (1) · 1ч',
+         'OZON: Курьер 4м',
+         'лишняя 7я строка',
+      ],
       footer: 'Ф'.repeat(60),
       page: 2,
       pages: 9,
    });
    expect(dash.topology).toBe('dashboard');
    expect(dash.containers).toHaveLength(4);
+   expect(validateEvenHubPageContainer(toPageContainers(dash)).valid).toBe(true);
    const [hdr, left, right, foot] = dash.containers;
+   // Exact Variant A Split Mirror geometry inside 576x288
+   expect(hdr).toMatchObject({ id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 34, textColor: 3, capture: false });
+   expect(left).toMatchObject({ id: 2, name: 'left', x: 8, y: 42, w: LEFT_WIDTH, h: 204, textColor: 4, capture: true });
+   expect(right).toMatchObject({ id: 3, name: 'right', x: 254, y: 42, w: RIGHT_WIDTH, h: 204, textColor: 4, capture: false });
+   expect(foot).toMatchObject({ id: 4, name: 'foot', x: 8, y: 250, w: WIDTH, h: 32, textColor: 2, capture: false });
+   expect(LEFT_WIDTH).toBe(236);
+   expect(RIGHT_WIDTH).toBe(314);
+
    expect(hdr!.content).toMatch(/^Ж+…  2\/9$/);
    expect(getTextWidth(hdr!.content)).toBeLessThanOrEqual(WIDTH);
-   for (const line of left!.content.split('\n')) {
-      expect(getTextWidth(line)).toBeLessThanOrEqual(HALF_WIDTH);
+   const leftRows = left!.content.split('\n');
+   const rightRows = right!.content.split('\n');
+   expect(leftRows).toHaveLength(MAX_ROWS);
+   expect(rightRows).toHaveLength(MAX_ROWS);
+   for (const line of leftRows) {
+      expect(getTextWidth(line)).toBeLessThanOrEqual(LEFT_WIDTH);
    }
-   expect(left!.content.split('\n')[2]).toBe('строка с переносом');
-   for (const line of right!.content.split('\n')) {
-      expect(getTextWidth(line)).toBeLessThanOrEqual(HALF_WIDTH);
+   expect(leftRows[2]).toBe('строка с переносом');
+   for (const line of rightRows) {
+      expect(getTextWidth(line)).toBeLessThanOrEqual(RIGHT_WIDTH);
    }
+   // Russian chat names + unread badge + relative age never clip in 314px right column
+   expect(rightRows[1]).toBe('Алекс (3) · 2м');
+   expect(rightRows[2]).toBe('Дизайн команда (1) · 14м');
+   expect(rightRows[5]).toBe('OZON: Курьер 4м');
+   expect(clampRow('Алекс (3) · 2м', RIGHT_WIDTH)).toBe('Алекс (3) · 2м');
    expect(getTextWidth(foot!.content)).toBeLessThanOrEqual(WIDTH);
-   expect(measureTextWrap(left!.content, HALF_WIDTH).height).toBeLessThanOrEqual(196);
+   expect(measureTextWrap(left!.content, LEFT_WIDTH).height).toBeLessThanOrEqual(204);
+   expect(measureTextWrap(right!.content, RIGHT_WIDTH).height).toBeLessThanOrEqual(204);
 
    // Review body clamps inside 560 - 14 = 546px inset width and never duplicates page tag
    const reviewPane = layout({
       revision: 2,
-      mode: 'queue',
-      title: 'ОЧЕРЕДЬ  1/2',
-      lines: ['Ж'.repeat(40)],
+      mode: 'telegram',
+      title: 'ОТВЕТ › Алекс  1/2',
+      lines: ['Ж'.repeat(40), 'Вторая строка голосового ответа для подтверждения'],
       review: true,
-      footer: 'Тап: ОТПРАВИТЬ',
+      footer: '«Устраивает» / 2×: Отпр · 1×: Черновик',
       page: 1,
       pages: 2,
    });
+   expect(reviewPane.topology).toBe('pane');
    expect(reviewPane.review).toBe(true);
-   expect(reviewPane.containers[0]!.content).toBe('ОЧЕРЕДЬ  1/2');
-   expect(getTextWidth(reviewPane.containers[1]!.content)).toBeLessThanOrEqual(WIDTH - 14);
+   expect(reviewPane.containers[0]!.content).toBe('ОТВЕТ › Алекс  1/2');
+   for (const line of reviewPane.containers[1]!.content.split('\n')) {
+      expect(getTextWidth(line)).toBeLessThanOrEqual(WIDTH - REVIEW_INSET);
+   }
    expect(toPageContainers(reviewPane).textObject[1]!.borderWidth).toBe(1);
+   expect(toPageContainers(reviewPane).textObject[1]!.paddingLength).toBe(6);
+   expect(validateEvenHubPageContainer(toPageContainers(reviewPane)).valid).toBe(true);
+});
+
+test('live lens mirror renders Variant A Split Mirror, bordered voice review, pulse, and idle cleanly', () => {
+   const mkEls = (): MirrorElements => ({
+      screen: { dataset: {} },
+      hdr: { hidden: true, textContent: '' },
+      body: { hidden: true },
+      left: { textContent: '' },
+      right: { hidden: true, textContent: '' },
+      foot: { hidden: true, textContent: '' },
+      empty: { hidden: false },
+   });
+   const els = mkEls();
+
+   // Variant A dashboard
+   const splitFrame: Frame = {
+      revision: 10,
+      mode: 'dashboard',
+      title: 'TERN · HUD',
+      lines: ['ЧТ 31 ДЕК · 85%', '19:14', 'WEEK 64%', 'USDT 88.1₽', 'OMP 2 · AGY 3', 'OK <50ms'],
+      rightLines: ['● AGY tern-g2 · ЖДЁТ', 'Алекс (3) · 2м', 'Дизайн (1) · 14м', 'Мама (1) · 1ч', 'OZON: Курьер 4м'],
+      footer: 'Свайп: список · Удерж: ответ',
+      page: 1,
+      pages: 1,
+   };
+   const splitState = applyMirror(els, splitFrame);
+   expect(splitState.active).toBe(true);
+   expect(splitState.dual).toBe(true);
+   expect(els.screen.dataset.mode).toBe('dashboard');
+   expect(els.screen.dataset.topology).toBe('dashboard');
+   expect(els.screen.dataset.review).toBe('false');
+   expect(els.empty.hidden).toBe(true);
+   expect(els.hdr.hidden).toBe(false);
+   expect(els.body.hidden).toBe(false);
+   expect(els.right.hidden).toBe(false);
+   expect(els.foot.hidden).toBe(false);
+   expect(els.left.textContent).toContain('USDT 88.1₽');
+   expect(els.right.textContent).toContain('Алекс (3) · 2м');
+   expect(els.right.textContent).toContain('OZON: Курьер 4м');
+
+   // Bordered voice review state on telegram pane
+   const reviewFrame: Frame = {
+      revision: 11,
+      mode: 'telegram',
+      title: 'ОТВЕТ › Алекс',
+      lines: ['Буду через 10 минут, захвати кофе'],
+      footer: '«Устраивает» / 2×: Отпр · 1×: Черновик',
+      review: true,
+      page: 1,
+      pages: 1,
+   };
+   applyMirror(els, reviewFrame);
+   expect(els.screen.dataset.mode).toBe('telegram');
+   expect(els.screen.dataset.topology).toBe('pane');
+   expect(els.screen.dataset.review).toBe('true');
+   expect(els.right.hidden).toBe(true);
+   expect(els.right.textContent).toBe('');
+   expect(els.left.textContent).toBe('Буду через 10 минут, захвати кофе');
+   expect(els.foot.hidden).toBe(false);
+
+   // Pulse hides footer
+   applyMirror(els, { revision: 12, mode: 'pulse', title: '● ЗАПИСЬ', lines: ['Говорите…'], page: 1, pages: 1 });
+   expect(els.screen.dataset.mode).toBe('pulse');
+   expect(els.screen.dataset.review).toBe('false');
+   expect(els.foot.hidden).toBe(true);
+
+   // Idle / null blanks mirror text for privacy
+   expect(mirrorState(null).active).toBe(false);
+   applyMirror(els, null);
+   expect(els.screen.dataset.mode).toBe('idle');
+   expect(els.screen.dataset.topology).toBe('blank');
+   expect(els.screen.dataset.review).toBe('false');
+   expect(els.empty.hidden).toBe(false);
+   expect(els.hdr.textContent).toBe('');
+   expect(els.left.textContent).toBe('');
+   expect(els.right.textContent).toBe('');
+   expect(els.foot.textContent).toBe('');
+});
+
+test('Even Hub Home Widget layout.json and manifest.json fit Variant A summary without overflow', () => {
+   const layoutJson = JSON.parse(readFileSync(new URL('../public/widget/layout.json', import.meta.url), 'utf8'));
+   const manifestJson = JSON.parse(readFileSync(new URL('../public/widget/manifest.json', import.meta.url), 'utf8'));
+
+   // Local Prototype endpoint & non-empty preview defaultData binding
+   expect(manifestJson.layout).toBe('layout.json');
+   expect(manifestJson.data.endpoint).toBe('http://127.0.0.1:47621/widget');
+   expect(manifestJson.data.request.url).toBe('http://127.0.0.1:47621/widget');
+   expect(manifestJson.data.request.body.binding.from).toBe('config.binding');
+   expect(typeof manifestJson.defaultData.config.binding).toBe('string');
+   expect(manifestJson.defaultData.config.binding.length).toBeGreaterThan(0);
+
+   // Card fits inside 352x106 (320px content width) & Expanded fits inside 576x288
+   const [cardTitle, cardSummary] = layoutJson.card.textObject;
+   expect(cardTitle.xPosition + cardTitle.width).toBeLessThanOrEqual(352);
+   expect(cardTitle.yPosition + cardTitle.height).toBeLessThanOrEqual(106);
+   expect(cardSummary.xPosition + cardSummary.width).toBeLessThanOrEqual(352);
+   expect(cardSummary.yPosition + cardSummary.height).toBeLessThanOrEqual(106);
+   expect(cardTitle.yPosition + cardTitle.height).toBeLessThanOrEqual(cardSummary.yPosition);
+
+   const [expTitle, expSummary, expDetail] = layoutJson.expanded.textObject;
+   for (const box of [expTitle, expSummary, expDetail]) {
+      expect(box.xPosition + box.width).toBeLessThanOrEqual(576);
+      expect(box.yPosition + box.height).toBeLessThanOrEqual(288);
+   }
+   expect(expTitle.yPosition + expTitle.height).toBeLessThanOrEqual(expSummary.yPosition);
+   expect(expSummary.yPosition + expSummary.height).toBeLessThanOrEqual(expDetail.yPosition);
+
+   // Representative live widget strings fit without overflow
+   const sampleTitle = 'Tern · Wk 64% · 88.1₽';
+   const sampleSummary = 'OMP 2 · AGY 3 · 1 ждёт';
+   const sampleDetail = 'Алекс (3) 2м · Дизайн (1) 14м · Ozon курьер';
+   expect(measureTextWrap(sampleTitle, cardTitle.width).height).toBeLessThanOrEqual(cardTitle.height);
+   expect(measureTextWrap(sampleSummary, cardSummary.width).height).toBeLessThanOrEqual(cardSummary.height);
+   expect(measureTextWrap(sampleTitle, expTitle.width).height).toBeLessThanOrEqual(expTitle.height);
+   expect(measureTextWrap(sampleSummary, expSummary.width).height).toBeLessThanOrEqual(expSummary.height);
+   expect(measureTextWrap(sampleDetail, expDetail.width).height).toBeLessThanOrEqual(expDetail.height);
 });

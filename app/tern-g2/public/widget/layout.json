@@ -6,18 +6,18 @@
             "containerID": 1,
             "containerName": "title",
             "xPosition": 16,
-            "yPosition": 12,
+            "yPosition": 8,
             "width": 320,
-            "height": 32,
+            "height": 34,
             "content": ""
          },
          {
             "containerID": 2,
             "containerName": "summary",
             "xPosition": 16,
-            "yPosition": 48,
+            "yPosition": 46,
             "width": 320,
-            "height": 54,
+            "height": 58,
             "content": ""
          }
       ],
@@ -29,28 +29,28 @@
          {
             "containerID": 1,
             "containerName": "title",
-            "xPosition": 24,
-            "yPosition": 12,
-            "width": 528,
+            "xPosition": 16,
+            "yPosition": 8,
+            "width": 544,
             "height": 36,
             "content": ""
          },
          {
             "containerID": 2,
             "containerName": "summary",
-            "xPosition": 24,
-            "yPosition": 52,
-            "width": 528,
-            "height": 60,
+            "xPosition": 16,
+            "yPosition": 48,
+            "width": 544,
+            "height": 56,
             "content": ""
          },
          {
             "containerID": 3,
             "containerName": "detail",
-            "xPosition": 24,
-            "yPosition": 118,
-            "width": 528,
-            "height": 104,
+            "xPosition": 16,
+            "yPosition": 110,
+            "width": 544,
+            "height": 168,
             "content": ""
          }
       ],

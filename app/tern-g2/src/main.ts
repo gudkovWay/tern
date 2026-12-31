@@ -1,6 +1,6 @@
 import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
 import { display, observe } from './even';
-import { Lens } from './lens';
+import { applyMirror, Lens } from './lens';
 import { companion, HttpError, pair, TOKEN, WIDGET, type Frame, type Status, type Wear } from './protocol';
 
 const pairCard = document.querySelector<HTMLElement>('#pair-card')!;
@@ -70,23 +70,15 @@ function setPairStatus(key: keyof typeof messages, kind = '') {
 }
 
 function renderMirror(frame: Frame | null) {
-   const active = frame !== null && frame.mode !== 'idle';
-   hudScreen.dataset.mode = active ? frame.mode : 'idle';
-   hudScreen.dataset.review = active && frame.review ? 'true' : 'false';
-   hudEmpty.hidden = active;
-   hudHdr.hidden = !active;
-   hudBody.hidden = !active;
-   hudFoot.hidden = !active || frame.mode === 'pulse';
-   if (!active) return;
-
-   const pageTag = `${frame.page}/${frame.pages}`;
-   const showCounter = frame.pages > 1 && frame.page > 0 && frame.page <= frame.pages && !frame.title.includes(pageTag);
-   hudHdr.textContent = showCounter ? `${frame.title}  ${pageTag}` : frame.title;
-   hudLeft.textContent = frame.lines.join('\n');
-   const dual = frame.mode === 'dashboard';
-   hudRight.hidden = !dual;
-   hudRight.textContent = dual ? (frame.rightLines ?? []).join('\n') : '';
-   hudFoot.textContent = frame.footer ?? '';
+   applyMirror({
+      screen: hudScreen,
+      hdr: hudHdr,
+      body: hudBody,
+      left: hudLeft,
+      right: hudRight,
+      foot: hudFoot,
+      empty: hudEmpty,
+   }, frame);
 }
 
 function renderLive() {

@@ -1,5 +1,5 @@
 import { getTextWidth } from '@evenrealities/pretext';
-import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Status, type Wear } from './protocol';
+import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Mode, type Status, type Wear } from './protocol';
 
 export type DeviceKind = 'glasses' | 'ring' | 'unknown';
 export type Device = {
@@ -43,9 +43,10 @@ const FRESH = 3000;
 export const ACTIVE_POLL_MS = 1000;
 export const IDLE_POLL_MS = 5000;
 export const WIDTH = 560;
-export const HALF_WIDTH = 274;
-const REVIEW_INSET = 14; // 2 * (borderWidth:1 + paddingLength:6)
-const MAX_ROWS = 6;
+export const LEFT_WIDTH = 236;
+export const RIGHT_WIDTH = 314;
+export const REVIEW_INSET = 14; // 2 * (borderWidth:1 + paddingLength:6)
+export const MAX_ROWS = 6;
 const MAX_PULSE_ROWS = 3;
 
 function sanitize(text: string): string {
@@ -95,17 +96,17 @@ export function layout(frame: Frame | null): PageLayout {
    }
    const header = formatHeader(frame);
    if (frame.mode === 'dashboard') {
-      const left = formatLines(frame.lines, MAX_ROWS, HALF_WIDTH);
-      const right = formatLines(frame.rightLines ?? [], MAX_ROWS, HALF_WIDTH);
+      const left = formatLines(frame.lines, MAX_ROWS, LEFT_WIDTH);
+      const right = formatLines(frame.rightLines ?? [], MAX_ROWS, RIGHT_WIDTH);
       const footer = clampRow(frame.footer ?? '', WIDTH);
       return {
          topology: 'dashboard',
          review: false,
          containers: [
-            { id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 36, textColor: 3, capture: false, border: false, content: header },
-            { id: 2, name: 'left', x: 8, y: 46, w: HALF_WIDTH, h: 196, textColor: 4, capture: true, border: false, content: left },
-            { id: 3, name: 'right', x: 294, y: 46, w: HALF_WIDTH, h: 196, textColor: 4, capture: false, border: false, content: right },
-            { id: 4, name: 'foot', x: 8, y: 248, w: WIDTH, h: 34, textColor: 2, capture: false, border: false, content: footer },
+            { id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 34, textColor: 3, capture: false, border: false, content: header },
+            { id: 2, name: 'left', x: 8, y: 42, w: LEFT_WIDTH, h: 204, textColor: 4, capture: true, border: false, content: left },
+            { id: 3, name: 'right', x: 254, y: 42, w: RIGHT_WIDTH, h: 204, textColor: 4, capture: false, border: false, content: right },
+            { id: 4, name: 'foot', x: 8, y: 250, w: WIDTH, h: 32, textColor: 2, capture: false, border: false, content: footer },
          ],
       };
    }
@@ -134,6 +135,86 @@ export function layout(frame: Frame | null): PageLayout {
          { id: 3, name: 'foot', x: 8, y: 248, w: WIDTH, h: 34, textColor: 2, capture: false, border: false, content: footer },
       ],
    };
+}
+
+export type MirrorState = {
+   active: boolean;
+   mode: Mode;
+   topology: Topology;
+   review: boolean;
+   dual: boolean;
+   header: string;
+   left: string;
+   right: string;
+   footer: string;
+   showFooter: boolean;
+};
+
+export function mirrorState(frame: Frame | null): MirrorState {
+   const spec = layout(frame);
+   if (!frame || spec.topology === 'blank') {
+      return {
+         active: false,
+         mode: 'idle',
+         topology: 'blank',
+         review: false,
+         dual: false,
+         header: '',
+         left: '',
+         right: '',
+         footer: '',
+         showFooter: false,
+      };
+   }
+   const byName = new Map(spec.containers.map(c => [c.name, c.content]));
+   const dual = spec.topology === 'dashboard';
+   return {
+      active: true,
+      mode: frame.mode,
+      topology: spec.topology,
+      review: spec.review,
+      dual,
+      header: byName.get('hdr') ?? '',
+      left: byName.get(dual ? 'left' : 'body') ?? '',
+      right: dual ? (byName.get('right') ?? '') : '',
+      footer: byName.get('foot') ?? '',
+      showFooter: spec.topology !== 'pulse',
+   };
+}
+
+export type MirrorElements = {
+   screen: { dataset: Record<string, string | undefined> };
+   hdr: { hidden: boolean | string; textContent: string | null };
+   body: { hidden: boolean | string };
+   left: { textContent: string | null };
+   right: { hidden: boolean | string; textContent: string | null };
+   foot: { hidden: boolean | string; textContent: string | null };
+   empty: { hidden: boolean | string };
+};
+
+export function applyMirror(els: MirrorElements, frame: Frame | null): MirrorState {
+   const state = mirrorState(frame);
+   els.screen.dataset.mode = state.mode;
+   els.screen.dataset.topology = state.topology;
+   els.screen.dataset.review = state.review ? 'true' : 'false';
+   els.empty.hidden = state.active;
+   els.hdr.hidden = !state.active;
+   els.body.hidden = !state.active;
+   els.foot.hidden = !state.showFooter;
+   if (!state.active) {
+      els.hdr.textContent = '';
+      els.left.textContent = '';
+      els.right.hidden = true;
+      els.right.textContent = '';
+      els.foot.textContent = '';
+      return state;
+   }
+   els.hdr.textContent = state.header;
+   els.left.textContent = state.left;
+   els.right.hidden = !state.dual;
+   els.right.textContent = state.right;
+   els.foot.textContent = state.footer;
+   return state;
 }
 
 export class Lens {
