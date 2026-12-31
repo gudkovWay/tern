@@ -141,7 +141,9 @@ async function start() {
       return results.every(result => result.status === 'fulfilled' && result.value);
    }
 
-   const lens = new Lens(display(bridge), () => {
+   // Native-first glasses rendering (instant atomic text containers, zero 4-tile BLE lag);
+   // phone WebView keeps the full graphical mirror via applyCanvasMirror().
+   const lens = new Lens(display(bridge, null), () => {
       showUnpaired('expired', 'error', true);
       submit.disabled = true;
       void clearCredentials()

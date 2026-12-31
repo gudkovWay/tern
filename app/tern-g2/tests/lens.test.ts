@@ -549,14 +549,14 @@ test('display() detects Ring1 snapshot, validates SDK containers, and uses zero-
    expect(rebuilds).toHaveLength(2);
    expect(upgrades.length).toBeGreaterThan(1);
 
-   // Review border toggle -> rebuild with borderWidth: 1, borderColor: 3, borderRadius: 6, paddingLength: 6
+   // Review border toggle -> rebuild with borderWidth: 2, borderColor: 3, borderRadius: 8, paddingLength: 10
    expect(await page.show({ ...queueFrame, revision: 5, review: true })).toBe(true);
    expect(rebuilds).toHaveLength(3);
    const bodyProp = rebuilds[2]!.textObject![1]!;
-   expect(bodyProp.borderWidth).toBe(1);
+   expect(bodyProp.borderWidth).toBe(2);
    expect(bodyProp.borderColor).toBe(3);
-   expect(bodyProp.borderRadius).toBe(6);
-   expect(bodyProp.paddingLength).toBe(6);
+   expect(bodyProp.borderRadius).toBe(8);
+   expect(bodyProp.paddingLength).toBe(10);
 
    // Pulse -> 2 lower-half containers
    expect(await page.show({ revision: 6, mode: 'pulse', title: '● ЗАПИСЬ', lines: ['А2 · Телефон'], page: 1, pages: 1 })).toBe(true);
@@ -651,8 +651,8 @@ test('multi-container layout clamps wide Cyrillic, surrogate pairs, and paginati
    for (const line of reviewPane.containers[1]!.content.split('\n')) {
       expect(getTextWidth(line)).toBeLessThanOrEqual(WIDTH - REVIEW_INSET);
    }
-   expect(toPageContainers(reviewPane).textObject[1]!.borderWidth).toBe(1);
-   expect(toPageContainers(reviewPane).textObject[1]!.paddingLength).toBe(6);
+   expect(toPageContainers(reviewPane).textObject[1]!.borderWidth).toBe(2);
+   expect(toPageContainers(reviewPane).textObject[1]!.paddingLength).toBe(10);
    expect(validateEvenHubPageContainer(toPageContainers(reviewPane)).valid).toBe(true);
 });
 
@@ -733,11 +733,10 @@ test('live lens mirror renders Variant A Split Mirror, bordered voice review, pu
    expect(els.foot.textContent).toBe('');
 });
 
-test('Even Hub Home Widget layout.json and manifest.json fit Variant A summary without overflow', () => {
+test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geometry & 20..100px PNG limits', () => {
    const layoutJson = JSON.parse(readFileSync(new URL('../public/widget/layout.json', import.meta.url), 'utf8'));
    const manifestJson = JSON.parse(readFileSync(new URL('../public/widget/manifest.json', import.meta.url), 'utf8'));
 
-   // Local Prototype endpoint & non-empty preview defaultData binding
    expect(manifestJson.layout).toBe('layout.json');
    expect(manifestJson.data.endpoint).toBe('http://127.0.0.1:47621/widget');
    expect(manifestJson.data.request.url).toBe('http://127.0.0.1:47621/widget');
@@ -745,31 +744,47 @@ test('Even Hub Home Widget layout.json and manifest.json fit Variant A summary w
    expect(typeof manifestJson.defaultData.config.binding).toBe('string');
    expect(manifestJson.defaultData.config.binding.length).toBeGreaterThan(0);
 
-   // Card fits inside 352x106 (320px content width) & Expanded fits inside 576x288
-   const [cardTitle, cardSummary] = layoutJson.card.textObject;
-   expect(cardTitle.xPosition + cardTitle.width).toBeLessThanOrEqual(352);
-   expect(cardTitle.yPosition + cardTitle.height).toBeLessThanOrEqual(106);
-   expect(cardSummary.xPosition + cardSummary.width).toBeLessThanOrEqual(352);
-   expect(cardSummary.yPosition + cardSummary.height).toBeLessThanOrEqual(106);
-   expect(cardTitle.yPosition + cardTitle.height).toBeLessThanOrEqual(cardSummary.yPosition);
+   // Card: 3 text + 4 image = 7 containers inside 352x288
+   expect(layoutJson.card.containerTotalNum).toBe(7);
+   expect(layoutJson.card.textObject).toHaveLength(3);
+   expect(layoutJson.card.imageObject).toHaveLength(4);
+   for (const box of [...layoutJson.card.textObject, ...layoutJson.card.imageObject]) {
+      expect(box.xPosition + box.width).toBeLessThanOrEqual(352);
+      expect(box.yPosition + box.height).toBeLessThanOrEqual(288);
+   }
+   for (const img of layoutJson.card.imageObject) {
+      expect(img.width).toBeGreaterThanOrEqual(20);
+      expect(img.width).toBeLessThanOrEqual(100);
+      expect(img.height).toBeGreaterThanOrEqual(20);
+      expect(img.height).toBeLessThanOrEqual(100);
+   }
 
-   const [expTitle, expSummary, expDetail] = layoutJson.expanded.textObject;
-   for (const box of [expTitle, expSummary, expDetail]) {
+   // Expanded: 8 text + 4 image = 12 containers inside 576x288
+   expect(layoutJson.expanded.containerTotalNum).toBe(12);
+   expect(layoutJson.expanded.textObject).toHaveLength(8);
+   expect(layoutJson.expanded.imageObject).toHaveLength(4);
+   for (const box of [...layoutJson.expanded.textObject, ...layoutJson.expanded.imageObject]) {
       expect(box.xPosition + box.width).toBeLessThanOrEqual(576);
       expect(box.yPosition + box.height).toBeLessThanOrEqual(288);
    }
-   expect(expTitle.yPosition + expTitle.height).toBeLessThanOrEqual(expSummary.yPosition);
-   expect(expSummary.yPosition + expSummary.height).toBeLessThanOrEqual(expDetail.yPosition);
+   for (const img of layoutJson.expanded.imageObject) {
+      expect(img.width).toBeGreaterThanOrEqual(20);
+      expect(img.width).toBeLessThanOrEqual(100);
+      expect(img.height).toBeGreaterThanOrEqual(20);
+      expect(img.height).toBeLessThanOrEqual(100);
+   }
 
-   // Representative live widget strings fit without overflow
-   const sampleTitle = 'Tern · Wk 64% · 88.1₽';
-   const sampleSummary = 'OMP 2 · AGY 3 · 1 ждёт';
-   const sampleDetail = 'Алекс (3) 2м · Дизайн (1) 14м · Ozon курьер';
-   expect(measureTextWrap(sampleTitle, cardTitle.width).height).toBeLessThanOrEqual(cardTitle.height);
-   expect(measureTextWrap(sampleSummary, cardSummary.width).height).toBeLessThanOrEqual(cardSummary.height);
-   expect(measureTextWrap(sampleTitle, expTitle.width).height).toBeLessThanOrEqual(expTitle.height);
-   expect(measureTextWrap(sampleSummary, expSummary.width).height).toBeLessThanOrEqual(expSummary.height);
-   expect(measureTextWrap(sampleDetail, expDetail.width).height).toBeLessThanOrEqual(expDetail.height);
+   // Representative live Astra v3 Cyrillic strings fit without wrapping overflow
+   const byName = (arr: Array<{ containerName: string; width: number; height: number }>, name: string) =>
+      arr.find(c => c.containerName === name)!;
+   expect(measureTextWrap('ЖДЁТ: 2 или 3 ряда?\nAGY · Виджет G2 · 4м', byName(layoutJson.card.textObject, 'focus').width).height)
+      .toBeLessThanOrEqual(56);
+   expect(measureTextWrap('Аня (2) · 10:16\nТы уже дома?', byName(layoutJson.card.textObject, 'notice').width).height)
+      .toBeLessThanOrEqual(56);
+   expect(measureTextWrap('CDX 37%\nAGY 4%', byName(layoutJson.card.textObject, 'quota').width).height)
+      .toBeLessThanOrEqual(56);
+   expect(measureTextWrap('Команда (3) · 10:14\nИра: сборка готова', byName(layoutJson.expanded.textObject, 'notice2').width).height)
+      .toBeLessThanOrEqual(56);
 });
 
 test('newer frame revision arriving mid-write coalesces without blanking the lens', async () => {

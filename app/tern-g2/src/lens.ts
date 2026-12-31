@@ -46,7 +46,7 @@ export const IDLE_POLL_MS = 5000;
 export const WIDTH = 560;
 export const LEFT_WIDTH = 236;
 export const RIGHT_WIDTH = 314;
-export const REVIEW_INSET = 14; // 2 * (borderWidth:1 + paddingLength:6)
+export const REVIEW_INSET = 24; // 2 * (borderWidth:2 + paddingLength:10)
 export const MAX_ROWS = 6;
 const MAX_PULSE_ROWS = 3;
 
@@ -506,6 +506,10 @@ export class Lens {
       this.acting = true;
       try {
          await link.gesture(current.revision, gesture, source, index);
+         // Immediately fetch the updated frame instead of waiting for the next 1s ACTIVE_POLL_MS tick.
+         if (link === this.link && this.wear !== 'background' && gesture !== 'exit') {
+            void this.poll();
+         }
       } catch (error) {
          this.denied(link, error);
          if (link === this.link && error instanceof HttpError && error.status === 409 && this.wear !== 'background') {

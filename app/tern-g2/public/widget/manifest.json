@@ -6,7 +6,7 @@
          "source": {
             "localStorage": "ternWidget"
          },
-         "required": true
+         "required": false
       }
    },
    "interval": {
@@ -25,9 +25,20 @@
          }
       },
       "responseMap": {
-         "title": "$.title",
-         "summary": "$.summary",
-         "detail": "$.detail"
+         "terminal": "$.terminal",
+         "message": "$.message",
+         "week": "$.week",
+         "bars": "$.bars",
+         "focus": "$.focus",
+         "notice": "$.notice",
+         "quota": "$.quota",
+         "ternHeader": "$.ternHeader",
+         "agent1": "$.agent1",
+         "agent2": "$.agent2",
+         "phoneHeader": "$.phoneHeader",
+         "notice1": "$.notice1",
+         "notice2": "$.notice2",
+         "notice3": "$.notice3"
       }
    },
    "notify": {
@@ -39,20 +50,60 @@
          "binding": "preview"
       },
       "response": {
-         "title": "Tern · Сводка",
-         "summary": "OMP · AGY · Лимиты · USDT/RUB",
-         "detail": "Откройте Tern на телефоне для обновления"
+         "focus": "Нет активных задач\nTern подключён",
+         "notice": "Новых сообщений нет\nAyuGram · Ozon · Go",
+         "quota": "CDX --\nAGY --",
+         "ternHeader": "Tern",
+         "agent1": "Нет активных задач",
+         "agent2": "",
+         "phoneHeader": "Телефон",
+         "notice1": "Новых сообщений нет",
+         "notice2": "",
+         "notice3": ""
       }
    },
    "bindings": {
-      "title": {
-         "from": "data.title"
+      "terminal": {
+         "from": "data.terminal"
       },
-      "summary": {
-         "from": "data.summary"
+      "message": {
+         "from": "data.message"
       },
-      "detail": {
-         "from": "data.detail"
+      "week": {
+         "from": "data.week"
+      },
+      "bars": {
+         "from": "data.bars"
+      },
+      "focus": {
+         "from": "data.focus"
+      },
+      "notice": {
+         "from": "data.notice"
+      },
+      "quota": {
+         "from": "data.quota"
+      },
+      "ternHeader": {
+         "from": "data.ternHeader"
+      },
+      "agent1": {
+         "from": "data.agent1"
+      },
+      "agent2": {
+         "from": "data.agent2"
+      },
+      "phoneHeader": {
+         "from": "data.phoneHeader"
+      },
+      "notice1": {
+         "from": "data.notice1"
+      },
+      "notice2": {
+         "from": "data.notice2"
+      },
+      "notice3": {
+         "from": "data.notice3"
       }
    }
 }

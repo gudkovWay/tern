@@ -55,10 +55,10 @@ export function toPageContainers(spec: PageLayout) {
          height: c.h,
          textColor: c.textColor,
          isEventCapture: c.capture ? 1 : 0,
-         borderWidth: c.border ? 1 : 0,
+         borderWidth: c.border ? 2 : 0,
          borderColor: 3,
-         borderRadius: 6,
-         paddingLength: c.border ? 6 : 0,
+         borderRadius: 8,
+         paddingLength: c.border ? 10 : 0,
          content: c.content,
       })),
    };
