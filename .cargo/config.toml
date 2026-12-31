@@ -56,6 +56,11 @@ rustflags = ["-C", "target-feature=+simd128"]
 MACOSX_DEPLOYMENT_TARGET = "11.0"
 
 [build]
+# Disable user-global sccache wrapper (~/.cargo/config.toml): Tern pins
+# `incremental = true` and `shared-object-storage = true`, where sccache gets
+# 0% hit rate while adding IPC overhead. Explicit RUSTC_WRAPPER /
+# CARGO_BUILD_RUSTC_WRAPPER env overrides still take precedence if set.
+rustc-wrapper = ""
 # Freshness by content checksum instead of mtime: concurrent agent sessions,
 # git operations, and no-op formatter rewrites stop invalidating artifacts
 # whose sources did not actually change. `-Zchecksum-freshness` alone only

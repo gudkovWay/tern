@@ -1273,6 +1273,19 @@ opt-level = 0
 codegen-units = 256
 rustflags = ["-Zthreads=4"]
 
+# Keep slow UI/editor/plugin consumer crates cheap in local-release while hot
+# render, text, layout, shaping, and codec engines stay at opt-level 3.
+[profile.local-release.package.stencil-devtools]
+opt-level = 0
+[profile.local-release.package.tern-acpchat]
+opt-level = 1
+[profile.local-release.package.tern-plugins]
+opt-level = 1
+[profile.local-release.package.stencil-editor]
+opt-level = 1
+[profile.local-release.package.tern-surface]
+opt-level = 1
+
 # What CI ships (tools/build/package-tern.sh): `release` with panic and
 # #[track_caller] locations redacted by -Zlocation-detail=none. stencil_shipping
 # removes automatic tracing source metadata, the developer fixture-root lookup and
