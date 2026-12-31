@@ -105,13 +105,38 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
    let activeReview = false;
    let rendered = new Map<number, string>();
    let tileHashes = new Map<number, number>();
+   const tileByteCache = new Map<string, Uint8Array>();
+   const MAX_TILE_CACHE = 32;
    let imageFormat: ImageFormat | null = null;
    let imageFallback = false;
    let surface: HudTileRenderer | null | undefined = tileRenderer;
 
-   async function sendTile(tile: EncodedTile, format: ImageFormat): Promise<ImageRawDataUpdateResult> {
+   function resolveSurface(): HudTileRenderer | null {
+      if (surface === undefined) surface = createBrowserHudTileRenderer();
+      return surface;
+   }
+
+   async function encodeTileBytes(tile: EncodedTile, format: ImageFormat): Promise<Uint8Array> {
+      const key = `${format}:${tile.hash}`;
+      const cached = tileByteCache.get(key);
+      if (cached) {
+         // Refresh LRU recency
+         tileByteCache.delete(key);
+         tileByteCache.set(key, cached);
+         return cached;
+      }
+      const bytes = format === 'png' ? await tile.encodePng() : tile.encodeGray4();
+      if (tileByteCache.size >= MAX_TILE_CACHE) {
+         const oldest = tileByteCache.keys().next().value;
+         if (oldest !== undefined) tileByteCache.delete(oldest);
+      }
+      tileByteCache.set(key, bytes);
+      return bytes;
+   }
+
+   async function sendTile(tile: EncodedTile, format: ImageFormat, preEncoded?: Uint8Array): Promise<ImageRawDataUpdateResult> {
       try {
-         const bytes = format === 'png' ? await tile.encodePng() : tile.encodeGray4();
+         const bytes = preEncoded ?? await encodeTileBytes(tile, format);
          const raw = await bridge.updateImageRawData(new ImageRawDataUpdate({
             containerID: tile.id,
             containerName: tile.name,
@@ -152,12 +177,12 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
    }
 
    async function showImage(frame: Frame): Promise<boolean> {
-      if (surface === undefined) surface = createBrowserHudTileRenderer();
-      if (!surface) return showText(frame);
+      const activeSurface = resolveSurface();
+      if (!activeSurface) return showText(frame);
 
       let tiles: EncodedTile[];
       try {
-         tiles = surface.render(frame);
+         tiles = activeSurface.render(frame);
       } catch {
          imageFallback = true;
          return showText(frame);
@@ -176,9 +201,20 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
          tileHashes.clear();
       }
 
-      for (const tile of tiles) {
-         if (tileHashes.get(tile.id) === tile.hash) continue;
+      const dirty = tiles.filter(tile => tileHashes.get(tile.id) !== tile.hash);
+      if (dirty.length === 0) return true;
 
+      // Pre-encode all dirty tiles in parallel (and warm LRU cache) before sequential BLE dispatch.
+      const preEncoded = new Map<number, Uint8Array>();
+      if (imageFormat !== null) {
+         const fmt = imageFormat;
+         const encodedList = await Promise.all(
+            dirty.map(async tile => [tile.id, await encodeTileBytes(tile, fmt)] as const),
+         );
+         for (const [id, bytes] of encodedList) preEncoded.set(id, bytes);
+      }
+
+      for (const tile of dirty) {
          if (imageFormat === null) {
             const pngResult = await sendTile(tile, 'png');
             if (ImageRawDataUpdateResult.isSuccess(pngResult)) {
@@ -197,7 +233,7 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
             return showText(frame);
          }
 
-         const res = await sendTile(tile, imageFormat);
+         const res = await sendTile(tile, imageFormat, preEncoded.get(tile.id));
          if (ImageRawDataUpdateResult.isSuccess(res)) {
             tileHashes.set(tile.id, tile.hash);
             continue;
@@ -216,7 +252,7 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
             return showText(frame);
          }
 
-         const retry = await sendTile(tile, imageFormat);
+         const retry = await sendTile(tile, imageFormat, preEncoded.get(tile.id));
          if (ImageRawDataUpdateResult.isSuccess(retry)) {
             tileHashes.set(tile.id, tile.hash);
             continue;
@@ -242,6 +278,19 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
             : null;
       },
       async start() {
+         // Start directly in 4-tile image topology when supported to avoid an extra
+         // ~1s startup rebuildPageContainer cycle before the first HUD frame.
+         if (!imageFallback && typeof bridge.updateImageRawData === 'function' && resolveSurface()) {
+            const imgStart = new CreateStartUpPageContainer(toImagePageContainers());
+            const imgOk = await bridge.createStartUpPageContainer(imgStart) === StartUpPageCreateResult.success;
+            if (imgOk) {
+               activeTopology = 'image';
+               activeReview = false;
+               rendered.clear();
+               tileHashes.clear();
+               return true;
+            }
+         }
          const initial = layout(null);
          const blank = new CreateStartUpPageContainer(toPageContainers(initial));
          const ok = await bridge.createStartUpPageContainer(blank) === StartUpPageCreateResult.success;

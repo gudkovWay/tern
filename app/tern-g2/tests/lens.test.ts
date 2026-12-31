@@ -771,3 +771,36 @@ test('Even Hub Home Widget layout.json and manifest.json fit Variant A summary w
    expect(measureTextWrap(sampleSummary, expSummary.width).height).toBeLessThanOrEqual(expSummary.height);
    expect(measureTextWrap(sampleDetail, expDetail.width).height).toBeLessThanOrEqual(expDetail.height);
 });
+
+test('newer frame revision arriving mid-write coalesces without blanking the lens', async () => {
+   let currentFrame: Frame = { ...dashFrame, revision: 1 };
+   const f = fixture(currentFrame);
+   f.link.frame = async status => {
+      f.requests.push(status);
+      return currentFrame;
+   };
+   const firstWrite = Promise.withResolvers<boolean>();
+   let calls = 0;
+   f.page.show = async value => {
+      f.writes.push(value);
+      calls++;
+      if (calls === 1) return firstWrite.promise;
+      return true;
+   };
+   await f.open();
+   expect(f.writes.map(w => w?.revision ?? null)).toEqual([1]);
+
+   // While rev 1 is still in flight, rev 2 and rev 3 arrive -> coalesced, no blanking
+   currentFrame = { ...dashFrame, revision: 2 };
+   await f.tick();
+   currentFrame = { ...dashFrame, revision: 3 };
+   await f.tick();
+   expect(f.writes.map(w => w?.revision ?? null)).toEqual([1]);
+
+   // Once rev 1 finishes, Lens commits rev 1 and immediately dispatches ONLY rev 3 (never null!)
+   firstWrite.resolve(true);
+   await settle();
+   expect(f.writes.map(w => w?.revision ?? null)).toEqual([1, 3]);
+   expect(f.reports.at(-1)?.frame?.revision).toBe(3);
+   expect(f.reports.at(-1)?.status.seen).toBe(3);
+});

@@ -257,6 +257,7 @@ export class Lens {
    private request = 0;
    private highest = -1;
    private shown: Frame | null = null;
+   private pendingFrame: Frame | null = null;
    private writing = false;
    private clearing = false;
    private acting = false;
@@ -293,6 +294,7 @@ export class Lens {
    connect(link: Link) {
       this.link = link;
       this.highest = -1;
+      this.pendingFrame = null;
       this.syncPollInterval();
       this.tick();
    }
@@ -300,6 +302,7 @@ export class Lens {
    disconnect() {
       this.link = null;
       this.highest = -1;
+      this.pendingFrame = null;
       this.sampledAt = -Infinity;
       this.invalidate();
    }
@@ -332,6 +335,7 @@ export class Lens {
    private invalidate() {
       this.epoch++;
       this.confirmedAt = -Infinity;
+      this.pendingFrame = null;
       if (this.shown || this.writing) this.clearing = true;
       this.shown = null;
       this.clear();
@@ -455,18 +459,35 @@ export class Lens {
          this.now() - before >= FRESH || frame.revision < this.highest) return;
       this.highest = frame.revision;
       this.confirmedAt = before;
-      if (this.writing || this.shown?.revision === frame.revision) return;
+      if (this.shown?.revision === frame.revision) return;
+      if (this.writing) {
+         // Coalesce newer frames while an image/text write is in flight so we never
+         // wipe the glasses screen mid-draw; present() will send only dirty tiles next.
+         if (!this.pendingFrame || frame.revision > this.pendingFrame.revision) {
+            this.pendingFrame = frame;
+         }
+         return;
+      }
+      await this.present(frame, epoch);
+   }
+
+   private async present(frame: Frame, epoch: number) {
       this.writing = true;
       const ok = await this.page.show(frame).catch(() => false);
       this.writing = false;
       this.checkFreshness();
-      if (!ok || epoch !== this.epoch || !this.status().ready || frame.revision !== this.highest) {
+      if (!ok || epoch !== this.epoch || !this.status().ready) {
          this.clearing = true;
          this.invalidate();
          return;
       }
       this.shown = frame;
       this.update();
+      const next = this.pendingFrame;
+      this.pendingFrame = null;
+      if (next && next.revision > frame.revision && epoch === this.epoch && this.status().ready) {
+         void this.present(next, epoch);
+      }
    }
 
    async input(action: LensAction, source: InputSource = 'unknown', index: number | null = null) {

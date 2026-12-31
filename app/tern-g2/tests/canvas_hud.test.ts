@@ -450,11 +450,11 @@ test('display() sends only dirty tiles sequentially, locks PNG on first success,
    const page = display(bridge, renderer);
    expect(await page.start()).toBe(true);
 
-   // First frame: rebuilds image topology once, sends all 4 PNG tiles sequentially
+   // First frame: start() already initialized image topology (zero extra rebuilds!),
+   // sends all 4 PNG tiles sequentially
    const f1 = sampleFrame(sampleDashboardHud(), { revision: 1 });
    expect(await page.show(f1)).toBe(true);
-   expect(rebuilds).toHaveLength(1);
-   expect(rebuilds[0]!.imageObject).toHaveLength(4);
+   expect(rebuilds).toHaveLength(0);
    expect(imageCalls.map(c => c.id)).toEqual([1, 2, 3, 4]);
    expect(maxConcurrent).toBe(1);
    // Verify PNG signature on first tile
@@ -464,7 +464,7 @@ test('display() sends only dirty tiles sequentially, locks PNG on first success,
    imageCalls.length = 0;
    const f2 = sampleFrame(sampleDashboardHud(), { revision: 2 });
    expect(await page.show(f2)).toBe(true);
-   expect(rebuilds).toHaveLength(1);
+   expect(rebuilds).toHaveLength(0);
    expect(imageCalls.map(c => c.id)).toEqual([2]);
 
    // Identical frame: 0 image updates
@@ -472,11 +472,12 @@ test('display() sends only dirty tiles sequentially, locks PNG on first success,
    expect(await page.show(f2)).toBe(true);
    expect(imageCalls).toHaveLength(0);
 
-   // Blank clear -> rebuilds blank text container; returning to image mode re-sends all 4 tiles
+   // Blank clear -> rebuilds blank text container; returning to image mode rebuilds image topology & re-sends all 4 tiles
    expect(await page.show(null)).toBe(true);
-   expect(rebuilds).toHaveLength(2);
+   expect(rebuilds).toHaveLength(1);
    expect(await page.show(f2)).toBe(true);
-   expect(rebuilds).toHaveLength(3);
+   expect(rebuilds).toHaveLength(2);
+   expect(rebuilds[1]!.imageObject).toHaveLength(4);
    expect(imageCalls.map(c => c.id)).toEqual([1, 2, 3, 4]);
 });
 
@@ -542,15 +543,14 @@ test('display() cleanly falls back to 4-container text mode if both PNG and gray
    expect(await page.start()).toBe(true);
    expect(await page.show(sampleFrame(sampleDashboardHud()))).toBe(true);
 
-   // First rebuild was image mode (5 containers), second rebuild fell back to 4-container dashboard text mode!
-   expect(rebuilds).toHaveLength(2);
-   expect(rebuilds[0]!.containerTotalNum).toBe(5);
-   expect(rebuilds[1]!.containerTotalNum).toBe(4);
-   expect(rebuilds[1]!.textObject).toHaveLength(4);
+   // start() created image startup container directly; fallback only needed 1 rebuild into 4-container dashboard text mode!
+   expect(rebuilds).toHaveLength(1);
+   expect(rebuilds[0]!.containerTotalNum).toBe(4);
+   expect(rebuilds[0]!.textObject).toHaveLength(4);
 
    // Subsequent updates stay in text mode cleanly without retrying image mode
    expect(await page.show(sampleFrame(sampleDashboardHud(), { revision: 2, rightLines: ['UPDATED'] }))).toBe(true);
-   expect(rebuilds).toHaveLength(2);
+   expect(rebuilds).toHaveLength(1);
    expect(upgrades).toHaveLength(1);
    expect(upgrades[0]!.containerID).toBe(3);
 });
