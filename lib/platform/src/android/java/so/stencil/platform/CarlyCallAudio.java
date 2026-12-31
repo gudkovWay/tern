@@ -21,9 +21,10 @@ import java.util.function.Consumer;
 /**
  * Full-duplex 48 kHz voice-call audio routing and low-latency streaming playback.
  *
- * Works across Android 10-16+ (minSdkVersion 28): prefers Bluetooth SCO/BLE or
- * wired/USB headsets when connected, and gracefully reroutes between headset and
- * built-in earpiece/speakerphone on connect/disconnect without terminating the call.
+ * Works across Android 10-17+ (minSdkVersion 28): prefers Bluetooth SCO/BLE or
+ * wired/USB headsets when connected, enforces strict private-playback gating
+ * (flushing and halting AudioTrack immediately if headset disconnects unless
+ * explicit speaker override is enabled), and never auto-unmutes on reconnect.
  */
 final class CarlyCallAudio {
     static final int SAMPLE_RATE = 48000;
@@ -405,6 +406,8 @@ final class CarlyCallAudio {
     private boolean pinnedPersonal;
     private boolean scoStarted;
     private volatile boolean headset;
+    private volatile boolean speakerOverride;
+    private volatile boolean headsetDropped;
     private volatile boolean closed;
 
     CarlyCallAudio(Context context, Consumer<String> end, Consumer<String> report) {
@@ -425,6 +428,39 @@ final class CarlyCallAudio {
                 || type == AudioDeviceInfo.TYPE_USB_HEADSET
                 || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                 || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
+    }
+
+    static boolean isBuiltInSpeakerOrEarpiece(int type) {
+        return type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                || type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                || type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE;
+    }
+
+    /**
+     * Strict privacy gate for an output device type: when explicit speaker override
+     * is false, ONLY personal headset/earphone routes are permitted — never built-in
+     * speaker/earpiece or non-personal sinks.
+     */
+    static boolean isRoutedDeviceTypeAllowed(int type, boolean allowSpeakerOverride) {
+        if (personal(type)) return true;
+        if (!allowSpeakerOverride) return false;
+        return type != AudioDeviceInfo.TYPE_UNKNOWN;
+    }
+
+    /**
+     * Verifies every routed sink device type against the privacy invariant.
+     * When {@code allowSpeakerOverride} is false, every device MUST be personal.
+     */
+    static boolean areRoutedDeviceTypesAllowed(int[] types, boolean allowSpeakerOverride) {
+        if (types == null || types.length == 0) {
+            return allowSpeakerOverride;
+        }
+        for (int type : types) {
+            if (!isRoutedDeviceTypeAllowed(type, allowSpeakerOverride)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static int routePriority(int type) {
@@ -450,7 +486,20 @@ final class CarlyCallAudio {
 
         @Override
         public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
-            if (!closed) updateRoute();
+            if (closed) return;
+            boolean removedPersonal = false;
+            if (removedDevices != null) {
+                for (AudioDeviceInfo dev : removedDevices) {
+                    if (dev != null && dev.isSink() && personal(dev.getType())) {
+                        removedPersonal = true;
+                        break;
+                    }
+                }
+            }
+            updateRoute();
+            if (removedPersonal && !headset && !speakerOverride) {
+                haltPlaybackForPrivacy(true);
+            }
         }
     };
 
@@ -528,10 +577,76 @@ final class CarlyCallAudio {
     }
 
     private void setHeadset(boolean active) {
-        if (headset != active) {
-            headset = active;
+        boolean prev = headset;
+        headset = active;
+        if (prev && !active) {
+            // Headset disconnected during a live call: immediately flush and halt
+            // AudioTrack unless explicit speaker override is enabled, and notify native.
+            if (!speakerOverride) {
+                haltPlaybackForPrivacy(true);
+                return;
+            }
+            headsetDropped = true;
             StencilActivity.wakeCarlyCall();
+        } else if (!prev && active) {
+            // Reconnected to a personal headset: clear drop flag; NEVER auto-unmute mic.
+            headsetDropped = false;
+            StencilActivity.wakeCarlyCall();
+        } else if (!active && !speakerOverride && playback.isSpeaking()) {
+            haltPlaybackForPrivacy(false);
         }
+    }
+
+    private void haltPlaybackForPrivacy(boolean markDropped) {
+        if (markDropped) {
+            headsetDropped = true;
+        }
+        playback.flush();
+        AudioTrack activeTrack;
+        synchronized (trackLock) {
+            activeTrack = track;
+        }
+        pauseAndFlushTrack(activeTrack);
+        StencilActivity.wakeCarlyCall();
+    }
+
+    private boolean verifyTrackRoutePrivate(AudioTrack t) {
+        if (closed || !isPrivateAudioReady()) {
+            return false;
+        }
+        if (speakerOverride) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= 31 && manager != null) {
+            try {
+                AudioDeviceInfo comm = manager.getCommunicationDevice();
+                if (comm != null && !personal(comm.getType())) {
+                    return false;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (t != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 36) {
+                    List<AudioDeviceInfo> routed = t.getRoutedDevices();
+                    if (routed != null && !routed.isEmpty()) {
+                        for (AudioDeviceInfo dev : routed) {
+                            if (dev == null || !personal(dev.getType())) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                AudioDeviceInfo single = t.getRoutedDevice();
+                if (single != null) {
+                    return personal(single.getType());
+                }
+            } catch (RuntimeException | NoSuchMethodError ignored) {
+            }
+        }
+        return headset;
     }
 
     private void updateRoute() {
@@ -641,12 +756,39 @@ final class CarlyCallAudio {
         return !closed && headset;
     }
 
+    boolean isPrivateAudioReady() {
+        return !closed && (headset || speakerOverride);
+    }
+
+    boolean headsetDropped() {
+        return !closed && headsetDropped;
+    }
+
+    boolean speakerOverride() {
+        return !closed && speakerOverride;
+    }
+
+    void setSpeakerOverride(boolean allow) {
+        if (closed) return;
+        boolean prev = speakerOverride;
+        speakerOverride = allow;
+        if (prev == allow) return;
+        if (!allow && !headset) {
+            haltPlaybackForPrivacy(false);
+            return;
+        }
+        if (Build.VERSION.SDK_INT < 31 && manager != null && !headset) {
+            try { manager.setSpeakerphoneOn(allow); } catch (RuntimeException ignored) {}
+        }
+        StencilActivity.wakeCarlyCall();
+    }
+
     boolean isSpeaking() {
         return !closed && playback.isSpeaking();
     }
 
     void writePlayback(byte[] pcm) {
-        if (closed) return;
+        if (closed || !isPrivateAudioReady()) return;
         if (playback.write(pcm)) {
             StencilActivity.wakeCarlyCall();
         }
@@ -783,17 +925,58 @@ final class CarlyCallAudio {
                     continue;
                 }
 
-                speakingNotified = true;
                 try {
                     if (item.generation != playback.generation()) continue;
+                    if (!verifyTrackRoutePrivate(localTrack)) {
+                        if (trackPlaying) {
+                            pauseAndFlushTrack(localTrack);
+                            trackPlaying = false;
+                        }
+                        playback.flush();
+                        if (headset && !speakerOverride) {
+                            headset = false;
+                            headsetDropped = true;
+                        }
+                        if (speakingNotified) {
+                            speakingNotified = false;
+                        }
+                        StencilActivity.wakeCarlyCall();
+                        continue;
+                    }
+                    speakingNotified = true;
                     if (!trackPlaying) {
                         localTrack.play();
                         trackPlaying = true;
+                        // Re-verify actual AudioFlinger routed devices immediately after play().
+                        if (!verifyTrackRoutePrivate(localTrack)) {
+                            pauseAndFlushTrack(localTrack);
+                            trackPlaying = false;
+                            playback.flush();
+                            if (headset && !speakerOverride) {
+                                headset = false;
+                                headsetDropped = true;
+                            }
+                            speakingNotified = false;
+                            StencilActivity.wakeCarlyCall();
+                            continue;
+                        }
                     }
                     int offset = 0;
                     int stallWaits = 0;
                     while (!closed && offset < item.pcm.length
                             && item.generation == playback.generation()) {
+                        if (!verifyTrackRoutePrivate(localTrack)) {
+                            pauseAndFlushTrack(localTrack);
+                            trackPlaying = false;
+                            playback.flush();
+                            if (headset && !speakerOverride) {
+                                headset = false;
+                                headsetDropped = true;
+                            }
+                            speakingNotified = false;
+                            StencilActivity.wakeCarlyCall();
+                            break;
+                        }
                         int wrote = localTrack.write(
                                 item.pcm, offset, item.pcm.length - offset,
                                 AudioTrack.WRITE_NON_BLOCKING);

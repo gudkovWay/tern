@@ -9,6 +9,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -16,9 +18,11 @@ import android.os.Looper;
 import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+import android.system.Os;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -58,7 +62,13 @@ public final class TelegramNoticeService extends NotificationListenerService {
     static final int MAX_PREVIEW_CHARS = 160;
     static final String APP_AYUGRAM = "ayugram";
     static final String APP_OZON = "ozon";
-    static final String APP_YANDEX = "yandex";
+    static final String APP_YANDEX = "yandex_go";
+    static final int MAX_WIDGET_PAYLOAD_BYTES = 28 * 1024;
+    static final long[] RELAY_RETRY_DELAYS_MS = {1000L, 4000L, 12000L};
+    static final int RELAY_PUSH_OK = 0;
+    static final int RELAY_PUSH_RETRY = 1;
+    static final int RELAY_PUSH_PERMANENT_ERROR = 2;
+    static final int RELAY_PUSH_NO_CONFIG = 3;
 
     private static final int ID_HEX_CHARS = 16;
     private static final String SELF_PACKAGE = "so.stencil.tern";
@@ -195,19 +205,42 @@ public final class TelegramNoticeService extends NotificationListenerService {
     private static volatile DeliveryMirrorSink mirrorSink = DEFAULT_MIRROR_SINK;
     private static volatile boolean active;
     private static final AtomicLong EPOCH = new AtomicLong(0);
+    private static final AtomicLong RELAY_VERSION = new AtomicLong(0);
     private static final String RELAY_CONFIG_NAME = "g2-widget-relay.json";
     private static final ScheduledExecutorService RELAY_EXEC =
             Executors.newSingleThreadScheduledExecutor();
     private static ScheduledFuture<?> pendingRelayPush;
+    private static volatile Context lastAppContext;
+    private static volatile boolean relayDirty;
+    private static volatile long lastRelaySuccessMs;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     static void setDeliveryMirrorSinkForTest(DeliveryMirrorSink sink) {
         mirrorSink = sink == null ? DEFAULT_MIRROR_SINK : sink;
     }
 
     static void setActive(boolean on) {
+        setActive(lastAppContext, on);
+    }
+
+    static void setActive(Context context, boolean on) {
+        if (context != null) {
+            Context appCtx = context.getApplicationContext();
+            lastAppContext = appCtx != null ? appCtx : context;
+        }
+        boolean wasActive = active;
         active = on;
         if (!on) {
+            if (lastAppContext != null) {
+                cancelAllDeliveryMirrors(lastAppContext);
+            }
             clear();
+            if (wasActive && lastAppContext != null) {
+                // Explicitly push {version, empty: true, notices: []} so remote widget clears.
+                scheduleWidgetRelayPushImmediate(lastAppContext);
+            }
+        } else if (!wasActive && lastAppContext != null) {
+            scheduleWidgetRelayPush(lastAppContext);
         }
     }
 
@@ -239,8 +272,21 @@ public final class TelegramNoticeService extends NotificationListenerService {
         return appForPackage(packageName) != null;
     }
 
+    static String normalizeAppId(String app) {
+        if (app == null) return APP_AYUGRAM;
+        String trimmed = app.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.isEmpty()) return APP_AYUGRAM;
+        if ("ozon".equals(trimmed)) return APP_OZON;
+        if ("yandex".equals(trimmed) || "yandex_go".equals(trimmed) || "yandexgo".equals(trimmed)) {
+            return APP_YANDEX;
+        }
+        return trimmed;
+    }
+
     static boolean isDeliveryApp(String app) {
-        return APP_OZON.equals(app) || APP_YANDEX.equals(app);
+        if (app == null) return false;
+        String norm = normalizeAppId(app);
+        return APP_OZON.equals(norm) || APP_YANDEX.equals(norm);
     }
 
     static boolean isIgnoredFlags(int flags) {
@@ -346,10 +392,11 @@ public final class TelegramNoticeService extends NotificationListenerService {
     }
 
     static String deliveryMirrorTitle(String app) {
-        if (APP_OZON.equals(app)) {
+        String norm = normalizeAppId(app);
+        if (APP_OZON.equals(norm)) {
             return "Ozon · Доставка";
         }
-        if (APP_YANDEX.equals(app)) {
+        if (APP_YANDEX.equals(norm)) {
             return "Yandex Go · Курьер";
         }
         return "";
@@ -962,12 +1009,133 @@ public final class TelegramNoticeService extends NotificationListenerService {
         return "";
     }
 
-    private static void pushNoticesToRelayNow(Context context) {
-        if (context == null) return;
-        File dir = context.getExternalFilesDir(null);
-        if (dir == null) return;
-        File cfg = new File(dir, RELAY_CONFIG_NAME);
-        if (!cfg.isFile() || cfg.length() <= 0 || cfg.length() > 4096) return;
+    /**
+     * Compact versioned snapshot for the remote Home Widget relay.
+     * Keeps the owner-approved short {@code preview} while stripping the unused
+     * {@code messages[]} chat history array and capping payload size strictly under 32 KB.
+     */
+    static String widgetNoticesJson(long version) {
+        return widgetNoticesJson(version, System.currentTimeMillis());
+    }
+
+    static String widgetNoticesJson(long version, long tsMs) {
+        StringBuilder entries = new StringBuilder();
+        int countIncluded = 0;
+        // Header + closing "]}" overhead stays well under 128 bytes.
+        int budgetBytes = MAX_WIDGET_PAYLOAD_BYTES - 128;
+        int usedBytes = 0;
+        synchronized (NOTICES) {
+            for (Notice n : NOTICES) {
+                int msgCount = Math.max(1, n.messages.size());
+                String normApp = normalizeAppId(n.app);
+                StringBuilder item = new StringBuilder();
+                if (countIncluded > 0) item.append(',');
+                item.append("{\"app\":").append(CarlyCallAudio.quoteJson(normApp))
+                        .append(",\"chat\":").append(CarlyCallAudio.quoteJson(n.chat))
+                        .append(",\"preview\":").append(CarlyCallAudio.quoteJson(n.preview))
+                        .append(",\"count\":").append(msgCount)
+                        .append(",\"timeMs\":").append(n.timeMs)
+                        .append('}');
+                byte[] itemBytes = item.toString().getBytes(StandardCharsets.UTF_8);
+                if (usedBytes + itemBytes.length > budgetBytes) {
+                    break;
+                }
+                entries.append(item);
+                usedBytes += itemBytes.length;
+                countIncluded++;
+            }
+        }
+        boolean isEmpty = countIncluded == 0;
+        StringBuilder out = new StringBuilder(entries.length() + 96);
+        out.append("{\"version\":").append(version)
+                .append(",\"empty\":").append(isEmpty)
+                .append(",\"tsMs\":").append(tsMs)
+                .append(",\"notices\":[").append(entries).append("]}");
+        return out.toString();
+    }
+
+    static final class RelayConfig {
+        final String url;
+        final String token;
+
+        RelayConfig(String url, String token) {
+            this.url = url;
+            this.token = token;
+        }
+    }
+
+    private static boolean hasControlOrWhitespace(String s, boolean rejectWhitespace) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) return true;
+            if (rejectWhitespace && Character.isWhitespace(c)) return true;
+        }
+        return false;
+    }
+
+    static boolean isValidRelayConfig(String url, String token) {
+        if (url == null || token == null) return false;
+        String u = url.trim();
+        String t = token.trim();
+        if (!u.startsWith("https://") || u.length() <= 8 || u.length() > 1024) return false;
+        if (t.isEmpty() || t.length() > 512) return false;
+        if (hasControlOrWhitespace(u, true) || hasControlOrWhitespace(t, true)) return false;
+        return true;
+    }
+
+    private static void applyOwnerOnlyPermissions(File f) {
+        try {
+            f.setReadable(false, false);
+            f.setWritable(false, false);
+            f.setExecutable(false, false);
+            f.setReadable(true, true);
+            f.setWritable(true, true);
+        } catch (SecurityException ignored) {
+        }
+        try {
+            Os.chmod(f.getAbsolutePath(), 0600);
+        } catch (Throwable ignored) {
+            // Host JVM unit tests have no Android Os.chmod implementation.
+        }
+    }
+
+    static boolean saveWidgetRelayConfigToDir(File dir, String url, String token) {
+        if (dir == null || !isValidRelayConfig(url, token)) return false;
+        if (!dir.exists() && !dir.mkdirs()) return false;
+        String payload = "{\"url\":" + CarlyCallAudio.quoteJson(url.trim())
+                + ",\"token\":" + CarlyCallAudio.quoteJson(token.trim()) + "}\n";
+        File tmp = new File(dir, RELAY_CONFIG_NAME + ".tmp." + System.nanoTime());
+        File target = new File(dir, RELAY_CONFIG_NAME);
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                applyOwnerOnlyPermissions(tmp);
+                fos.write(payload.getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            }
+            applyOwnerOnlyPermissions(tmp);
+            if (!tmp.renameTo(target)) {
+                // On filesystems where renameTo does not replace an existing file:
+                if (target.exists() && !target.delete()) {
+                    tmp.delete();
+                    return false;
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.delete();
+                    return false;
+                }
+            }
+            applyOwnerOnlyPermissions(target);
+            return true;
+        } catch (Exception ignored) {
+            tmp.delete();
+            return false;
+        }
+    }
+
+    static RelayConfig readRelayConfigFile(File cfg) {
+        if (cfg == null || !cfg.isFile() || cfg.length() <= 0 || cfg.length() > 4096) {
+            return null;
+        }
         String raw;
         try (FileInputStream fis = new FileInputStream(cfg)) {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -978,35 +1146,148 @@ public final class TelegramNoticeService extends NotificationListenerService {
             }
             raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
         } catch (Exception ignored) {
-            return;
+            return null;
         }
         String urlStr = extractJsonString(raw, "url");
         String token = extractJsonString(raw, "token");
-        if (!urlStr.startsWith("https://") || token.isEmpty()) return;
+        if (!isValidRelayConfig(urlStr, token)) return null;
+        return new RelayConfig(urlStr.trim(), token.trim());
+    }
 
-        byte[] payload = noticesJson().getBytes(StandardCharsets.UTF_8);
+    static RelayConfig loadRelayConfigFromFiles(File privateFile, File legacyExternalFile) {
+        RelayConfig primary = readRelayConfigFile(privateFile);
+        if (primary != null) return primary;
+        return readRelayConfigFile(legacyExternalFile);
+    }
+
+    private static RelayConfig loadRelayConfig(Context context) {
+        if (context == null) return null;
+        File privateDir = context.getFilesDir();
+        File privateFile = privateDir != null ? new File(privateDir, RELAY_CONFIG_NAME) : null;
+        File extDir = context.getExternalFilesDir(null);
+        File legacyFile = extDir != null ? new File(extDir, RELAY_CONFIG_NAME) : null;
+        return loadRelayConfigFromFiles(privateFile, legacyFile);
+    }
+
+    /**
+     * Atomically writes {@code g2-widget-relay.json} (mode {@code 0600}) inside
+     * app-private {@code filesDir} so relay config is provisioned over the paired
+     * transport without manual ADB steps. Never logs URL or token.
+     */
+    static boolean saveWidgetRelayConfig(Context context, String url, String token) {
+        if (context == null) return false;
+        Context appCtx = context.getApplicationContext();
+        if (appCtx != null) lastAppContext = appCtx;
+        File dir = context.getFilesDir();
+        boolean saved = saveWidgetRelayConfigToDir(dir, url, token);
+        if (saved && active) {
+            scheduleWidgetRelayPushImmediate(context);
+        }
+        return saved;
+    }
+
+    /** Removes provisioned relay config from app-private storage (and any legacy copy). */
+    static boolean clearWidgetRelayConfig(Context context) {
+        if (context == null) return false;
+        boolean ok = true;
+        File privateDir = context.getFilesDir();
+        if (privateDir != null) {
+            File f = new File(privateDir, RELAY_CONFIG_NAME);
+            if (f.exists() && !f.delete()) ok = false;
+        }
+        File extDir = context.getExternalFilesDir(null);
+        if (extDir != null) {
+            File legacy = new File(extDir, RELAY_CONFIG_NAME);
+            if (legacy.exists() && !legacy.delete()) ok = false;
+        }
+        return ok;
+    }
+
+    /** Returns true when a valid widget relay configuration is provisioned. */
+    static boolean hasWidgetRelayConfig(Context context) {
+        return loadRelayConfig(context) != null;
+    }
+
+    static int classifyHttpStatus(int code) {
+        if (code >= 200 && code <= 299) return RELAY_PUSH_OK;
+        if (code == 408 || code == 429 || (code >= 500 && code <= 599)) return RELAY_PUSH_RETRY;
+        if (code >= 400 && code <= 499) return RELAY_PUSH_PERMANENT_ERROR;
+        return RELAY_PUSH_RETRY;
+    }
+
+    static int pushNoticesToRelayNow(Context context) {
+        return pushNoticesToRelayNow(context, RELAY_VERSION.incrementAndGet());
+    }
+
+    private static int pushNoticesToRelayNow(Context context, long version) {
+        RelayConfig cfg = loadRelayConfig(context);
+        if (cfg == null) return RELAY_PUSH_NO_CONFIG;
+
+        byte[] payload = widgetNoticesJson(version).getBytes(StandardCharsets.UTF_8);
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn = (HttpURLConnection) new URL(cfg.url).openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(4000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Authorization", "Bearer " + cfg.token);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(payload);
             }
-            conn.getResponseCode();
+            int code = conn.getResponseCode();
+            int outcome = classifyHttpStatus(code);
+            if (outcome == RELAY_PUSH_OK) {
+                relayDirty = false;
+                lastRelaySuccessMs = System.currentTimeMillis();
+            } else {
+                relayDirty = true;
+            }
+            return outcome;
         } catch (Exception ignored) {
+            relayDirty = true;
+            return RELAY_PUSH_RETRY;
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 
-    private static void scheduleWidgetRelayPush(final Context context) {
+    private static void attemptRelayPush(
+            final Context appCtx, final long version, final int retryAttempt) {
+        if (appCtx == null) return;
+        if (version < RELAY_VERSION.get()) return;
+        int outcome = pushNoticesToRelayNow(appCtx, version);
+        if (outcome == RELAY_PUSH_RETRY && retryAttempt < RELAY_RETRY_DELAYS_MS.length) {
+            final long delayMs = RELAY_RETRY_DELAYS_MS[retryAttempt];
+            synchronized (RELAY_EXEC) {
+                if (version < RELAY_VERSION.get()) return;
+                pendingRelayPush = RELAY_EXEC.schedule(new Runnable() {
+                    @Override
+                    public void run() {
+                        attemptRelayPush(appCtx, version, retryAttempt + 1);
+                    }
+                }, delayMs, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    static void scheduleWidgetRelayPush(final Context context) {
+        scheduleWidgetRelayPushWithDelay(context, 900L);
+    }
+
+    static void scheduleWidgetRelayPushImmediate(final Context context) {
+        scheduleWidgetRelayPushWithDelay(context, 0L);
+    }
+
+    private static void scheduleWidgetRelayPushWithDelay(final Context context, long delayMs) {
         if (context == null) return;
-        final Context appCtx = context.getApplicationContext();
+        final Context appCtx = context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
+        lastAppContext = appCtx;
+        relayDirty = true;
+        final long version = RELAY_VERSION.incrementAndGet();
         synchronized (RELAY_EXEC) {
             if (pendingRelayPush != null) {
                 pendingRelayPush.cancel(false);
@@ -1014,14 +1295,59 @@ public final class TelegramNoticeService extends NotificationListenerService {
             pendingRelayPush = RELAY_EXEC.schedule(new Runnable() {
                 @Override
                 public void run() {
-                    pushNoticesToRelayNow(appCtx);
+                    attemptRelayPush(appCtx, version, 0);
                 }
-            }, 900, TimeUnit.MILLISECONDS);
+            }, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        lastAppContext = getApplicationContext();
+        registerNetworkResyncCallback();
+    }
+
+    @Override
+    public void onDestroy() {
+        unregisterNetworkResyncCallback();
+        super.onDestroy();
+    }
+
+    private void registerNetworkResyncCallback() {
+        if (networkCallback != null) return;
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return;
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (relayDirty || active) {
+                        scheduleWidgetRelayPush(TelegramNoticeService.this);
+                    }
+                }
+            };
+            cm.registerDefaultNetworkCallback(cb);
+            networkCallback = cb;
+        } catch (RuntimeException ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void unregisterNetworkResyncCallback() {
+        ConnectivityManager.NetworkCallback cb = networkCallback;
+        networkCallback = null;
+        if (cb == null) return;
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null) cm.unregisterNetworkCallback(cb);
+        } catch (RuntimeException ignored) {
         }
     }
 
     @Override
     public void onListenerConnected() {
+        lastAppContext = getApplicationContext();
         if (!active) return;
         super.onListenerConnected();
         clear();

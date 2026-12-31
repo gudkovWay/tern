@@ -255,6 +255,7 @@ mod accelerator;
 mod agent;
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod android_bridge;
 // The Android host's field sync with its input connection, tested everywhere.
 #[cfg(all(test, not(target_os = "android")))]
 #[allow(dead_code, reason = "only its tests run off Android")]

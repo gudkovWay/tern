@@ -97,6 +97,34 @@ public final class CarlyCallService extends Service {
                 + ",\"error\":" + CarlyCallAudio.quoteJson(error) + "}";
     }
 
+    static String statusJson(
+            boolean active,
+            long epoch,
+            boolean muted,
+            boolean silenced,
+            boolean headset,
+            boolean speaking,
+            float level,
+            long capturedMs,
+            String error,
+            boolean privateAudioReady,
+            boolean headsetDropped,
+            boolean speakerOverride) {
+        float safeLevel = Float.isFinite(level) ? Math.max(0f, Math.min(1f, level)) : 0f;
+        return "{\"active\":" + active
+                + ",\"epoch\":" + epoch
+                + ",\"muted\":" + muted
+                + ",\"silenced\":" + silenced
+                + ",\"headset\":" + headset
+                + ",\"speaking\":" + speaking
+                + ",\"level\":" + safeLevel
+                + ",\"capturedMs\":" + capturedMs
+                + ",\"error\":" + CarlyCallAudio.quoteJson(error)
+                + ",\"privateAudioReady\":" + privateAudioReady
+                + ",\"headsetDropped\":" + headsetDropped
+                + ",\"speakerOverride\":" + speakerOverride + "}";
+    }
+
     private static final class Call {
         final long epoch = SystemClock.elapsedRealtimeNanos();
         final CarlyCallAudio.FrameRing captureQueue =
@@ -120,6 +148,9 @@ public final class CarlyCallService extends Service {
             boolean isSilenced = silenced;
             boolean hasHeadset = isActive && audio != null && audio.headset();
             boolean isSpeaking = isActive && audio != null && audio.isSpeaking();
+            boolean isPrivateReady = isActive && audio != null && audio.isPrivateAudioReady();
+            boolean dropped = isActive && audio != null && audio.headsetDropped();
+            boolean speaker = isActive && audio != null && audio.speakerOverride();
             float currentLevel = (isActive && !isMuted && !isSilenced) ? level : 0f;
             return statusJson(
                     isActive,
@@ -130,7 +161,10 @@ public final class CarlyCallService extends Service {
                     isSpeaking,
                     currentLevel,
                     capturedMs,
-                    error);
+                    error,
+                    isPrivateReady,
+                    dropped,
+                    speaker);
         }
 
         void mute(boolean on) {
@@ -176,6 +210,11 @@ public final class CarlyCallService extends Service {
         void flushPlayback() {
             CarlyCallAudio audio = output;
             if (audio != null) audio.flush();
+        }
+
+        void setSpeakerOverride(boolean allow) {
+            CarlyCallAudio audio = output;
+            if (active && audio != null) audio.setSpeakerOverride(allow);
         }
 
         void writePlayback(byte[] pcm) {
@@ -471,9 +510,12 @@ public final class CarlyCallService extends Service {
     }
 
     static synchronized String begin(Context context) {
-        if (current != null && current.active) return "Звонок уже идёт";
+        if (current != null && current.active) return "already_active";
+        if (context == null || context.getSystemService(AudioManager.class) == null) {
+            return "audio_unavailable";
+        }
         Call call = new Call();
-        if (!VoiceRecorder.reserveCall(call.epoch)) return "Микрофон занят";
+        if (!VoiceRecorder.reserveCall(call.epoch)) return "audio_unavailable";
         current = call;
         try {
             Intent start = new Intent(context, CarlyCallService.class)
@@ -481,15 +523,41 @@ public final class CarlyCallService extends Service {
                     .putExtra("epoch", call.epoch);
             if (context.startForegroundService(start) != null) return "ok";
         } catch (RuntimeException denied) {
-            // System foreground/while-in-use restrictions always win.
+            // System foreground/while-in-use restrictions always win (e.g. Android 17 background mic block).
+            String clsName = denied.getClass().getSimpleName();
+            if ("ForegroundServiceStartNotAllowedException".equals(clsName)
+                    || denied instanceof SecurityException) {
+                call.end("background_locked");
+                return "background_locked";
+            }
         }
-        call.end("Не удалось запустить звонок");
-        return call.error;
+        call.end("audio_unavailable");
+        return "audio_unavailable";
+    }
+
+    static synchronized boolean isPrivateAudioReady() {
+        Call call = current;
+        return call != null && call.active && call.output != null && call.output.isPrivateAudioReady();
+    }
+
+    static synchronized boolean isHeadsetDropped() {
+        Call call = current;
+        return call != null && call.active && call.output != null && call.output.headsetDropped();
+    }
+
+    static synchronized boolean isCallActive() {
+        Call call = current;
+        return call != null && call.active;
+    }
+
+    static synchronized boolean isHeadsetConnected() {
+        Call call = current;
+        return call != null && call.active && call.output != null && call.output.headset();
     }
 
     static synchronized String status() {
         return current == null
-                ? statusJson(false, 0L, false, false, false, false, 0f, 0L, null)
+                ? statusJson(false, 0L, false, false, false, false, 0f, 0L, null, false, false, false)
                 : current.status();
     }
 
@@ -519,7 +587,7 @@ public final class CarlyCallService extends Service {
             return;
         }
         if ("telegram_active".equals(action)) {
-            TelegramNoticeService.setActive(value != 0);
+            TelegramNoticeService.setActive(context, value != 0);
             return;
         }
         Call call;
@@ -533,6 +601,8 @@ public final class CarlyCallService extends Service {
             call.mute(value != 0);
         } else if ("flush".equals(action)) {
             call.flushPlayback();
+        } else if ("speaker".equals(action)) {
+            call.setSpeakerOverride(value != 0);
         }
     }
 

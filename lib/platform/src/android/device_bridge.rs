@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use stencil_hash::HashMap;
 
 use super::storage::with_activity;
+pub use crate::android_bridge::{VoiceCallStartError, parse_voice_call_start};
 
 /// Action submitted by the floating Android overlay card over another app.
 #[derive(Clone, Debug)]
@@ -1269,4 +1270,226 @@ pub fn voice_rms() -> f32 {
 			.f()
 	})
 	.unwrap_or(0.0)
+}
+
+/// Starts a full-duplex voice call and parses the structured diagnostic code.
+///
+/// # Errors
+/// Returns a [`VoiceCallStartError`] describing why the call could not start.
+pub fn voice_call_start() -> Result<(), VoiceCallStartError> {
+	let raw = with_activity(|env, activity| {
+		let obj = env
+			.call_method(
+				activity,
+				jni_str!("carlyCallStart"),
+				jni_sig!("()Ljava/lang/String;"),
+				&[],
+			)?
+			.l()?;
+		if obj.is_null() {
+			return Ok(String::from("audio_unavailable"));
+		}
+		Ok(env.cast_local::<JString>(obj)?.to_string())
+	})
+	.map_err(VoiceCallStartError::AudioUnavailable)?;
+	parse_voice_call_start(&raw)
+}
+
+/// Explicitly toggles speakerphone override during an active voice call.
+pub fn voice_call_set_speaker_override(allow: bool) {
+	let _ = with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("setCallSpeakerOverride"),
+			jni_sig!("(Z)V"),
+			&[JValue::Bool(allow)],
+		)?;
+		Ok(())
+	});
+}
+
+/// Returns whether private audio playback is ready for the active voice call.
+#[must_use]
+pub fn voice_call_private_audio_ready() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("isCallPrivateAudioReady"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Returns whether a personal headset dropped during the current voice call.
+#[must_use]
+pub fn voice_call_headset_dropped() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("isCallHeadsetDropped"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Returns whether Android Notification Policy (DND bypass) access is granted.
+#[must_use]
+pub fn dnd_policy_granted() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("dndPolicyGranted"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Returns whether all priority notification channels have `IMPORTANCE_HIGH`
+/// and `canBypassDnd() == true`.
+#[must_use]
+pub fn channels_bypass_dnd_ready() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("channelsBypassDndReady"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Returns whether the Android `NotificationListenerService` is enabled.
+#[must_use]
+pub fn notification_listener_enabled() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("listenerEnabled"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Atomically stores the HTTPS widget relay configuration (`0600`) in app-private storage.
+#[must_use]
+pub fn save_widget_relay_config(url: &str, token: &str) -> bool {
+	with_activity(|env, activity| {
+		let j_url = env.new_string(url)?;
+		let j_token = env.new_string(token)?;
+		env.call_method(
+			activity,
+			jni_str!("saveWidgetRelayConfig"),
+			jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+			&[JValue::Object(&j_url), JValue::Object(&j_token)],
+		)?
+		.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Deletes the provisioned widget relay configuration from app-private storage.
+#[must_use]
+pub fn clear_widget_relay_config() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("clearWidgetRelayConfig"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Returns whether a valid widget relay configuration is currently provisioned.
+#[must_use]
+pub fn has_widget_relay_config() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("hasWidgetRelayConfig"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Triggers an immediate widget relay snapshot push.
+pub fn push_widget_relay_now() {
+	let _ = with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("pushWidgetRelayNow"), jni_sig!("()V"), &[])?;
+		Ok(())
+	});
+}
+
+/// Returns the structured Android / HyperOS health-check JSON snapshot.
+#[must_use]
+pub fn android_health_json() -> String {
+	with_activity(|env, activity| {
+		let raw = env
+			.call_method(
+				activity,
+				jni_str!("androidHealthJson"),
+				jni_sig!("()Ljava/lang/String;"),
+				&[],
+			)?
+			.l()?;
+		if raw.is_null() {
+			return Ok(String::from("{}"));
+		}
+		Ok(env.cast_local::<JString>(raw)?.to_string())
+	})
+	.unwrap_or_else(|_| String::from("{}"))
+}
+
+/// Opens the OEM / HyperOS autostart settings screen (or app details fallback).
+#[must_use]
+pub fn open_autostart_settings() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("openAutostartSettings"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Opens Android's Notification Listener settings screen.
+#[must_use]
+pub fn open_notification_listener_settings() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("openNotificationListenerSettings"),
+			jni_sig!("()Z"),
+			&[],
+		)?
+		.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Opens Android's Notification Policy (DND override) settings screen.
+#[must_use]
+pub fn open_dnd_policy_settings() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("openDndPolicySettings"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Opens Android's Battery Optimization settings screen.
+#[must_use]
+pub fn open_battery_optimization_settings() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(
+			activity,
+			jni_str!("openBatteryOptimizationSettings"),
+			jni_sig!("()Z"),
+			&[],
+		)?
+		.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Captures structured non-secret contextual metadata JSON from the floating overlay.
+#[must_use]
+pub fn overlay_capture_context_json() -> String {
+	with_activity(|env, activity| {
+		let raw = env
+			.call_method(
+				activity,
+				jni_str!("overlayCaptureContextJson"),
+				jni_sig!("()Ljava/lang/String;"),
+				&[],
+			)?
+			.l()?;
+		if raw.is_null() {
+			return Ok(String::from("{}"));
+		}
+		Ok(env.cast_local::<JString>(raw)?.to_string())
+	})
+	.unwrap_or_else(|_| String::from("{}"))
 }

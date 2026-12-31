@@ -38,8 +38,86 @@ final class OverlayActionsHelper {
             Pattern.compile("https?://[^\\s<>\"'\\)\\]]+", Pattern.CASE_INSENSITIVE);
     private static final String SPOTLIGHT_PREFIX = "[[spotlight:";
     private static final String SPOTLIGHT_SUFFIX = "]]";
+    static final int MAX_CONTEXT_TITLE_CHARS = 128;
+    static final int MAX_CONTEXT_TEXT_CHARS = 512;
+    private static final Pattern SECRET_KV_PATTERN = Pattern.compile(
+            "(?i)\\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token)\\s*[:=]\\s*\\S+");
+    private static final Pattern SECRET_BEARER_PATTERN = Pattern.compile(
+            "(?i)\\bBearer\\s+[A-Za-z0-9._\\-+/=]{12,}");
+    private static final Pattern SECRET_PREFIX_PATTERN = Pattern.compile(
+            "\\b(?:sk-[A-Za-z0-9_\\-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9\\-]{12,}|AIza[0-9A-Za-z_\\-]{20,}|eyJ[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,})");
+    private static final Pattern PRIVATE_KEY_PATTERN = Pattern.compile(
+            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----");
 
     private OverlayActionsHelper() {}
+
+    /**
+     * Sanitizes and safely truncates contextual text captured from the overlay:
+     * strips control characters, redacts obvious credentials/tokens/private keys,
+     * and truncates to {@code maxChars} without splitting UTF-16 surrogate pairs.
+     */
+    static String sanitizeContextText(String raw, int maxChars) {
+        if (raw == null || raw.isEmpty() || maxChars <= 0) {
+            return "";
+        }
+        String cleaned = PRIVATE_KEY_PATTERN.matcher(raw).replaceAll("[redacted]");
+        cleaned = SECRET_BEARER_PATTERN.matcher(cleaned).replaceAll("Bearer [redacted]");
+        cleaned = SECRET_KV_PATTERN.matcher(cleaned).replaceAll("$1=[redacted]");
+        cleaned = SECRET_PREFIX_PATTERN.matcher(cleaned).replaceAll("[redacted]");
+
+        StringBuilder sb = new StringBuilder(Math.min(cleaned.length(), maxChars));
+        boolean prevSpace = false;
+        for (int i = 0; i < cleaned.length(); i++) {
+            char c = cleaned.charAt(i);
+            if (c < 0x20 || c == 0x7F || Character.isWhitespace(c)) {
+                if (sb.length() > 0 && !prevSpace) {
+                    if (sb.length() >= maxChars) break;
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 < cleaned.length() && Character.isLowSurrogate(cleaned.charAt(i + 1))) {
+                    if (sb.length() + 2 > maxChars) break;
+                    sb.append(c);
+                    sb.append(cleaned.charAt(++i));
+                    prevSpace = false;
+                }
+            } else if (!Character.isLowSurrogate(c)) {
+                if (sb.length() >= maxChars) break;
+                sb.append(c);
+                prevSpace = false;
+            }
+        }
+        int end = sb.length();
+        while (end > 0 && sb.charAt(end - 1) == ' ') {
+            end--;
+        }
+        return sb.substring(0, end);
+    }
+
+    /** Pure JSON builder for structured Overlay Dot context capture. */
+    static String buildContextJson(
+            String packageName,
+            String windowTitle,
+            String focusedText,
+            long timestampMs,
+            boolean locked,
+            boolean hasScreenshot,
+            long targetPaneId,
+            String targetLabel) {
+        String safePkg = locked ? "" : sanitizeContextText(packageName, 128);
+        String safeTitle = locked ? "" : sanitizeContextText(windowTitle, MAX_CONTEXT_TITLE_CHARS);
+        String safeText = locked ? "" : sanitizeContextText(focusedText, MAX_CONTEXT_TEXT_CHARS);
+        String safeTarget = locked ? "" : sanitizeContextText(targetLabel, 96);
+        return "{\"packageName\":" + CarlyCallAudio.quoteJson(safePkg)
+                + ",\"windowTitle\":" + CarlyCallAudio.quoteJson(safeTitle)
+                + ",\"focusedText\":" + CarlyCallAudio.quoteJson(safeText)
+                + ",\"timestampMs\":" + timestampMs
+                + ",\"locked\":" + locked
+                + ",\"hasScreenshot\":" + (!locked && hasScreenshot)
+                + ",\"targetPaneId\":" + (locked ? 0L : Math.max(0L, targetPaneId))
+                + ",\"targetLabel\":" + CarlyCallAudio.quoteJson(safeTarget) + "}";
+    }
 
     static final class SpotlightSpec {
         final float x;

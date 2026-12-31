@@ -6,6 +6,9 @@ import android.animation.ValueAnimator;
 import android.app.Dialog;
 import android.app.Service;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -141,6 +144,9 @@ public final class FloatingAssistantService extends Service {
     static final String ACTION_OPEN_SHARE = "so.stencil.platform.overlay.OPEN_SHARE";
     static final String EXTRA_SHARED_TEXT = "shared_text";
     static final String EXTRA_IMAGE_PATHS = "image_paths";
+    static final String EXTRA_SOURCE_PACKAGE = "source_package";
+    static final String EXTRA_SOURCE_TITLE = "source_title";
+    private static volatile String lastCapturedContextJson = "";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicLong NEXT_REQ_ID = new AtomicLong(1);
@@ -305,6 +311,8 @@ public final class FloatingAssistantService extends Service {
     private int savedSelectionEnd = -1;
     private String savedDraftText = "";
     private String pendingSharedText = "";
+    private String pendingSourcePackage = "";
+    private String pendingWindowTitle = "";
     private final ArrayList<String> pendingImagePaths = new ArrayList<>();
     private boolean pendingIsScreenshot = false;
     private boolean capturingScreen = false;
@@ -424,6 +432,7 @@ public final class FloatingAssistantService extends Service {
             lastSpotlight = null;
             lastBusy = false;
             lastUnread = false;
+            lastCapturedContextJson = "";
             livePaneTargets = new ArrayList<>();
             liveDirTargets = new ArrayList<>();
             FloatingAssistantService svc = instance;
@@ -715,6 +724,15 @@ public final class FloatingAssistantService extends Service {
     }
 
     static void openWithShare(Context context, String sharedText, ArrayList<String> imagePaths) {
+        openWithShare(context, sharedText, imagePaths, "", "");
+    }
+
+    static void openWithShare(
+            Context context,
+            String sharedText,
+            ArrayList<String> imagePaths,
+            String sourcePackage,
+            String sourceTitle) {
         if (appLocked || !canDrawOverlays(context)) {
             return;
         }
@@ -723,11 +741,127 @@ public final class FloatingAssistantService extends Service {
         intent.putExtra(EXTRA_SHARED_TEXT, sharedText != null ? sharedText : "");
         intent.putStringArrayListExtra(
                 EXTRA_IMAGE_PATHS, imagePaths != null ? imagePaths : new ArrayList<>());
+        if (sourcePackage != null && !sourcePackage.isEmpty()) {
+            intent.putExtra(EXTRA_SOURCE_PACKAGE, sourcePackage);
+        }
+        if (sourceTitle != null && !sourceTitle.isEmpty()) {
+            intent.putExtra(EXTRA_SOURCE_TITLE, sourceTitle);
+        }
         try {
             context.startService(intent);
         } catch (Exception e) {
             Log.w(TAG, "failed to open overlay with share", e);
         }
+    }
+
+    static String sanitizeContextText(String raw, int maxChars) {
+        return OverlayActionsHelper.sanitizeContextText(raw, maxChars);
+    }
+
+    static String buildContextJson(
+            String packageName,
+            String windowTitle,
+            String focusedText,
+            long timestampMs,
+            boolean locked,
+            boolean hasScreenshot,
+            long targetPaneId,
+            String targetLabel) {
+        return OverlayActionsHelper.buildContextJson(
+                packageName, windowTitle, focusedText, timestampMs,
+                locked, hasScreenshot, targetPaneId, targetLabel);
+    }
+
+    /**
+     * Captures structured non-secret target metadata when invoked from the Overlay Dot
+     * ({@code packageName}, {@code windowTitle}, safely truncated {@code focusedText},
+     * {@code timestampMs}). Fail-closed when app lock is active.
+     */
+    static String captureContextJson() {
+        return captureContextJson(instance);
+    }
+
+    static String captureContextJson(Context context) {
+        long now = System.currentTimeMillis();
+        if (appLocked) {
+            return buildContextJson("", "", "", now, true, false, 0L, "");
+        }
+        FloatingAssistantService svc = instance;
+        if (svc == null) {
+            String cached = lastCapturedContextJson;
+            if (cached != null && !cached.isEmpty()) {
+                return cached;
+            }
+            String pkg = (hostForeground && context != null) ? context.getPackageName() : "";
+            return buildContextJson(pkg, "", "", now, false, false, 0L, "");
+        }
+        String snapshot = svc.snapshotLiveContextJson(context != null ? context : svc, now);
+        lastCapturedContextJson = snapshot;
+        return snapshot;
+    }
+
+    private String readNonSensitiveClipboardPreview(Context ctx) {
+        if (ctx == null || appLocked) return "";
+        try {
+            ClipboardManager cm = ctx.getSystemService(ClipboardManager.class);
+            if (cm == null || !cm.hasPrimaryClip()) return "";
+            ClipDescription desc = cm.getPrimaryClipDescription();
+            if (desc != null && desc.getExtras() != null
+                    && desc.getExtras().getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)) {
+                return "";
+            }
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() <= 0) return "";
+            CharSequence cs = clip.getItemAt(0).getText();
+            return cs != null ? cs.toString() : "";
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+
+    private String snapshotLiveContextJson(Context ctx, long nowMs) {
+        if (appLocked) {
+            return buildContextJson("", "", "", nowMs, true, false, 0L, "");
+        }
+        String pkg = pendingSourcePackage != null ? pendingSourcePackage : "";
+        if (pkg.isEmpty() && hostForeground && ctx != null) {
+            pkg = ctx.getPackageName();
+        }
+        String title = pendingWindowTitle != null ? pendingWindowTitle : "";
+        if (title.isEmpty() && selectedTargetLabel != null && !selectedTargetLabel.isEmpty()) {
+            title = selectedTargetLabel;
+        }
+        String focused = "";
+        if (promptInput != null && promptInput.getText() != null) {
+            focused = promptInput.getText().toString().trim();
+        }
+        if (focused.isEmpty() && pendingSharedText != null && !pendingSharedText.isEmpty()) {
+            focused = pendingSharedText;
+        }
+        if (focused.isEmpty() && savedDraftText != null && !savedDraftText.isEmpty()) {
+            focused = savedDraftText;
+        }
+        if (focused.isEmpty() && cardVisible) {
+            focused = readNonSensitiveClipboardPreview(ctx);
+        }
+        boolean hasShot = !pendingImagePaths.isEmpty();
+        return buildContextJson(
+                pkg,
+                title,
+                focused,
+                nowMs,
+                false,
+                hasShot,
+                selectedTargetPaneId,
+                selectedTargetLabel != null ? selectedTargetLabel : "");
+    }
+
+    private void refreshCapturedContextSnapshot() {
+        if (appLocked) {
+            lastCapturedContextJson = "";
+            return;
+        }
+        lastCapturedContextJson = snapshotLiveContextJson(this, System.currentTimeMillis());
     }
 
     @Override
@@ -804,7 +938,11 @@ public final class FloatingAssistantService extends Service {
             removeAutoScreenshotFile();
             String text = intent.getStringExtra(EXTRA_SHARED_TEXT);
             ArrayList<String> imgs = intent.getStringArrayListExtra(EXTRA_IMAGE_PATHS);
+            String srcPkg = intent.getStringExtra(EXTRA_SOURCE_PACKAGE);
+            String srcTitle = intent.getStringExtra(EXTRA_SOURCE_TITLE);
             pendingSharedText = text != null ? text : "";
+            pendingSourcePackage = srcPkg != null ? srcPkg : "";
+            pendingWindowTitle = srcTitle != null ? srcTitle : "";
             pendingImagePaths.clear();
             pendingIsScreenshot = false;
             if (imgs != null) {
@@ -812,6 +950,7 @@ public final class FloatingAssistantService extends Service {
             }
             userPickedTarget = false;
             ensureBusySafeDefaultTarget();
+            refreshCapturedContextSnapshot();
             showCard();
             refreshSharePreview();
             refreshTargetChips();
@@ -959,6 +1098,9 @@ public final class FloatingAssistantService extends Service {
         capturingScreen = false;
         savedDraftText = "";
         pendingSharedText = "";
+        pendingSourcePackage = "";
+        pendingWindowTitle = "";
+        lastCapturedContextJson = "";
         pendingSpotlight = null;
         lastSpotlight = null;
         livePaneTargets = new ArrayList<>();
@@ -1396,6 +1538,7 @@ public final class FloatingAssistantService extends Service {
         if (appLocked || wm == null || !canDrawOverlays(this) || capturingScreen) {
             return;
         }
+        refreshCapturedContextSnapshot();
         if (cardVisible && cardDialog != null && cardDialog.isShowing()) {
             showCard();
             return;
@@ -2212,6 +2355,7 @@ public final class FloatingAssistantService extends Service {
         if (appLocked || wm == null || !canDrawOverlays(this)) {
             return;
         }
+        refreshCapturedContextSnapshot();
         dismissDockImmediate();
         MAIN.removeCallbacks(autoCollapseRunnable);
         lastUnread = false;

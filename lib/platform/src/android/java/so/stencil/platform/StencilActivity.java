@@ -1,5 +1,6 @@
 package so.stencil.platform;
 
+import android.app.AppOpsManager;
 import android.app.Dialog;
 import android.app.KeyguardManager;
 import android.app.NativeActivity;
@@ -1013,7 +1014,7 @@ public final class StencilActivity extends NativeActivity {
     public String carlyCallStart() {
         if (activeInstance != this || !resumed || !callWindowFocused || appLocked
                 || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) {
-            return "Откройте и разблокируйте Tern";
+            return "background_locked";
         }
         if (!VoiceRecorder.hasPermission(this)) {
             runOnUiThread(() -> {
@@ -1022,13 +1023,25 @@ public final class StencilActivity extends NativeActivity {
                             VoiceRecorder.PERMISSION_REQUEST);
                 }
             });
-            return "Разрешите микрофон и начните звонок ещё раз";
+            return "no_mic_permission";
         }
         return CarlyCallService.begin(this);
     }
 
     public String carlyCallStatus() {
         return CarlyCallService.status();
+    }
+
+    public void setCallSpeakerOverride(boolean allow) {
+        CarlyCallService.control(this, "speaker", allow ? 1 : 0, "");
+    }
+
+    public boolean isCallPrivateAudioReady() {
+        return CarlyCallService.isPrivateAudioReady();
+    }
+
+    public boolean isCallHeadsetDropped() {
+        return CarlyCallService.isHeadsetDropped();
     }
 
     public String carlyRecordingStatus() {
@@ -1056,19 +1069,190 @@ public final class StencilActivity extends NativeActivity {
     }
 
     public boolean g2TelegramEnabled() {
+        return StencilNotifications.listenerEnabled(this);
+    }
+
+    public boolean listenerEnabled() {
+        return StencilNotifications.listenerEnabled(this);
+    }
+
+    public boolean dndPolicyGranted() {
+        return StencilNotifications.dndPolicyGranted(this);
+    }
+
+    public boolean channelsBypassDndReady() {
+        return StencilNotifications.channelsBypassDndReady(this);
+    }
+
+    public boolean saveWidgetRelayConfig(String url, String token) {
+        return TelegramNoticeService.saveWidgetRelayConfig(this, url, token);
+    }
+
+    public boolean clearWidgetRelayConfig() {
+        return TelegramNoticeService.clearWidgetRelayConfig(this);
+    }
+
+    public boolean hasWidgetRelayConfig() {
+        return TelegramNoticeService.hasWidgetRelayConfig(this);
+    }
+
+    public void pushWidgetRelayNow() {
+        TelegramNoticeService.scheduleWidgetRelayPushImmediate(this);
+    }
+
+    public String overlayCaptureContextJson() {
+        return FloatingAssistantService.captureContextJson(this);
+    }
+
+    private boolean canOpenSettingsScreen() {
+        return activeInstance == this && resumed && !appLocked
+                && !isFinishing() && !isDestroyed() && !isDeviceLockedOrAsleep();
+    }
+
+    private boolean isXiaomiOrHyperOsDevice() {
+        String m = Build.MANUFACTURER != null ? Build.MANUFACTURER.toLowerCase(Locale.ROOT) : "";
+        String b = Build.BRAND != null ? Build.BRAND.toLowerCase(Locale.ROOT) : "";
+        return m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
+                || b.contains("xiaomi") || b.contains("redmi") || b.contains("poco");
+    }
+
+    /**
+     * Checks HyperOS / MIUI Background Autostart ({@code AppOpsManager} op {@code 10008})
+     * safely via reflection. Returns {@code "allowed"}, {@code "denied"}, or {@code "unknown"}.
+     */
+    private String checkHyperOsAutostartStatus() {
         try {
-            ContentResolver cr = getContentResolver();
-            if (cr == null) return false;
-            String flat = Settings.Secure.getString(cr, "enabled_notification_listeners");
-            return TelegramNoticeService.isEnabledInSetting(flat, getPackageName());
+            AppOpsManager ops = getSystemService(AppOpsManager.class);
+            if (ops == null) return "unknown";
+            java.lang.reflect.Method checkOp = AppOpsManager.class.getMethod(
+                    "checkOpNoThrow", int.class, int.class, String.class);
+            Object res = checkOp.invoke(ops, 10008, android.os.Process.myUid(), getPackageName());
+            if (res instanceof Integer) {
+                int mode = ((Integer) res).intValue();
+                if (mode == AppOpsManager.MODE_ALLOWED) return "allowed";
+                if (mode == AppOpsManager.MODE_IGNORED || mode == AppOpsManager.MODE_ERRORED) {
+                    return "denied";
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
+    }
+
+    /**
+     * Structured HyperOS 4 / Android health snapshot for the single-toggle G2 UI:
+     * checks NotificationListener, DND Policy Access, priority channels
+     * ({@code needs-you}, {@code turns}, {@code tern_g2_delivery}), battery whitelist,
+     * HyperOS autostart ({@code MIUIOP 10008}), and widget relay provisioning.
+     */
+    public String androidHealthJson() {
+        boolean notifEnabled = StencilNotifications.notificationsEnabled(this);
+        boolean listener = StencilNotifications.listenerEnabled(this);
+        boolean dndGranted = StencilNotifications.dndPolicyGranted(this);
+        boolean channelsReady = StencilNotifications.channelsBypassDndReady(this);
+        boolean needsYouReady = StencilNotifications.isPriorityChannelReady(
+                this, StencilNotifications.CHANNEL_NEEDS_YOU);
+        boolean turnsReady = StencilNotifications.isPriorityChannelReady(
+                this, StencilNotifications.CHANNEL_TURNS);
+        boolean deliveryReady = StencilNotifications.isPriorityChannelReady(
+                this, StencilNotifications.DELIVERY_CHANNEL);
+        boolean batteryWhitelisted = false;
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            batteryWhitelisted = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (RuntimeException ignored) {
+        }
+        boolean isHyperOs = isXiaomiOrHyperOsDevice();
+        String autostartStatus = checkHyperOsAutostartStatus();
+        boolean autostartOk = !"denied".equals(autostartStatus);
+        boolean relayConfigured = TelegramNoticeService.hasWidgetRelayConfig(this);
+        boolean callActive = CarlyCallService.isCallActive();
+        boolean headsetConnected = CarlyCallService.isHeadsetConnected();
+        boolean privateAudioReady = CarlyCallService.isPrivateAudioReady();
+        boolean allOk = notifEnabled && listener && dndGranted && channelsReady
+                && batteryWhitelisted && (!isHyperOs || autostartOk);
+        return "{\"notificationsEnabled\":" + notifEnabled
+                + ",\"listenerEnabled\":" + listener
+                + ",\"dndPolicyGranted\":" + dndGranted
+                + ",\"channelsBypassDndReady\":" + channelsReady
+                + ",\"channels\":{\"needsYou\":" + needsYouReady
+                + ",\"turns\":" + turnsReady
+                + ",\"delivery\":" + deliveryReady + "}"
+                + ",\"batteryWhitelisted\":" + batteryWhitelisted
+                + ",\"isHyperOs\":" + isHyperOs
+                + ",\"autostartStatus\":" + CarlyCallAudio.quoteJson(autostartStatus)
+                + ",\"autostartAllowed\":" + "allowed".equals(autostartStatus)
+                + ",\"relayConfigured\":" + relayConfigured
+                + ",\"callActive\":" + callActive
+                + ",\"headsetConnected\":" + headsetConnected
+                + ",\"privateAudioReady\":" + privateAudioReady
+                + ",\"allOk\":" + allOk + "}";
+    }
+
+    public boolean openNotificationListenerSettings() {
+        return g2OpenTelegramSettings();
+    }
+
+    public boolean openDndPolicySettings() {
+        if (!canOpenSettingsScreen()) return false;
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return openAppDetailsSettings();
         } catch (RuntimeException unavailable) {
             return false;
         }
     }
 
+    public boolean openAutostartSettings() {
+        if (!canOpenSettingsScreen()) return false;
+        Intent[] candidates = new Intent[] {
+                new Intent().setComponent(new ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                new Intent().setComponent(new ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.permissions.PermissionsEditorActivity"))
+                        .putExtra("extra_pkgname", getPackageName())
+        };
+        for (Intent intent : candidates) {
+            try {
+                startActivity(intent);
+                return true;
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return openAppDetailsSettings();
+    }
+
+    public boolean openBatteryOptimizationSettings() {
+        if (!canOpenSettingsScreen()) return false;
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return openAppDetailsSettings();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private boolean openAppDetailsSettings() {
+        try {
+            Intent intent = new Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     public boolean g2OpenTelegramSettings() {
-        if (activeInstance != this || !resumed || appLocked
-                || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) {
+        if (!canOpenSettingsScreen()) {
             return false;
         }
         try {

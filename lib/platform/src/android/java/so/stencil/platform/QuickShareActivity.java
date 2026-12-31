@@ -103,7 +103,15 @@ public final class QuickShareActivity extends Activity {
             return;
         }
 
-        FloatingAssistantService.openWithShare(this, sharedText, imagePaths);
+        String sourcePkg = "";
+        try {
+            Uri ref = getReferrer();
+            if (ref != null && "android-app".equals(ref.getScheme()) && ref.getHost() != null) {
+                sourcePkg = ref.getHost();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        FloatingAssistantService.openWithShare(this, sharedText, imagePaths, sourcePkg, subjectText);
     }
 
     private static String extractExtraText(CharSequence seq) {

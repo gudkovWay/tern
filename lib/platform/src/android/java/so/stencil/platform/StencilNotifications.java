@@ -5,14 +5,19 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The app's notifications in the system's shade, for native code's Host::notify
@@ -70,6 +75,15 @@ final class StencilNotifications {
             "Уведомления о курьерах и доставке Ozon и Yandex Go";
     private static final String DELIVERY_TAG_PREFIX = "g2_delivery:";
     private static final String[] NO_ACTIONS = new String[0];
+    static final String CHANNEL_NEEDS_YOU = "needs-you";
+    static final String CHANNEL_TURNS = "turns";
+    private static final String[] OWNER_PRIORITY_CHANNELS = {
+            CHANNEL_NEEDS_YOU, CHANNEL_TURNS, DELIVERY_CHANNEL
+    };
+    private static final String MIGRATION_PREFS = "stencil_notifications_migration";
+    private static final String MIGRATION_KEY_PREFIX = "dnd_v1_";
+    // Tracks one-shot DND channel migration so we never enter a cyclic delete/recreate loop.
+    private static final Set<String> MIGRATED_CHANNELS = new HashSet<>();
 
     // The permission dialog is open.
     private static boolean asking;
@@ -118,7 +132,7 @@ final class StencilNotifications {
             urgent = false;
         }
         // The system keeps an existing channel as the user set it up.
-        ensureChannel(manager, channel(channelId, name, urgent));
+        ensureChannel(activity, manager, channel(channelId, name, urgent));
         Notification notification = build(activity, id, title, subtitle, body, actionIds,
                 actionLabels, actionUnlock, silent, channelId);
 
@@ -151,15 +165,70 @@ final class StencilNotifications {
         }
         NotificationChannel channel = channel(channelId, channelName, urgent);
         channel.setDescription(description);
-        ensureChannel(manager, channel);
+        ensureChannel(context, manager, channel);
         waiting.remove(id);
         manager.notify(id, 0, build(context, id, title, subtitle, body, NO_ACTIONS, NO_ACTIONS,
                 new boolean[0], quietAgentAlerts(), channelId));
         return true;
     }
 
-    private static boolean isOwnerPriorityChannel(String id) {
-        return "needs-you".equals(id) || "turns".equals(id) || DELIVERY_CHANNEL.equals(id);
+    static boolean isOwnerPriorityChannel(String id) {
+        return CHANNEL_NEEDS_YOU.equals(id) || CHANNEL_TURNS.equals(id) || DELIVERY_CHANNEL.equals(id);
+    }
+
+    /**
+     * Pure decision rule for controlled one-shot DND channel migration:
+     * migrate ONLY when an existing priority channel lacks IMPORTANCE_HIGH or
+     * canBypassDnd(), DND policy access is granted, and one-shot migration has
+     * not already run for that channel. Never deletes channels cyclically.
+     */
+    static boolean shouldRunOneShotMigration(
+            boolean isPriority,
+            boolean exists,
+            boolean canBypassDnd,
+            int importance,
+            boolean policyGranted,
+            boolean alreadyMigrated) {
+        if (!isPriority || !exists || !policyGranted || alreadyMigrated) {
+            return false;
+        }
+        return !canBypassDnd || importance < NotificationManager.IMPORTANCE_HIGH;
+    }
+
+    private static boolean isChannelMigrated(Context context, String channelId) {
+        synchronized (MIGRATED_CHANNELS) {
+            if (MIGRATED_CHANNELS.contains(channelId)) {
+                return true;
+            }
+        }
+        if (context != null) {
+            try {
+                SharedPreferences sp = context.getSharedPreferences(
+                        MIGRATION_PREFS, Context.MODE_PRIVATE);
+                if (sp.getBoolean(MIGRATION_KEY_PREFIX + channelId, false)) {
+                    synchronized (MIGRATED_CHANNELS) {
+                        MIGRATED_CHANNELS.add(channelId);
+                    }
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static void markChannelMigrated(Context context, String channelId) {
+        synchronized (MIGRATED_CHANNELS) {
+            MIGRATED_CHANNELS.add(channelId);
+        }
+        if (context != null) {
+            try {
+                SharedPreferences sp = context.getSharedPreferences(
+                        MIGRATION_PREFS, Context.MODE_PRIVATE);
+                sp.edit().putBoolean(MIGRATION_KEY_PREFIX + channelId, true).apply();
+            } catch (RuntimeException ignored) {
+            }
+        }
     }
 
     private static NotificationChannel channel(String id, CharSequence name, boolean urgent) {
@@ -172,14 +241,140 @@ final class StencilNotifications {
         return ch;
     }
 
-    private static void ensureChannel(NotificationManager manager, NotificationChannel channel) {
-        if (isOwnerPriorityChannel(channel.getId())) {
-            NotificationChannel existing = manager.getNotificationChannel(channel.getId());
-            if (existing != null && !existing.canBypassDnd() && manager.isNotificationPolicyAccessGranted()) {
-                manager.deleteNotificationChannel(channel.getId());
+    /**
+     * Ensures {@code channel} exists without touching global DND ({@code zen_mode}).
+     * For owner priority channels, performs at most a single controlled migration when
+     * an existing channel actually lacks IMPORTANCE_HIGH or canBypassDnd() and DND
+     * policy access is granted, then verifies the post-creation channel state.
+     */
+    private static boolean ensureChannel(
+            Context context, NotificationManager manager, NotificationChannel channel) {
+        String id = channel.getId();
+        boolean priority = isOwnerPriorityChannel(id);
+        if (priority) {
+            NotificationChannel existing = manager.getNotificationChannel(id);
+            if (existing != null) {
+                boolean policyGranted = manager.isNotificationPolicyAccessGranted();
+                boolean alreadyMigrated = isChannelMigrated(context, id);
+                if (shouldRunOneShotMigration(
+                        true,
+                        true,
+                        existing.canBypassDnd(),
+                        existing.getImportance(),
+                        policyGranted,
+                        alreadyMigrated)) {
+                    markChannelMigrated(context, id);
+                    manager.deleteNotificationChannel(id);
+                }
             }
         }
         manager.createNotificationChannel(channel);
+        if (!priority) {
+            return true;
+        }
+        NotificationChannel verified = manager.getNotificationChannel(id);
+        return verified != null
+                && verified.getImportance() >= NotificationManager.IMPORTANCE_HIGH
+                && verified.canBypassDnd();
+    }
+
+    private static String defaultPriorityChannelName(String id) {
+        if (CHANNEL_NEEDS_YOU.equals(id)) return "Нужен ответ";
+        if (CHANNEL_TURNS.equals(id)) return "Ход завершён";
+        return DELIVERY_CHANNEL_NAME;
+    }
+
+    /**
+     * Ensures all owner priority channels ({@code needs-you}, {@code turns},
+     * {@code tern_g2_delivery}) exist with IMPORTANCE_HIGH and Bypass DND without
+     * altering global DND state.
+     */
+    static synchronized void ensurePriorityChannels(Context context) {
+        if (context == null) return;
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        for (String id : OWNER_PRIORITY_CHANNELS) {
+            NotificationChannel ch = channel(id, defaultPriorityChannelName(id), true);
+            if (DELIVERY_CHANNEL.equals(id)) {
+                ch.setDescription(DELIVERY_CHANNEL_DESCRIPTION);
+            }
+            ensureChannel(context, manager, ch);
+        }
+    }
+
+    /** True when the user has granted Notification Policy (DND override) access. */
+    static boolean dndPolicyGranted(Context context) {
+        if (context == null) return false;
+        try {
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            return manager != null && manager.isNotificationPolicyAccessGranted();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** True when {@code channelId} exists with IMPORTANCE_HIGH and canBypassDnd(). */
+    static boolean isPriorityChannelReady(Context context, String channelId) {
+        if (context == null || channelId == null) return false;
+        try {
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager == null) return false;
+            NotificationChannel ch = manager.getNotificationChannel(channelId);
+            return ch != null
+                    && ch.getImportance() >= NotificationManager.IMPORTANCE_HIGH
+                    && ch.canBypassDnd();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * True when notifications are enabled and all three owner priority channels
+     * ({@code needs-you}, {@code turns}, {@code tern_g2_delivery}) actually have
+     * IMPORTANCE_HIGH and {@code canBypassDnd() == true}.
+     */
+    static synchronized boolean channelsBypassDndReady(Context context) {
+        if (context == null) return false;
+        try {
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager == null || !manager.areNotificationsEnabled()) return false;
+            ensurePriorityChannels(context);
+            for (String id : OWNER_PRIORITY_CHANNELS) {
+                NotificationChannel ch = manager.getNotificationChannel(id);
+                if (ch == null
+                        || ch.getImportance() < NotificationManager.IMPORTANCE_HIGH
+                        || !ch.canBypassDnd()) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** True when TelegramNoticeService is enabled in Android Notification Listener settings. */
+    static boolean listenerEnabled(Context context) {
+        if (context == null) return false;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            if (cr == null) return false;
+            String flat = Settings.Secure.getString(cr, "enabled_notification_listeners");
+            return TelegramNoticeService.isEnabledInSetting(flat, context.getPackageName());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** True when system notifications are enabled for the app. */
+    static boolean notificationsEnabled(Context context) {
+        if (context == null) return false;
+        try {
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            return manager != null && manager.areNotificationsEnabled();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     /**
@@ -251,7 +446,7 @@ final class StencilNotifications {
         }
         NotificationChannel channel = channel(DELIVERY_CHANNEL, DELIVERY_CHANNEL_NAME, true);
         channel.setDescription(DELIVERY_CHANNEL_DESCRIPTION);
-        ensureChannel(manager, channel);
+        ensureChannel(context, manager, channel);
 
         String tag = deliveryMirrorTag(noticeId);
         PendingIntent tapIntent = contentIntent;
