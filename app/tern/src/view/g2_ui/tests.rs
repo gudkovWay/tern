@@ -17,6 +17,13 @@ fn tap(app: &mut Tern, selector: &str) {
 	app.drain_deferred();
 }
 
+fn tap_in(app: &mut Tern, scope: NodeId, selector: &str) {
+	let nodes = app.ui.query_all_in(scope, selector).expect("selector");
+	assert_eq!(nodes.len(), 1, "{selector}");
+	assert!(app.ui.click(nodes[0]), "{selector} handles activation");
+	app.drain_deferred();
+}
+
 #[test]
 fn desktop_bar_is_hidden_when_idle_and_shows_streamlined_popover_when_glasses_connected() {
 	let mut app = application();
@@ -60,8 +67,8 @@ fn desktop_bar_is_hidden_when_idle_and_shows_streamlined_popover_when_glasses_co
 	tap(&mut app, "#widgetbar .g2-badge");
 	let pop = app.g2_ui.popup.expect("popover").root;
 	assert!(app.ui.text_content(pop).contains("В футляре"));
-	assert!(app.ui.query_all(".g2-pop .g2-lens").unwrap().is_empty());
-	tap(&mut app, ".g2-close");
+	assert!(app.ui.query_all_in(pop, ".g2-lens").unwrap().is_empty());
+	tap_in(&mut app, pop, ".g2-close");
 
 	// Paired with no usable pill ("Нет связи") must hide bar so .g2-strip is never empty.
 	app.g2.model.wear = "Нет связи".into();

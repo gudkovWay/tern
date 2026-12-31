@@ -181,10 +181,10 @@ pub(super) fn collect(
 	let status_row = match (online, waiting, rtt_ms) {
 		(false, 0, _) => String::from("OFFLINE"),
 		(false, n, _) => format!("WAIT {n} · OFF"),
-		(true, n, Some(ms)) if n > 0 => format!("WAIT {n} · {}", rtt_bucket(ms)),
-		(true, n, None) if n > 0 => format!("WAIT {n}"),
 		(true, 0, Some(ms)) => format!("OK · {}", rtt_bucket(ms)),
 		(true, 0, None) => String::from("OK · LIVE"),
+		(true, n, Some(ms)) => format!("WAIT {n} · {}", rtt_bucket(ms)),
+		(true, n, None) => format!("WAIT {n}"),
 	};
 	right_lines.push(clamp(&status_row, COL_WIDTH));
 

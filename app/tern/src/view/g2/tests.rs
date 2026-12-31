@@ -75,7 +75,8 @@ fn hud_cycles_views_on_hold_and_back_never_hangs_up_a_live_call() {
 
 #[test]
 fn live_call_hold_mutes_or_runs_push_to_talk_on_release() {
-	let mut hud = Hud { view: HudView::Call, ..Hud::default() };
+	let mut hud = Hud::default();
+	hud.view = HudView::Call;
 	// Unmuted -> hold_start mutes.
 	assert_eq!(
 		hud.on_gesture("hold_start", "ring", None, ctx(true, false, false, 0, 100)),
