@@ -135,20 +135,72 @@ boundary *args:
     uv run tools/framework-boundary.py {{ args }}
 
 # ---------------------------------------------------------------------------
+# Agent / host-guarded Cargo entry points
+# ---------------------------------------------------------------------------
+
+# Run `tern` unit tests (`--lib`) via canonical guarded launcher with assets preflight.
+[group('agent')]
+[positional-arguments]
+agent-test-lib *args:
+    tools/tern-cargo.sh test-lib "$@"
+
+# Run `tern` integration tests (`--test it`) via canonical guarded launcher with assets preflight.
+[group('agent')]
+[positional-arguments]
+agent-test-it *args:
+    tools/tern-cargo.sh test-it "$@"
+
+# Run unit tests for a single crate (delegates `tern` to `test-lib`) via canonical guarded launcher.
+[group('agent')]
+[positional-arguments]
+agent-test-pkg pkg *args:
+    tools/tern-cargo.sh test-pkg "$@"
+
+# Run `cargo check` (defaults to `--locked -p tern`) via canonical guarded launcher with assets preflight.
+[group('agent')]
+[positional-arguments]
+agent-check *args:
+    tools/tern-cargo.sh check "$@"
+
+# Build dev `tern` binary via canonical guarded launcher.
+[group('agent')]
+[positional-arguments]
+agent-build *args:
+    tools/tern-cargo.sh build-dev "$@"
+
+# Build and atomically stage `local-release` `tern` binary via canonical guarded launcher.
+[group('agent')]
+[positional-arguments]
+agent-build-ship *args:
+    tools/tern-cargo.sh build-ship "$@"
+
+# ---------------------------------------------------------------------------
 # Test
 # ---------------------------------------------------------------------------
 
-# Run every workspace test (nextest + doctests).
+# Run every workspace test (nextest + doctests, falling back to cargo test if nextest is missing).
 [group('test')]
 test: (assets test_assets) && doctest
+    #!/usr/bin/env bash
+    set -euo pipefail
     # --tests keeps unit and integration tests without linking ordinary examples
     # (including Tern's remote_bench). Clippy checks them with --all-targets.
-    cargo nextest run --workspace --tests --locked --no-tests=pass
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        exec cargo nextest run --workspace --tests --locked --no-tests=pass
+    fi
+    echo "just test: cargo-nextest is not installed; falling back to cargo test (for guarded local runs use: tools/tern-cargo.sh or just agent-test-lib / agent-test-pkg)" >&2
+    exec cargo test --workspace --tests --locked
 
 # Run tests for a single crate, e.g. `just test-pkg stencil-term`.
 [group('test')]
 test-pkg pkg: (assets test_assets) && (doctest pkg)
-    cargo nextest run -p {{ pkg }} --tests --locked --no-tests=pass
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        exec cargo nextest run -p '{{ pkg }}' --tests --locked --no-tests=pass
+    fi
+    echo "just test-pkg: cargo-nextest is not installed; falling back to cargo test (for guarded local runs use: just agent-test-pkg {{ pkg }})" >&2
+    exec cargo test -p '{{ pkg }}' --tests --locked
 
 # Exercise the renderer and shader compiler on native Windows.
 [windows]
@@ -191,7 +243,12 @@ _changed mode base:
     if [[ $mode == clippy ]]; then
         exec cargo clippy "${flags[@]}" --all-targets --locked
     fi
-    cargo nextest run "${flags[@]}" --tests --locked --no-tests=pass
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run "${flags[@]}" --tests --locked --no-tests=pass
+    else
+        echo "just test-changed: cargo-nextest is not installed; falling back to cargo test" >&2
+        cargo test "${flags[@]}" --tests --locked
+    fi
     exec "{{ just_executable() }}" doctest "${packages[@]}"
 
 # Fuzz Rust patch decoding or generation with ASan (apply, roundtrip).
