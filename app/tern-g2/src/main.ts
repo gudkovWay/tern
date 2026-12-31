@@ -1,6 +1,6 @@
 import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
 import { display, observe } from './even';
-import { applyMirror, Lens } from './lens';
+import { applyCanvasMirror, Lens } from './lens';
 import { companion, HttpError, pair, TOKEN, WIDGET, type Frame, type Status, type Wear } from './protocol';
 
 const pairCard = document.querySelector<HTMLElement>('#pair-card')!;
@@ -17,11 +17,7 @@ const hwLink = document.querySelector<HTMLElement>('#hw-link')!;
 const ringPill = document.querySelector<HTMLElement>('#ring-pill')!;
 
 const hudScreen = document.querySelector<HTMLElement>('#hud-screen')!;
-const hudHdr = document.querySelector<HTMLElement>('#hud-hdr')!;
-const hudBody = document.querySelector<HTMLElement>('#hud-body')!;
-const hudLeft = document.querySelector<HTMLElement>('#hud-left')!;
-const hudRight = document.querySelector<HTMLElement>('#hud-right')!;
-const hudFoot = document.querySelector<HTMLElement>('#hud-foot')!;
+const hudCanvas = document.querySelector<HTMLCanvasElement>('#hud-canvas')!;
 const hudEmpty = document.querySelector<HTMLElement>('#hud-empty')!;
 const unpairBtn = document.querySelector<HTMLButtonElement>('#unpair')!;
 
@@ -70,13 +66,9 @@ function setPairStatus(key: keyof typeof messages, kind = '') {
 }
 
 function renderMirror(frame: Frame | null) {
-   applyMirror({
+   applyCanvasMirror({
       screen: hudScreen,
-      hdr: hudHdr,
-      body: hudBody,
-      left: hudLeft,
-      right: hudRight,
-      foot: hudFoot,
+      canvas: hudCanvas,
       empty: hudEmpty,
    }, frame);
 }

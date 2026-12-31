@@ -1,4 +1,5 @@
 import { getTextWidth } from '@evenrealities/pretext';
+import { renderHudFrame, type HudCanvas2D } from './canvas_hud';
 import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Mode, type Status, type Wear } from './protocol';
 
 export type DeviceKind = 'glasses' | 'ring' | 'unknown';
@@ -180,6 +181,29 @@ export function mirrorState(frame: Frame | null): MirrorState {
       footer: byName.get('foot') ?? '',
       showFooter: spec.topology !== 'pulse',
    };
+}
+
+export type CanvasMirrorElements = {
+   screen: { dataset: Record<string, string | undefined> };
+   canvas: {
+      hidden: boolean | string;
+      getContext(type: '2d'): HudCanvas2D | null;
+   };
+   empty: { hidden: boolean | string };
+};
+
+export function applyCanvasMirror(els: CanvasMirrorElements, frame: Frame | null): MirrorState {
+   const state = mirrorState(frame);
+   const isReview = state.review || frame?.hud?.kind === 'voice_review';
+   els.screen.dataset.mode = state.mode;
+   els.screen.dataset.topology = state.topology;
+   els.screen.dataset.review = isReview ? 'true' : 'false';
+   els.screen.dataset.hud = frame?.hud?.kind ?? '';
+   els.empty.hidden = state.active;
+   els.canvas.hidden = !state.active;
+   const ctx = els.canvas.getContext('2d');
+   if (ctx) renderHudFrame(ctx, state.active ? frame : null);
+   return state;
 }
 
 export type MirrorElements = {

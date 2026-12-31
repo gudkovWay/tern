@@ -1,12 +1,17 @@
 import {
-   CreateStartUpPageContainer, DeviceConnectType, DeviceModel, EventSourceType, OsEventTypeList as Event,
-   RebuildPageContainer, StartUpPageCreateResult, TextContainerProperty, TextContainerUpgrade,
+   CreateStartUpPageContainer, DeviceConnectType, DeviceModel, EventSourceType, ImageContainerProperty,
+   ImageRawDataUpdate, ImageRawDataUpdateResult, OsEventTypeList as Event, RebuildPageContainer,
+   StartUpPageCreateResult, TextContainerProperty, TextContainerUpgrade,
    type DeviceStatus, type EvenAppBridge, type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk';
 import {
+   createBrowserHudTileRenderer, HUD_HEIGHT, HUD_WIDTH, TILE_GRID,
+   type EncodedTile, type HudTileRenderer,
+} from './canvas_hud';
+import {
    ACTIVE_POLL_MS, layout, type Device, type DeviceKind, type Lens, type Page, type PageLayout, type Topology,
 } from './lens';
-import type { InputSource, Wear } from './protocol';
+import type { Frame, InputSource, Wear } from './protocol';
 
 export function wear(status: DeviceStatus): Wear {
    if (status.connectType === DeviceConnectType.Disconnected || status.connectType === DeviceConnectType.ConnectionFailed) {
@@ -59,10 +64,170 @@ export function toPageContainers(spec: PageLayout) {
    };
 }
 
-export function display(bridge: EvenAppBridge): Page {
-   let activeTopology: Topology = 'blank';
+export const IMAGE_CAPTURE_ID = 5;
+
+export function toImagePageContainers() {
+   return {
+      containerTotalNum: TILE_GRID.length + 1,
+      imageObject: TILE_GRID.map(tile => new ImageContainerProperty({
+         containerID: tile.id,
+         containerName: tile.name,
+         xPosition: tile.x,
+         yPosition: tile.y,
+         width: tile.w,
+         height: tile.h,
+         zOrderIndex: tile.zOrder,
+      })),
+      textObject: [new TextContainerProperty({
+         containerID: IMAGE_CAPTURE_ID,
+         containerName: 'capture',
+         xPosition: 0,
+         yPosition: 0,
+         width: HUD_WIDTH,
+         height: HUD_HEIGHT,
+         isEventCapture: 1,
+         content: '',
+         zOrderIndex: 1,
+      })],
+   };
+}
+
+type ImageFormat = 'png' | 'gray4';
+
+function isImageFormatError(result: ImageRawDataUpdateResult): boolean {
+   return ImageRawDataUpdateResult.isImageToGray4Failed(result) ||
+      ImageRawDataUpdateResult.isImageSizeInvalid(result) ||
+      ImageRawDataUpdateResult.isImageException(result);
+}
+
+export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | null): Page {
+   let activeTopology: Topology | 'image' = 'blank';
    let activeReview = false;
    let rendered = new Map<number, string>();
+   let tileHashes = new Map<number, number>();
+   let imageFormat: ImageFormat | null = null;
+   let imageFallback = false;
+   let surface: HudTileRenderer | null | undefined = tileRenderer;
+
+   async function sendTile(tile: EncodedTile, format: ImageFormat): Promise<ImageRawDataUpdateResult> {
+      try {
+         const bytes = format === 'png' ? await tile.encodePng() : tile.encodeGray4();
+         const raw = await bridge.updateImageRawData(new ImageRawDataUpdate({
+            containerID: tile.id,
+            containerName: tile.name,
+            imageData: bytes,
+         }));
+         return ImageRawDataUpdateResult.normalize(raw);
+      } catch {
+         return ImageRawDataUpdateResult.sendFailed;
+      }
+   }
+
+   async function showText(frame: Frame | null): Promise<boolean> {
+      const next = layout(frame);
+      if (next.topology !== 'blank' && next.topology === activeTopology && next.review === activeReview) {
+         for (const c of next.containers) {
+            if (rendered.get(c.id) === c.content) continue;
+            const sendUpgrade = () => bridge.textContainerUpgrade(new TextContainerUpgrade({
+               containerID: c.id,
+               containerName: c.name,
+               content: c.content,
+            })).catch(() => false);
+            const ok = (await sendUpgrade()) || (await sendUpgrade());
+            if (!ok) {
+               rendered.delete(c.id);
+               return false;
+            }
+            rendered.set(c.id, c.content);
+         }
+         return true;
+      }
+      const page = new RebuildPageContainer(toPageContainers(next));
+      if (!(await bridge.rebuildPageContainer(page))) return false;
+      activeTopology = next.topology;
+      activeReview = next.review;
+      rendered = new Map(next.containers.map(c => [c.id, c.content]));
+      tileHashes.clear();
+      return true;
+   }
+
+   async function showImage(frame: Frame): Promise<boolean> {
+      if (surface === undefined) surface = createBrowserHudTileRenderer();
+      if (!surface) return showText(frame);
+
+      let tiles: EncodedTile[];
+      try {
+         tiles = surface.render(frame);
+      } catch {
+         imageFallback = true;
+         return showText(frame);
+      }
+
+      if (activeTopology !== 'image') {
+         const page = new RebuildPageContainer(toImagePageContainers());
+         const ok = await bridge.rebuildPageContainer(page).catch(() => false);
+         if (!ok) {
+            imageFallback = true;
+            return showText(frame);
+         }
+         activeTopology = 'image';
+         activeReview = false;
+         rendered.clear();
+         tileHashes.clear();
+      }
+
+      for (const tile of tiles) {
+         if (tileHashes.get(tile.id) === tile.hash) continue;
+
+         if (imageFormat === null) {
+            const pngResult = await sendTile(tile, 'png');
+            if (ImageRawDataUpdateResult.isSuccess(pngResult)) {
+               imageFormat = 'png';
+               tileHashes.set(tile.id, tile.hash);
+               continue;
+            }
+            const grayResult = await sendTile(tile, 'gray4');
+            if (ImageRawDataUpdateResult.isSuccess(grayResult)) {
+               imageFormat = 'gray4';
+               tileHashes.set(tile.id, tile.hash);
+               continue;
+            }
+            imageFallback = true;
+            tileHashes.clear();
+            return showText(frame);
+         }
+
+         const res = await sendTile(tile, imageFormat);
+         if (ImageRawDataUpdateResult.isSuccess(res)) {
+            tileHashes.set(tile.id, tile.hash);
+            continue;
+         }
+
+         if (isImageFormatError(res)) {
+            const alt: ImageFormat = imageFormat === 'png' ? 'gray4' : 'png';
+            const altRes = await sendTile(tile, alt);
+            if (ImageRawDataUpdateResult.isSuccess(altRes)) {
+               imageFormat = alt;
+               tileHashes.set(tile.id, tile.hash);
+               continue;
+            }
+            imageFallback = true;
+            tileHashes.clear();
+            return showText(frame);
+         }
+
+         const retry = await sendTile(tile, imageFormat);
+         if (ImageRawDataUpdateResult.isSuccess(retry)) {
+            tileHashes.set(tile.id, tile.hash);
+            continue;
+         }
+         tileHashes.delete(tile.id);
+         return false;
+      }
+
+      return true;
+   }
+
    return {
       async snapshot() {
          const info = await bridge.getDeviceInfo();
@@ -84,34 +249,19 @@ export function display(bridge: EvenAppBridge): Page {
             activeTopology = initial.topology;
             activeReview = initial.review;
             rendered = new Map(initial.containers.map(c => [c.id, c.content]));
+            tileHashes.clear();
          }
          return ok;
       },
       async show(frame) {
-         const next = layout(frame);
-         if (next.topology !== 'blank' && next.topology === activeTopology && next.review === activeReview) {
-            for (const c of next.containers) {
-               if (rendered.get(c.id) === c.content) continue;
-               const sendUpgrade = () => bridge.textContainerUpgrade(new TextContainerUpgrade({
-                  containerID: c.id,
-                  containerName: c.name,
-                  content: c.content,
-               })).catch(() => false);
-               const ok = (await sendUpgrade()) || (await sendUpgrade());
-               if (!ok) {
-                  rendered.delete(c.id);
-                  return false;
-               }
-               rendered.set(c.id, c.content);
-            }
-            return true;
+         if (!frame || frame.mode === 'idle') {
+            tileHashes.clear();
+            return showText(frame);
          }
-         const page = new RebuildPageContainer(toPageContainers(next));
-         if (!(await bridge.rebuildPageContainer(page))) return false;
-         activeTopology = next.topology;
-         activeReview = next.review;
-         rendered = new Map(next.containers.map(c => [c.id, c.content]));
-         return true;
+         if (frame.hud && !imageFallback && typeof bridge.updateImageRawData === 'function') {
+            return showImage(frame);
+         }
+         return showText(frame);
       },
       exit() {
          void bridge.shutDownPageContainer(1).catch(() => false);
@@ -119,7 +269,8 @@ export function display(bridge: EvenAppBridge): Page {
    };
 }
 
-const CAPTURE_NAMES = new Set(['body', 'left']);
+const CAPTURE_IDS = new Set([2, IMAGE_CAPTURE_ID]);
+const CAPTURE_NAMES = new Set(['body', 'left', 'capture']);
 
 export function handleEvent(event: EvenHubEvent, lens: Lens, foreground: (active: boolean) => void) {
    if (event.sysEvent) {
@@ -158,7 +309,7 @@ export function handleEvent(event: EvenHubEvent, lens: Lens, foreground: (active
       return;
    }
    const text = event.textEvent;
-   if (!text || (text.containerID != null && text.containerID !== 2) ||
+   if (!text || (text.containerID != null && !CAPTURE_IDS.has(text.containerID)) ||
       (text.containerName && !CAPTURE_NAMES.has(text.containerName))) return;
    if (text.eventType === Event.SCROLL_TOP_EVENT) void lens.input('up', 'unknown', null);
    if (text.eventType === Event.SCROLL_BOTTOM_EVENT) void lens.input('down', 'unknown', null);

@@ -2,8 +2,8 @@ import { DeviceConnectType, type DeviceStatus } from '@evenrealities/even_hub_sd
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
 import { battery } from '../src/even';
 import {
-   companion, HttpError, pair, TOKEN, WIDGET,
-   type Frame, type Gesture, type InputSource, type Mode, type Status, type StorageBridge,
+   companion, HttpError, pair, parseFrame, TOKEN, WIDGET,
+   type Frame, type Gesture, type HudData, type InputSource, type Mode, type Status, type StorageBridge,
 } from '../src/protocol';
 
 function storage() {
@@ -167,4 +167,111 @@ test('clamped integer battery levels serialize cleanly over /frame and /gesture 
       expect(error).toBeInstanceOf(HttpError);
       expect((error as HttpError).status).toBe(409);
    }
+});
+
+test('frame wire contract parses full camelCase HudData for dashboard, tree, thread, and voice modes', () => {
+   const baseHud: HudData = {
+      kind: 'dashboard',
+      date: 'ЧТ 31 ДЕК',
+      time: '20:27',
+      battery: 100,
+      unreadTotal: 5,
+      weekPct: 64,
+      limitsSub: 'CDX 37% · AGY 0%',
+      usdtRub: '88.1₽',
+      ompCount: 2,
+      agyCount: 3,
+      waitingCount: 1,
+      rtt: 'OK <50ms',
+      online: true,
+      sessions: [{ harness: 'AGY', name: 'tern-g2', state: 'ЖДЁТ', urgent: true }],
+      chats: [{ id: 'c1', name: 'Алекс', count: 3, age: '2м', preview: 'Кофе?' }],
+      selectedChat: 0,
+      delivery: { app: 'OZON ДОСТАВКА', text: 'Курьер через 4 мин' },
+   };
+
+   const parsedDash = parseFrame({
+      revision: 10,
+      mode: 'dashboard',
+      title: 'TERN · HUD',
+      lines: ['20:27'],
+      rightLines: ['Алекс (3)'],
+      footer: 'Hold',
+      page: 1,
+      pages: 1,
+      hud: baseHud,
+   });
+   expect(parsedDash.hud).toEqual(baseHud);
+
+   const parsedTree = parseFrame({
+      revision: 11,
+      mode: 'telegram',
+      title: 'ДЕРЕВО',
+      lines: [],
+      page: 1,
+      pages: 1,
+      hud: {
+         ...baseHud,
+         kind: 'tree',
+         battery: null,
+         weekPct: null,
+         delivery: null,
+         tree: {
+            level: 'apps',
+            apps: [{ id: 'ayugram', label: 'AyuGram', sub: '3 чата', active: true }],
+            chats: [{ id: 'c1', name: 'Алекс', count: 3, age: '2м', preview: 'Привет', selected: true }],
+         },
+      },
+   });
+   expect(parsedTree.hud?.tree?.apps[0]?.label).toBe('AyuGram');
+   expect(parsedTree.hud?.battery).toBeNull();
+   expect(parsedTree.hud?.delivery).toBeNull();
+
+   const parsedThread = parseFrame({
+      revision: 12,
+      mode: 'telegram',
+      title: 'ЧАТ',
+      lines: [],
+      page: 1,
+      pages: 1,
+      hud: {
+         ...baseHud,
+         kind: 'thread',
+         thread: {
+            app: 'AyuGram',
+            chat: 'Алекс',
+            count: 2,
+            canReply: true,
+            messages: [{ sender: 'Алекс', time: '19:14', text: 'Выходишь?', latest: true }],
+         },
+      },
+   });
+   expect(parsedThread.hud?.thread?.canReply).toBe(true);
+   expect(parsedThread.hud?.thread?.messages[0]?.latest).toBe(true);
+
+   const parsedVoice = parseFrame({
+      revision: 13,
+      mode: 'telegram',
+      title: 'ПРОВЕРКА',
+      lines: [],
+      review: true,
+      page: 1,
+      pages: 1,
+      hud: {
+         ...baseHud,
+         kind: 'voice_review',
+         voice: { chat: 'Алекс', stage: 'review', elapsedSec: 9, text: 'Выхожу!' },
+      },
+   });
+   expect(parsedVoice.hud?.voice).toEqual({ chat: 'Алекс', stage: 'review', elapsedSec: 9, text: 'Выхожу!' });
+
+   // Malformed hud kind or negative counts fail closed
+   expect(() => parseFrame({
+      revision: 14, mode: 'dashboard', title: '', lines: [], page: 1, pages: 1,
+      hud: { ...baseHud, kind: 'bogus' },
+   })).toThrow('frame');
+   expect(() => parseFrame({
+      revision: 15, mode: 'dashboard', title: '', lines: [], page: 1, pages: 1,
+      hud: { ...baseHud, unreadTotal: -1 },
+   })).toThrow('frame');
 });

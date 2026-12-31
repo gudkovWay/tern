@@ -213,81 +213,32 @@ form {
    padding: 10px;
 }
 .hud-screen {
+   position: relative;
    aspect-ratio: 2 / 1;
    width: 100%;
    border-radius: 10px;
-   background: var(--g2-bg);
-   border: 1px solid rgba(107, 255, 132, 0.22);
-   padding: 8px 10px;
+   background: #000000;
+   border: 1px solid rgba(107, 255, 158, 0.28);
+   box-shadow:
+      inset 0 0 24px rgba(61, 212, 117, 0.08),
+      0 0 18px rgba(61, 212, 117, 0.08);
    display: flex;
-   flex-direction: column;
-   justify-content: space-between;
+   align-items: center;
+   justify-content: center;
    overflow: hidden;
    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-.hud-screen[data-mode="idle"] {
-   justify-content: center;
-   align-items: center;
+.hud-screen[data-review="true"] {
+   border-color: rgba(107, 255, 158, 0.65);
+   box-shadow:
+      inset 0 0 28px rgba(107, 255, 158, 0.14),
+      0 0 22px rgba(107, 255, 158, 0.14);
 }
-.hud-screen[data-mode="pulse"] {
-   justify-content: flex-end;
-   gap: 4px;
-}
-.hud-hdr {
-   color: var(--g2-mid);
-   font-size: 0.72rem;
-   line-height: 1.2;
-   white-space: nowrap;
-   overflow: hidden;
-   text-overflow: ellipsis;
-}
-.hud-screen[data-mode="pulse"] .hud-hdr { color: var(--g2); font-weight: 600; }
-.hud-body {
-   flex: 1;
-   min-height: 0;
-   display: flex;
-   gap: 10px;
-   margin: 4px 0;
-   overflow: hidden;
-}
-.hud-screen[data-mode="dashboard"] .hud-body {
-   display: grid;
-   grid-template-columns: 236fr 314fr;
-   gap: 10px;
-}
-.hud-screen[data-mode="dashboard"] .hud-col-right {
-   border-left: 1px solid rgba(107, 255, 132, 0.14);
-   padding-left: 8px;
-}
-.hud-screen[data-mode="pulse"] .hud-body { flex: 0 1 auto; }
-.hud-screen[data-review="true"] .hud-body {
-   border: 1px solid rgba(107, 255, 132, 0.65);
-   background: rgba(107, 255, 132, 0.05);
-   border-radius: 6px;
-   padding: 5px 7px;
-   box-shadow: inset 0 0 0 1px rgba(107, 255, 132, 0.12);
-}
-.hud-col {
-   flex: 1;
-   min-width: 0;
-   margin: 0;
-   color: var(--g2);
-   font: inherit;
-   font-size: clamp(0.6rem, 2.45vw, 0.7rem);
-   line-height: 1.28;
-   white-space: pre;
-   overflow: hidden;
-   text-overflow: ellipsis;
-}
-.hud-screen[data-review="true"] .hud-col { white-space: pre-wrap; }
-.hud-screen[data-mode="pulse"] .hud-col { color: var(--g2-mid); }
-.hud-foot {
-   color: var(--g2-dim);
-   font-size: 0.65rem;
-   line-height: 1.2;
-   white-space: nowrap;
-   overflow: hidden;
-   text-overflow: ellipsis;
+.hud-canvas {
+   display: block;
+   width: 100%;
+   height: 100%;
+   filter: drop-shadow(0 0 2px rgba(107, 255, 158, 0.26));
 }
 .hud-empty {
    margin: 0;
