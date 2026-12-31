@@ -45,8 +45,11 @@ use webrtc::{
 	rtp_transceiver::RtpSender,
 };
 
-use super::{CarlyKey, Daemon, Note, Outbox, send_omp};
+use super::{CarlyKey, Daemon, Note, Notes, Outbox, send_omp};
 use crate::daemon::omp::{OmpReply, VoiceBridgeEvent, VoiceReply, VoiceRequest};
+
+/// Minimum client daemon protocol level required for host-bridged Carly live voice.
+pub(super) const MIN_VOICE_PROTOCOL_LEVEL: u32 = crate::daemon::wire::LENS_LEVEL;
 
 const DATA_CHANNEL_LABEL: &str = "oai-events";
 const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
@@ -60,10 +63,73 @@ const MAX_UPSTREAM_QUEUED: usize = 24;
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_TASK_TIMEOUT: Duration = Duration::from_secs(1);
 const INTERRUPT_MUTE_GATE: Duration = Duration::from_millis(250);
+const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
+const SDP_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_BIND_ADDRS: [&str; 2] = ["0.0.0.0:0", "[::]:0"];
 const TRACK_STREAM_ID: &str = "tern-carly-live";
 const TRACK_ID: &str = "audio";
 const INTERRUPT_EVENT: &str = r#"{"type":"response.cancel"}"#;
+
+/// Verifies that the calling client speaks a compatible daemon protocol level
+/// for host-bridged Carly live voice so stale client/daemon mismatches fail
+/// immediately with an actionable diagnostic instead of hanging on `Подключение...`.
+pub(super) fn check_voice_protocol_version(client_version: u32) -> Result<(), String> {
+	if client_version < MIN_VOICE_PROTOCOL_LEVEL {
+		return Err(format!(
+			"[protocol_mismatch] Live voice requires protocol v{MIN_VOICE_PROTOCOL_LEVEL}+ \
+			 (client v{client_version}, daemon v{}). Restart or update Tern on both devices.",
+			crate::daemon::wire::VERSION,
+		));
+	}
+	Ok(())
+}
+
+/// Explicit startup phase for the headless WebRTC voice bridge so timeouts and
+/// connection failures report the exact stalled phase instead of hanging forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandshakePhase {
+	CreatingOffer,
+	AwaitingSdpAnswer,
+	ConnectingPeer,
+	Open,
+}
+
+impl HandshakePhase {
+	const fn label(self) -> &'static str {
+		match self {
+			Self::CreatingOffer => "creating_offer",
+			Self::AwaitingSdpAnswer => "awaiting_sdp_answer",
+			Self::ConnectingPeer => "connecting_peer",
+			Self::Open => "open",
+		}
+	}
+
+	const fn timeout(self) -> Duration {
+		match self {
+			Self::CreatingOffer => OFFER_TIMEOUT,
+			Self::AwaitingSdpAnswer => SDP_ANSWER_TIMEOUT,
+			Self::ConnectingPeer => PEER_CONNECT_TIMEOUT,
+			Self::Open => Duration::ZERO,
+		}
+	}
+
+	fn timeout_error(self, elapsed: Duration) -> String {
+		let secs = elapsed.as_secs().max(1);
+		match self {
+			Self::CreatingOffer => format!(
+				"[creating_offer] Timed out after {secs}s creating local WebRTC SDP offer on host daemon"
+			),
+			Self::AwaitingSdpAnswer => format!(
+				"[awaiting_sdp_answer] Timed out after {secs}s waiting for Carly omp `live_connect` SDP answer (check host daemon / omp worker)"
+			),
+			Self::ConnectingPeer => format!(
+				"[connecting_peer] Timed out after {secs}s completing WebRTC ICE / `oai-events` DataChannel handshake"
+			),
+			Self::Open => String::from("[open] Unexpected timeout on open voice bridge"),
+		}
+	}
+}
 
 /// Async bridge completions posted back to the daemon loop.
 pub(super) enum BridgeNote {
@@ -72,6 +138,17 @@ pub(super) enum BridgeNote {
 		key:   CarlyKey,
 		id:    u64,
 		offer: Result<String, String>,
+	},
+	/// The `oai-events` DataChannel opened and the bridge is live.
+	Opened {
+		key: CarlyKey,
+		id:  u64,
+	},
+	/// A handshake phase exceeded its deadline without advancing.
+	Timeout {
+		key:   CarlyKey,
+		id:    u64,
+		phase: HandshakePhase,
 	},
 	/// The headless peer or its remote audio/data channel failed.
 	Failed {
@@ -90,8 +167,8 @@ pub(super) struct Bridges {
 
 impl Drop for Bridges {
 	fn drop(&mut self) {
-		for (_, entry) in self.active.drain() {
-			entry.close_peer();
+		for (_, mut entry) in self.active.drain() {
+			entry.teardown();
 		}
 	}
 }
@@ -99,9 +176,18 @@ impl Drop for Bridges {
 pub(super) struct BridgeEntry {
 	id:                u64,
 	pub(super) holder: (u64, u64),
-	tx:     Outbox,
-	voice:  String,
-	peer:   Arc<HeadlessVoicePeer>,
+	tx:                Outbox,
+	voice:             String,
+	phase:             HandshakePhase,
+	started_at:        Instant,
+	watchdog:          Option<JoinHandle<()>>,
+	peer:              Arc<HeadlessVoicePeer>,
+}
+
+impl Drop for BridgeEntry {
+	fn drop(&mut self) {
+		self.cancel_watchdog();
+	}
 }
 
 impl BridgeEntry {
@@ -109,7 +195,24 @@ impl BridgeEntry {
 		send_omp(&self.tx, self.holder.1, &OmpReply::Voice(VoiceReply::Event(event)));
 	}
 
-	fn close_peer(&self) {
+	fn cancel_watchdog(&mut self) {
+		if let Some(handle) = self.watchdog.take() {
+			handle.abort();
+		}
+	}
+
+	fn arm_watchdog(&mut self, key: CarlyKey, phase: HandshakePhase, timeout: Duration, notes: Arc<Notes>) {
+		self.cancel_watchdog();
+		self.phase = phase;
+		let id = self.id;
+		self.watchdog = Some(stencil_os::io(Qos::Interactive).spawn(async move {
+			tokio::time::sleep(timeout).await;
+			notes.send(Note::CarlyVoice(BridgeNote::Timeout { key, id, phase }));
+		}));
+	}
+
+	fn teardown(&mut self) {
+		self.cancel_watchdog();
 		let peer = Arc::clone(&self.peer);
 		stencil_os::io(Qos::Interactive).spawn(async move {
 			peer.close().await;
@@ -184,9 +287,11 @@ struct HeadlessVoicePeer {
 	remote_audio_task: Mutex<Option<JoinHandle<()>>>,
 	data_channel:      Mutex<Option<Arc<dyn DataChannel>>>,
 	downstream:        Arc<DownstreamSink>,
+	on_open:           Box<dyn Fn() + Send + Sync>,
 	on_failure:        Box<dyn Fn(String) + Send + Sync>,
 	signal_tx:         watch::Sender<PeerSignal>,
 	started:           AtomicBool,
+	opened:            AtomicBool,
 	closing:           AtomicBool,
 	muted:             Arc<AtomicBool>,
 	failure_reported:  AtomicBool,
@@ -196,6 +301,7 @@ impl HeadlessVoicePeer {
 	fn new(
 		tx: Outbox,
 		session_id: u64,
+		on_open: impl Fn() + Send + Sync + 'static,
 		on_failure: impl Fn(String) + Send + Sync + 'static,
 	) -> Self {
 		let (signal_tx, _) = watch::channel(PeerSignal::Connecting);
@@ -211,12 +317,27 @@ impl HeadlessVoicePeer {
 				epoch: Instant::now(),
 				mute_until_ms: AtomicU64::new(0),
 			}),
+			on_open: Box::new(on_open),
 			on_failure: Box::new(on_failure),
 			signal_tx,
 			started: AtomicBool::new(false),
+			opened: AtomicBool::new(false),
 			closing: AtomicBool::new(false),
 			muted: Arc::new(AtomicBool::new(false)),
 			failure_reported: AtomicBool::new(false),
+		}
+	}
+
+	async fn create_offer_with_timeout(
+		self: &Arc<Self>,
+		timeout: Duration,
+	) -> Result<String, String> {
+		match tokio::time::timeout(timeout, Box::pin(self.create_offer())).await {
+			Ok(result) => result,
+			Err(_) => {
+				self.close().await;
+				Err(HandshakePhase::CreatingOffer.timeout_error(timeout))
+			},
 		}
 	}
 
@@ -391,6 +512,9 @@ impl HeadlessVoicePeer {
 		if !self.closing.load(Ordering::Acquire) {
 			*self.data_channel.lock() = Some(dc);
 			self.signal_tx.send_replace(PeerSignal::Open);
+			if !self.opened.swap(true, Ordering::AcqRel) {
+				(self.on_open)();
+			}
 		}
 	}
 
@@ -672,8 +796,23 @@ impl Daemon {
 		}
 		let key: CarlyKey = (client.conn.identity.actor(), client.key.window.clone());
 		let tx = client.conn.tx.clone();
+		let client_version = client.conn.version;
 		match request {
 			VoiceRequest::Start { mut voice } => {
+				if let Err(error) = check_voice_protocol_version(client_version) {
+					tracing::warn!(
+						client = from,
+						client_version,
+						%error,
+						"rejecting Carly live voice call due to protocol mismatch"
+					);
+					send_omp(
+						&tx,
+						id,
+						&OmpReply::Voice(VoiceReply::Event(VoiceBridgeEvent::Ended(Some(error)))),
+					);
+					return;
+				}
 				if !self
 					.agents
 					.carlys
@@ -684,7 +823,7 @@ impl Daemon {
 						&tx,
 						id,
 						&OmpReply::Voice(VoiceReply::Event(VoiceBridgeEvent::Ended(Some(
-							String::from("Carly is not connected on this host yet"),
+							String::from("[carly_not_ready] Carly is not connected on this host yet"),
 						)))),
 					);
 					return;
@@ -698,32 +837,63 @@ impl Daemon {
 						.voice
 						.clone_into(&mut voice);
 				}
-				// Tear down any prior live call on this Carly before starting a fresh peer.
-				self.carly_voice_stop_key(&key, None);
+				// Tear down any prior or stale live call on this Carly before starting
+				// a fresh peer so stale sessions never block subsequent calls.
+				let replaced_other = self
+					.carly_voices
+					.active
+					.get(&key)
+					.is_some_and(|existing| existing.holder != (from, id));
+				self.carly_voice_stop_key(
+					&key,
+					replaced_other.then(|| String::from("Replaced by a new live voice call")),
+				);
 				self.carly_voices.next_id += 1;
 				let bridge_id = self.carly_voices.next_id;
-				let notes = Arc::clone(&self.notes);
+				let notes_open = Arc::clone(&self.notes);
+				let open_key = key.clone();
+				let notes_fail = Arc::clone(&self.notes);
 				let fail_key = key.clone();
-				let peer = Arc::new(HeadlessVoicePeer::new(tx.clone(), id, move |error| {
-					notes.send(Note::CarlyVoice(BridgeNote::Failed {
-						key: fail_key.clone(),
-						id: bridge_id,
-						error,
-					}));
-				}));
+				let peer = Arc::new(HeadlessVoicePeer::new(
+					tx.clone(),
+					id,
+					move || {
+						notes_open.send(Note::CarlyVoice(BridgeNote::Opened {
+							key: open_key.clone(),
+							id:  bridge_id,
+						}));
+					},
+					move |error| {
+						notes_fail.send(Note::CarlyVoice(BridgeNote::Failed {
+							key: fail_key.clone(),
+							id:  bridge_id,
+							error,
+						}));
+					},
+				));
 				let entry = BridgeEntry {
 					id: bridge_id,
 					holder: (from, id),
 					tx,
 					voice,
+					phase: HandshakePhase::CreatingOffer,
+					started_at: Instant::now(),
+					watchdog: None,
 					peer: Arc::clone(&peer),
 				};
+				tracing::info!(
+					bridge_id,
+					client = from,
+					client_version,
+					phase = HandshakePhase::CreatingOffer.label(),
+					"starting Carly headless live voice bridge"
+				);
 				entry.send_event(VoiceBridgeEvent::Phase(String::from("connecting")));
 				self.carly_voices.active.insert(key.clone(), entry);
 
 				let notes = Arc::clone(&self.notes);
 				stencil_os::io(Qos::Interactive).spawn(async move {
-					let offer = Box::pin(peer.create_offer()).await;
+					let offer = peer.create_offer_with_timeout(OFFER_TIMEOUT).await;
 					notes.send(Note::CarlyVoice(BridgeNote::Offered {
 						key,
 						id: bridge_id,
@@ -763,8 +933,8 @@ impl Daemon {
 					.get(&key)
 					.is_some_and(|entry| entry.holder == (from, id));
 				if matches {
-					if let Some(entry) = self.carly_voices.active.remove(&key) {
-						entry.close_peer();
+					if let Some(mut entry) = self.carly_voices.active.remove(&key) {
+						entry.teardown();
 						if let Some(hosted) = self.agents.carlys.get(&key) {
 							hosted.worker.send(tern_carly::remote::Request::VoiceStop);
 						}
@@ -799,11 +969,18 @@ impl Daemon {
 				}
 				match offer {
 					Ok(sdp_offer) => {
-						let Some(entry) = self.carly_voices.active.get(&key) else {
-							return;
+						let (holder_client, voice) = {
+							let Some(entry) = self.carly_voices.active.get_mut(&key) else {
+								return;
+							};
+							entry.arm_watchdog(
+								key.clone(),
+								HandshakePhase::AwaitingSdpAnswer,
+								SDP_ANSWER_TIMEOUT,
+								Arc::clone(&self.notes),
+							);
+							(entry.holder.0, entry.voice.clone())
 						};
-						let holder_client = entry.holder.0;
-						let voice = entry.voice.clone();
 						if let Some(hosted) = self
 							.agents
 							.carlys
@@ -813,19 +990,67 @@ impl Daemon {
 							hosted
 								.worker
 								.send(tern_carly::remote::Request::VoiceConnect { sdp_offer, voice });
-						} else if let Some(entry) = self.carly_voices.active.remove(&key) {
-							entry.close_peer();
+						} else if let Some(mut entry) = self.carly_voices.active.remove(&key) {
+							entry.teardown();
 							entry.send_event(VoiceBridgeEvent::Ended(Some(String::from(
-								"Carly session closed before voice connected",
+								"[awaiting_sdp_answer] Carly session closed before voice connected",
 							))));
 						}
 					},
 					Err(error) => {
-						if let Some(entry) = self.carly_voices.active.remove(&key) {
-							entry.close_peer();
+						if let Some(mut entry) = self.carly_voices.active.remove(&key) {
+							tracing::warn!(
+								bridge_id = entry.id,
+								phase = entry.phase.label(),
+								elapsed_ms = entry.started_at.elapsed().as_millis(),
+								%error,
+								"Carly live voice offer failed"
+							);
+							entry.teardown();
 							entry.send_event(VoiceBridgeEvent::Ended(Some(error)));
 						}
 					},
+				}
+			},
+			BridgeNote::Opened { key, id } => {
+				if let Some(entry) = self
+					.carly_voices
+					.active
+					.get_mut(&key)
+					.filter(|entry| entry.id == id)
+				{
+					entry.phase = HandshakePhase::Open;
+					entry.cancel_watchdog();
+					tracing::info!(
+						bridge_id = entry.id,
+						elapsed_ms = entry.started_at.elapsed().as_millis(),
+						"Carly headless live voice bridge connected"
+					);
+				}
+			},
+			BridgeNote::Timeout { key, id, phase } => {
+				let stalled = self
+					.carly_voices
+					.active
+					.get(&key)
+					.is_some_and(|entry| entry.id == id && entry.phase == phase);
+				if !stalled {
+					return;
+				}
+				if let Some(mut entry) = self.carly_voices.active.remove(&key) {
+					let error = phase.timeout_error(phase.timeout());
+					tracing::warn!(
+						bridge_id = entry.id,
+						phase = phase.label(),
+						elapsed_ms = entry.started_at.elapsed().as_millis(),
+						%error,
+						"Carly headless live voice handshake timed out; tearing down stale session"
+					);
+					entry.teardown();
+					if let Some(hosted) = self.agents.carlys.get(&key) {
+						hosted.worker.send(tern_carly::remote::Request::VoiceStop);
+					}
+					entry.send_event(VoiceBridgeEvent::Ended(Some(error)));
 				}
 			},
 			BridgeNote::Failed { key, id, error } => {
@@ -837,12 +1062,20 @@ impl Daemon {
 				if !current {
 					return;
 				}
-				if let Some(entry) = self.carly_voices.active.remove(&key) {
-					entry.close_peer();
+				if let Some(mut entry) = self.carly_voices.active.remove(&key) {
+					let diagnostic = format!("[{}] {error}", entry.phase.label());
+					tracing::warn!(
+						bridge_id = entry.id,
+						phase = entry.phase.label(),
+						elapsed_ms = entry.started_at.elapsed().as_millis(),
+						%diagnostic,
+						"Carly headless live voice bridge failed"
+					);
+					entry.teardown();
 					if let Some(hosted) = self.agents.carlys.get(&key) {
 						hosted.worker.send(tern_carly::remote::Request::VoiceStop);
 					}
-					entry.send_event(VoiceBridgeEvent::Ended(Some(error)));
+					entry.send_event(VoiceBridgeEvent::Ended(Some(diagnostic)));
 				}
 			},
 		}
@@ -850,9 +1083,23 @@ impl Daemon {
 
 	/// Applies the SDP answer returned by Carly's `omp` `live_connect`.
 	pub(super) fn carly_voice_answer(&mut self, key: &CarlyKey, sdp: String) {
-		let Some(entry) = self.carly_voices.active.get(key) else {
+		let Some(entry) = self.carly_voices.active.get_mut(key) else {
 			return;
 		};
+		if entry.phase != HandshakePhase::AwaitingSdpAnswer {
+			tracing::debug!(
+				bridge_id = entry.id,
+				phase = entry.phase.label(),
+				"ignoring stale SDP answer for Carly live voice bridge"
+			);
+			return;
+		}
+		entry.arm_watchdog(
+			key.clone(),
+			HandshakePhase::ConnectingPeer,
+			PEER_CONNECT_TIMEOUT,
+			Arc::clone(&self.notes),
+		);
 		let peer = Arc::clone(&entry.peer);
 		let id = entry.id;
 		let key = key.clone();
@@ -868,8 +1115,8 @@ impl Daemon {
 	/// holder, tearing down the headless peer when `omp` ends the call.
 	pub(super) fn carly_voice_event(&mut self, key: &CarlyKey, event: VoiceBridgeEvent) {
 		if matches!(event, VoiceBridgeEvent::Ended(_)) {
-			if let Some(entry) = self.carly_voices.active.remove(key) {
-				entry.close_peer();
+			if let Some(mut entry) = self.carly_voices.active.remove(key) {
+				entry.teardown();
 				entry.send_event(event);
 			}
 		} else if let Some(entry) = self.carly_voices.active.get(key) {
@@ -880,8 +1127,8 @@ impl Daemon {
 	/// Stops any active voice bridge for `key`, telling Carly's worker to stop
 	/// and optionally notifying the calling client.
 	pub(super) fn carly_voice_stop_key(&mut self, key: &CarlyKey, notify: Option<String>) {
-		if let Some(entry) = self.carly_voices.active.remove(key) {
-			entry.close_peer();
+		if let Some(mut entry) = self.carly_voices.active.remove(key) {
+			entry.teardown();
 			if let Some(hosted) = self.agents.carlys.get(key) {
 				hosted.worker.send(tern_carly::remote::Request::VoiceStop);
 			}
@@ -908,5 +1155,76 @@ impl Daemon {
 		for key in keys {
 			self.carly_voice_stop_key(&key, notify.clone());
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn voice_protocol_version_check_surfaces_mismatch_immediately() {
+		let err = check_voice_protocol_version(MIN_VOICE_PROTOCOL_LEVEL.saturating_sub(1))
+			.expect_err("older protocol level must fail immediately");
+		assert!(err.contains("[protocol_mismatch]"), "{err}");
+		assert!(err.contains(&MIN_VOICE_PROTOCOL_LEVEL.to_string()), "{err}");
+
+		assert!(check_voice_protocol_version(MIN_VOICE_PROTOCOL_LEVEL).is_ok());
+		assert!(check_voice_protocol_version(crate::daemon::wire::VERSION).is_ok());
+	}
+
+	#[test]
+	fn handshake_phase_timeouts_report_explicit_diagnostics() {
+		let offer = HandshakePhase::CreatingOffer.timeout_error(OFFER_TIMEOUT);
+		assert!(offer.contains("[creating_offer]"), "{offer}");
+		let answer = HandshakePhase::AwaitingSdpAnswer.timeout_error(SDP_ANSWER_TIMEOUT);
+		assert!(answer.contains("[awaiting_sdp_answer]"), "{answer}");
+		let peer = HandshakePhase::ConnectingPeer.timeout_error(PEER_CONNECT_TIMEOUT);
+		assert!(peer.contains("[connecting_peer]"), "{peer}");
+	}
+
+	#[test]
+	fn bridge_timeout_and_failure_cleanly_teardown_and_unblock_subsequent_calls() {
+		let rt = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		rt.block_on(async {
+			let budget = crate::daemon::outbox::Budget::default();
+			let (outbox, _inbox) = budget.channel();
+			let opened = Arc::new(AtomicBool::new(false));
+			let failed = Arc::new(Mutex::new(None::<String>));
+			let opened_c = Arc::clone(&opened);
+			let failed_c = Arc::clone(&failed);
+
+			let peer = Arc::new(HeadlessVoicePeer::new(
+				outbox.clone(),
+				1,
+				move || {
+					opened_c.store(true, Ordering::Release);
+				},
+				move |err| {
+					*failed_c.lock() = Some(err);
+				},
+			));
+
+			// Closing a peer cleanly transitions signal to Closed and is idempotent,
+			// ensuring dropped/timed-out peers never leak tasks or block subsequent calls.
+			peer.report_failure(String::from("simulated peer drop"));
+			assert_eq!(failed.lock().as_deref(), Some("simulated peer drop"));
+			peer.close().await;
+			peer.close().await;
+			assert!(matches!(*peer.signal_tx.borrow(), PeerSignal::Closed));
+
+			// A subsequent peer starts cleanly after the prior peer was torn down.
+			let peer2 = Arc::new(HeadlessVoicePeer::new(outbox, 2, || {}, |_| {}));
+			let offer = peer2
+				.create_offer_with_timeout(Duration::from_secs(5))
+				.await
+				.expect("fresh peer creates SDP offer cleanly after prior teardown");
+			assert!(offer.contains("m=audio"), "{offer}");
+			peer2.close().await;
+			assert!(matches!(*peer2.signal_tx.borrow(), PeerSignal::Closed));
+		});
 	}
 }

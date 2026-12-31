@@ -934,7 +934,10 @@ fn ask_carly(app: &mut Tern, prompt: &str, shared_text: &str, image_paths: &[Str
 		prompt.trim().to_owned()
 	};
 
-	match super::carly::ask_from_overlay(app, text, attached) {
+	let raw_ctx = stencil_platform::android_bridge::overlay_capture_context_json();
+	let target = parse_overlay_context_target(&raw_ctx, Some(prompt));
+
+	match super::carly::ask_from_overlay_with_target(app, text, attached, target) {
 		Ok(turn_id) => {
 			app.phone_ui.overlay.active_turn = Some(turn_id);
 			app.phone_ui.overlay.last_reply.clear();
@@ -1177,6 +1180,65 @@ fn mime_for_path(path: &str) -> &'static str {
 	}
 }
 
+/// Parses the JSON emitted by Android `OverlayActionsHelper.buildContextJson`
+/// into a structured [`tern_carly::ContextTarget`]. Fails closed (`None`) when
+/// the device is locked, JSON is malformed, or all contextual fields are empty.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub(super) fn parse_overlay_context_target(
+	raw_json: &str,
+	prompt_hint: Option<&str>,
+) -> Option<tern_carly::ContextTarget> {
+	let trimmed = raw_json.trim();
+	if trimmed.is_empty() {
+		return None;
+	}
+	let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+	if v.get("locked").and_then(serde_json::Value::as_bool) == Some(true) {
+		return None;
+	}
+	let str_field = |key: &str| {
+		v.get(key)
+			.and_then(serde_json::Value::as_str)
+			.map(str::trim)
+			.unwrap_or_default()
+			.to_owned()
+	};
+	let source_app = str_field("packageName");
+	let mut window_title = str_field("windowTitle");
+	let target_label = str_field("targetLabel");
+	if window_title.is_empty() && !target_label.is_empty() {
+		window_title = target_label;
+	} else if !window_title.is_empty()
+		&& !target_label.is_empty()
+		&& !window_title.eq_ignore_ascii_case(&target_label)
+	{
+		window_title = format!("{window_title} · {target_label}");
+	}
+	let focused_snippet = str_field("focusedText");
+	let pane_id = v
+		.get("targetPaneId")
+		.and_then(serde_json::Value::as_u64)
+		.filter(|&id| id > 0);
+	if source_app.is_empty()
+		&& window_title.is_empty()
+		&& focused_snippet.is_empty()
+		&& pane_id.is_none()
+	{
+		return None;
+	}
+	let action_hint = prompt_hint
+		.map(str::trim)
+		.filter(|s| !s.is_empty() && tern_carly::prompt::canonical_action_hint(s) != "custom")
+		.map(str::to_owned);
+	Some(tern_carly::ContextTarget {
+		source_app,
+		window_title,
+		focused_snippet,
+		pane_id,
+		action_hint,
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1200,5 +1262,30 @@ mod tests {
 		let (clean, marker) = split_spotlight_marker(raw);
 		assert_eq!(clean, "Нашла расхождение.");
 		assert!(marker.is_none());
+	}
+
+	#[test]
+	fn parses_android_overlay_context_json_and_fails_closed_when_locked() {
+		let json = r#"{"packageName":"com.radolyn.ayugram","windowTitle":"G2 Dev","focusedText":"Проверь 2x тап","timestampMs":1700000000000,"locked":false,"hasScreenshot":true,"targetPaneId":14,"targetLabel":"Astra"}"#;
+		let target = parse_overlay_context_target(json, Some("объясни")).expect("parsed target");
+		assert_eq!(target.source_app, "com.radolyn.ayugram");
+		assert_eq!(target.window_title, "G2 Dev · Astra");
+		assert_eq!(target.focused_snippet, "Проверь 2x тап");
+		assert_eq!(target.pane_id, Some(14));
+		assert_eq!(target.action_hint.as_deref(), Some("объясни"));
+
+		// Free-form prompt is not misclassified as a canonical action_hint.
+		let free = parse_overlay_context_target(json, Some("Что это за ошибка?")).unwrap();
+		assert_eq!(free.action_hint, None);
+
+		// Locked phone MUST fail closed even if payload carries text.
+		let locked = r#"{"packageName":"com.radolyn.ayugram","windowTitle":"Secret","focusedText":"Private","locked":true,"targetPaneId":14,"targetLabel":"Astra"}"#;
+		assert_eq!(parse_overlay_context_target(locked, Some("объясни")), None);
+
+		// Empty / malformed payloads return None.
+		let empty = r#"{"packageName":"","windowTitle":"","focusedText":"","locked":false,"targetPaneId":0,"targetLabel":""}"#;
+		assert_eq!(parse_overlay_context_target(empty, None), None);
+		assert_eq!(parse_overlay_context_target("", None), None);
+		assert_eq!(parse_overlay_context_target("{bad", None), None);
 	}
 }

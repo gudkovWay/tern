@@ -20,6 +20,237 @@ impl TaskId {
 	pub const NEW: Self = Self(u32::MAX);
 }
 
+/// A store-local durable delegation id; `NEW` requests allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DelegationId(pub u32);
+
+impl DelegationId {
+	/// The sentinel for inserting a new delegation rather than replacing one.
+	pub const NEW: Self = Self(u32::MAX);
+}
+
+impl std::fmt::Display for DelegationId {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}", self.0)
+	}
+}
+
+/// The four G2-ready lifecycle states of a durable delegated task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationState {
+	/// The target session is actively working on the delegation.
+	Working,
+	/// The target session is blocked on owner input or requires verification.
+	NeedsInput,
+	/// The target session or its verification failed.
+	Failed,
+	/// The delegation completed and its `done_criteria` was verified.
+	Done,
+}
+
+impl DelegationState {
+	/// Whether no further background polling is needed for this state.
+	pub const fn is_terminal(self) -> bool {
+		matches!(self, Self::Failed | Self::Done)
+	}
+
+	/// Short Russian status label suitable for G2 HUD and notifications.
+	pub const fn label_ru(self) -> &'static str {
+		match self {
+			Self::Working => "Работает",
+			Self::NeedsInput => "Нужен ответ",
+			Self::Failed => "Проверка упала",
+			Self::Done => "Готово",
+		}
+	}
+
+	/// Parses a snake_case or friendly state string.
+	pub fn parse(raw: &str) -> Result<Self, ScheduleError> {
+		match raw.trim().to_ascii_lowercase().as_str() {
+			"working" | "running" => Ok(Self::Working),
+			"needs_input" | "needsinput" | "waiting" | "blocked" => Ok(Self::NeedsInput),
+			"failed" | "error" => Ok(Self::Failed),
+			"done" | "completed" => Ok(Self::Done),
+			other => Err(invalid(format!(
+				"unknown delegation state `{other}` (expected working, needs_input, failed, or done)"
+			))),
+		}
+	}
+}
+
+/// Where a delegation originated, so opening its completion notification can
+/// jump back to the original pane/context.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DelegationContext {
+	/// Originating pane id in Tern, if any.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pane_id:      Option<u64>,
+	/// Window key that owns the delegation.
+	#[serde(default)]
+	pub window_key:   String,
+	/// Human-readable Tern session name, if known.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_name: Option<String>,
+	/// Origin surface (`"call"`, `"g2_ptt"`, `"overlay"`, `"chat"`).
+	#[serde(default)]
+	pub origin:       String,
+}
+
+/// A durable Dots-grade delegated task that survives call hangup, phone screen
+/// lock, and daemon restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationTask {
+	/// Store-local id, or `DelegationId::NEW` when inserting.
+	pub id:                  DelegationId,
+	/// Stable target session identifier (ACP/OMP session handle or pane id).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target_session_id:   Option<String>,
+	/// Resolved Tern pane id for the target agent session, if attached.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target_pane:         Option<u64>,
+	/// Human-readable target label (e.g. `"Astra"`, `"AGY · G2"`).
+	pub target_label:        String,
+	/// Concise goal of the delegation.
+	pub goal:                String,
+	/// Explicit verification condition that must pass before `Done` is allowed.
+	#[serde(default)]
+	pub done_criteria:       String,
+	/// When the delegation was created.
+	pub created_at:          Timestamp,
+	/// When the target session was last checked.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_checked_at:     Option<Timestamp>,
+	/// Current lifecycle state (`Working | NeedsInput | Failed | Done`).
+	pub state:               DelegationState,
+	/// Last state for which a transition notification was emitted (or entered
+	/// `Working` to re-arm subsequent transitions).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_notified_state: Option<DelegationState>,
+	/// Whether `done_criteria` has been explicitly verified.
+	#[serde(default)]
+	pub verified:            bool,
+	/// Latest concise G2-ready status summary.
+	#[serde(default)]
+	pub summary:             String,
+	/// Originating pane/window context for jumping back on notification tap.
+	#[serde(default)]
+	pub source_context:      DelegationContext,
+}
+
+/// A single deduplicated notification emitted on a delegation state transition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationNotification {
+	/// The delegation id.
+	pub id:             DelegationId,
+	/// Target agent label.
+	pub target_label:   String,
+	/// Target agent pane id, if known.
+	pub target_pane:    Option<u64>,
+	/// New actionable state (`NeedsInput`, `Failed`, or `Done`).
+	pub state:          DelegationState,
+	/// Concise G2-ready summary (single-line, bounded).
+	pub summary:        String,
+	/// Originating context for jumping back to the pane.
+	pub source_context: DelegationContext,
+}
+
+impl DelegationNotification {
+	/// Formats a concise single-line G2-ready notification without raw log spam.
+	pub fn format_g2(&self) -> String {
+		let summary = sanitize_single_line(&self.summary, 140);
+		if summary.is_empty() {
+			format!("{} · {}", self.target_label, self.state.label_ru())
+		} else {
+			format!("{} · {}: {summary}", self.target_label, self.state.label_ru())
+		}
+	}
+
+	/// Pane to jump to when the user opens this notification.
+	pub const fn jump_pane(&self) -> Option<u64> {
+		match self.source_context.pane_id {
+			Some(pane) => Some(pane),
+			None => self.target_pane,
+		}
+	}
+}
+
+fn sanitize_single_line(text: &str, max_chars: usize) -> String {
+	let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+	if collapsed.chars().count() <= max_chars {
+		return collapsed;
+	}
+	let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+	out.push('…');
+	out
+}
+
+impl DelegationTask {
+	/// Validates required fields before persisting.
+	pub fn validate(&self) -> Result<(), ScheduleError> {
+		if self.target_label.trim().is_empty() {
+			return Err(invalid("delegation target_label must not be blank"));
+		}
+		if self.goal.trim().is_empty() {
+			return Err(invalid("delegation goal must not be blank"));
+		}
+		Ok(())
+	}
+
+	/// Applies a state observation or update, enforcing the no-fake-Done rule
+	/// and returning at most one notification per actionable state transition.
+	pub fn apply_update(
+		&mut self,
+		next: DelegationState,
+		summary: Option<String>,
+		verified: bool,
+		now: Timestamp,
+	) -> Result<Option<DelegationNotification>, ScheduleError> {
+		let effective_verified = self.verified || verified;
+		if next == DelegationState::Done
+			&& !self.done_criteria.trim().is_empty()
+			&& !effective_verified
+		{
+			return Err(invalid(
+				"cannot mark delegation Done before done_criteria is verified",
+			));
+		}
+		self.last_checked_at = Some(now);
+		self.verified = effective_verified;
+		if let Some(summary) = summary {
+			let clean = sanitize_single_line(&summary, 240);
+			if !clean.is_empty() {
+				self.summary = clean;
+			}
+		}
+		if next == DelegationState::Working {
+			if self.state != DelegationState::Working {
+				self.last_notified_state = Some(DelegationState::Working);
+			}
+			self.state = DelegationState::Working;
+			return Ok(None);
+		}
+		self.state = next;
+		if self.last_notified_state == Some(next) {
+			return Ok(None);
+		}
+		self.last_notified_state = Some(next);
+		let body = if self.summary.is_empty() {
+			self.goal.clone()
+		} else {
+			self.summary.clone()
+		};
+		Ok(Some(DelegationNotification {
+			id:             self.id,
+			target_label:   self.target_label.clone(),
+			target_pane:    self.target_pane,
+			state:          next,
+			summary:        sanitize_single_line(&body, 160),
+			source_context: self.source_context.clone(),
+		}))
+	}
+}
+
 /// Weekday bits, Monday at bit zero and Sunday at bit six.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Days(pub u8);
@@ -407,8 +638,12 @@ fn heartbeat() -> Task {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Definitions {
 	#[serde(default = "first_id")]
-	next_id: u32,
-	tasks:   Vec<Task>,
+	next_id:            u32,
+	tasks:              Vec<Task>,
+	#[serde(default = "first_id")]
+	next_delegation_id: u32,
+	#[serde(default)]
+	delegations:        Vec<DelegationTask>,
 }
 
 const fn first_id() -> u32 {
@@ -417,7 +652,12 @@ const fn first_id() -> u32 {
 
 impl Default for Definitions {
 	fn default() -> Self {
-		Self { next_id: 1, tasks: vec![heartbeat()] }
+		Self {
+			next_id:            1,
+			tasks:              vec![heartbeat()],
+			next_delegation_id: 1,
+			delegations:        Vec::new(),
+		}
 	}
 }
 
@@ -458,6 +698,10 @@ pub enum Op {
 	Record(TaskId, Run),
 	/// [`Schedule::set_state`].
 	SetState(TaskId, Value),
+	/// [`Schedule::upsert_delegation`], with the id the mirror gave it.
+	UpsertDelegation(DelegationTask),
+	/// [`Schedule::remove_delegation`].
+	RemoveDelegation(DelegationId),
 }
 
 /// A schedule's definitions and runtime state, as the host sends them to a
@@ -651,6 +895,17 @@ impl Schedule {
 			Op::Defer(id, until) => self.defer(id, until),
 			Op::Record(id, run) => self.record(id, run),
 			Op::SetState(id, value) => self.set_state(id, value),
+			Op::UpsertDelegation(mut delegation) => {
+				self.refresh(true)?;
+				if self.defs.delegations.iter().any(|item| {
+					item.id == delegation.id
+						&& item.source_context.window_key != delegation.source_context.window_key
+				}) {
+					delegation.id = DelegationId::NEW;
+				}
+				self.put_delegation(delegation, true).map(drop)
+			},
+			Op::RemoveDelegation(id) => self.remove_delegation(id),
 		}
 	}
 
@@ -678,6 +933,7 @@ impl Schedule {
 		let mut triggers = Vec::new();
 		if let Some((mut defs, defs_stamp)) = changes.defs {
 			defs.tasks.sort_by_key(|task| task.id);
+			defs.delegations.sort_by_key(|item| item.id);
 			if !defs.tasks.iter().any(|task| task.id == TaskId(0)) {
 				defs.tasks.insert(0, heartbeat());
 			}
@@ -839,6 +1095,155 @@ impl Schedule {
 	/// The current task definitions, including built-in heartbeat zero.
 	pub fn tasks(&self) -> &[Task] {
 		&self.defs.tasks
+	}
+
+	/// Every persisted durable delegation, sorted by id.
+	pub fn delegations(&self) -> &[DelegationTask] {
+		&self.defs.delegations
+	}
+
+	/// Non-terminal durable delegations (`Working` or `NeedsInput`).
+	pub fn active_delegations(&self) -> Vec<DelegationTask> {
+		self
+			.defs
+			.delegations
+			.iter()
+			.filter(|item| !item.state.is_terminal())
+			.cloned()
+			.collect()
+	}
+
+	/// Looks up one durable delegation by id.
+	pub fn delegation(&self, id: DelegationId) -> Option<&DelegationTask> {
+		self.defs.delegations.iter().find(|item| item.id == id)
+	}
+
+	/// Finds an active delegation matching a target pane, session id, or label.
+	pub fn find_active_delegation(
+		&self,
+		target_pane: Option<u64>,
+		target_session_id: Option<&str>,
+		target_label: &str,
+	) -> Option<&DelegationTask> {
+		let wanted_session = target_session_id
+			.map(str::trim)
+			.filter(|s| !s.is_empty());
+		let wanted_label = target_label.trim().to_ascii_lowercase();
+		self.defs.delegations.iter().find(|item| {
+			if item.state.is_terminal() {
+				return false;
+			}
+			if let (Some(a), Some(b)) = (target_pane, item.target_pane)
+				&& a == b
+			{
+				return true;
+			}
+			if let (Some(a), Some(b)) = (wanted_session, item.target_session_id.as_deref())
+				&& a.eq_ignore_ascii_case(b.trim())
+			{
+				return true;
+			}
+			!wanted_label.is_empty() && item.target_label.trim().to_ascii_lowercase() == wanted_label
+		})
+	}
+
+	/// Inserts `DelegationId::NEW` or updates an existing durable delegation
+	/// atomically in `schedule.json`.
+	pub fn upsert_delegation(
+		&mut self,
+		delegation: DelegationTask,
+	) -> Result<DelegationId, ScheduleError> {
+		self.refresh(true)?;
+		self.put_delegation(delegation, false)
+	}
+
+	fn put_delegation(
+		&mut self,
+		mut delegation: DelegationTask,
+		free: bool,
+	) -> Result<DelegationId, ScheduleError> {
+		delegation.validate()?;
+		let taken = self
+			.defs
+			.delegations
+			.iter()
+			.any(|item| item.id == delegation.id);
+		if delegation.id == DelegationId::NEW || (free && !taken) {
+			if self.defs.delegations.len() >= 100 {
+				return Err(invalid("at most 100 durable delegations may be stored"));
+			}
+			let high = self
+				.defs
+				.delegations
+				.iter()
+				.map(|item| item.id.0)
+				.max()
+				.unwrap_or(0);
+			if delegation.id == DelegationId::NEW {
+				let id = self.defs.next_delegation_id.max(high.saturating_add(1));
+				if id == u32::MAX {
+					return Err(invalid("delegation ids exhausted"));
+				}
+				delegation.id = DelegationId(id);
+			}
+			self.defs.next_delegation_id = self.defs.next_delegation_id.max(delegation.id.0 + 1);
+		} else if !taken {
+			return Err(invalid(format!("missing delegation #{}", delegation.id.0)));
+		}
+		let id = delegation.id;
+		self.journal(|| Op::UpsertDelegation(delegation.clone()));
+		if let Some(target) = self
+			.defs
+			.delegations
+			.iter_mut()
+			.find(|item| item.id == id)
+		{
+			*target = delegation;
+		} else {
+			self.defs.delegations.push(delegation);
+		}
+		self.defs.delegations.sort_by_key(|item| item.id);
+		self.save_defs()?;
+		Ok(id)
+	}
+
+	/// Transitions delegation `id`, persisting the updated state and returning
+	/// at most one notification per actionable state transition.
+	pub fn update_delegation(
+		&mut self,
+		id: DelegationId,
+		next: DelegationState,
+		summary: Option<String>,
+		verified: bool,
+		now: Timestamp,
+	) -> Result<Option<DelegationNotification>, ScheduleError> {
+		self.refresh(true)?;
+		let Some(pos) = self
+			.defs
+			.delegations
+			.iter()
+			.position(|item| item.id == id)
+		else {
+			return Err(invalid(format!("missing delegation #{}", id.0)));
+		};
+		let mut updated = self.defs.delegations[pos].clone();
+		let notification = updated.apply_update(next, summary, verified, now)?;
+		self.journal(|| Op::UpsertDelegation(updated.clone()));
+		self.defs.delegations[pos] = updated;
+		self.save_defs()?;
+		Ok(notification)
+	}
+
+	/// Removes a persisted durable delegation.
+	pub fn remove_delegation(&mut self, id: DelegationId) -> Result<(), ScheduleError> {
+		self.refresh(true)?;
+		let before = self.defs.delegations.len();
+		self.defs.delegations.retain(|item| item.id != id);
+		if self.defs.delegations.len() == before {
+			return Err(invalid(format!("missing delegation #{}", id.0)));
+		}
+		self.journal(|| Op::RemoveDelegation(id));
+		self.save_defs()
 	}
 
 	/// The last ten runs of a task, newest first, including deleted tasks'
@@ -1768,5 +2173,133 @@ mod tests {
 		assert!(Lease::take(&path).unwrap().is_none());
 		drop(held);
 		assert!(Lease::take(&path).unwrap().is_some());
+	}
+
+	fn sample_delegation(created_at: Timestamp) -> DelegationTask {
+		DelegationTask {
+			id:                  DelegationId::NEW,
+			target_session_id:   Some(String::from("omp:astra-g2")),
+			target_pane:         Some(42),
+			target_label:        String::from("Astra"),
+			goal:                String::from("Проверить возврат после закрытия меню G2"),
+			done_criteria:       String::from("Прогон тестов lens.test.ts без ошибок"),
+			created_at,
+			last_checked_at:     None,
+			state:               DelegationState::Working,
+			last_notified_state: None,
+			verified:            false,
+			summary:             String::new(),
+			source_context:      DelegationContext {
+				pane_id:      Some(7),
+				window_key:   String::from("main"),
+				session_name: Some(String::from("Default")),
+				origin:       String::from("call"),
+			},
+		}
+	}
+
+	#[test]
+	fn durable_delegation_persists_across_reload_and_dedups_notifications() {
+		let dir = tempfile::tempdir().unwrap();
+		let defs = dir.path().join("schedule.json");
+		let runs = dir.path().join("runs.json");
+		let t0 = now().timestamp();
+		let t1 = t0.checked_add(SignedDuration::from_mins(1)).unwrap();
+		let t2 = t0.checked_add(SignedDuration::from_mins(2)).unwrap();
+		let t3 = t0.checked_add(SignedDuration::from_mins(3)).unwrap();
+		let t4 = t0.checked_add(SignedDuration::from_mins(4)).unwrap();
+
+		let mut store = Schedule::load(&defs, &runs);
+		let id = store.upsert_delegation(sample_delegation(t0)).unwrap();
+
+		// Working never emits a notification.
+		assert!(
+			store
+				.update_delegation(id, DelegationState::Working, Some("In progress".into()), false, t1)
+				.unwrap()
+				.is_none()
+		);
+
+		// First transition Working -> NeedsInput emits exactly 1 notification with source_context.
+		let note = store
+			.update_delegation(
+				id,
+				DelegationState::NeedsInput,
+				Some("Уточните приоритет экрана".into()),
+				false,
+				t2,
+			)
+			.unwrap()
+			.expect("transition to NeedsInput must notify once");
+		assert_eq!(note.state, DelegationState::NeedsInput);
+		assert_eq!(note.jump_pane(), Some(7));
+		assert!(note.format_g2().contains("Astra · Нужен ответ"));
+
+		// Reloading from disk (simulating call hangup + daemon restart) preserves state & dedup!
+		let mut reloaded = Schedule::load(&defs, &runs);
+		let persisted = reloaded.delegation(id).expect("delegation survives reload");
+		assert_eq!(persisted.state, DelegationState::NeedsInput);
+		assert_eq!(persisted.last_notified_state, Some(DelegationState::NeedsInput));
+		assert_eq!(persisted.source_context.pane_id, Some(7));
+
+		// Repeating NeedsInput after reload MUST NOT emit a duplicate notification.
+		assert!(
+			reloaded
+				.update_delegation(
+					id,
+					DelegationState::NeedsInput,
+					Some("Всё ещё ждёт ответа".into()),
+					false,
+					t3,
+				)
+				.unwrap()
+				.is_none()
+		);
+
+		// Verified completion Working/NeedsInput -> Done emits exactly 1 notification.
+		let done_note = reloaded
+			.update_delegation(
+				id,
+				DelegationState::Done,
+				Some("lens.test.ts: 12 passed".into()),
+				true,
+				t4,
+			)
+			.unwrap()
+			.expect("transition to verified Done must notify once");
+		assert_eq!(done_note.state, DelegationState::Done);
+		assert!(done_note.format_g2().contains("Готово"));
+
+		// Repeating Done MUST NOT re-notify.
+		assert!(
+			reloaded
+				.update_delegation(id, DelegationState::Done, Some("still done".into()), true, t4)
+				.unwrap()
+				.is_none()
+		);
+		assert!(reloaded.active_delegations().is_empty());
+	}
+
+	#[test]
+	fn delegation_refuses_fake_done_when_verification_did_not_finish() {
+		let mut store = memory();
+		let t0 = now().timestamp();
+		let t1 = t0.checked_add(SignedDuration::from_mins(2)).unwrap();
+		let id = store.upsert_delegation(sample_delegation(t0)).unwrap();
+
+		// Attempting Done with verified=false while done_criteria is set MUST fail!
+		let err = store
+			.update_delegation(
+				id,
+				DelegationState::Done,
+				Some("Кажется готово".into()),
+				false,
+				t1,
+			)
+			.unwrap_err();
+		assert!(err.to_string().contains("done_criteria"), "{err}");
+		let still = store.delegation(id).unwrap();
+		assert_eq!(still.state, DelegationState::Working);
+		assert_eq!(still.last_notified_state, None);
 	}
 }

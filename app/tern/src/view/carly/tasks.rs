@@ -24,7 +24,10 @@ use serde_json::{Value as Json, json};
 use stencil_hash::HashMap;
 #[cfg(native)]
 use tern_carly::schedule::Lease;
-use tern_carly::schedule::{By, Outcome, Run, Schedule, Task, TaskId, When};
+use tern_carly::schedule::{
+	By, DelegationContext, DelegationId, DelegationNotification, DelegationState, DelegationTask,
+	Outcome, Run, Schedule, Task, TaskId, When,
+};
 #[cfg(native)]
 use tern_plugins::{
 	api::json::{from_json, to_json_at},
@@ -1107,6 +1110,13 @@ fn fire(app: &mut Tern, id: TaskId, event: Json) {
 		String::new()
 	};
 	let mut text = prompt;
+	if id == TaskId(0) {
+		let active = store(app).active_delegations();
+		let delegations_block = tern_carly::heartbeat::format_delegations_checklist(&active);
+		if !delegations_block.is_empty() {
+			text.push_str(&delegations_block);
+		}
+	}
 	if let Some(result) = &result {
 		text.push_str(if task.check.is_some() {
 			"\nCheck result: "
@@ -1224,6 +1234,7 @@ pub fn poll(app: &mut Tern) {
 			fire(app, id, json!({"ev":"resume", "since":since}));
 		}
 	}
+	poll_delegations(app);
 }
 
 /// Returns a bounded monotonic wake time for wall-clock scheduling. A window
@@ -1308,7 +1319,14 @@ fn drain_events(app: &mut Tern) {
 
 fn deliver(app: &mut Tern, events: &[Event]) {
 	let mut fired = false;
+	let mut delegation_trigger = false;
 	for event in events {
+		if matches!(
+			event,
+			Event::AgentFinished { .. } | Event::AgentState { .. } | Event::PaneClosed { .. }
+		) {
+			delegation_trigger = true;
+		}
 		let mut payload = match event {
 			Event::Focus { pane, tab } => json!({"pane":lua_id(*pane),"tab":lua_id(*tab)}),
 			Event::PaneCreated { pane } | Event::PaneClosed { pane } => {
@@ -1348,9 +1366,528 @@ fn deliver(app: &mut Tern, events: &[Event]) {
 			fire(app, id, payload.clone());
 		}
 	}
+	if delegation_trigger {
+		poll_delegations(app);
+	}
 	if fired {
 		super::schedule(app);
 	}
+}
+
+/// Parameters for creating a durable delegation task.
+#[derive(Clone, Debug, Default)]
+pub struct CreateDelegation {
+	/// Target agent session handle (ACP/OMP session id or pane id string), if known.
+	pub target_session_id: Option<String>,
+	/// Explicit target Tern pane id, if known.
+	pub target_pane:       Option<u64>,
+	/// Human-readable target label (e.g. `"Astra"`, `"AGY · G2"`).
+	pub target_label:      String,
+	/// Concise goal of the delegation.
+	pub goal:              String,
+	/// Verification condition required before `Done` is permitted.
+	pub done_criteria:     String,
+	/// Optional prompt to send immediately to the target session.
+	pub prompt:            Option<String>,
+	/// Allow spawning a new agent ONLY when no matching live session exists.
+	pub spawn_if_missing:  bool,
+	/// Optional command when spawning a missing agent (e.g. `"omp"`, `"tern acp agy"`).
+	pub command:           Option<String>,
+	/// Optional working directory when spawning a missing agent.
+	pub cwd:               Option<std::path::PathBuf>,
+	/// Originating pane id for jumping back on notification tap.
+	pub source_pane:       Option<u64>,
+	/// Origin surface (`"call"`, `"g2_ptt"`, `"overlay"`, `"chat"`).
+	pub origin:            String,
+}
+
+/// Outcome of creating or reusing a durable delegation.
+#[derive(Clone, Debug)]
+pub struct CreateDelegationResult {
+	/// The persisted delegation record.
+	pub delegation:           DelegationTask,
+	/// True when an existing live agent pane was matched and reused.
+	pub reused_existing_pane: bool,
+	/// True when an existing active delegation matched and was updated instead
+	/// of creating a duplicate.
+	pub reused_delegation:    bool,
+	/// True when a new agent pane had to be spawned (only if no live match existed).
+	pub spawned:              bool,
+	/// True when `prompt` was delivered to the target agent pane.
+	pub dispatched_prompt:    bool,
+	/// Optional status note (e.g. when prompt delivery was skipped or deferred).
+	pub note:                 Option<String>,
+}
+
+/// Resolves an existing live agent pane matching `target_pane`,
+/// `target_session_id`, or `target_label` so Carly NEVER spawns a duplicate
+/// agent when a matching live session already exists.
+pub fn find_matching_agent_pane(
+	session: &crate::session::Session,
+	target_pane: Option<u64>,
+	target_session_id: Option<&str>,
+	target_label: &str,
+) -> Option<u64> {
+	let is_live_agent = |pane: &crate::session::Pane| {
+		pane.is_agent() && !crate::plugins::ops::agents::exited(pane)
+	};
+
+	if let Some(id) = target_pane
+		&& session.pane(id).is_some_and(is_live_agent)
+	{
+		return Some(id);
+	}
+
+	if let Some(sid) = target_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+		if let Ok(id) = sid.parse::<u64>()
+			&& session.pane(id).is_some_and(is_live_agent)
+		{
+			return Some(id);
+		}
+		for pane in &session.panes {
+			if !is_live_agent(pane) {
+				continue;
+			}
+			if let Some(handle) = pane_session_id(pane)
+				&& (handle.eq_ignore_ascii_case(sid)
+					|| handle.ends_with(sid)
+					|| sid.ends_with(&handle))
+			{
+				return Some(pane.id);
+			}
+		}
+	}
+
+	let label = target_label.trim().to_lowercase();
+	if label.is_empty() {
+		return None;
+	}
+	if let Ok(id) = label.parse::<u64>()
+		&& session.pane(id).is_some_and(is_live_agent)
+	{
+		return Some(id);
+	}
+
+	let wants_omp = label.contains("астр") || label.contains("astra") || label.contains("omp");
+	let wants_agy = label.contains("неон")
+		|| label.contains("neon")
+		|| label.contains("agy")
+		|| label.contains("antigravity");
+
+	// First pass: direct title/label/directory/command substring match.
+	for pane in &session.panes {
+		if !is_live_agent(pane) {
+			continue;
+		}
+		let pane_label = pane.label().to_lowercase();
+		let cmd = pane
+			.agent
+			.command
+			.as_deref()
+			.unwrap_or_default()
+			.to_lowercase();
+		let dir = pane.dir.path.to_string_lossy().to_lowercase();
+		if pane_label.contains(&label) || cmd.contains(&label) || dir.contains(&label) {
+			return Some(pane.id);
+		}
+	}
+
+	// Second pass: canonical Astra (OMP) / Neon (AGY) alias match.
+	if wants_omp || wants_agy {
+		for pane in &session.panes {
+			if !is_live_agent(pane) {
+				continue;
+			}
+			let cmd = pane
+				.agent
+				.command
+				.as_deref()
+				.unwrap_or_default()
+				.to_lowercase();
+			let running = pane
+				.commands
+				.running
+				.as_ref()
+				.map(|r| r.line.to_lowercase())
+				.unwrap_or_default();
+			let is_omp = cmd.contains("omp")
+				|| running.contains("omp")
+				|| matches!(
+					pane.session_handle(),
+					Some(crate::session::shell_events::SessionHandle::Omp(_))
+				);
+			let is_agy = cmd.contains("agy")
+				|| running.contains("agy")
+				|| matches!(
+					pane.session_handle(),
+					Some(crate::session::shell_events::SessionHandle::Acp(raw))
+						if raw.to_lowercase().contains("agy")
+				);
+			if (wants_omp && is_omp) || (wants_agy && is_agy) {
+				return Some(pane.id);
+			}
+		}
+	}
+	None
+}
+
+fn pane_session_id(pane: &crate::session::Pane) -> Option<String> {
+	match pane.session_handle() {
+		Some(crate::session::shell_events::SessionHandle::Acp(raw)) => Some(raw.clone()),
+		Some(crate::session::shell_events::SessionHandle::Omp(file)) => Some(file.clone()),
+		None => None,
+	}
+}
+
+/// Creates (or reuses) a durable delegation, binding to a matching live agent
+/// session without ever spawning a duplicate when one already exists.
+pub fn create_delegation(
+	app: &mut Tern,
+	req: CreateDelegation,
+) -> Result<CreateDelegationResult, String> {
+	let target_label = req.target_label.trim().to_owned();
+	let goal = req.goal.trim().to_owned();
+	if target_label.is_empty() {
+		return Err(String::from("target_label: required"));
+	}
+	if goal.is_empty() {
+		return Err(String::from("goal: required"));
+	}
+
+	let matched_pane = find_matching_agent_pane(
+		&app.session,
+		req.target_pane,
+		req.target_session_id.as_deref(),
+		&target_label,
+	);
+	let mut target_pane = matched_pane;
+	let reused_existing_pane = matched_pane.is_some();
+	let mut spawned = false;
+	let mut dispatched_prompt = false;
+	let mut note = None;
+
+	let prompt = req
+		.prompt
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned);
+
+	if let Some(pane_id) = target_pane {
+		if let Some(prompt_text) = &prompt {
+			match crate::plugins::ops::agents::ask(app, pane_id, prompt_text, true) {
+				Ok(()) => dispatched_prompt = true,
+				Err(why) => {
+					note = Some(format!(
+						"Reused live pane {pane_id} without spawning duplicate; prompt not queued: {why}"
+					));
+				},
+			}
+		}
+	} else if req.spawn_if_missing {
+		let prompt_text = prompt.clone().unwrap_or_else(|| goal.clone());
+		let cwd = req.cwd.unwrap_or_else(|| app.session.start_dir());
+		let pane_id =
+			crate::plugins::ops::agents::start(app, cwd, req.command, prompt_text, None, true)?;
+		target_pane = Some(pane_id);
+		spawned = true;
+		dispatched_prompt = true;
+	}
+
+	let target_session_id = req.target_session_id.or_else(|| {
+		target_pane
+			.and_then(|id| app.session.pane(id))
+			.and_then(pane_session_id)
+	});
+
+	let now = stencil_time::clock::now();
+	let source_pane = req.source_pane.or_else(|| app.session.focus_id());
+	let session_name = app
+		.session
+		.spaces
+		.iter()
+		.find(|s| s.id == app.session.space)
+		.map(|s| s.name.clone());
+	let source_context = DelegationContext {
+		pane_id:      source_pane,
+		window_key:   app.session.window_key().to_owned(),
+		session_name,
+		origin:       if req.origin.trim().is_empty() {
+			String::from("chat")
+		} else {
+			req.origin.trim().to_owned()
+		},
+	};
+
+	// Avoid creating duplicate active delegations for the exact same target & goal.
+	let existing = current(app)
+		.find_active_delegation(target_pane, target_session_id.as_deref(), &target_label)
+		.filter(|item| item.goal.eq_ignore_ascii_case(&goal))
+		.cloned();
+	let (mut delegation, reused_delegation) = if let Some(mut prev) = existing {
+		prev.target_pane = target_pane.or(prev.target_pane);
+		if prev.target_session_id.is_none() {
+			prev.target_session_id = target_session_id;
+		}
+		if !req.done_criteria.trim().is_empty() {
+			prev.done_criteria = req.done_criteria.trim().to_owned();
+		}
+		prev.last_checked_at = Some(now);
+		(prev, true)
+	} else {
+		(
+			DelegationTask {
+				id: DelegationId::NEW,
+				target_session_id,
+				target_pane,
+				target_label,
+				goal,
+				done_criteria: req.done_criteria.trim().to_owned(),
+				created_at: now,
+				last_checked_at: Some(now),
+				state: DelegationState::Working,
+				last_notified_state: None,
+				verified: false,
+				summary: String::new(),
+				source_context,
+			},
+			false,
+		)
+	};
+
+	let id = store(app)
+		.upsert_delegation(delegation.clone())
+		.map_err(|why| why.to_string())?;
+	delegation.id = id;
+	flush(app);
+	super::schedule(app);
+
+	Ok(CreateDelegationResult {
+		delegation,
+		reused_existing_pane,
+		reused_delegation,
+		spawned,
+		dispatched_prompt,
+		note,
+	})
+}
+
+/// Lists persisted durable delegations as JSON.
+pub fn list_delegations(app: &Tern, active_only: bool) -> Json {
+	let schedule = current(app);
+	let items: Vec<Json> = schedule
+		.delegations()
+		.iter()
+		.filter(|item| !active_only || !item.state.is_terminal())
+		.map(|item| serde_json::to_value(item).unwrap_or(Json::Null))
+		.collect();
+	Json::Array(items)
+}
+
+/// Inspects a single durable delegation, refreshing its live pane status
+/// without ever faking `Done`.
+pub fn inspect_delegation(app: &mut Tern, id: DelegationId) -> Result<Json, String> {
+	poll_delegation(app, id);
+	let schedule = current(app);
+	let item = schedule
+		.delegation(id)
+		.ok_or_else(|| format!("missing delegation #{}", id.0))?;
+	serde_json::to_value(item).map_err(|why| why.to_string())
+}
+
+/// Updates a durable delegation's state, enforcing no-fake-Done and emitting
+/// at most one notification on actionable state transitions.
+pub fn update_delegation(
+	app: &mut Tern,
+	id: DelegationId,
+	next: DelegationState,
+	summary: Option<String>,
+	verified: bool,
+) -> Result<(DelegationTask, Option<DelegationNotification>), String> {
+	let now = stencil_time::clock::now();
+	let notification = store(app)
+		.update_delegation(id, next, summary, verified, now)
+		.map_err(|why| why.to_string())?;
+	let updated = store(app)
+		.delegation(id)
+		.cloned()
+		.ok_or_else(|| format!("missing delegation #{}", id.0))?;
+	flush(app);
+	if let Some(note) = &notification {
+		super::delegation_alert(app, note);
+	}
+	Ok((updated, notification))
+}
+
+/// Removes a durable delegation by id.
+pub fn remove_delegation(app: &mut Tern, id: DelegationId) -> Result<(), String> {
+	store(app)
+		.remove_delegation(id)
+		.map_err(|why| why.to_string())?;
+	flush(app);
+	Ok(())
+}
+
+/// Observes live agent pane state for all active delegations owned by this
+/// window, emitting at most one notification per actionable state transition
+/// and never faking `Done` when `done_criteria` is unverified.
+pub fn poll_delegations(app: &mut Tern) {
+	let window_key = app.session.window_key().to_owned();
+	let ids: Vec<DelegationId> = store(app)
+		.delegations()
+		.iter()
+		.filter(|item| {
+			!item.state.is_terminal()
+				&& (item.source_context.window_key.is_empty()
+					|| item.source_context.window_key == window_key)
+		})
+		.map(|item| item.id)
+		.collect();
+	for id in ids {
+		poll_delegation(app, id);
+	}
+}
+
+fn poll_delegation(app: &mut Tern, id: DelegationId) {
+	let Some(task) = store(app).delegation(id).cloned() else {
+		return;
+	};
+	if task.state.is_terminal() {
+		return;
+	}
+	let resolved = find_matching_agent_pane(
+		&app.session,
+		task.target_pane,
+		task.target_session_id.as_deref(),
+		&task.target_label,
+	);
+	let observation = match resolved.and_then(|pane_id| app.session.pane(pane_id)) {
+		Some(pane) => observe_agent_pane(&task, pane),
+		None => {
+			// If a previously attached pane disappeared before verification completed,
+			// surface Failed rather than silently hanging or faking Done.
+			if task.target_pane.is_some()
+				&& app.session.pane(task.target_pane.unwrap()).is_none()
+			{
+				Some((
+					DelegationState::Failed,
+					String::from("Целевая сессия закрылась до завершения проверки"),
+					false,
+				))
+			} else {
+				None
+			}
+		},
+	};
+	let Some((next_state, summary, verified)) = observation else {
+		return;
+	};
+	let now = stencil_time::clock::now();
+	let result = store(app).update_delegation(
+		id,
+		next_state,
+		(!summary.is_empty()).then_some(summary),
+		verified,
+		now,
+	);
+	match result {
+		Ok(Some(note)) => {
+			flush(app);
+			super::delegation_alert(app, &note);
+		},
+		Ok(None) => {},
+		Err(why) => {
+			tracing::debug!(%why, id = id.0, "skipping invalid delegation transition");
+		},
+	}
+}
+
+fn observe_agent_pane(
+	task: &DelegationTask,
+	pane: &crate::session::Pane,
+) -> Option<(DelegationState, String, bool)> {
+	use crate::session::Alert;
+
+	if let Some(err) = &pane.error {
+		return Some((DelegationState::Failed, format!("Ошибка сессии: {err}"), false));
+	}
+	if let Some(code) = pane.exited
+		&& code != 0
+	{
+		return Some((
+			DelegationState::Failed,
+			format!("Сессия завершилась с кодом {code}"),
+			false,
+		));
+	}
+	if let Some(alert) = pane.signals.alert {
+		match alert {
+			Alert::Waiting => {
+				return Some((
+					DelegationState::NeedsInput,
+					String::from("Агент ждёт вашего ответа"),
+					false,
+				));
+			},
+			Alert::Failed => {
+				return Some((
+					DelegationState::Failed,
+					String::from("Агент сообщил об ошибке"),
+					false,
+				));
+			},
+			Alert::Finished | Alert::Done(0) | Alert::Exited(0) => {
+				if task.done_criteria.trim().is_empty() || task.verified {
+					return Some((
+						DelegationState::Done,
+						String::from("Сессия завершила работу"),
+						true,
+					));
+				}
+				// NEVER fake Done when done_criteria is unverified!
+				return Some((
+					DelegationState::NeedsInput,
+					format!(
+						"Сессия остановилась, но проверка не подтверждена: {}",
+						task.done_criteria
+					),
+					false,
+				));
+			},
+			Alert::Exited(code) => {
+				return Some((
+					DelegationState::Failed,
+					format!("Агент завершился с кодом {code}"),
+					false,
+				));
+			},
+			Alert::Done(code) => {
+				return Some((
+					DelegationState::Failed,
+					format!("Команда завершилась с кодом {code}"),
+					false,
+				));
+			},
+			Alert::Bell => {},
+		}
+	}
+	if pane.working() || pane.agent.pending {
+		return Some((DelegationState::Working, String::new(), false));
+	}
+	if pane.exited == Some(0) {
+		if task.done_criteria.trim().is_empty() || task.verified {
+			return Some((DelegationState::Done, String::from("Сессия завершила работу"), true));
+		}
+		return Some((
+			DelegationState::NeedsInput,
+			format!(
+				"Сессия завершилась без подтверждения критерия: {}",
+				task.done_criteria
+			),
+			false,
+		));
+	}
+	None
 }
 
 #[cfg(test)]
@@ -1605,5 +2142,91 @@ mod tests {
 		fire(&mut app, id, json!({"ev":"resume"}));
 		assert!(!store(&app).tasks().iter().any(|task| task.id == id));
 		assert!(!cancel(&mut app, TaskId(0)));
+	}
+
+	#[test]
+	fn delegation_reuses_matching_live_agent_and_never_spawns_duplicate() {
+		let mut app = app();
+		let astra = app
+			.session
+			.new_agent(std::env::temp_dir(), String::from("omp"), None);
+		let before_panes = app.session.panes.len();
+
+		let created = create_delegation(&mut app, CreateDelegation {
+			target_session_id: None,
+			target_pane:       None,
+			target_label:      String::from("Астра"),
+			goal:              String::from("Проверить возврат после меню G2"),
+			done_criteria:     String::from("bun test проходит без ошибок"),
+			prompt:            Some(String::from("Проверь возврат после закрытия меню G2")),
+			spawn_if_missing:  true,
+			command:           Some(String::from("omp")),
+			cwd:               None,
+			source_pane:       None,
+			origin:            String::from("call"),
+		})
+		.expect("delegation created");
+
+		assert!(created.reused_existing_pane, "must reuse live Astra/OMP pane");
+		assert!(!created.spawned, "must NEVER spawn duplicate agent");
+		assert_eq!(created.delegation.target_pane, Some(astra));
+		assert_eq!(app.session.panes.len(), before_panes, "pane count unchanged");
+	}
+
+	#[test]
+	fn delegation_poller_never_fakes_done_and_emits_one_notification_per_transition() {
+		let mut app = app();
+		let origin_pane = app.session.focus_id().expect("origin pane");
+		let astra = app
+			.session
+			.new_agent(std::env::temp_dir(), String::from("omp"), None);
+		app.session.focus(origin_pane);
+
+		let created = create_delegation(&mut app, CreateDelegation {
+			target_session_id: None,
+			target_pane:       Some(astra),
+			target_label:      String::from("Astra"),
+			goal:              String::from("Проверить G2"),
+			done_criteria:     String::from("30 закрытий меню без зависания"),
+			prompt:            None,
+			spawn_if_missing:  false,
+			command:           None,
+			cwd:               None,
+			source_pane:       Some(origin_pane),
+			origin:            String::from("g2_ptt"),
+		})
+		.unwrap();
+		let id = created.delegation.id;
+
+		// Agent finishes a turn WITHOUT verification of done_criteria -> MUST NOT fake Done!
+		app.session.pane_mut(astra).unwrap().signals.alert =
+			Some(crate::session::Alert::Finished);
+		poll_delegations(&mut app);
+
+		let after_first = store(&app).delegation(id).unwrap().clone();
+		assert_eq!(
+			after_first.state,
+			DelegationState::NeedsInput,
+			"unverified finish must not become fake Done"
+		);
+		assert_eq!(app.carly.turns.len(), 1, "exactly one alert emitted on transition");
+		assert_eq!(app.carly.last_alert_pane, Some(origin_pane));
+
+		// Subsequent poll while still Finished/NeedsInput -> 0 duplicate notifications.
+		poll_delegations(&mut app);
+		assert_eq!(app.carly.turns.len(), 1, "no duplicate alert on same state");
+
+		// Explicit verified Done emits 1 notification.
+		let (done_task, note) = update_delegation(
+			&mut app,
+			id,
+			DelegationState::Done,
+			Some(String::from("30/30 меню прошли чисто")),
+			true,
+		)
+		.unwrap();
+		assert_eq!(done_task.state, DelegationState::Done);
+		assert!(note.is_some());
+		assert_eq!(app.carly.turns.len(), 2);
 	}
 }

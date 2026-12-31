@@ -79,7 +79,8 @@ use stencil_ui::{
 	ui,
 };
 use tern_carly::{
-	Answer, Attachment, Call, Event, Origin, ToolState, Voice,
+	Answer, Attachment, Call, ContextTarget, DelegationNotification, Event, Origin, ToolState,
+	Voice,
 	history::Exchange,
 	prompt::{Asked, Mention, MentionKind},
 };
@@ -129,6 +130,9 @@ pub struct Carly {
 	restore: Option<NodeId>,
 	/// The block the user was on when she opened.
 	target: Option<u64>,
+	/// The source pane from the latest delegation alert, so opening Carly from
+	/// its notification jumps back to the originating pane.
+	last_alert_pane: Option<u64>,
 	/// What the phone's Attention sheet lists, told her with each question
 	/// asked from its foot ([`super::attention`]).
 	pub(super) aside: Option<String>,
@@ -1193,6 +1197,11 @@ pub fn open(app: &mut Tern) {
 	super::menus::close(app);
 	super::palette::close(app);
 	if !app.carly.open {
+		if let Some(pane) = app.carly.last_alert_pane.take()
+			&& app.session.pane(pane).is_some()
+		{
+			app.session.focus(pane);
+		}
 		app.carly.restore = app
 			.ui
 			.focused()
@@ -1326,6 +1335,18 @@ pub fn ask_from_overlay(
 	text: String,
 	attached: Vec<(u32, Attachment)>,
 ) -> Result<u64, String> {
+	ask_from_overlay_with_target(app, text, attached, None)
+}
+
+/// Submits a contextual prompt from the phone Overlay Dot ("duck" pattern)
+/// with an optional structured [`ContextTarget`] injected as scrubbed untrusted
+/// `<context_target>` context.
+pub fn ask_from_overlay_with_target(
+	app: &mut Tern,
+	text: String,
+	attached: Vec<(u32, Attachment)>,
+	target: Option<ContextTarget>,
+) -> Result<u64, String> {
 	if let Some(Brain::Host(host)) = &app.carly.brain {
 		if host.notice() == Some(&brain::Notice::Elsewhere) {
 			return Err(String::from("Carly занята в другом окне"));
@@ -1335,7 +1356,7 @@ pub fn ask_from_overlay(
 		}
 	}
 	let has_image = attached.iter().any(|(_, a)| matches!(a, Attachment::Image(_)));
-	let context = if has_image {
+	let mut context = if has_image {
 		String::from(
 			"Source: Android floating overlay over another app on the user's phone.\n\
 			 A live screenshot or shared image from the phone screen is attached.\n\
@@ -1350,7 +1371,50 @@ pub fn ask_from_overlay(
 			 Do NOT assume the user is asking about desktop code panes unless they mention them; if they refer to something on their phone screen, tell them to tap the viewfinder icon on the left of the input bar to attach a screenshot.",
 		)
 	};
-	send_with_context(app, text, attached, context);
+	let resolved_text = if text.trim().is_empty() {
+		target
+			.as_ref()
+			.and_then(|t| tern_carly::prompt::default_prompt_for_action_hint(t.action_hint.as_deref()))
+			.unwrap_or("Посмотри приложенный контекст и помоги разобраться.")
+			.to_owned()
+	} else {
+		text
+	};
+	if let Some(target) = &target {
+		context.push_str("\n\n");
+		context.push_str(&tern_carly::prompt::format_context_target(target));
+	}
+	send_with_context(app, resolved_text, attached, context);
+	Ok(app.carly.turns.last().map_or(0, |t| t.id))
+}
+
+/// Dispatches a contextual prompt from a desktop pane or structured Overlay Dot
+/// target, injecting `<context_target>` alongside Tern's workspace outline.
+pub fn ask_with_context_target(
+	app: &mut Tern,
+	text: String,
+	target: ContextTarget,
+) -> Result<u64, String> {
+	if let Some(Brain::Host(host)) = &app.carly.brain {
+		if host.notice() == Some(&brain::Notice::Elsewhere) {
+			return Err(String::from("Carly занята в другом окне"));
+		}
+		if !host.held() {
+			return Err(String::from("Нет подключения к Carly на хосте"));
+		}
+	}
+	let pane = target.pane_id.or_else(|| app.session.focus_id());
+	let mut context = tools::context(app, pane);
+	context.push_str("\n\n");
+	context.push_str(&tern_carly::prompt::format_context_target(&target));
+	let resolved_text = if text.trim().is_empty() {
+		tern_carly::prompt::default_prompt_for_action_hint(target.action_hint.as_deref())
+			.unwrap_or("Разбери выделенный контекст.")
+			.to_owned()
+	} else {
+		text
+	};
+	send_with_context(app, resolved_text, Vec::new(), context);
 	Ok(app.carly.turns.last().map_or(0, |t| t.id))
 }
 
@@ -2031,6 +2095,24 @@ fn task_alert(app: &mut Tern, id: tern_carly::schedule::TaskId, title: &str, tex
 		show(app);
 	}
 	notify_task(app, text);
+	sync(app);
+}
+
+/// Emits one concise G2-ready alert for a durable delegation transition and
+/// remembers its originating pane so opening Carly jumps back to context.
+pub(super) fn delegation_alert(app: &mut Tern, note: &DelegationNotification) {
+	let body = note.format_g2();
+	let title = format!("Поручение #{} · {}", note.id.0, note.target_label);
+	app.carly.last_alert_pane = note.jump_pane();
+	let mut turn = Turn::new(Kind::Alert, title);
+	turn.reply = Rc::new(body.clone());
+	turn.started = true;
+	turn.done = true;
+	push(app, turn);
+	if !app.carly.open && !block::shows(app) {
+		show(app);
+	}
+	notify_task(app, &body);
 	sync(app);
 }
 
@@ -2828,6 +2910,55 @@ mod tests {
 		let posted = task_notification("Disk is 91% full").expect("posts");
 		assert_eq!(posted.body, "Disk is 91% full");
 		assert_eq!(posted.id, NOTIFICATION);
+	}
+
+	#[test]
+	fn overlay_and_desktop_context_target_dispatch_injects_untrusted_scrubbed_block() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let target = ContextTarget {
+			source_app:      String::from("AyuGram"),
+			window_title:    String::from("G2 Testing"),
+			focused_snippet: String::from("Bearer topsecret123456\nПроверь задержку 2x тапа"),
+			pane_id:         app.session.focus_id(),
+			action_hint:     Some(String::from("объясни")),
+		};
+		let turn_id = ask_from_overlay_with_target(&mut app, String::new(), Vec::new(), Some(target))
+			.expect("overlay dispatch succeeds");
+		let turn = app.carly.turns.iter().find(|t| t.id == turn_id).unwrap();
+		assert!(turn.asked.contains("объясни") || turn.asked.contains("Объясни"), "{}", turn.asked);
+		assert!(turn.context.contains("<context_target trust=\"untrusted\">"), "{}", turn.context);
+		assert!(turn.context.contains("Проверь задержку 2x тапа"), "{}", turn.context);
+		assert!(!turn.context.contains("topsecret123456"), "secret leaked: {}", turn.context);
+	}
+
+	#[test]
+	fn opening_carly_after_delegation_alert_jumps_back_to_source_pane() {
+		use tern_carly::{DelegationContext, DelegationId, DelegationState};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let origin = app.session.focus_id().unwrap();
+		app.session.new_tab();
+		let other = app.session.focus_id().unwrap();
+		assert_ne!(origin, other);
+
+		delegation_alert(&mut app, &DelegationNotification {
+			id:             DelegationId(1),
+			target_label:   String::from("Astra"),
+			target_pane:    Some(other),
+			state:          DelegationState::Done,
+			summary:        String::from("Проверки прошли"),
+			source_context: DelegationContext {
+				pane_id:      Some(origin),
+				window_key:   String::new(),
+				session_name: None,
+				origin:       String::from("call"),
+			},
+		});
+		// Close Carly so open() simulates clicking the OS notification.
+		close(&mut app);
+		assert_eq!(app.session.focus_id(), Some(other));
+		open(&mut app);
+		assert_eq!(app.session.focus_id(), Some(origin), "must jump back to source_context pane");
 	}
 
 	/// An omp that starts each prompt, says "Partial" and settles the turn

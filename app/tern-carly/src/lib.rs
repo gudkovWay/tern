@@ -57,7 +57,10 @@ pub use event::{
 	Answer, Attachment, Call, Dictation, Event, Image, Origin, Tool, ToolState, Voice,
 };
 pub use history::{Exchange, Step};
-pub use prompt::{Asked, Mention, MentionKind, Request};
+pub use prompt::{Asked, ContextTarget, Mention, MentionKind, Request};
 #[cfg(native)]
 pub use rpc::Launcher;
-pub use schedule::{By, Days, Outcome, Run, Schedule, ScheduleError, Task, TaskId, When};
+pub use schedule::{
+	By, Days, DelegationContext, DelegationId, DelegationNotification, DelegationState,
+	DelegationTask, Outcome, Run, Schedule, ScheduleError, Task, TaskId, When,
+};

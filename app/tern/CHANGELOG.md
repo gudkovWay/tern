@@ -16,10 +16,25 @@ versions (`src/changelog.rs`).
 ### Added
 
 - **Session films**: turn a local `tern record` session into a video with `tern film DIR`, or direct a Lua film with camera moves, lifted controls and music. Preview and export from the DevTools Recorder, or render stills and contact sheets from the command line. Recordings can include private terminal output and typed text; review the result before sharing it
+- **Even G2 glasses**: inspect agent queues and Telegram messages in a native-first glasses view, use push-to-talk from the glasses to speak with Carly, and review pending actions with safer gesture handling
+
+#### Carly
+
+- Delegated tasks persist across restarts with durable status tracking, and discussions can be exported as structured Org documents
+- Phone overlay sessions carry richer active-screen context and surface clearer voice connection diagnostics
+
+#### iOS & Android
+
+- Android settings surface background autostart, battery optimization, and Do Not Disturb health checks with one-tap shortcuts to system settings
+- Agent turn-finished notifications are enabled by default and can bypass Do Not Disturb on Android after an automatic channel migration
 
 ### Fixed
 
 - Scrolling or animating a view with finely detailed vector graphics could make Tern stutter
+
+#### iOS & Android
+
+- Carly voice calls on Android could keep capturing audio during privacy transitions, and forwarded Telegram notifications could send oversized payloads or drop when backgrounded on HyperOS
 
 
 ## 1.0.0

@@ -342,6 +342,75 @@ fn build_registry() -> Vec<Builtin> {
 				}),
 			},
 		},
+		Builtin {
+			run:  |app, call| delegations(app, &call.args).into(),
+			tool: Tool {
+				name:        "delegations".into(),
+				label:       "Durable delegations".into(),
+				description: String::from(
+					"Create, inspect, list, update, complete, or remove durable Dots-grade \
+					 delegations that survive call hangup, phone screen lock, and daemon restart. \
+					 Always reuses a matching live OMP/AGY session instead of spawning a duplicate \
+					 agent, enforces verified done_criteria before marking `done`, and emits at \
+					 most one concise G2-ready notification per state transition with source pane \
+					 jump-back context.",
+				),
+				parameters:  json!({
+					"type": "object",
+					"properties": {
+						"operation": {
+							"type": "string",
+							"enum": ["create", "list", "inspect", "update", "complete", "cancel"],
+							"default": "list"
+						},
+						"id": { "type": "integer", "minimum": 1, "description": "Delegation id for inspect/update/complete/cancel." },
+						"target_label": { "type": "string", "description": "create: target agent name or alias (e.g. `Astra`, `AGY · G2`, `omp`)." },
+						"target_session_id": { "type": "string", "description": "create: optional ACP/OMP session id or handle." },
+						"target_pane": { "type": "integer", "minimum": 1, "description": "create: optional explicit target block id." },
+						"goal": { "type": "string", "description": "create: concise goal of the delegated task." },
+						"done_criteria": { "type": "string", "description": "create: verification condition that must pass before `done` is allowed." },
+						"prompt": { "type": "string", "description": "create: optional prompt to send to the matched live agent pane." },
+						"spawn_if_missing": { "type": "boolean", "description": "create: only spawn a new agent if NO matching live session exists (default false)." },
+						"command": { "type": "string", "description": "create: optional agent command when spawning a missing session." },
+						"cwd": { "type": "string", "description": "create: optional working directory when spawning a missing session." },
+						"source_pane": { "type": "integer", "minimum": 1, "description": "create: originating pane id for jump-back context." },
+						"origin": { "type": "string", "description": "create: origin surface (`call`, `g2_ptt`, `overlay`, `chat`)." },
+						"state": { "type": "string", "enum": ["working", "needs_input", "failed", "done"], "description": "update: new delegation state." },
+						"summary": { "type": "string", "description": "update/complete: concise single-line G2-ready summary (no log dumps)." },
+						"verified": { "type": "boolean", "description": "update/complete: must be true to mark `done` when `done_criteria` is set." },
+						"active_only": { "type": "boolean", "description": "list: include only non-terminal delegations." }
+					}
+				}),
+			},
+		},
+		Builtin {
+			run:  |app, call| save_discussion_org(app, &call.args).into(),
+			tool: Tool {
+				name:        "save_discussion_org".into(),
+				label:       "Save discussion to .org".into(),
+				description: String::from(
+					"Explicit «Обсуждаем → .org» export: writes a structured canonical Doom Emacs \
+					 `.org` note (Goal, Decisions, Bugs/Tasks, Open Questions, Project link) to \
+					 `/home/q/storage/projects/workflow/notes/` or a project-scoped path. Call \
+					 ONLY on explicit user request; never auto-dumps raw transcripts into AI Memory.",
+				),
+				parameters:  json!({
+					"type": "object",
+					"required": ["title"],
+					"properties": {
+						"title": { "type": "string", "description": "Document title (`#+TITLE:`)." },
+						"goal": { "type": "string", "description": "Goal / purpose of the discussion." },
+						"decisions": { "type": "array", "items": { "type": "string" }, "description": "Confirmed decisions." },
+						"bugs": { "type": "array", "items": { "type": "string" }, "description": "Bugs discovered during the discussion." },
+						"tasks": { "type": "array", "items": { "type": "string" }, "description": "Follow-up tasks." },
+						"open_questions": { "type": "array", "items": { "type": "string" }, "description": "Unresolved questions." },
+						"project": { "type": "string", "description": "Project path or name to link in the note." },
+						"notes": { "type": "string", "description": "Optional concise summary points (never raw unedited transcript dumps)." },
+						"path": { "type": "string", "description": "Optional explicit `.org` file path or target directory." }
+					}
+				}),
+			},
+		},
 	];
 	#[cfg(native)]
 	builtins.push(Builtin { tool: super::lua::definition(), run: super::lua::run });
@@ -1466,6 +1535,360 @@ fn run_command(app: &mut Tern, id: &str, args: Option<&Value>) -> Answer {
 	}
 }
 
+/// `delegations`: durable Dots-grade task handoff and continuity tracking.
+fn delegations(app: &mut Tern, args: &Value) -> Answer {
+	use tern_carly::{DelegationId, DelegationState};
+
+	let op = args
+		.get("operation")
+		.and_then(Value::as_str)
+		.unwrap_or("list");
+	let str_opt = |key: &str| {
+		args
+			.get(key)
+			.and_then(Value::as_str)
+			.map(str::trim)
+			.filter(|s| !s.is_empty())
+			.map(str::to_owned)
+	};
+	let id_arg = || -> Result<DelegationId, String> {
+		let raw = args
+			.get("id")
+			.and_then(Value::as_u64)
+			.and_then(|v| u32::try_from(v).ok())
+			.ok_or_else(|| String::from("id: expected a positive delegation id"))?;
+		if raw == 0 {
+			return Err(String::from("id: expected a positive delegation id"));
+		}
+		Ok(DelegationId(raw))
+	};
+
+	match op {
+		"list" => {
+			let active_only = args
+				.get("active_only")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
+			json_answer(json!({ "delegations": super::tasks::list_delegations(app, active_only) }))
+		},
+		"create" => {
+			let req = super::tasks::CreateDelegation {
+				target_session_id: str_opt("target_session_id"),
+				target_pane:       args.get("target_pane").and_then(Value::as_u64),
+				target_label:      str_opt("target_label").unwrap_or_default(),
+				goal:              str_opt("goal").unwrap_or_default(),
+				done_criteria:     str_opt("done_criteria").unwrap_or_default(),
+				prompt:            str_opt("prompt"),
+				spawn_if_missing:  args
+					.get("spawn_if_missing")
+					.and_then(Value::as_bool)
+					.unwrap_or(false),
+				command:           str_opt("command"),
+				cwd:               str_opt("cwd").map(std::path::PathBuf::from),
+				source_pane:       args.get("source_pane").and_then(Value::as_u64),
+				origin:            str_opt("origin").unwrap_or_else(|| String::from("chat")),
+			};
+			match super::tasks::create_delegation(app, req) {
+				Ok(res) => json_answer(json!({
+					"delegation": res.delegation,
+					"reused_existing_pane": res.reused_existing_pane,
+					"reused_delegation": res.reused_delegation,
+					"spawned": res.spawned,
+					"dispatched_prompt": res.dispatched_prompt,
+					"note": res.note,
+				})),
+				Err(why) => Answer::err(why),
+			}
+		},
+		"inspect" => match id_arg().and_then(|id| super::tasks::inspect_delegation(app, id)) {
+			Ok(value) => json_answer(json!({ "delegation": value })),
+			Err(why) => Answer::err(why),
+		},
+		"update" | "complete" => {
+			let id = match id_arg() {
+				Ok(id) => id,
+				Err(why) => return Answer::err(why),
+			};
+			let state = if op == "complete" {
+				DelegationState::Done
+			} else {
+				let Some(raw) = str_opt("state") else {
+					return Answer::err("state: required for update (working, needs_input, failed, done)");
+				};
+				match DelegationState::parse(&raw) {
+					Ok(state) => state,
+					Err(why) => return Answer::err(why.to_string()),
+				}
+			};
+			let verified = args
+				.get("verified")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
+			let summary = str_opt("summary");
+			match super::tasks::update_delegation(app, id, state, summary, verified) {
+				Ok((delegation, notification)) => json_answer(json!({
+					"delegation": delegation,
+					"notified": notification.is_some(),
+					"g2_summary": notification.map(|n| n.format_g2()),
+				})),
+				Err(why) => Answer::err(why),
+			}
+		},
+		"cancel" => match id_arg().and_then(|id| super::tasks::remove_delegation(app, id).map(|()| id)) {
+			Ok(id) => json_answer(json!({ "removed": id.0 })),
+			Err(why) => Answer::err(why),
+		},
+		other => Answer::err(format!(
+			"Unknown delegations operation `{other}` (create, list, inspect, update, complete, cancel)."
+		)),
+	}
+}
+
+/// Structured payload for explicit «Обсуждаем → `.org`» export.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DiscussionOrgSpec {
+	pub title:          String,
+	pub goal:           String,
+	pub decisions:      Vec<String>,
+	pub bugs:           Vec<String>,
+	pub tasks:          Vec<String>,
+	pub open_questions: Vec<String>,
+	pub project:        Option<String>,
+	pub notes:          Option<String>,
+}
+
+const DEFAULT_WORKFLOW_NOTES_DIR: &str = "/home/q/storage/projects/workflow/notes";
+
+/// Formats a canonical Doom Emacs `.org` discussion note.
+pub(crate) fn format_discussion_org(spec: &DiscussionOrgSpec, date: &str) -> String {
+	let mut out = String::new();
+	let _ = writeln!(out, "#+TITLE: {}", spec.title.trim());
+	let _ = writeln!(out, "#+DATE: {date}");
+	out.push_str("#+LANGUAGE: ru\n");
+	out.push_str("#+OPTIONS: toc:nil num:nil ^:nil\n");
+	out.push_str("#+STARTUP: content\n");
+
+	if !spec.goal.trim().is_empty() {
+		out.push_str("\n* Цель\n\n");
+		out.push_str(spec.goal.trim());
+		out.push('\n');
+	}
+
+	if !spec.decisions.is_empty() {
+		out.push_str("\n* Принятые решения\n\n");
+		for item in &spec.decisions {
+			let _ = writeln!(out, "- {}", item.trim());
+		}
+	}
+
+	if !spec.bugs.is_empty() || !spec.tasks.is_empty() {
+		out.push_str("\n* Баги и задачи\n\n");
+		for bug in &spec.bugs {
+			let _ = writeln!(out, "** TODO [BUG] {}", bug.trim());
+		}
+		for task in &spec.tasks {
+			let _ = writeln!(out, "** TODO {}", task.trim());
+		}
+	}
+
+	if !spec.open_questions.is_empty() {
+		out.push_str("\n* Открытые вопросы\n\n");
+		for q in &spec.open_questions {
+			let _ = writeln!(out, "- {}", q.trim());
+		}
+	}
+
+	if let Some(notes) = spec
+		.notes
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+	{
+		out.push_str("\n* Заметки\n\n");
+		out.push_str(notes);
+		out.push('\n');
+	}
+
+	if let Some(project) = spec
+		.project
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+	{
+		out.push_str("\n* Проект\n\n");
+		if project.starts_with('/') || project.starts_with("~/") {
+			let _ = writeln!(out, "- [[file:{project}][{project}]]");
+		} else {
+			let _ = writeln!(out, "- {project}");
+		}
+	}
+
+	out
+}
+
+fn slugify_filename(title: &str) -> String {
+	let mut out = String::new();
+	let mut last_dash = false;
+	for ch in title.chars() {
+		if ch.is_ascii_alphanumeric() {
+			out.push(ch.to_ascii_lowercase());
+			last_dash = false;
+		} else if ch.is_alphabetic() {
+			let translit = match ch.to_lowercase().next().unwrap_or(ch) {
+				'а' => "a",
+				'б' => "b",
+				'в' => "v",
+				'г' => "g",
+				'д' => "d",
+				'е' | 'ё' => "e",
+				'ж' => "zh",
+				'з' => "z",
+				'и' | 'й' => "i",
+				'к' => "k",
+				'л' => "l",
+				'м' => "m",
+				'н' => "n",
+				'о' => "o",
+				'п' => "p",
+				'р' => "r",
+				'с' => "s",
+				'т' => "t",
+				'у' => "u",
+				'ф' => "f",
+				'х' => "h",
+				'ц' => "ts",
+				'ч' => "ch",
+				'ш' => "sh",
+				'щ' => "sch",
+				'ы' => "y",
+				'э' => "e",
+				'ю' => "yu",
+				'я' => "ya",
+				_ => "",
+			};
+			if !translit.is_empty() {
+				out.push_str(translit);
+				last_dash = false;
+			}
+		} else if !last_dash && !out.is_empty() {
+			out.push('-');
+			last_dash = true;
+		}
+		if out.len() >= 48 {
+			break;
+		}
+	}
+	let trimmed = out.trim_matches('-');
+	if trimmed.is_empty() {
+		String::from("discussion")
+	} else {
+		trimmed.to_owned()
+	}
+}
+
+/// `save_discussion_org`: explicit «Обсуждаем → `.org`» save mode.
+/// Never auto-dumps raw transcripts to AI Memory.
+fn save_discussion_org(_app: &mut Tern, args: &Value) -> Answer {
+	let Some(title) = args
+		.get("title")
+		.and_then(Value::as_str)
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+	else {
+		return Answer::err("title: required");
+	};
+	let list_arg = |key: &str| -> Vec<String> {
+		args
+			.get(key)
+			.and_then(Value::as_array)
+			.map(|arr| {
+				arr
+					.iter()
+					.filter_map(Value::as_str)
+					.map(str::trim)
+					.filter(|s| !s.is_empty())
+					.map(str::to_owned)
+					.collect()
+			})
+			.unwrap_or_default()
+	};
+	let str_opt = |key: &str| {
+		args
+			.get(key)
+			.and_then(Value::as_str)
+			.map(str::trim)
+			.filter(|s| !s.is_empty())
+			.map(str::to_owned)
+	};
+
+	let spec = DiscussionOrgSpec {
+		title:          title.to_owned(),
+		goal:           str_opt("goal").unwrap_or_default(),
+		decisions:      list_arg("decisions"),
+		bugs:           list_arg("bugs"),
+		tasks:          list_arg("tasks"),
+		open_questions: list_arg("open_questions"),
+		project:        str_opt("project"),
+		notes:          str_opt("notes"),
+	};
+
+	let date = stencil_time::clock::zoned().date().to_string();
+	let filename = format!("{date}-{}.org", slugify_filename(&spec.title));
+
+	let target_path = if let Some(raw_path) = str_opt("path") {
+		let p = std::path::PathBuf::from(&raw_path);
+		if p.components()
+			.any(|c| matches!(c, std::path::Component::ParentDir))
+		{
+			return Answer::err("path: parent directory traversal (`..`) is not allowed");
+		}
+		if p.extension().and_then(|e| e.to_str()) == Some("org") {
+			p
+		} else {
+			p.join(&filename)
+		}
+	} else if let Some(proj) = spec.project.as_deref()
+		&& proj.starts_with('/')
+		&& std::path::Path::new(proj).is_dir()
+	{
+		std::path::PathBuf::from(proj).join("notes").join(&filename)
+	} else {
+		std::path::PathBuf::from(DEFAULT_WORKFLOW_NOTES_DIR).join(&filename)
+	};
+
+	let content = format_discussion_org(&spec, &date);
+
+	#[cfg(native)]
+	{
+		if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty())
+			&& let Err(error) = std::fs::create_dir_all(parent)
+		{
+			return Answer::err(format!("Failed to create directory {}: {error}", parent.display()));
+		}
+		let temp = target_path.with_extension(format!("org.{}.tmp", std::process::id()));
+		if let Err(error) = std::fs::write(&temp, content.as_bytes())
+			.and_then(|()| std::fs::rename(&temp, &target_path))
+		{
+			let _ = std::fs::remove_file(&temp);
+			return Answer::err(format!(
+				"Failed to save {}: {error}",
+				target_path.display()
+			));
+		}
+	}
+
+	json_answer(json!({
+		"path": target_path.display().to_string(),
+		"title": spec.title,
+		"date": date,
+		"memory_written": false,
+		"decisions_count": spec.decisions.len(),
+		"bugs_count": spec.bugs.len(),
+		"tasks_count": spec.tasks.len(),
+		"open_questions_count": spec.open_questions.len(),
+	}))
+}
+
 /// The last `lines` lines of `pane`'s terminal (its exited program's, once
 /// it ended), above them its history with `scrollback`; `None` for a block
 /// without one.
@@ -1891,5 +2314,98 @@ mod tests {
 				assert!(tool.parameters["properties"].get(key).is_some(), "{}: {key}", tool.name);
 			}
 		}
+	}
+
+	#[test]
+	fn save_discussion_org_writes_canonical_doom_emacs_org_without_touching_memory() {
+		let mut app = command_app();
+		let dir = tempfile::tempdir().unwrap();
+		let answer = save_discussion_org(
+			&mut app,
+			&json!({
+				"title": "Итоги G2B + Carly M3.2",
+				"goal": "Зафиксировать контракт непрерывного делегирования",
+				"decisions": [
+					"1 переход состояния = 1 уведомление",
+					"Никакого авто-дампа транскриптов в AI Memory"
+				],
+				"bugs": ["Старый демон зависал на Подключение..."],
+				"tasks": ["Проверить возврат после меню G2"],
+				"open_questions": ["Нужен ли отдельный SLA для BT SCO?"],
+				"project": "/home/q/storage/projects/workflow",
+				"path": dir.path().to_string_lossy(),
+			}),
+		);
+		assert!(!answer.error, "{}", answer.text);
+		let reply: Value = serde_json::from_str(&answer.text).unwrap();
+		assert_eq!(reply["memory_written"], false);
+		let saved_path = std::path::PathBuf::from(reply["path"].as_str().unwrap());
+		assert!(saved_path.is_file(), "org file must exist: {}", saved_path.display());
+		assert_eq!(saved_path.extension().and_then(|e| e.to_str()), Some("org"));
+
+		let body = std::fs::read_to_string(&saved_path).unwrap();
+		assert!(body.contains("#+TITLE: Итоги G2B + Carly M3.2"), "{body}");
+		assert!(body.contains("#+LANGUAGE: ru"), "{body}");
+		assert!(body.contains("#+OPTIONS: toc:nil num:nil ^:nil"), "{body}");
+		assert!(body.contains("* Цель\n\nЗафиксировать контракт"), "{body}");
+		assert!(body.contains("* Принятые решения\n\n- 1 переход состояния"), "{body}");
+		assert!(body.contains("** TODO [BUG] Старый демон зависал"), "{body}");
+		assert!(body.contains("** TODO Проверить возврат после меню G2"), "{body}");
+		assert!(body.contains("* Открытые вопросы\n\n- Нужен ли отдельный SLA"), "{body}");
+		assert!(body.contains("[[file:/home/q/storage/projects/workflow]"), "{body}");
+
+		// Path traversal must be rejected.
+		let bad = save_discussion_org(
+			&mut app,
+			&json!({ "title": "Bad", "path": "/tmp/../etc/evil.org" }),
+		);
+		assert!(bad.error);
+	}
+
+	#[test]
+	fn delegations_tool_creates_inspects_blocks_fake_done_and_completes() {
+		let mut app = command_app();
+		let astra = app
+			.session
+			.new_agent(std::env::temp_dir(), String::from("omp"), None);
+		let created = delegations(
+			&mut app,
+			&json!({
+				"operation": "create",
+				"target_label": "Astra",
+				"goal": "Проверить G2 меню",
+				"done_criteria": "lens.test.ts green",
+				"spawn_if_missing": true,
+				"origin": "call",
+			}),
+		);
+		assert!(!created.error, "{}", created.text);
+		let v: Value = serde_json::from_str(&created.text).unwrap();
+		assert_eq!(v["reused_existing_pane"], true);
+		assert_eq!(v["spawned"], false);
+		assert_eq!(v["delegation"]["target_pane"], astra);
+		let id = v["delegation"]["id"].as_u64().unwrap();
+
+		// Unverified Done is rejected.
+		let fake_done = delegations(
+			&mut app,
+			&json!({ "operation": "complete", "id": id, "summary": "вроде готово" }),
+		);
+		assert!(fake_done.error, "fake done must fail: {}", fake_done.text);
+
+		// Verified Done succeeds and notifies once.
+		let real_done = delegations(
+			&mut app,
+			&json!({
+				"operation": "complete",
+				"id": id,
+				"summary": "lens.test.ts: 12/12 passed",
+				"verified": true,
+			}),
+		);
+		assert!(!real_done.error, "{}", real_done.text);
+		let done_v: Value = serde_json::from_str(&real_done.text).unwrap();
+		assert_eq!(done_v["notified"], true);
+		assert_eq!(done_v["delegation"]["state"], "done");
 	}
 }

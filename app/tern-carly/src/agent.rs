@@ -335,11 +335,14 @@ impl Agent {
 	/// empty checklist sends no prompt and reports [`Event::Skipped`].
 	pub fn run_task(&mut self, id: TaskId, title: &str, text: &str, context: &str) -> bool {
 		let heartbeat = if id == TaskId(0) {
-			let Some(checklist) = self.workspace.checklist() else {
-				self.events.push(Event::Skipped(id));
-				return true;
-			};
-			Some(heartbeat::prompt(&checklist) + text)
+			match self.workspace.checklist() {
+				Some(checklist) => Some(heartbeat::prompt(&checklist) + text),
+				None if !text.trim().is_empty() => Some(heartbeat::prompt_delegations_only(text)),
+				None => {
+					self.events.push(Event::Skipped(id));
+					return true;
+				},
+			}
 		} else {
 			None
 		};
