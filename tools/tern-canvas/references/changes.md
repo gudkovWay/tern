@@ -1,0 +1,3 @@
+# Changes
+
+Resolve the actual worktree and base. Capture committed and uncommitted inputs, inspect affected consumers. Group by impact: changed contract, callers, effects and proof. Include before/after, additions and removals, risks, test outcomes, omitted scope and unknowns. Keep specification IDs. For a related board pass `--spec <specification.terncanvas>` to compare planned vs changed IDs; record reasons for drift in `decisions`. A matched ID proves coverage only, not implementation or a passing test. Without a specification do not fabricate one. Bind anchors and excerpts to final bytes; refresh after relevant edits.

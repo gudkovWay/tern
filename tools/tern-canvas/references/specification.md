@@ -1,0 +1,3 @@
+# Specification
+
+Group by scenario, left to right. Cover goal and limits, states, transitions, existing dependencies and proposed components. Record dated choices with rationale, alternatives with tradeoffs and observable acceptance criteria. Owner-approved scope only is `planned` (blue); ideas `proposed` (violet), unresolved `question` (yellow), blocker `blocked` (red), existing context grey, verified green only with evidence in `checks`. Never infer approval from agent prose. Keep old decisions; append superseding reasons. Reuse IDs and saved geometry. Code hidden by default, override via `profiles.specification.show_code`.
