@@ -69,8 +69,25 @@ pub(super) fn scrub_telegram_projection(
 	if hud_mode == "telegram" {
 		page.title = format!("TELEGRAM · {}", page.telegram_unread);
 		page.lines = vec![String::from("Скрыто на ПК")];
-	} else if let Some(title) = non_toast_title {
-		page.title = title.to_owned();
+		page.right_lines.clear();
+		page.review = false;
+	} else {
+		if let Some(title) = non_toast_title {
+			page.title = title.to_owned();
+		}
+		if hud_mode == "dashboard" {
+			// Never send private AyuGram chat names or delivery previews over QUIC.
+			page.right_lines.retain(|line| {
+				line.starts_with("● ")
+					|| line.starts_with("TERN:")
+					|| line.starts_with("RUN ")
+					|| line.starts_with("IDLE")
+					|| line.starts_with("OK")
+					|| line.starts_with("WAIT")
+					|| line.starts_with("OFFLINE")
+					|| line.starts_with("TG:")
+			});
+		}
 	}
 }
 
@@ -179,6 +196,20 @@ pub(super) fn draft_ready(app: &mut Tern, capture: u64) {
 		driver.phone.draft(id, target);
 	}
 }
+
+#[cfg(target_os = "android")]
+pub(super) fn on_reply_stt(app: &mut Tern, result: Result<String, String>) {
+	let Some(mut driver) = app.g2.driver.take() else {
+		return;
+	};
+	driver.on_tg_reply_stt(app, result);
+	app.g2.driver = Some(driver);
+	update(app, None);
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub(super) fn on_reply_stt(_app: &mut Tern, _result: Result<String, String>) {}
 
 #[cfg(target_os = "android")]
 fn phone_tick(app: &mut Tern) {

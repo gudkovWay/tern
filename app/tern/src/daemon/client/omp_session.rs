@@ -46,9 +46,13 @@ struct OmpState {
 	/// Monotonic sequence number for upstream 20 ms Opus packets.
 	voice_seq:    u32,
 	/// Downstream 20 ms Opus packets waiting for client playback.
-	voice_audio:  VecDeque<Vec<u8>>,
+	voice_audio:   VecDeque<Vec<u8>>,
 	/// Downstream voice lifecycle, phase, and transcript events.
-	voice_events: VecDeque<VoiceBridgeEvent>,
+	voice_events:  VecDeque<VoiceBridgeEvent>,
+	/// Pending `AyugramDraft` tickets awaiting host replies.
+	draft_tickets: HashSet<u64>,
+	/// Completed `AyugramDraft` replies not yet drained.
+	draft_replies: VecDeque<(u64, Result<String, String>)>,
 }
 
 impl OmpInbox {
@@ -125,6 +129,13 @@ impl OmpInbox {
 					},
 				}
 			},
+			Ok(OmpReply::AyugramDraft { ticket, result }) => {
+				let mut state = self.state.lock();
+				if state.draft_tickets.remove(&ticket) {
+					state.draft_replies.push_back((ticket, result));
+				}
+				false
+			},
 			Err(error) => {
 				tracing::warn!(id, %error, "malformed omp reply");
 				false
@@ -156,8 +167,13 @@ impl OmpInbox {
 						"Connection to host dropped",
 					))));
 			}
-			let OmpState { posts, answers, .. } = &mut *state;
+			let OmpState { posts, answers, draft_tickets, draft_replies, .. } = &mut *state;
 			answers.extend(posts.drain().map(|ticket| (ticket, Err(OmpFailure::Lost))));
+			draft_replies.extend(
+				draft_tickets
+					.drain()
+					.map(|ticket| (ticket, Err(String::from("Нет связи с ПК")))),
+			);
 			(
 				state.watching,
 				state.open.clone().map(|mut open| {
@@ -378,6 +394,28 @@ impl OmpSession {
 	/// voice bridge.
 	pub fn take_voice_event(&self) -> Option<VoiceBridgeEvent> {
 		self.inbox.state.lock().voice_events.pop_front()
+	}
+
+	/// Requests the host daemon to save `text` as a cloud draft in AyuGram for
+	/// `chat` via `$XDG_RUNTIME_DIR/ayugram-mcp.sock`.
+	#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+	pub fn save_ayugram_draft(&self, ticket: u64, chat: &str, text: &str) {
+		self.inbox.state.lock().draft_tickets.insert(ticket);
+		send_omp(
+			&self.shared,
+			self.id,
+			&crate::daemon::omp::OmpRequest::AyugramDraft {
+				ticket,
+				chat: chat.to_owned(),
+				text: text.to_owned(),
+			},
+		);
+	}
+
+	/// Takes one completed [`Self::save_ayugram_draft`] reply.
+	#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+	pub fn take_ayugram_draft(&self) -> Option<(u64, Result<String, String>)> {
+		self.inbox.state.lock().draft_replies.pop_front()
 	}
 
 	/// Moves the session to `client`, a new connection to the same daemon

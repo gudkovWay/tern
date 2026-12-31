@@ -1,5 +1,7 @@
-//! Text paging, 5-view Even G2 HUD state machine (with Even R1 ring support),
-//! incoming AyuGram toast management, and dictation status formatting.
+//! Text paging, Even G2 HUD state machine (with Even R1 ring support),
+//! 3-level Notification Tree (`Apps` → `Chats` → `Thread`), Voice Reply Review
+//! (`Dictate` → `Review` → `Send` or `Draft`), incoming toast management, and
+//! dictation status formatting.
 
 use super::Model;
 
@@ -85,11 +87,16 @@ pub(super) mod hud {
 	use std::collections::VecDeque;
 
 	use super::{Model, wrap_lines};
-	use crate::view::g2::audio::TelegramNotice;
+	use crate::view::{
+		g2::audio::TelegramNotice,
+		g2_dashboard::{format_hhmm, relative_age},
+	};
 
 	const TOAST_MS: u64 = 4_500;
-	const TG_LINES: usize = 4;
+	const FEEDBACK_MS: u64 = 2_800;
+	const TG_LINES: usize = 5;
 	const SEEN_CAP: usize = 64;
+	const APP_ORDER: [&str; 3] = ["ayugram", "ozon", "yandex"];
 
 	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 	pub(crate) enum HudView {
@@ -111,7 +118,127 @@ pub(super) mod hud {
 		}
 	}
 
+	/// 3-level notification tree inside `HudView::Telegram`.
+	#[derive(Clone, Debug, Default, PartialEq, Eq)]
+	pub(crate) enum NoticeLevel {
+		/// Level 1: Active notification app groups (`AyuGram`, `Ozon Доставка`, `Yandex Go`).
+		#[default]
+		Apps,
+		/// Level 2: Chats / items inside a selected app.
+		Chats { app: String },
+		/// Level 3: Full unread message thread for a selected chat/item.
+		Thread { app: String, notice_id: String },
+	}
+
+	/// Voice reply dictation & review state on an AyuGram chat thread.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	pub(crate) enum ReplyPhase {
+		/// User is holding ring/temple to dictate the reply body.
+		Dictating,
+		/// Waiting for STT result for the reply body.
+		Transcribing,
+		/// Displaying full recognized reply in bordered `review = true` frame.
+		Review { text: String, scroll: usize },
+		/// User is holding ring/temple during Review to speak `"устраивает"` / `"черновик"`.
+		ConfirmDictating { text: String },
+		/// Waiting for STT result of the spoken review decision.
+		ConfirmTranscribing { text: String },
+	}
+
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	pub(crate) struct ReplySession {
+		pub notice_id: String,
+		pub chat:      String,
+		pub can_reply: bool,
+		pub phase:     ReplyPhase,
+	}
+
+	/// Outcome of classifying a spoken confirmation command in Review mode.
 	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(crate) enum ReviewVoiceDecision {
+		Send,
+		Draft,
+		KeepReview,
+	}
+
+	/// Classifies a short spoken confirmation command in Review mode.
+	///
+	/// Negation / draft commands are checked before affirmative words so
+	/// `"не устраивает"` or `"не отправляй"` always saves a draft instead of
+	/// sending.
+	pub(crate) fn classify_review_voice(spoken: &str) -> ReviewVoiceDecision {
+		let cleaned: String = spoken
+			.to_lowercase()
+			.chars()
+			.map(|c| {
+				if c.is_alphanumeric() || c.is_whitespace() {
+					c
+				} else {
+					' '
+				}
+			})
+			.collect();
+		let words: Vec<&str> = cleaned.split_whitespace().collect();
+		if words.is_empty() {
+			return ReviewVoiceDecision::KeepReview;
+		}
+		let joined = words.join(" ");
+		for phrase in [
+			"не устраивает",
+			"не отправляй",
+			"не отправлять",
+			"не отправь",
+			"не надо",
+			"в черновик",
+		] {
+			if joined.contains(phrase) {
+				return ReviewVoiceDecision::Draft;
+			}
+		}
+		for &word in &words {
+			if matches!(
+				word,
+				"черновик"
+					| "черновике"
+					| "отмена"
+					| "отменить"
+					| "отмени"
+					| "нет"
+					| "сохрани"
+					| "сохранить"
+					| "draft"
+					| "cancel"
+					| "no"
+			) {
+				return ReviewVoiceDecision::Draft;
+			}
+		}
+		for &word in &words {
+			if matches!(
+				word,
+				"устраивает"
+					| "отправляй"
+					| "отправить"
+					| "отправь"
+					| "ок"
+					| "окей"
+					| "да"
+					| "норм"
+					| "пойдет"
+					| "пойдёт"
+					| "хорошо"
+					| "супер"
+					| "send"
+					| "ok"
+					| "yes"
+			) {
+				return ReviewVoiceDecision::Send;
+			}
+		}
+		ReviewVoiceDecision::KeepReview
+	}
+
+	#[derive(Clone, Debug, PartialEq, Eq)]
 	pub(crate) enum HudCmd {
 		None,
 		StartCall,
@@ -126,12 +253,24 @@ pub(super) mod hud {
 		QueueStep(bool),
 		StepReading(bool),
 		ClearReading,
+		TgReplyStart { notice_id: String, chat: String, is_confirm: bool },
+		TgReplyFinish,
+		TgReplyCancel,
+		TgReplySend { notice_id: String, chat: String, text: String },
+		TgReplyDraft { notice_id: String, chat: String, text: String },
 	}
 
 	#[derive(Clone, Debug)]
 	struct Toast {
-		sender:   String,
+		app:      String,
+		chat:     String,
 		preview:  String,
+		until_ms: u64,
+	}
+
+	#[derive(Clone, Debug)]
+	struct Feedback {
+		message:  String,
 		until_ms: u64,
 	}
 
@@ -148,7 +287,8 @@ pub(super) mod hud {
 		pub now_ms:       u64,
 	}
 
-	/// Stateful 5-view Even G2 + Even R1 Ring HUD controller.
+	/// Stateful Even G2 + Even R1 Ring HUD controller with 3-level notification
+	/// tree and voice reply review.
 	#[derive(Default)]
 	pub(crate) struct Hud {
 		pub view:           HudView,
@@ -156,9 +296,12 @@ pub(super) mod hud {
 		pub limits_page:    usize,
 		pub call_scroll:    usize,
 		pub tg_notices:     Vec<TelegramNotice>,
-		pub tg_cursor:      usize,
-		pub tg_detail:      bool,
-		pub tg_detail_page: usize,
+		pub tg_level:       NoticeLevel,
+		pub tg_app_cursor:  usize,
+		pub tg_chat_cursor: usize,
+		pub tg_thread_page: usize,
+		pub tg_reply:       Option<ReplySession>,
+		tg_feedback:        Option<Feedback>,
 		tg_seeded:          bool,
 		tg_seen:            VecDeque<String>,
 		toast:              Option<Toast>,
@@ -167,39 +310,231 @@ pub(super) mod hud {
 	impl Hud {
 		pub(crate) fn clear_telegram(&mut self) {
 			self.tg_notices.clear();
-			self.tg_cursor = 0;
-			self.tg_detail = false;
-			self.tg_detail_page = 0;
+			self.tg_level = NoticeLevel::Apps;
+			self.tg_app_cursor = 0;
+			self.tg_chat_cursor = 0;
+			self.tg_thread_page = 0;
+			self.tg_reply = None;
+			self.tg_feedback = None;
 			self.tg_seeded = false;
 			self.tg_seen.clear();
 			self.toast = None;
 		}
 
+		pub(crate) fn tg_review_active(&self) -> bool {
+			matches!(
+				self.tg_reply.as_ref().map(|r| &r.phase),
+				Some(
+					ReplyPhase::Review { .. }
+						| ReplyPhase::ConfirmDictating { .. }
+						| ReplyPhase::ConfirmTranscribing { .. }
+				)
+			)
+		}
+
+		pub(crate) fn tg_reply_active(&self) -> bool {
+			self.tg_reply.is_some()
+		}
+
+		pub(crate) fn set_reply_feedback(&mut self, message: String, now_ms: u64) {
+			self.tg_feedback = Some(Feedback {
+				message,
+				until_ms: now_ms.saturating_add(FEEDBACK_MS),
+			});
+		}
+
+		pub(crate) fn active_feedback(&self, now_ms: u64) -> Option<&str> {
+			self.tg_feedback
+				.as_ref()
+				.filter(|f| now_ms < f.until_ms)
+				.map(|f| f.message.as_str())
+		}
+
+		/// Handles an asynchronous STT result for a G2 voice reply or voice
+		/// confirmation inside `Review` mode.
+		pub(crate) fn on_reply_stt(
+			&mut self,
+			result: Result<String, String>,
+			now_ms: u64,
+		) -> HudCmd {
+			let Some(session) = self.tg_reply.take() else {
+				return HudCmd::None;
+			};
+			match session.phase {
+				ReplyPhase::Dictating | ReplyPhase::Transcribing => match result {
+					Ok(raw) => {
+						let text = raw.trim().to_owned();
+						if text.is_empty() {
+							self.set_reply_feedback(String::from("Речь не распознана"), now_ms);
+						} else {
+							self.tg_reply = Some(ReplySession {
+								notice_id: session.notice_id,
+								chat:      session.chat,
+								can_reply: session.can_reply,
+								phase:     ReplyPhase::Review { text, scroll: 0 },
+							});
+						}
+						HudCmd::None
+					},
+					Err(err) => {
+						self.set_reply_feedback(clamp(&err, 32), now_ms);
+						HudCmd::None
+					},
+				},
+				ReplyPhase::ConfirmDictating { text }
+				| ReplyPhase::ConfirmTranscribing { text } => match result {
+					Ok(spoken) => match classify_review_voice(&spoken) {
+						ReviewVoiceDecision::Send => HudCmd::TgReplySend {
+							notice_id: session.notice_id,
+							chat:      session.chat,
+							text,
+						},
+						ReviewVoiceDecision::Draft => HudCmd::TgReplyDraft {
+							notice_id: session.notice_id,
+							chat:      session.chat,
+							text,
+						},
+						ReviewVoiceDecision::KeepReview => {
+							self.tg_reply = Some(ReplySession {
+								notice_id: session.notice_id,
+								chat:      session.chat,
+								can_reply: session.can_reply,
+								phase:     ReplyPhase::Review { text, scroll: 0 },
+							});
+							self.set_reply_feedback(
+								String::from("Скажите «устраивает» или «черновик»"),
+								now_ms,
+							);
+							HudCmd::None
+						},
+					},
+					Err(_) => {
+						self.tg_reply = Some(ReplySession {
+							notice_id: session.notice_id,
+							chat:      session.chat,
+							can_reply: session.can_reply,
+							phase:     ReplyPhase::Review { text, scroll: 0 },
+						});
+						HudCmd::None
+					},
+				},
+				ReplyPhase::Review { text, scroll } => {
+					self.tg_reply = Some(ReplySession {
+						notice_id: session.notice_id,
+						chat:      session.chat,
+						can_reply: session.can_reply,
+						phase:     ReplyPhase::Review { text, scroll },
+					});
+					HudCmd::None
+				},
+			}
+		}
+
+		/// Active app groups in deterministic order: `(app_key, count_of_items)`.
+		pub(crate) fn active_apps(&self) -> Vec<(&'static str, usize)> {
+			let mut groups = Vec::new();
+			for app in APP_ORDER {
+				let count = self
+					.tg_notices
+					.iter()
+					.filter(|n| n.normalized_app() == app)
+					.count();
+				if count > 0 {
+					groups.push((app, count));
+				}
+			}
+			groups
+		}
+
+		/// Notices belonging to `app` in newest-first order.
+		pub(crate) fn app_notices(&self, app: &str) -> Vec<&TelegramNotice> {
+			self.tg_notices
+				.iter()
+				.filter(|n| n.normalized_app() == app)
+				.collect()
+		}
+
+		/// Updates the RAM-only notification list from Android and pops back
+		/// gracefully when viewed chats/items vanish (`onNotificationRemoved`).
 		pub(crate) fn sync_telegram(&mut self, notices: Vec<TelegramNotice>, now_ms: u64) {
+			let had_notices = !self.tg_notices.is_empty();
 			if !self.tg_seeded {
 				for n in &notices {
 					self.remember_tg(&n.id);
 				}
 				self.tg_seeded = true;
-			} else if let Some(newest) = notices.first()
-				&& !self.tg_seen.contains(&newest.id)
-			{
+			} else if let Some(newest) = notices.iter().find(|n| !self.tg_seen.contains(&n.id)) {
+				let toast = Toast {
+					app:      newest.normalized_app().to_owned(),
+					chat:     newest.chat_title().to_owned(),
+					preview:  newest.preview.clone(),
+					until_ms: now_ms.saturating_add(TOAST_MS),
+				};
 				for n in &notices {
 					self.remember_tg(&n.id);
 				}
-				self.toast = Some(Toast {
-					sender:   newest.sender.clone(),
-					preview:  newest.preview.clone(),
-					until_ms: now_ms.saturating_add(TOAST_MS),
-				});
+				self.toast = Some(toast);
 			}
 			self.tg_notices = notices;
-			if self.tg_notices.is_empty() {
-				self.tg_cursor = 0;
-				self.tg_detail = false;
-				self.tg_detail_page = 0;
-			} else if self.tg_cursor >= self.tg_notices.len() {
-				self.tg_cursor = self.tg_notices.len() - 1;
+
+			// Reconcile 3-level navigation tree cleanly so vanished notices
+			// never leave stale cursors or panics.
+			match self.tg_level.clone() {
+				NoticeLevel::Thread { app, notice_id } => {
+					let still_here = self.tg_notices.iter().any(|n| n.id == notice_id);
+					if !still_here {
+						let app_remaining = self.app_notices(&app).len();
+						if app_remaining > 0 {
+							self.tg_level = NoticeLevel::Chats { app };
+							self.tg_chat_cursor = self.tg_chat_cursor.min(app_remaining - 1);
+							self.tg_thread_page = 0;
+						} else if !self.tg_notices.is_empty() {
+							self.tg_level = NoticeLevel::Apps;
+							self.tg_chat_cursor = 0;
+							self.tg_thread_page = 0;
+						} else {
+							self.tg_level = NoticeLevel::Apps;
+							self.tg_app_cursor = 0;
+							self.tg_chat_cursor = 0;
+							self.tg_thread_page = 0;
+							if self.view == HudView::Telegram && self.tg_reply.is_none() {
+								self.view = HudView::Dashboard;
+							}
+						}
+					}
+				},
+				NoticeLevel::Chats { app } => {
+					let app_remaining = self.app_notices(&app).len();
+					if app_remaining == 0 {
+						self.tg_chat_cursor = 0;
+						self.tg_thread_page = 0;
+						self.tg_level = NoticeLevel::Apps;
+						if self.tg_notices.is_empty()
+							&& self.view == HudView::Telegram
+							&& self.tg_reply.is_none()
+						{
+							self.view = HudView::Dashboard;
+						}
+					} else {
+						self.tg_chat_cursor = self.tg_chat_cursor.min(app_remaining - 1);
+					}
+				},
+				NoticeLevel::Apps => {
+					if had_notices
+						&& self.tg_notices.is_empty()
+						&& self.view == HudView::Telegram
+						&& self.tg_reply.is_none()
+					{
+						self.view = HudView::Dashboard;
+					}
+				},
+			}
+
+			let apps_len = self.active_apps().len();
+			if apps_len == 0 {
+				self.tg_app_cursor = 0;
+			} else {
+				self.tg_app_cursor = self.tg_app_cursor.min(apps_len - 1);
 			}
 		}
 
@@ -221,21 +556,46 @@ pub(super) mod hud {
 			if now_ms >= toast.until_ms {
 				return None;
 			}
-			let sender = if toast.sender.is_empty() {
-				"Telegram"
-			} else {
-				toast.sender.as_str()
+			let prefix = match toast.app.as_str() {
+				"ozon" => "OZON",
+				"yandex" => "YANDEX",
+				_ => "TG",
 			};
 			let text = if toast.preview.is_empty() {
-				format!("TG · {sender}")
+				format!("{prefix} · {}", toast.chat)
+			} else if toast.app == "ayugram" {
+				format!("{prefix} · {}: {}", toast.chat, toast.preview)
 			} else {
-				format!("TG · {sender}: {}", toast.preview)
+				format!("{prefix} · {}", toast.preview)
 			};
 			Some(clamp(&text, 36))
 		}
 
 		fn toast_active(&self, now_ms: u64) -> bool {
 			self.toast.as_ref().is_some_and(|t| now_ms < t.until_ms)
+		}
+
+		/// Interaction key tuple for `Bridge` interaction-epoch invalidation.
+		pub(crate) fn tg_state_key(&self) -> (u8, usize, usize, bool) {
+			let depth = match &self.tg_level {
+				NoticeLevel::Apps => 0,
+				NoticeLevel::Chats { .. } => 1,
+				NoticeLevel::Thread { .. } => 2,
+			};
+			let cursor = match &self.tg_level {
+				NoticeLevel::Apps => self.tg_app_cursor,
+				NoticeLevel::Chats { .. } => self.tg_chat_cursor,
+				NoticeLevel::Thread { .. } => self.tg_thread_page,
+			};
+			let reply_stage = match self.tg_reply.as_ref().map(|r| &r.phase) {
+				None => 0,
+				Some(ReplyPhase::Dictating) => 1,
+				Some(ReplyPhase::Transcribing) => 2,
+				Some(ReplyPhase::Review { .. }) => 3,
+				Some(ReplyPhase::ConfirmDictating { .. }) => 4,
+				Some(ReplyPhase::ConfirmTranscribing { .. }) => 5,
+			};
+			(depth, cursor, reply_stage, self.tg_review_active())
 		}
 
 		/// Handles one validated G2 / Even R1 Ring gesture and returns any
@@ -247,6 +607,11 @@ pub(super) mod hud {
 			index: Option<usize>,
 			ctx: GestureCtx,
 		) -> HudCmd {
+			// Active Telegram Voice Reply / Review intercepts gestures cleanly.
+			if self.view == HudView::Telegram && self.tg_reply.is_some() {
+				return self.on_reply_gesture(gesture, ctx);
+			}
+
 			match gesture {
 				"hold_start" => {
 					if ctx.live {
@@ -257,9 +622,32 @@ pub(super) mod hud {
 						self.ptt_active = true;
 						return HudCmd::Mute(false);
 					}
+					// Inside an AyuGram chat thread (Level 3): hold triggers voice reply!
+					if self.view == HudView::Telegram
+						&& let NoticeLevel::Thread { app, notice_id } = &self.tg_level
+						&& app == "ayugram"
+					{
+						if let Some(notice) = self.tg_notices.iter().find(|n| n.id == *notice_id) {
+							let chat = notice.chat_title().to_owned();
+							let id = notice.id.clone();
+							self.tg_reply = Some(ReplySession {
+								notice_id: id.clone(),
+								chat:      chat.clone(),
+								can_reply: notice.can_reply,
+								phase:     ReplyPhase::Dictating,
+							});
+							return HudCmd::TgReplyStart {
+								notice_id: id,
+								chat,
+								is_confirm: false,
+							};
+						}
+					}
 					if !ctx.review {
 						self.view = self.view.next();
-						self.tg_detail = false;
+						if self.view == HudView::Telegram {
+							self.tg_level = NoticeLevel::Apps;
+						}
 						if self.view == HudView::Queue {
 							return HudCmd::QueueList;
 						}
@@ -288,7 +676,7 @@ pub(super) mod hud {
 					},
 					Some(3) => {
 						self.view = HudView::Telegram;
-						self.tg_detail = false;
+						self.tg_level = NoticeLevel::Apps;
 						HudCmd::None
 					},
 					Some(4) => {
@@ -318,12 +706,15 @@ pub(super) mod hud {
 				},
 				"select" => match self.view {
 					HudView::Dashboard => {
-						if self.toast_active(ctx.now_ms) && !self.tg_notices.is_empty() {
+						if self.toast_active(ctx.now_ms)
+							&& let Some(newest) = self.tg_notices.first()
+						{
+							let app = newest.normalized_app().to_owned();
+							let notice_id = newest.id.clone();
 							self.toast = None;
 							self.view = HudView::Telegram;
-							self.tg_cursor = 0;
-							self.tg_detail = true;
-							self.tg_detail_page = 0;
+							self.tg_level = NoticeLevel::Thread { app, notice_id };
+							self.tg_thread_page = 0;
 							HudCmd::None
 						} else if ctx.waiting > 0 {
 							self.view = HudView::Queue;
@@ -354,12 +745,39 @@ pub(super) mod hud {
 						}
 					},
 					HudView::Telegram => {
-						if self.tg_detail {
-							self.tg_detail = false;
-							self.tg_detail_page = 0;
-						} else if !self.tg_notices.is_empty() {
-							self.tg_detail = true;
-							self.tg_detail_page = 0;
+						match self.tg_level.clone() {
+							NoticeLevel::Apps => {
+								let groups = self.active_apps();
+								if let Some((app, count)) =
+									groups.get(self.tg_app_cursor.min(groups.len().saturating_sub(1)))
+								{
+									if *app != "ayugram" && *count == 1 {
+										if let Some(first) = self.app_notices(app).first() {
+											self.tg_level = NoticeLevel::Thread {
+												app:       (*app).to_owned(),
+												notice_id: first.id.clone(),
+											};
+											self.tg_thread_page = 0;
+										}
+									} else {
+										self.tg_level = NoticeLevel::Chats { app: (*app).to_owned() };
+										self.tg_chat_cursor = 0;
+									}
+								}
+							},
+							NoticeLevel::Chats { app } => {
+								let list = self.app_notices(&app);
+								if let Some(notice) =
+									list.get(self.tg_chat_cursor.min(list.len().saturating_sub(1)))
+								{
+									self.tg_level = NoticeLevel::Thread {
+										app,
+										notice_id: notice.id.clone(),
+									};
+									self.tg_thread_page = 0;
+								}
+							},
+							NoticeLevel::Thread { .. } => {},
 						}
 						HudCmd::None
 					},
@@ -375,11 +793,23 @@ pub(super) mod hud {
 						}
 					},
 					HudView::Telegram => {
-						if self.tg_detail {
-							self.tg_detail = false;
-							self.tg_detail_page = 0;
-						} else {
-							self.view = HudView::Dashboard;
+						match self.tg_level.clone() {
+							NoticeLevel::Thread { app, .. } => {
+								self.tg_thread_page = 0;
+								let app_count = self.app_notices(&app).len();
+								if app != "ayugram" && app_count <= 1 {
+									self.tg_level = NoticeLevel::Apps;
+								} else {
+									self.tg_level = NoticeLevel::Chats { app };
+								}
+							},
+							NoticeLevel::Chats { .. } => {
+								self.tg_level = NoticeLevel::Apps;
+								self.tg_chat_cursor = 0;
+							},
+							NoticeLevel::Apps => {
+								self.view = HudView::Dashboard;
+							},
 						}
 						HudCmd::None
 					},
@@ -421,17 +851,30 @@ pub(super) mod hud {
 							}
 						},
 						HudView::Telegram => {
-							if self.tg_detail {
-								if down {
-									self.tg_detail_page = self.tg_detail_page.saturating_add(1);
-								} else {
-									self.tg_detail_page = self.tg_detail_page.saturating_sub(1);
-								}
-							} else if down {
-								let max_idx = self.tg_notices.len().saturating_sub(1);
-								self.tg_cursor = (self.tg_cursor + 1).min(max_idx);
-							} else {
-								self.tg_cursor = self.tg_cursor.saturating_sub(1);
+							match &self.tg_level {
+								NoticeLevel::Apps => {
+									let max_idx = self.active_apps().len().saturating_sub(1);
+									if down {
+										self.tg_app_cursor = (self.tg_app_cursor + 1).min(max_idx);
+									} else {
+										self.tg_app_cursor = self.tg_app_cursor.saturating_sub(1);
+									}
+								},
+								NoticeLevel::Chats { app } => {
+									let max_idx = self.app_notices(app).len().saturating_sub(1);
+									if down {
+										self.tg_chat_cursor = (self.tg_chat_cursor + 1).min(max_idx);
+									} else {
+										self.tg_chat_cursor = self.tg_chat_cursor.saturating_sub(1);
+									}
+								},
+								NoticeLevel::Thread { .. } => {
+									if down {
+										self.tg_thread_page = self.tg_thread_page.saturating_add(1);
+									} else {
+										self.tg_thread_page = self.tg_thread_page.saturating_sub(1);
+									}
+								},
 							}
 							HudCmd::None
 						},
@@ -441,15 +884,196 @@ pub(super) mod hud {
 			}
 		}
 
-		/// Renders the Telegram view into `m`.
-		pub(crate) fn render_telegram(&mut self, m: &mut Model, enabled: bool) {
+		fn on_reply_gesture(&mut self, gesture: &str, _ctx: GestureCtx) -> HudCmd {
+			let Some(session) = self.tg_reply.take() else {
+				return HudCmd::None;
+			};
+			match session.phase {
+				ReplyPhase::Dictating => match gesture {
+					"hold_end" => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::Transcribing,
+							..session
+						});
+						HudCmd::TgReplyFinish
+					},
+					"back" | "double" => HudCmd::TgReplyCancel,
+					_ => {
+						self.tg_reply = Some(session);
+						HudCmd::None
+					},
+				},
+				ReplyPhase::Transcribing => match gesture {
+					"back" | "double" => HudCmd::TgReplyCancel,
+					_ => {
+						self.tg_reply = Some(session);
+						HudCmd::None
+					},
+				},
+				ReplyPhase::Review { text, scroll } => match gesture {
+					// Double-tap (`back` from lens.ts or `double` in tests): Confirm & Send!
+					"back" | "double" => HudCmd::TgReplySend {
+						notice_id: session.notice_id,
+						chat:      session.chat,
+						text,
+					},
+					// Single-tap (`select`): Save as AyuGram cloud draft (+ local fallback)!
+					"select" => HudCmd::TgReplyDraft {
+						notice_id: session.notice_id,
+						chat:      session.chat,
+						text,
+					},
+					// Hold: Voice confirmation ("устраивает" / "черновик")!
+					"hold_start" => {
+						let notice_id = session.notice_id.clone();
+						let chat = session.chat.clone();
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::ConfirmDictating { text },
+							..session
+						});
+						HudCmd::TgReplyStart { notice_id, chat, is_confirm: true }
+					},
+					"up" => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::Review { text, scroll: scroll.saturating_sub(1) },
+							..session
+						});
+						HudCmd::None
+					},
+					"down" => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::Review { text, scroll: scroll.saturating_add(1) },
+							..session
+						});
+						HudCmd::None
+					},
+					_ => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::Review { text, scroll },
+							..session
+						});
+						HudCmd::None
+					},
+				},
+				ReplyPhase::ConfirmDictating { text } => match gesture {
+					"hold_end" => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::ConfirmTranscribing { text },
+							..session
+						});
+						HudCmd::TgReplyFinish
+					},
+					"back" | "double" => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::Review { text, scroll: 0 },
+							..session
+						});
+						HudCmd::TgReplyCancel
+					},
+					_ => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::ConfirmDictating { text },
+							..session
+						});
+						HudCmd::None
+					},
+				},
+				ReplyPhase::ConfirmTranscribing { text } => match gesture {
+					"back" | "double" => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::Review { text, scroll: 0 },
+							..session
+						});
+						HudCmd::TgReplyCancel
+					},
+					_ => {
+						self.tg_reply = Some(ReplySession {
+							phase: ReplyPhase::ConfirmTranscribing { text },
+							..session
+						});
+						HudCmd::None
+					},
+				},
+			}
+		}
+
+		/// Renders the 3-level Notification Tree or active Voice Reply Review
+		/// into `m`.
+		pub(crate) fn render_telegram(&mut self, m: &mut Model, enabled: bool, now_ms: u64) {
 			m.right_lines.clear();
+
+			if let Some(session) = self.tg_reply.as_mut() {
+				m.sensitive = true;
+				m.list = false;
+				let chat = clamp(&session.chat, 24);
+				match &mut session.phase {
+					ReplyPhase::Dictating => {
+						m.review = false;
+						m.title = format!("ДИКТОВКА › {chat}");
+						m.lines = vec![
+							String::from("Говорите ответ…"),
+							String::from("Отпустите для распознавания"),
+						];
+						m.page = 1;
+						m.pages = 1;
+						m.footer = String::from("Отпустите: Стоп · 2×: Отмена");
+					},
+					ReplyPhase::Transcribing => {
+						m.review = false;
+						m.title = format!("ДИКТОВКА › {chat}");
+						m.lines = vec![String::from("Распознаю речь…")];
+						m.page = 1;
+						m.pages = 1;
+						m.footer = String::from("2×: Отмена");
+					},
+					ReplyPhase::Review { text, scroll } => {
+						let wrapped = wrap_lines(text, 34);
+						let pages = wrapped.len().div_ceil(TG_LINES).max(1);
+						*scroll = (*scroll).min(pages - 1);
+						m.review = true;
+						m.title = format!("ОТВЕТ › {chat}");
+						m.lines = wrapped
+							.into_iter()
+							.skip(*scroll * TG_LINES)
+							.take(TG_LINES)
+							.collect();
+						if m.lines.is_empty() {
+							m.lines.push(String::from("(пусто)"));
+						}
+						m.page = *scroll + 1;
+						m.pages = pages;
+						m.footer = String::from("«Устраивает» / 2×: Отпр · 1×: Черновик");
+					},
+					ReplyPhase::ConfirmDictating { text } => {
+						m.review = true;
+						m.title = format!("ПОДТВЕРДИТЕ › {chat}");
+						let mut lines = vec![String::from("Скажите «устраивает» или «черновик»")];
+						lines.extend(wrap_lines(text, 34).into_iter().take(3));
+						m.lines = lines;
+						m.page = 1;
+						m.pages = 1;
+						m.footer = String::from("Отпустите: Применить · 2×: Назад");
+					},
+					ReplyPhase::ConfirmTranscribing { text } => {
+						m.review = true;
+						m.title = format!("ПРОВЕРКА › {chat}");
+						let mut lines = vec![String::from("Распознаю команду…")];
+						lines.extend(wrap_lines(text, 34).into_iter().take(3));
+						m.lines = lines;
+						m.page = 1;
+						m.pages = 1;
+						m.footer = String::from("2×: Назад");
+					},
+				}
+				return;
+			}
+
 			m.review = false;
-			m.list = !self.tg_detail;
 			if !enabled {
-				m.title = "TELEGRAM · Выкл.".into();
+				m.list = true;
+				m.title = "УВЕДОМЛЕНИЯ · Выкл.".into();
 				m.lines = vec![
-					"Включите «AyuGram на линзах»".into(),
+					"Включите «AyuGram + Доставка»".into(),
 					"в настройках Even G2 в Tern".into(),
 				];
 				m.footer = "2×: Дашборд".into();
@@ -459,60 +1083,163 @@ pub(super) mod hud {
 				return;
 			}
 			if self.tg_notices.is_empty() {
-				m.title = "TELEGRAM · Пусто".into();
-				m.lines = vec!["Нет новых сообщений".into()];
+				m.list = true;
+				m.title = self
+					.active_feedback(now_ms)
+					.map(str::to_owned)
+					.unwrap_or_else(|| String::from("УВЕДОМЛЕНИЯ · Пусто"));
+				m.lines = vec!["Нет новых уведомлений".into()];
 				m.footer = "2×: Дашборд".into();
 				m.page = 1;
 				m.pages = 1;
 				m.sensitive = false;
 				return;
 			}
+
 			m.sensitive = true;
-			if self.tg_detail {
-				let notice = &self.tg_notices[self.tg_cursor.min(self.tg_notices.len() - 1)];
-				let wrapped = wrap_lines(&notice.preview, 34);
-				let pages = wrapped.len().div_ceil(TG_LINES).max(1);
-				self.tg_detail_page = self.tg_detail_page.min(pages - 1);
-				m.title = clamp(
-					if notice.sender.is_empty() {
-						"Telegram"
+			match self.tg_level.clone() {
+				NoticeLevel::Apps => {
+					m.list = true;
+					let groups = self.active_apps();
+					let total = groups.len();
+					self.tg_app_cursor = self.tg_app_cursor.min(total.saturating_sub(1));
+					m.title = self
+						.active_feedback(now_ms)
+						.map(str::to_owned)
+						.unwrap_or_else(|| format!("УВЕДОМЛЕНИЯ · {}", self.tg_notices.len()));
+					m.lines = groups
+						.iter()
+						.enumerate()
+						.map(|(i, (app, count))| {
+							let mark = if i == self.tg_app_cursor { "›" } else { " " };
+							let label = format_app_group_label(app, *count);
+							clamp(&format!("{mark}{label}"), 36)
+						})
+						.collect();
+					m.page = 1;
+					m.pages = 1;
+					m.footer = "Tap: Открыть · Hold: Вид".into();
+				},
+				NoticeLevel::Chats { app } => {
+					m.list = true;
+					let total = self.app_notices(&app).len();
+					if total == 0 {
+						self.tg_level = NoticeLevel::Apps;
+						self.render_telegram(m, enabled, now_ms);
+						return;
+					}
+					self.tg_chat_cursor = self.tg_chat_cursor.min(total - 1);
+					let cursor = self.tg_chat_cursor;
+					let page = cursor / TG_LINES;
+					let pages = total.div_ceil(TG_LINES).max(1);
+					let list = self.app_notices(&app);
+					m.title = self
+						.active_feedback(now_ms)
+						.map(str::to_owned)
+						.unwrap_or_else(|| format!("{} · {total}", app_display_name(&app)));
+					m.lines = list
+						.iter()
+						.enumerate()
+						.skip(page * TG_LINES)
+						.take(TG_LINES)
+						.map(|(i, n)| {
+							let mark = if i == cursor { "›" } else { " " };
+							let age = relative_age(n.time_ms, now_ms);
+							let head = if app == "ayugram" {
+								format!("{} ({}) · {age}", n.chat_title(), n.message_count())
+							} else {
+								format!("{} · {age}", n.chat_title())
+							};
+							let row = if n.preview.trim().is_empty() {
+								format!("{mark}{head}")
+							} else {
+								format!("{mark}{head} — {}", n.preview.trim())
+							};
+							clamp(&row, 38)
+						})
+						.collect();
+					m.page = page + 1;
+					m.pages = pages;
+					m.footer = "Tap: Читать · 2×: Приложения".into();
+				},
+				NoticeLevel::Thread { app, notice_id } => {
+					m.list = false;
+					let Some(notice) = self.tg_notices.iter().find(|n| n.id == notice_id) else {
+						self.tg_level = NoticeLevel::Chats { app };
+						self.render_telegram(m, enabled, now_ms);
+						return;
+					};
+					let chat_title = notice.chat_title().to_owned();
+					let msgs = notice.thread_messages();
+					let mut body = Vec::new();
+					for msg in &msgs {
+						let ts = if msg.time_ms > 0 {
+							format!("{} ", format_hhmm(msg.time_ms))
+						} else {
+							String::new()
+						};
+						let sender_part = if !msg.sender.trim().is_empty()
+							&& !msg.sender.trim().eq_ignore_ascii_case(&chat_title)
+						{
+							format!("{}: ", msg.sender.trim())
+						} else {
+							String::new()
+						};
+						let content = if msg.text.trim().is_empty() {
+							"(без текста)"
+						} else {
+							msg.text.trim()
+						};
+						body.extend(wrap_lines(&format!("{ts}{sender_part}{content}"), 36));
+					}
+					if body.is_empty() {
+						body.push(String::from("(без текста)"));
+					}
+					let pages = body.len().div_ceil(TG_LINES).max(1);
+					self.tg_thread_page = self.tg_thread_page.min(pages - 1);
+					m.title = self
+						.active_feedback(now_ms)
+						.map(str::to_owned)
+						.unwrap_or_else(|| clamp(&chat_title, 34));
+					m.lines = body
+						.into_iter()
+						.skip(self.tg_thread_page * TG_LINES)
+						.take(TG_LINES)
+						.collect();
+					m.page = self.tg_thread_page + 1;
+					m.pages = pages;
+					m.footer = if app == "ayugram" {
+						"Hold: Ответить · 2×: Чаты".into()
 					} else {
-						&notice.sender
-					},
-					34,
-				);
-				m.lines = wrapped
-					.into_iter()
-					.skip(self.tg_detail_page * TG_LINES)
-					.take(TG_LINES)
-					.collect();
-				if m.lines.is_empty() {
-					m.lines.push("(без текста)".into());
-				}
-				m.page = self.tg_detail_page + 1;
-				m.pages = pages;
-				m.footer = "Tap / 2×: Список".into();
-			} else {
-				let total = self.tg_notices.len();
-				let page = self.tg_cursor / TG_LINES;
-				let pages = total.div_ceil(TG_LINES).max(1);
-				m.title = format!("TELEGRAM · {total}");
-				m.lines = self
-					.tg_notices
-					.iter()
-					.enumerate()
-					.skip(page * TG_LINES)
-					.take(TG_LINES)
-					.map(|(i, n)| {
-						let mark = if i == self.tg_cursor { "›" } else { " " };
-						let sender = if n.sender.is_empty() { "TG" } else { &n.sender };
-						clamp(&format!("{mark}{sender}: {}", n.preview), 36)
-					})
-					.collect();
-				m.page = page + 1;
-				m.pages = pages;
-				m.footer = "Tap: Читать · Hold: Вид".into();
+						"Свайп: Читать · 2×: Назад".into()
+					};
+				},
 			}
+		}
+	}
+
+	fn app_display_name(app: &str) -> &'static str {
+		match app {
+			"ozon" => "Ozon Доставка",
+			"yandex" => "Yandex Go",
+			_ => "AyuGram",
+		}
+	}
+
+	fn format_app_group_label(app: &str, count: usize) -> String {
+		match app {
+			"ayugram" => {
+				let word = match count % 100 {
+					11..=19 => "чатов",
+					n if n % 10 == 1 => "чат",
+					n if matches!(n % 10, 2..=4) => "чата",
+					_ => "чатов",
+				};
+				format!("AyuGram · {count} {word}")
+			},
+			"ozon" => format!("Ozon Доставка · {count}"),
+			"yandex" => format!("Yandex Go · {count}"),
+			_ => format!("{app} · {count}"),
 		}
 	}
 

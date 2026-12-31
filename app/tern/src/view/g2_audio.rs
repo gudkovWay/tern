@@ -242,3 +242,41 @@ pub fn open_telegram_settings() -> bool {
 	})
 	.unwrap_or(false)
 }
+
+/// Sends a direct inline reply to a cached Android notification via `RemoteInput`.
+pub fn reply_notice(id: &str, text: &str) -> bool {
+	if id.is_empty() || text.trim().is_empty() {
+		return false;
+	}
+	with_activity(|env, activity| {
+		let id = env.new_string(id)?;
+		let text = env.new_string(text)?;
+		env.call_method(
+			activity,
+			jni_str!("g2ReplyNotice"),
+			jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+			&[JValue::Object(&id), JValue::Object(&text)],
+		)?
+		.z()
+	})
+	.unwrap_or(false)
+}
+
+/// Copies a draft reply to Android clipboard and opens the target notification chat.
+pub fn open_draft(id: &str, text: &str) -> bool {
+	if text.trim().is_empty() {
+		return false;
+	}
+	with_activity(|env, activity| {
+		let id = env.new_string(id)?;
+		let text = env.new_string(text)?;
+		env.call_method(
+			activity,
+			jni_str!("g2OpenDraft"),
+			jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+			&[JValue::Object(&id), JValue::Object(&text)],
+		)?
+		.z()
+	})
+	.unwrap_or(false)
+}

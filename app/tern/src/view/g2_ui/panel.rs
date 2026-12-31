@@ -238,9 +238,9 @@ fn projection(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
 					<text class="g2-pixel" x="16" y={(76 + 34 * i).to_string()}>{line}</text>
 				}
 				if two_col {
-					<line class="g2-div" x1="288" y1="48" x2="288" y2="244"/>
+					<line class="g2-div" x1="248" y1="48" x2="248" y2="244"/>
 					for (i, line) in m.right_lines.iter().take(6).enumerate(), key = i {
-						<text class="g2-pixel" x="300" y={(76 + 34 * i).to_string()}>{line}</text>
+						<text class="g2-pixel" x="256" y={(76 + 34 * i).to_string()}>{line}</text>
 					}
 				}
 				if !m.footer.is_empty() {
@@ -333,12 +333,12 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 					<button type="button" class="ps-row tp-press g2-tg-row"
 						on:click={Click::Act(Action::OpenTelegramSettings)}>
 						<i:bell/>
-						<span class="ps-lbl">"AyuGram на линзах"</span>
+						<span class="ps-lbl">"AyuGram + Доставка"</span>
 						<span class="ps-val">{if m.telegram_enabled { "Подключено" } else { "Настроить" }}</span>
 						<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
 					</button>
 				</div>
-				<p class="ps-note">"Только в RAM, без записи на диск. Отключите AyuGram в стандартном зеркале Even App, чтобы не было дублей."</p>
+				<p class="ps-note">"AyuGram, курьеры Ozon и Yandex Go (только в RAM, без записи на диск). Отключите их в зеркале Even App, чтобы не было дублей."</p>
 			}
 		</div>
 	)

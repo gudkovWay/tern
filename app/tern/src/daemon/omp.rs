@@ -130,6 +130,16 @@ pub enum OmpRequest {
 	Prompt(prompt::Request),
 	/// Host-bridged real-time live voice control and 20 ms Opus frames.
 	Voice(VoiceRequest),
+	/// Save a Telegram/AyuGram cloud draft via the host's local owner-only
+	/// `ayugram-mcp.sock` (`search_chats` + `create_draft`).
+	AyugramDraft {
+		/// Caller-chosen ticket to correlate the reply.
+		ticket: u64,
+		/// Target chat title to match in AyuGram.
+		chat:   String,
+		/// Draft message text.
+		text:   String,
+	},
 	/// End the session: answers in flight are dropped and a held Carly
 	/// parks.
 	Close,
@@ -154,6 +164,14 @@ pub enum OmpReply {
 	Prompt(prompt::Reply),
 	/// Downstream 20 ms Opus frames and voice lifecycle/transcript events.
 	Voice(VoiceReply),
+	/// Outcome of [`OmpRequest::AyugramDraft`]: matched chat title on success,
+	/// or a brief user-facing reason when AyuGram MCP is unavailable/unmatched.
+	AyugramDraft {
+		/// Matches the request ticket.
+		ticket: u64,
+		/// `Ok(matched_chat_title)` or `Err(reason)`.
+		result: Result<String, String>,
+	},
 }
 
 /// Why a post has no answer (`stencil_git::omp::OmpError` on the host, plus

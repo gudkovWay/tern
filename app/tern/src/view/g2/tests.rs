@@ -1,5 +1,8 @@
-use audio::TelegramNotice;
-use display::hud::{GestureCtx, Hud, HudCmd, HudView, recording_status};
+use audio::{TelegramMessage, TelegramNotice};
+use display::hud::{
+	GestureCtx, Hud, HudCmd, HudView, NoticeLevel, ReviewVoiceDecision, classify_review_voice,
+	recording_status,
+};
 
 use super::*;
 
@@ -111,9 +114,13 @@ fn incoming_telegram_toast_shows_for_4500ms_and_suppresses_during_review_or_spee
 	let mut hud = Hud::default();
 	let first = TelegramNotice {
 		id:      "n1".into(),
+		app:     "ayugram".into(),
+		chat:    "Alice".into(),
 		sender:  "Alice".into(),
 		preview: "Initial".into(),
 		time_ms: 1000,
+		count:   1,
+		..TelegramNotice::default()
 	};
 	// Initial seed never fires a toast.
 	hud.sync_telegram(vec![first.clone()], 1000);
@@ -121,9 +128,13 @@ fn incoming_telegram_toast_shows_for_4500ms_and_suppresses_during_review_or_spee
 
 	let second = TelegramNotice {
 		id:      "n2".into(),
+		app:     "ayugram".into(),
+		chat:    "Bob".into(),
 		sender:  "Bob".into(),
 		preview: "Деплой готов".into(),
 		time_ms: 2000,
+		count:   1,
+		..TelegramNotice::default()
 	};
 	hud.sync_telegram(vec![second, first], 2000);
 	let banner = hud.toast_banner(2500, false, false).unwrap();
@@ -134,17 +145,227 @@ fn incoming_telegram_toast_shows_for_4500ms_and_suppresses_during_review_or_spee
 	// Expires after 4.5s.
 	assert!(hud.toast_banner(6500, false, false).is_none());
 
-	// Tapping Dashboard while toast is active opens Telegram detail directly.
+	// Tapping Dashboard while toast is active opens Telegram Level 3 thread directly.
 	assert_eq!(
 		hud.on_gesture("select", "glasses_r", None, ctx(false, false, false, 2, 3000)),
 		HudCmd::None
 	);
 	assert_eq!(hud.view, HudView::Telegram);
-	assert!(hud.tg_detail);
+	assert_eq!(hud.tg_level, NoticeLevel::Thread { app: "ayugram".into(), notice_id: "n2".into() });
 	let mut m = Model::default();
-	hud.render_telegram(&mut m, true);
+	hud.render_telegram(&mut m, true, 3000);
 	assert_eq!(m.title, "Bob");
 	assert!(m.lines.join(" ").contains("Деплой готов"));
+}
+
+#[test]
+fn three_level_notification_tree_navigates_apps_chats_thread_and_pops_on_phone_sync() {
+	let mut hud = Hud::default();
+	let now = 1_735_661_640_000u64;
+	let n_alex = TelegramNotice {
+		id:        "tg1".into(),
+		app:       "ayugram".into(),
+		chat:      "Алекс".into(),
+		sender:    "Алекс".into(),
+		preview:   "Жду у входа".into(),
+		time_ms:   now - 120_000,
+		count:     2,
+		can_reply: true,
+		messages:  vec![
+			TelegramMessage { sender: "Алекс".into(), text: "Вышел из дома".into(), time_ms: now - 180_000 },
+			TelegramMessage { sender: "Алекс".into(), text: "Жду у входа".into(), time_ms: now - 120_000 },
+		],
+	};
+	let n_design = TelegramNotice {
+		id:        "tg2".into(),
+		app:       "ayugram".into(),
+		chat:      "Дизайн".into(),
+		sender:    "Оля".into(),
+		preview:   "Обновила макет".into(),
+		time_ms:   now - 840_000,
+		count:     1,
+		can_reply: true,
+		messages:  vec![TelegramMessage {
+			sender:  "Оля".into(),
+			text:    "Обновила макет".into(),
+			time_ms: now - 840_000,
+		}],
+	};
+	let n_ozon = TelegramNotice {
+		id:        "oz1".into(),
+		app:       "ozon".into(),
+		chat:      "Ozon".into(),
+		sender:    "Ozon".into(),
+		preview:   "Курьер приедет через 4 мин".into(),
+		time_ms:   now - 60_000,
+		count:     1,
+		can_reply: false,
+		messages:  vec![],
+	};
+
+	hud.sync_telegram(vec![n_alex.clone(), n_design.clone(), n_ozon.clone()], now);
+	hud.view = HudView::Telegram;
+
+	// Level 1 (Apps): lists AyuGram (2 чата) and Ozon Доставка (1).
+	let mut m = Model::default();
+	hud.render_telegram(&mut m, true, now);
+	assert_eq!(hud.tg_level, NoticeLevel::Apps);
+	assert_eq!(m.lines, vec!["›AyuGram · 2 чата", " Ozon Доставка · 1"]);
+
+	// Swipe down -> select Ozon -> enters single-item delivery thread directly.
+	hud.on_gesture("down", "ring", None, ctx(false, false, false, 0, now));
+	hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now));
+	assert_eq!(hud.tg_level, NoticeLevel::Thread { app: "ozon".into(), notice_id: "oz1".into() });
+	hud.render_telegram(&mut m, true, now);
+	assert!(m.lines.join(" ").contains("Курьер приедет"));
+
+	// Back from single Ozon thread returns to Apps; swipe up -> select AyuGram -> Level 2 (Chats).
+	hud.on_gesture("back", "ring", None, ctx(false, false, false, 0, now));
+	assert_eq!(hud.tg_level, NoticeLevel::Apps);
+	hud.on_gesture("up", "ring", None, ctx(false, false, false, 0, now));
+	hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now));
+	assert_eq!(hud.tg_level, NoticeLevel::Chats { app: "ayugram".into() });
+	hud.render_telegram(&mut m, true, now);
+	assert!(m.lines[0].contains("Алекс (2) · 2м"));
+	assert!(m.lines[1].contains("Дизайн (1) · 14м"));
+
+	// Select Алекс -> Level 3 (Thread) shows all unread messages with HH:MM timestamps.
+	hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now));
+	assert_eq!(hud.tg_level, NoticeLevel::Thread { app: "ayugram".into(), notice_id: "tg1".into() });
+	hud.render_telegram(&mut m, true, now);
+	let joined = m.lines.join(" ");
+	assert!(joined.contains("Вышел из дома") && joined.contains("Жду у входа"));
+	assert!(m.footer.contains("Hold: Ответить"));
+
+	// Live Phone Sync (`onNotificationRemoved`): Алекс read on phone -> pops gracefully to Level 2!
+	hud.sync_telegram(vec![n_design.clone(), n_ozon.clone()], now + 1000);
+	assert_eq!(hud.tg_level, NoticeLevel::Chats { app: "ayugram".into() });
+	assert_eq!(hud.view, HudView::Telegram);
+
+	// Дизайн read on phone -> pops to Level 1 (Apps) since Ozon still exists!
+	hud.sync_telegram(vec![n_ozon], now + 2000);
+	assert_eq!(hud.tg_level, NoticeLevel::Apps);
+	assert_eq!(hud.view, HudView::Telegram);
+
+	// Ozon delivered & dismissed -> empty -> pops cleanly back to Dashboard!
+	hud.sync_telegram(vec![], now + 3000);
+	assert_eq!(hud.tg_level, NoticeLevel::Apps);
+	assert_eq!(hud.view, HudView::Dashboard);
+}
+
+#[test]
+fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
+	let mut hud = Hud::default();
+	let now = 1_735_661_640_000u64;
+	let notice = TelegramNotice {
+		id:        "tg42".into(),
+		app:       "ayugram".into(),
+		chat:      "Алекс".into(),
+		sender:    "Алекс".into(),
+		preview:   "Когда будешь?".into(),
+		time_ms:   now - 60_000,
+		count:     1,
+		can_reply: true,
+		messages:  vec![],
+	};
+	hud.sync_telegram(vec![notice], now);
+	hud.view = HudView::Telegram;
+	hud.tg_level = NoticeLevel::Thread { app: "ayugram".into(), notice_id: "tg42".into() };
+
+	// Hold inside Level 3 AyuGram thread starts voice reply dictation.
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now)),
+		HudCmd::TgReplyStart { notice_id: "tg42".into(), chat: "Алекс".into(), is_confirm: false }
+	);
+	assert_eq!(
+		hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 500)),
+		HudCmd::TgReplyFinish
+	);
+
+	// STT completes -> enters bordered review screen (`review = true`) showing FULL text.
+	assert_eq!(hud.on_reply_stt(Ok("Буду через 10 минут".into()), now + 900), HudCmd::None);
+	let mut m = Model::default();
+	hud.render_telegram(&mut m, true, now + 1000);
+	assert!(m.review);
+	assert_eq!(m.title, "ОТВЕТ › Алекс");
+	assert_eq!(m.lines.join(" "), "Буду через 10 минут");
+	assert!(m.footer.contains("Устраивает"));
+
+	// Path 1: Voice confirmation ("устраивает") -> sends via RemoteInput!
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 1100)),
+		HudCmd::TgReplyStart { notice_id: "tg42".into(), chat: "Алекс".into(), is_confirm: true }
+	);
+	assert_eq!(
+		hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 1500)),
+		HudCmd::TgReplyFinish
+	);
+	assert_eq!(
+		hud.on_reply_stt(Ok("Устраивает!".into()), now + 1700),
+		HudCmd::TgReplySend {
+			notice_id: "tg42".into(),
+			chat:      "Алекс".into(),
+			text:      "Буду через 10 минут".into(),
+		}
+	);
+	assert!(!hud.tg_reply_active());
+
+	// Path 2: Double-tap (`back` from lens.ts) in Review -> sends directly!
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 2000));
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 2200));
+	hud.on_reply_stt(Ok("Ок, выхожу".into()), now + 2400);
+	assert_eq!(
+		hud.on_gesture("back", "ring", None, ctx(false, false, false, 0, now + 2500)),
+		HudCmd::TgReplySend {
+			notice_id: "tg42".into(),
+			chat:      "Алекс".into(),
+			text:      "Ок, выхожу".into(),
+		}
+	);
+
+	// Path 3: Single-tap (`select`) in Review -> saves cloud/local draft!
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 3000));
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 3200));
+	hud.on_reply_stt(Ok("Перезвоню позже".into()), now + 3400);
+	assert_eq!(
+		hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now + 3500)),
+		HudCmd::TgReplyDraft {
+			notice_id: "tg42".into(),
+			chat:      "Алекс".into(),
+			text:      "Перезвоню позже".into(),
+		}
+	);
+
+	// Voice confirmation classifier edge cases (negations must NEVER trigger Send!).
+	assert_eq!(classify_review_voice("устраивает"), ReviewVoiceDecision::Send);
+	assert_eq!(classify_review_voice("Отправляй!"), ReviewVoiceDecision::Send);
+	assert_eq!(classify_review_voice("Ок, да"), ReviewVoiceDecision::Send);
+	assert_eq!(classify_review_voice("Не устраивает"), ReviewVoiceDecision::Draft);
+	assert_eq!(classify_review_voice("не отправляй, в черновик"), ReviewVoiceDecision::Draft);
+	assert_eq!(classify_review_voice("черновик"), ReviewVoiceDecision::Draft);
+	assert_eq!(classify_review_voice("отмена"), ReviewVoiceDecision::Draft);
+	assert_eq!(classify_review_voice("нет"), ReviewVoiceDecision::Draft);
+	assert_eq!(classify_review_voice("какая погода"), ReviewVoiceDecision::KeepReview);
+
+	// Fast hold_end before recorder starts (`finish_g2_reply == false` -> empty STT)
+	// must unwind Transcribing cleanly without wedging, and in ConfirmTranscribing
+	// must restore Review without losing the dictated reply text.
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 4000));
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 4020));
+	assert_eq!(hud.on_reply_stt(Ok(String::new()), now + 4020), HudCmd::None);
+	assert!(!hud.tg_reply_active());
+
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 4100));
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 4300));
+	hud.on_reply_stt(Ok("Сохранённый текст".into()), now + 4500);
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 4600));
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 4620));
+	assert_eq!(hud.on_reply_stt(Ok(String::new()), now + 4620), HudCmd::None);
+	assert!(hud.tg_review_active());
+	let mut m2 = Model::default();
+	hud.render_telegram(&mut m2, true, now + 4650);
+	assert!(m2.review);
+	assert_eq!(m2.lines.join(" "), "Сохранённый текст");
 }
 
 #[test]
@@ -256,12 +477,18 @@ fn telegram_text_is_scrubbed_from_desktop_projection_and_opus_frames_are_bounded
 	let mut dash = Model {
 		title: "TG · Bob: секретный тост".into(),
 		lines: vec!["CLAUDE   72% 5h".into()],
+		right_lines: vec![
+			"● AGY tern-g2 · ЖДЁТ".into(),
+			"Алекс (3) · 2м".into(),
+			"OZON: Курьер 4м".into(),
+		],
 		..Model::default()
 	}
 	.projection();
 	scrub_telegram_projection(&mut dash, "dashboard", Some("TERN · LIVE"));
 	assert_eq!(dash.title, "TERN · LIVE");
 	assert!(!dash.title.contains("Bob") && !dash.title.contains("секретный"));
+	assert_eq!(dash.right_lines, vec!["● AGY tern-g2 · ЖДЁТ"]);
 
 	// Opus base64 wire frame bounds: >2048 encoded or >1275 decoded rejected.
 	let valid = OmpRequest::Voice(VoiceRequest::Audio { seq: 1, opus: vec![0xAA; 1_275] });

@@ -129,6 +129,8 @@ const fn surfaces_of(settings: &Settings) -> SurfaceEnv {
 }
 
 mod attention;
+#[cfg(hosts)]
+mod ayugram_draft;
 mod bundled;
 mod carly;
 #[cfg(desktop)]

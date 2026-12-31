@@ -39,14 +39,120 @@ pub struct Recording {
 	pub silenced:    bool,
 }
 
+/// One individual message inside a `MessagingStyle` notification thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramMessage {
+	#[serde(default)]
+	pub sender:  String,
+	#[serde(default)]
+	pub text:    String,
+	#[serde(default)]
+	pub time_ms: u64,
+}
+
+fn default_notice_app() -> String {
+	String::from("ayugram")
+}
+
 /// One RAM-only notification snapshot from `TelegramNoticeService.noticesJson()`.
+///
+/// Tolerates both the full 3-level notification schema (`app`, `chat`, `count`,
+/// `canReply`, `messages`) and minimal older payloads cleanly.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelegramNotice {
-	pub id:      String,
-	pub sender:  String,
-	pub preview: String,
-	pub time_ms: u64,
+	pub id:        String,
+	#[serde(default = "default_notice_app")]
+	pub app:       String,
+	#[serde(default)]
+	pub chat:      String,
+	#[serde(default)]
+	pub sender:    String,
+	#[serde(default)]
+	pub preview:   String,
+	#[serde(default)]
+	pub time_ms:   u64,
+	#[serde(default)]
+	pub count:     usize,
+	#[serde(default)]
+	pub can_reply: bool,
+	#[serde(default)]
+	pub messages:  Vec<TelegramMessage>,
+}
+
+impl TelegramNotice {
+	/// Normalized app key: `"ayugram"`, `"ozon"`, or `"yandex"`.
+	pub fn normalized_app(&self) -> &str {
+		match self.app.trim() {
+			s if s.eq_ignore_ascii_case("ozon") => "ozon",
+			s if s.eq_ignore_ascii_case("yandex") => "yandex",
+			_ => "ayugram",
+		}
+	}
+
+	/// Display chat/item title with clean fallback to `sender` or app label.
+	pub fn chat_title(&self) -> &str {
+		let chat = self.chat.trim();
+		if !chat.is_empty() {
+			return chat;
+		}
+		let sender = self.sender.trim();
+		if !sender.is_empty() {
+			return sender;
+		}
+		match self.normalized_app() {
+			"ozon" => "Ozon Доставка",
+			"yandex" => "Yandex Go",
+			_ => "AyuGram",
+		}
+	}
+
+	/// Unread message count for this chat/item (at least 1).
+	pub fn message_count(&self) -> usize {
+		self.count.max(self.messages.len()).max(1)
+	}
+
+	/// All messages in this notification thread, falling back to a single
+	/// message synthesized from `(sender, preview, time_ms)`.
+	pub fn thread_messages(&self) -> Vec<TelegramMessage> {
+		if !self.messages.is_empty() {
+			return self.messages.clone();
+		}
+		vec![TelegramMessage {
+			sender:  self.sender.clone(),
+			text:    self.preview.clone(),
+			time_ms: self.time_ms,
+		}]
+	}
+}
+
+/// Sends a direct inline reply to an Android notification via `RemoteInput`.
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+pub(super) fn reply_notice(id: &str, text: &str) -> bool {
+	crate::view::g2_audio::reply_notice(id, text)
+}
+
+/// Non-Android stub for `StencilActivity.g2ReplyNotice`.
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub(super) fn reply_notice(_id: &str, _text: &str) -> bool {
+	false
+}
+
+/// Copies a draft to Android clipboard and opens the notification's target chat.
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+pub(super) fn open_draft(id: &str, text: &str) -> bool {
+	crate::view::g2_audio::open_draft(id, text)
+}
+
+/// Non-Android stub for `StencilActivity.g2OpenDraft`.
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub(super) fn open_draft(_id: &str, _text: &str) -> bool {
+	false
 }
 
 /// Full-duplex 48 kHz mono 20 ms PCM16LE ↔ Opus codec for host-bridged calls.
@@ -163,9 +269,30 @@ mod tests {
 		.unwrap();
 		assert_eq!(notices.len(), 1);
 		assert_eq!(notices[0].id, "0123456789abcdef");
+		assert_eq!(notices[0].normalized_app(), "ayugram");
+		assert_eq!(notices[0].chat_title(), "Alice");
 		assert_eq!(notices[0].sender, "Alice");
 		assert_eq!(notices[0].preview, "Привет");
 		assert_eq!(notices[0].time_ms, 1_700_000_000_000);
+		assert_eq!(notices[0].message_count(), 1);
+		assert!(!notices[0].can_reply);
+		assert_eq!(notices[0].thread_messages().len(), 1);
+
+		let full: Vec<TelegramNotice> = serde_json::from_str(
+			r#"[{"id":"fedcba9876543210","app":"ayugram","chat":"Алекс","sender":"Алекс","preview":"Жду у входа","timeMs":1735661640000,"count":2,"canReply":true,"messages":[{"sender":"Алекс","text":"Вышел","timeMs":1735661600000},{"sender":"Алекс","text":"Жду у входа","timeMs":1735661640000}]},{"id":"1111222233334444","app":"ozon","chat":"Ozon","sender":"Ozon","preview":"Курьер через 4м","timeMs":1735661650000,"count":1,"canReply":false,"messages":[]}]"#,
+		)
+		.unwrap();
+		assert_eq!(full.len(), 2);
+		assert_eq!(full[0].normalized_app(), "ayugram");
+		assert_eq!(full[0].chat_title(), "Алекс");
+		assert_eq!(full[0].message_count(), 2);
+		assert!(full[0].can_reply);
+		assert_eq!(full[0].thread_messages().len(), 2);
+		assert_eq!(full[1].normalized_app(), "ozon");
+		assert!(!full[1].can_reply);
+		assert_eq!(full[1].thread_messages()[0].text, "Курьер через 4м");
+		assert!(!super::reply_notice("fedcba9876543210", "Ок"));
+		assert!(!super::open_draft("fedcba9876543210", "Ок"));
 
 		let json =
 			r#"{"capture_id":77,"captured_ms":150,"level":0.0,"paused":true,"silenced":false}"#;

@@ -145,7 +145,7 @@ fn attention_opens_call_with_header_gear_and_single_master_settings_page() {
 	assert_eq!(app.ui.query_all(".g2-settings [role='switch']").unwrap().len(), 1);
 	assert_eq!(app.ui.query_all(".g2-pin-slot").unwrap().len(), 6);
 	assert_eq!(app.ui.query_all(".g2-settings .g2-unpair").unwrap().len(), 1);
-	assert!(app.ui.text_content(page).contains("AyuGram на линзах"));
+	assert!(app.ui.text_content(page).contains("AyuGram + Доставка"));
 	assert!(app.ui.text_content(page).contains("Подключено"));
 
 	// Live call shows foot dock with 3 buttons even on settings subpage.

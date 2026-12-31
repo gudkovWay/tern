@@ -67,12 +67,18 @@ pub enum VoiceTarget {
 		/// Target input node.
 		node: NodeId,
 	},
+	/// Even G2 notification voice reply / review confirmation (routed back into
+	/// `g2` review, never inserted into a terminal pane or input node).
+	G2Reply {
+		/// Remote host for companion STT.
+		host: HostId,
+	},
 }
 
 impl VoiceTarget {
 	const fn host(self) -> HostId {
 		match self {
-			Self::Pane { host, .. } | Self::Input { host, .. } => host,
+			Self::Pane { host, .. } | Self::Input { host, .. } | Self::G2Reply { host } => host,
 		}
 	}
 }
@@ -826,6 +832,7 @@ fn context_for_target(
 ) -> Option<companion::RewriteContext> {
 	match target {
 		VoiceTarget::Pane { pane, .. } => context_for_pane(app, pane, draft),
+		VoiceTarget::G2Reply { .. } => None,
 		VoiceTarget::Input { node, .. } => {
 			if let Some(mut ctx) = app.phone_ui.cockpit.voice_context(node) {
 				if ctx.branch.is_none()
@@ -977,8 +984,13 @@ fn drain_android_events(app: &mut Tern) {
 				}
 				if ev.pcm.len() < 1600 {
 					// Under ~50 ms of PCM16LE: treat as accidental tap and dismiss quietly.
+					let was_g2 =
+						matches!(app.phone_ui.voice.target, Some(VoiceTarget::G2Reply { .. }));
 					platform_dictation_status(ev.capture_id, OverlayStatus::Clear, "");
 					dismiss_silent(app);
+					if was_g2 {
+						super::g2::on_reply_stt(app, Ok(String::new()));
+					}
 					continue;
 				}
 				app.phone_ui.voice.last_pcm = Some(ev.pcm);
@@ -986,7 +998,12 @@ fn drain_android_events(app: &mut Tern) {
 			},
 			DictationEventKind::Cancelled => {
 				if matches!(app.phone_ui.voice.phase, Phase::Starting | Phase::Recording { .. }) {
+					let was_g2 =
+						matches!(app.phone_ui.voice.target, Some(VoiceTarget::G2Reply { .. }));
 					dismiss_silent(app);
+					if was_g2 {
+						super::g2::on_reply_stt(app, Err(String::from("Диктовка отменена")));
+					}
 				}
 			},
 			DictationEventKind::Failed => {
@@ -995,6 +1012,13 @@ fn drain_android_events(app: &mut Tern) {
 				} else {
 					ev.message
 				};
+				let was_g2 =
+					matches!(app.phone_ui.voice.target, Some(VoiceTarget::G2Reply { .. }));
+				if was_g2 {
+					dismiss_silent(app);
+					super::g2::on_reply_stt(app, Err(msg));
+					continue;
+				}
 				if matches!(app.phone_ui.voice.phase, Phase::Starting) {
 					dismiss_silent(app);
 					toast_level(&mut app.ui, ToastLevel::Error, "Микрофон недоступен", &msg);
@@ -1018,6 +1042,85 @@ fn toggle(app: &mut Tern, target: VoiceTarget) {
 		Phase::Recording { .. } => finish_and_transcribe(app),
 		Phase::Transcribing => cancel(app),
 	}
+}
+
+/// Starts voice dictation routed back into Even G2's notification reply review.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn start_g2_reply(app: &mut Tern, host: HostId, chat: &str) -> Result<(), String> {
+	if matches!(
+		app.phone_ui.voice.phase,
+		Phase::Starting | Phase::Recording { .. } | Phase::Transcribing
+	) {
+		cancel(app);
+	}
+	let next_capture = app.phone_ui.voice.capture_id.wrapping_add(1).max(1);
+	let badge = if chat.trim().is_empty() {
+		String::from("G2 Ответ")
+	} else {
+		format!("G2 · {}", chat.trim().chars().take(18).collect::<String>())
+	};
+	match platform_dictation_start(next_capture, &badge) {
+		Ok(true) => {
+			ensure_channel(app);
+			let vc = &mut app.phone_ui.voice;
+			vc.capture_id = next_capture;
+			vc.request_id = vc.request_id.wrapping_add(1);
+			vc.turn_epoch = vc.turn_epoch.wrapping_add(1);
+			vc.target = Some(VoiceTarget::G2Reply { host });
+			vc.phase = Phase::Starting;
+			vc.started_at = None;
+			vc.elapsed_ms = 0;
+			vc.wave = [0.08; WAVE_BARS];
+			vc.smooth_level = 0.0;
+			vc.aurora_phase = 0.0;
+			vc.last_pcm = None;
+			vc.pending_delivery = None;
+			schedule_tick(app);
+			Ok(())
+		},
+		Ok(false) => Err(String::from("Нужен доступ к микрофону")),
+		Err(err) => Err(err),
+	}
+}
+
+/// Finishes an active Even G2 voice reply capture and triggers STT.
+///
+/// Returns `true` when an asynchronous STT callback will arrive later, or
+/// `false` if capture was cancelled early (e.g. still `Starting`, or no active
+/// `G2Reply` capture) so the caller can immediately unwind its `Transcribing`
+/// state without re-entering `g2::update()`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn finish_g2_reply(app: &mut Tern) -> bool {
+	if !matches!(app.phone_ui.voice.target, Some(VoiceTarget::G2Reply { .. })) {
+		return false;
+	}
+	match app.phone_ui.voice.phase {
+		Phase::Recording { .. } => {
+			finish_and_transcribe(app);
+			true
+		},
+		Phase::Transcribing => true,
+		Phase::Starting => {
+			cancel(app);
+			false
+		},
+		_ => false,
+	}
+}
+
+/// Cancels an active Even G2 voice reply capture or in-flight STT.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn cancel_g2_reply(app: &mut Tern) {
+	if matches!(app.phone_ui.voice.target, Some(VoiceTarget::G2Reply { .. })) {
+		cancel(app);
+	}
+}
+
+/// Whether the dictation controller is currently running an Even G2 reply turn.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn is_g2_reply_active(app: &Tern) -> bool {
+	matches!(app.phone_ui.voice.target, Some(VoiceTarget::G2Reply { .. }))
+		&& !matches!(app.phone_ui.voice.phase, Phase::Idle)
 }
 
 /// The lens reports the owner of the current capture, never the pane
@@ -1070,6 +1173,7 @@ fn target_badge(app: &Tern, target: VoiceTarget) -> String {
 			String::from("Новый агент")
 		},
 		VoiceTarget::Input { .. } => String::from("Поле"),
+		VoiceTarget::G2Reply { .. } => String::from("G2 Ответ"),
 	}
 }
 
@@ -1189,6 +1293,11 @@ fn dispatch_stt(app: &mut Tern) {
 		Ok(ep) => ep,
 		Err(err) => {
 			platform_dictation_status(capture_id, OverlayStatus::Error, &err);
+			if matches!(target, VoiceTarget::G2Reply { .. }) {
+				dismiss_silent(app);
+				super::g2::on_reply_stt(app, Err(err));
+				return;
+			}
 			app.phone_ui.voice.phase = Phase::Error(err);
 			touch::haptic(app, Haptic::Error);
 			render(app);
@@ -1200,6 +1309,11 @@ fn dispatch_stt(app: &mut Tern) {
 	if creds.bearer.is_empty() {
 		let msg = String::from("Нет токена Companion (Настройки)");
 		platform_dictation_status(capture_id, OverlayStatus::Error, "Нет токена");
+		if matches!(target, VoiceTarget::G2Reply { .. }) {
+			dismiss_silent(app);
+			super::g2::on_reply_stt(app, Err(msg));
+			return;
+		}
 		app.phone_ui.voice.phase = Phase::Error(msg);
 		touch::haptic(app, Haptic::Error);
 		render(app);
@@ -1360,6 +1474,7 @@ fn apply_suggestion(app: &mut Tern) {
 				false
 			}
 		},
+		VoiceTarget::G2Reply { .. } => false,
 	};
 	if applied {
 		touch::haptic(app, Haptic::Success);
@@ -1396,6 +1511,7 @@ fn current_target_text(app: &Tern, target: VoiceTarget) -> Option<String> {
 		VoiceTarget::Input { node, .. } => {
 			app.ui.contains(node).then(|| app.ui.input_value(node).to_owned())
 		},
+		VoiceTarget::G2Reply { .. } => None,
 	}
 }
 
@@ -1705,12 +1821,30 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 			{
 				return;
 			}
+			if matches!(target, VoiceTarget::G2Reply { .. }) {
+				platform_dictation_status(capture_id, OverlayStatus::Clear, "");
+				dismiss_silent(app);
+				let forwarded = match res {
+					Ok(stt) => {
+						let text = stt.text.trim().to_owned();
+						if stt.no_speech || text.is_empty() {
+							Ok(String::new())
+						} else {
+							Ok(text)
+						}
+					},
+					Err(err) => Err(err),
+				};
+				super::g2::on_reply_stt(app, forwarded);
+				return;
+			}
 			match res {
 				Ok(stt) => {
 					if let Some(hid) = stt.history_id.clone().filter(|s| !s.is_empty()) {
 						let (pane, input) = match target {
 							VoiceTarget::Pane { pane, .. } => (Some(pane), None),
 							VoiceTarget::Input { node, .. } => (None, Some(node)),
+							VoiceTarget::G2Reply { .. } => (None, None),
 						};
 						app.phone_ui.voice.pending_feedback = Some(PendingFeedback {
 							host: target.host(),
@@ -1800,6 +1934,7 @@ fn handle_reply(app: &mut Tern, reply: VoiceReply) {
 						let (pane, input) = match target {
 							VoiceTarget::Pane { pane, .. } => (Some(pane), None),
 							VoiceTarget::Input { node, .. } => (None, Some(node)),
+							VoiceTarget::G2Reply { .. } => (None, None),
 						};
 						app.phone_ui.voice.pending_feedback = Some(PendingFeedback {
 							host: target.host(),
@@ -1990,6 +2125,7 @@ fn deliver_text(app: &mut Tern, target: VoiceTarget, text: &str, allow_pty_fallb
 			touch::haptic(app, Haptic::Success);
 			true
 		},
+		VoiceTarget::G2Reply { .. } => false,
 	}
 }
 

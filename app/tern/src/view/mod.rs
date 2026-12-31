@@ -105,7 +105,7 @@ pub mod framing;
 mod g2;
 #[cfg(target_os = "android")]
 mod g2_audio;
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(any(test, target_os = "android"))]
 mod g2_dashboard;
 #[cfg(any(desktop, target_os = "android"))]
 mod g2_queue;

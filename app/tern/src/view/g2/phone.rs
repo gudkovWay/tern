@@ -42,6 +42,13 @@ const WIDGET_CACHE_TTL: Duration = Duration::from_secs(5);
 const BRIDGE_KEEPALIVE: Duration = Duration::from_secs(1);
 const RECENT_REV_CAP: usize = 3;
 
+struct PendingCloudDraft {
+	ticket:    u64,
+	notice_id: String,
+	chat:      String,
+	text:      String,
+}
+
 #[derive(Default)]
 pub(super) struct Phone {
 	bridge:            Option<Bridge>,
@@ -56,7 +63,7 @@ pub(super) struct Phone {
 	previous:          Option<Model>,
 	revision:          u64,
 	interaction_epoch: u64,
-	interaction_key:   Option<(String, bool, bool, bool, usize, u64, usize, bool)>,
+	interaction_key:   Option<(String, bool, bool, bool, usize, u64, u8, usize, usize, bool)>,
 	recent_revs:       VecDeque<u64>,
 	queue_rev:         u64,
 	quiet:             bool,
@@ -68,10 +75,12 @@ pub(super) struct Phone {
 	limits_pages:      usize,
 	dash:              g2_dashboard::Dashboard,
 	dash_at:           Option<Instant>,
-	dash_key:          (usize, usize, bool),
+	dash_key:          (usize, Option<u64>, Option<u8>, bool, u64),
 	widget_summary:    WidgetSummary,
 	last_bridge:       Option<(Frame, usize, Option<String>, WidgetSummary)>,
 	last_bridge_at:    Option<Instant>,
+	next_draft_ticket: u64,
+	pending_drafts:    Vec<PendingCloudDraft>,
 }
 
 impl Phone {
@@ -160,6 +169,10 @@ impl Phone {
 	}
 
 	fn dictation(&mut self, app: &Tern, m: &mut Model) -> bool {
+		if phone_voice::is_g2_reply_active(app) || self.hud.tg_reply_active() {
+			self.last_level = None;
+			return false;
+		}
 		let current = phone_voice::lens_status(app);
 		if let Some((capture, target, at)) = &self.last_draft {
 			if at.elapsed() < Duration::from_secs(4)
@@ -300,16 +313,23 @@ impl Phone {
 			m.status.clone_from(fault);
 		}
 
-		let dash_key = (m.waiting, m.telegram_unread, m.online);
+		let dash_key = (m.waiting, self.tg_epoch, m.battery, m.online, now / 60_000);
 		let refresh_dash = self.hud.view == HudView::Dashboard
 			|| self.dash_at.is_none_or(|t| t.elapsed() >= WIDGET_CACHE_TTL)
 			|| self.dash_key != dash_key;
 		if refresh_dash {
-			self.dash = g2_dashboard::collect(app, m.waiting, m.telegram_unread, m.online);
+			self.dash = g2_dashboard::collect_hud(
+				app,
+				m.waiting,
+				&self.hud.tg_notices,
+				m.battery,
+				m.online,
+				now,
+			);
 			self.dash_at = Some(now_inst);
 			self.dash_key = dash_key;
 			self.widget_summary = WidgetSummary {
-				title:   if m.online { "Tern" } else { "Tern · Офлайн" }.into(),
+				title:   self.dash.widget_title.clone(),
 				summary: self.dash.summary.clone(),
 				detail:  self.dash.detail.clone(),
 			};
@@ -434,7 +454,7 @@ impl Phone {
 					"call"
 				},
 				HudView::Telegram => {
-					self.hud.render_telegram(m, self.tg_enabled);
+					self.hud.render_telegram(m, self.tg_enabled, now);
 					"telegram"
 				},
 			}
@@ -442,6 +462,7 @@ impl Phone {
 
 		let show = m.wearing && m.lens;
 		let frame_mode = if show { hud_mode } else { "idle" };
+		let (tg_depth, tg_cursor, tg_reply_stage, tg_review) = self.hud.tg_state_key();
 		let ik = (
 			frame_mode.to_owned(),
 			show && m.review,
@@ -449,8 +470,10 @@ impl Phone {
 			m.live,
 			m.page,
 			snapshot.revision,
-			self.hud.tg_cursor,
-			self.hud.tg_detail,
+			tg_depth,
+			tg_cursor,
+			tg_reply_stage,
+			tg_review,
 		);
 		let interaction_changed = self.interaction_key.as_ref() != Some(&ik);
 		if interaction_changed {
@@ -731,6 +754,7 @@ impl Driver {
 		if self.started.is_some() {
 			self.pump_voice(app);
 		}
+		self.drain_ayugram_draft_replies();
 		while let Some(message) = self.link.as_ref().and_then(OmpSession::take_lens) {
 			match message {
 				Message::Gone(0) => self.phone.disconnect(),
@@ -819,6 +843,112 @@ impl Driver {
 			HudCmd::ClearReading => {
 				self.reading = None;
 			},
+			HudCmd::TgReplyStart { chat, .. } => {
+				let host = self
+					.host
+					.map(|(id, _)| id)
+					.unwrap_or_else(|| app.session.current_host());
+				if let Err(err) = phone_voice::start_g2_reply(app, host, &chat) {
+					let cmd = self.phone.hud.on_reply_stt(Err(err), now_ms());
+					self.run_hud_cmd(app, cmd);
+				}
+			},
+			HudCmd::TgReplyFinish => {
+				if !phone_voice::finish_g2_reply(app) {
+					self.on_tg_reply_stt(app, Ok(String::new()));
+				}
+			},
+			HudCmd::TgReplyCancel => {
+				phone_voice::cancel_g2_reply(app);
+			},
+			HudCmd::TgReplySend { notice_id, chat, text } => {
+				let now = now_ms();
+				if audio::reply_notice(&notice_id, &text) {
+					self.phone
+						.hud
+						.set_reply_feedback(format!("Отправлено › {chat}"), now);
+					self.phone.tg_epoch = None;
+				} else {
+					// Notification expired or has no RemoteInput: never drop dictated text!
+					self.save_tg_draft(notice_id, chat, text, now);
+				}
+			},
+			HudCmd::TgReplyDraft { notice_id, chat, text } => {
+				self.save_tg_draft(notice_id, chat, text, now_ms());
+			},
+		}
+	}
+
+	pub(super) fn on_tg_reply_stt(&mut self, app: &mut Tern, result: Result<String, String>) {
+		let cmd = self.phone.hud.on_reply_stt(result, now_ms());
+		self.run_hud_cmd(app, cmd);
+	}
+
+	fn save_tg_draft(&mut self, notice_id: String, chat: String, text: String, now: u64) {
+		if let Some(link) = &self.link {
+			self.phone.next_draft_ticket = self.phone.next_draft_ticket.wrapping_add(1).max(1);
+			let ticket = self.phone.next_draft_ticket;
+			link.save_ayugram_draft(ticket, &chat, &text);
+			self.phone.pending_drafts.push(PendingCloudDraft {
+				ticket,
+				notice_id,
+				chat: chat.clone(),
+				text,
+			});
+			self.phone
+				.hud
+				.set_reply_feedback(format!("Черновик › {chat}"), now);
+		} else {
+			let ok = audio::open_draft(&notice_id, &text);
+			let msg = if ok {
+				format!("Черновик (буфер) › {chat}")
+			} else {
+				String::from("Не удалось сохранить черновик")
+			};
+			self.phone.hud.set_reply_feedback(msg, now);
+		}
+	}
+
+	fn drain_ayugram_draft_replies(&mut self) {
+		let Some(link) = &self.link else {
+			if !self.phone.pending_drafts.is_empty() {
+				let now = now_ms();
+				for pending in self.phone.pending_drafts.drain(..) {
+					let _ = audio::open_draft(&pending.notice_id, &pending.text);
+					self.phone
+						.hud
+						.set_reply_feedback(format!("Черновик (буфер) › {}", pending.chat), now);
+				}
+			}
+			return;
+		};
+		while let Some((ticket, res)) = link.take_ayugram_draft() {
+			let Some(pos) = self
+				.phone
+				.pending_drafts
+				.iter()
+				.position(|p| p.ticket == ticket)
+			else {
+				continue;
+			};
+			let pending = self.phone.pending_drafts.remove(pos);
+			let now = now_ms();
+			match res {
+				Ok(matched) => {
+					self.phone
+						.hud
+						.set_reply_feedback(format!("Черновик › {matched}"), now);
+				},
+				Err(_) => {
+					let ok = audio::open_draft(&pending.notice_id, &pending.text);
+					let msg = if ok {
+						format!("Черновик (буфер) › {}", pending.chat)
+					} else {
+						String::from("Не удалось сохранить черновик")
+					};
+					self.phone.hud.set_reply_feedback(msg, now);
+				},
+			}
 		}
 	}
 

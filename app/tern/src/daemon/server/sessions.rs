@@ -1298,6 +1298,35 @@ impl Daemon {
 					);
 				}
 			},
+			OmpRequest::AyugramDraft { ticket, chat, text } => {
+				let Some(client) = self.clients.get_mut(&from) else {
+					return;
+				};
+				let Some(running) = client.sessions.errands.start(Errand::Post) else {
+					send_omp(&client.conn.tx, id, &OmpReply::AyugramDraft {
+						ticket,
+						result: Err(String::from("Слишком много запросов к хосту")),
+					});
+					return;
+				};
+				let tx = client.conn.tx.clone();
+				let spawned = stencil_thread::Builder::new(
+					"tern-ayugram-draft",
+					stencil_thread::Qos::User,
+				)
+				.spawn(move || {
+					let result = super::ayugram_draft::save_draft(&chat, &text);
+					if running.end() {
+						send_omp(&tx, id, &OmpReply::AyugramDraft { ticket, result });
+					}
+				});
+				if spawned.is_err() {
+					send_omp(&client.conn.tx, id, &OmpReply::AyugramDraft {
+						ticket,
+						result: Err(String::from("Не удалось запустить задачу черновика")),
+					});
+				}
+			},
 			OmpRequest::Close => {
 				self.lens_close(from, id);
 				#[cfg(desktop)]
@@ -1407,6 +1436,12 @@ mod mobile {
 							crate::daemon::omp::VoiceBridgeEvent::Ended(Some(why)),
 						)),
 					);
+				},
+				Ok(OmpRequest::AyugramDraft { ticket, .. }) => {
+					send_omp(&client.conn.tx, id, &OmpReply::AyugramDraft {
+						ticket,
+						result: Err(why),
+					});
 				},
 				_ => {},
 			}

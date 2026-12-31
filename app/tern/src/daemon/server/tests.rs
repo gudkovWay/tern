@@ -758,7 +758,8 @@ fn carly_heard(rx: &Frames) -> Vec<tern_carly::remote::Reply> {
 				OmpReply::Posted { .. }
 				| OmpReply::Lens(_)
 				| OmpReply::Prompt(_)
-				| OmpReply::Voice(_) => None,
+				| OmpReply::Voice(_)
+				| OmpReply::AyugramDraft { .. } => None,
 			},
 			_ => None,
 		})
