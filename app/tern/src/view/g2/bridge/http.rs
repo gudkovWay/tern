@@ -19,8 +19,16 @@ use super::{Hash, Shared, assets::Asset, hash};
 
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 8192;
+const MAX_AUDIO_BODY: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 12;
 const DEADLINE: Duration = Duration::from_millis(750);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioPhase {
+	Chunk,
+	End,
+	Cancel,
+}
 
 pub(super) struct Request {
 	pub accepted:  Instant,
@@ -32,11 +40,45 @@ pub(super) struct Request {
 
 pub(super) enum Action {
 	Preflight,
-	Pair { code: String },
-	Frame { wear: String, ready: bool, seen: u64, battery: Option<u8>, ring: bool },
-	Gesture { revision: u64, gesture: String, source: String, index: Option<usize> },
-	Widget { binding: String },
-	Notify { received_ids: Vec<String> },
+	Pair {
+		code: String,
+	},
+	Frame {
+		wear:            String,
+		ready:           bool,
+		seen:            u64,
+		battery:         Option<u8>,
+		ring:            bool,
+		launch_source:   Option<String>,
+		os_overlay_open: Option<bool>,
+	},
+	Gesture {
+		revision:          u64,
+		gesture:           String,
+		source:            String,
+		index:             Option<usize>,
+		command_id:        Option<String>,
+		interaction_epoch: Option<u64>,
+		target_id:         Option<String>,
+		list_index:        Option<usize>,
+		menu_item_id:      Option<u8>,
+		hold_id:           Option<String>,
+	},
+	Audio {
+		hold_id:     String,
+		sample_rate: u32,
+		phase:       AudioPhase,
+		pcm:         Vec<u8>,
+	},
+	Trace {
+		payload: serde_json::Value,
+	},
+	Widget {
+		binding: String,
+	},
+	Notify {
+		received_ids: Vec<String>,
+	},
 }
 
 fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
@@ -65,28 +107,92 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 			Action::Pair { code }
 		},
 		"/frame" => {
-			let (wear, ready, seen, battery, ring) =
-				decode!(wear: String, ready: bool, seen: u64, battery: Option<u8>, ring: bool);
+			#[derive(Deserialize)]
+			#[serde(deny_unknown_fields, rename_all = "camelCase")]
+			struct FrameBody {
+				wear:            String,
+				ready:           bool,
+				seen:            u64,
+				battery:         Option<u8>,
+				ring:            bool,
+				#[serde(default)]
+				launch_source:   Option<String>,
+				#[serde(default)]
+				os_overlay_open: Option<bool>,
+			}
+			let FrameBody { wear, ready, seen, battery, ring, launch_source, os_overlay_open } =
+				serde_json::from_slice(body).map_err(|_| 400u16)?;
 			if !matches!(
 				wear.as_str(),
 				"worn" | "off" | "case" | "charging" | "unknown" | "disconnected" | "background"
 			) || battery.is_some_and(|pct| pct > 100)
+				|| launch_source.as_deref().is_some_and(|s| s.len() > 64)
 			{
 				return Err(400);
 			}
-			Action::Frame { wear, ready, seen, battery, ring }
+			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open }
 		},
 		"/gesture" => {
-			let (revision, gesture, source, index) =
-				decode!(revision: u64, gesture: String, source: String, index: Option<usize>);
+			#[derive(Deserialize)]
+			#[serde(deny_unknown_fields, rename_all = "camelCase")]
+			struct GestureBody {
+				revision:          u64,
+				gesture:           String,
+				source:            String,
+				#[serde(default)]
+				index:             Option<usize>,
+				#[serde(default)]
+				command_id:        Option<String>,
+				#[serde(default)]
+				interaction_epoch: Option<u64>,
+				#[serde(default)]
+				target_id:         Option<String>,
+				#[serde(default)]
+				list_index:        Option<usize>,
+				#[serde(default)]
+				menu_item_id:      Option<u8>,
+				#[serde(default)]
+				hold_id:           Option<String>,
+			}
+			let GestureBody {
+				revision,
+				gesture,
+				source,
+				index,
+				command_id,
+				interaction_epoch,
+				target_id,
+				list_index,
+				menu_item_id,
+				hold_id,
+			} = serde_json::from_slice(body).map_err(|_| 400u16)?;
 			if !matches!(
 				gesture.as_str(),
-				"up" | "down" | "select" | "back" | "exit" | "hold_start" | "hold_end" | "menu"
+				"up" | "down" | "select" | "back" | "double" | "exit" | "hold_start" | "hold_end"
+					| "menu"
 			) || !matches!(source.as_str(), "glasses_r" | "glasses_l" | "ring" | "unknown")
+				|| command_id.as_deref().is_some_and(|s| s.trim().is_empty() || s.len() > 128)
+				|| target_id.as_deref().is_some_and(|s| s.len() > 128)
+				|| hold_id.as_deref().is_some_and(|s| s.trim().is_empty() || s.len() > 64)
 			{
 				return Err(400);
 			}
-			Action::Gesture { revision, gesture, source, index }
+			Action::Gesture {
+				revision,
+				gesture,
+				source,
+				index,
+				command_id,
+				interaction_epoch,
+				target_id,
+				list_index,
+				menu_item_id,
+				hold_id,
+			}
+		},
+		"/trace" => {
+			let payload: serde_json::Value = serde_json::from_slice(body).map_err(|_| 400u16)?;
+			Action::Trace { payload }
 		},
 		"/widget" => Action::Widget { binding: decode!(binding: String) },
 		"/notify" => {
@@ -110,13 +216,14 @@ enum Incoming {
 }
 
 struct Head<'a> {
-	path:      &'a str,
-	asset:     Option<Asset>,
-	preflight: bool,
-	length:    usize,
-	bearer:    Option<Hash>,
-	recipient: Option<Hash>,
-	origin:    Option<&'a str>,
+	path:        &'a str,
+	asset:       Option<Asset>,
+	preflight:   bool,
+	length:      usize,
+	bearer:      Option<Hash>,
+	recipient:   Option<Hash>,
+	origin:      Option<&'a str>,
+	audio_meta:  Option<(String, u32, AudioPhase)>,
 }
 
 fn allowed_origin(origin: &str) -> bool {
@@ -158,7 +265,12 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	}
 	let path = request.path.ok_or(400u16)?;
 	let asset = Asset::lookup(path);
-	if asset.is_none() && !matches!(path, "/pair" | "/frame" | "/gesture" | "/widget" | "/notify") {
+	if asset.is_none()
+		&& !matches!(
+			path,
+			"/pair" | "/frame" | "/gesture" | "/widget" | "/notify" | "/audio" | "/trace"
+		)
+	{
 		return Err(404);
 	}
 	let length = get("Content-Length")?.unwrap_or("0");
@@ -166,9 +278,11 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 		return Err(400);
 	}
 	let length = length.parse::<usize>().map_err(|_| 400u16)?;
-	if length > MAX_BODY {
+	let max_body = if path == "/audio" { MAX_AUDIO_BODY } else { MAX_BODY };
+	if length > max_body {
 		return Err(413);
 	}
+	let mut audio_meta = None;
 	let (preflight, origin) = match request.method {
 		Some("GET") if asset.is_some() => {
 			// Browsers/WebViews may attach cookies to localhost GETs; ignore
@@ -189,6 +303,7 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 				bearer: None,
 				recipient: None,
 				origin: None,
+				audio_meta: None,
 			});
 		},
 		_ if asset.is_some() => return Err(405),
@@ -215,17 +330,51 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 			{
 				return Err(403);
 			}
-			let mut parts = get("Content-Type")?
-				.unwrap_or_default()
-				.split(';')
-				.map(str::trim);
-			if !parts
-				.next()
-				.unwrap_or_default()
-				.eq_ignore_ascii_case("application/json")
-				|| parts.any(|part| !part.eq_ignore_ascii_case("charset=utf-8"))
-			{
-				return Err(415);
+			if path == "/audio" {
+				let ct = get("Content-Type")?.unwrap_or_default();
+				let main_ct = ct.split(';').next().unwrap_or_default().trim();
+				if !main_ct.eq_ignore_ascii_case("application/octet-stream")
+					&& !main_ct.eq_ignore_ascii_case("audio/pcm")
+				{
+					return Err(415);
+				}
+				let hold_id = get("X-Hold-Id")?.ok_or(400u16)?;
+				if hold_id.is_empty()
+					|| hold_id.len() > 64
+					|| !hold_id.bytes().all(|b| b.is_ascii_graphic())
+				{
+					return Err(400);
+				}
+				let sample_rate = get("X-Sample-Rate")?
+					.unwrap_or("16000")
+					.parse::<u32>()
+					.map_err(|_| 400u16)?;
+				if sample_rate != 16_000 {
+					return Err(400);
+				}
+				let phase = match get("X-Phase")?.unwrap_or("chunk") {
+					"chunk" => AudioPhase::Chunk,
+					"end" => AudioPhase::End,
+					"cancel" => AudioPhase::Cancel,
+					_ => return Err(400),
+				};
+				if length % 2 != 0 {
+					return Err(400);
+				}
+				audio_meta = Some((hold_id.to_owned(), sample_rate, phase));
+			} else {
+				let mut parts = get("Content-Type")?
+					.unwrap_or_default()
+					.split(';')
+					.map(str::trim);
+				if !parts
+					.next()
+					.unwrap_or_default()
+					.eq_ignore_ascii_case("application/json")
+					|| parts.any(|part| !part.eq_ignore_ascii_case("charset=utf-8"))
+				{
+					return Err(415);
+				}
 			}
 			(false, origin)
 		},
@@ -240,7 +389,16 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	{
 		return Err(400);
 	}
-	Ok(Head { path, asset, preflight, length, bearer, recipient: recipient.map(hash), origin })
+	Ok(Head {
+		path,
+		asset,
+		preflight,
+		length,
+		bearer,
+		recipient: recipient.map(hash),
+		origin,
+		audio_meta,
+	})
 }
 
 async fn receive(stream: &mut TcpStream, host: &str, accepted: Instant) -> Result<Incoming, u16> {
@@ -266,6 +424,19 @@ async fn receive(stream: &mut TcpStream, host: &str, accepted: Instant) -> Resul
 	}
 	let action = if head.preflight {
 		Action::Preflight
+	} else if let Some((hold_id, sample_rate, phase)) = head.audio_meta {
+		let pcm = if n - end == head.length {
+			bytes[end..n].to_vec()
+		} else {
+			let mut body = vec![0; head.length];
+			body[..n - end].copy_from_slice(&bytes[end..n]);
+			stream
+				.read_exact(&mut body[n - end..])
+				.await
+				.map_err(|_| 400u16)?;
+			body
+		};
+		Action::Audio { hold_id, sample_rate, phase, pcm }
 	} else if n - end == head.length {
 		action(head.path, &bytes[end..n])?
 	} else {
@@ -297,8 +468,12 @@ impl Reply {
 	}
 
 	pub fn json(value: &impl Serialize) -> Self {
+		Self::json_status(200, value)
+	}
+
+	pub fn json_status(status: u16, value: &impl Serialize) -> Self {
 		match serde_json::to_string(value) {
-			Ok(body) => Self { status: 200, body },
+			Ok(body) => Self { status, body },
 			Err(_) => Self::empty(500),
 		}
 	}
@@ -317,7 +492,7 @@ impl Reply {
 			};
 			format!(
 				"Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: \
-				 Content-Type, Authorization\r\n{pna}"
+				 Content-Type, Authorization, X-Hold-Id, X-Sample-Rate, X-Phase\r\n{pna}"
 			)
 		} else {
 			format!(

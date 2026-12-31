@@ -65,7 +65,7 @@ pub struct AgentSettings {
 	pub summon_needs_attention: bool,
 	/// While Tern is not the active app, a program in a pane saying its
 	/// turn ended (OSC 7501 `done` or `error`) posts a system notification.
-	pub notify_turn_finished:   bool,
+	pub notify_turn_finished:   bool = true,
 	/// A phone: while agents on a connected computer are under way and
 	/// Tern is not in front, the Lock Screen shows what they do (an iOS
 	/// Live Activity, an Android ongoing notification), one per computer,
@@ -570,7 +570,7 @@ mod tests {
 		assert!(empty.show_claude_thinking);
 		assert!(empty.own_tools.is_empty());
 		assert!(empty.notify_needs_attention);
-		assert!(!empty.notify_turn_finished);
+		assert!(empty.notify_turn_finished);
 		assert!(empty.live_activity);
 		assert_eq!(empty, AgentSettings::default());
 

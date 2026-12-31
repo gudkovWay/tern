@@ -1,7 +1,7 @@
-use audio::{TelegramMessage, TelegramNotice};
+use audio::{Status, TelegramMessage, TelegramNotice};
 use display::hud::{
 	GestureCtx, Hud, HudCmd, HudView, NoticeLevel, ReviewVoiceDecision, classify_review_voice,
-	recording_status,
+	menu_items, recording_status,
 };
 
 use super::*;
@@ -21,16 +21,72 @@ fn ctx(live: bool, muted: bool, speaking: bool, waiting: usize, now_ms: u64) -> 
 }
 
 #[test]
-fn hud_cycles_views_on_hold_and_back_never_hangs_up_a_live_call() {
+fn hud_cycles_views_on_hold_uses_non_zero_menu_1_to_7_and_back_never_hangs_up() {
 	let mut hud = Hud::default();
 	assert_eq!(hud.view, HudView::Dashboard);
 
-	// Idle hold_start cycles Dashboard -> Queue -> Call -> Telegram -> Dashboard.
+	// Menu items strictly use non-zero IDs 1..=7 (0 is forbidden by Even SDK).
+	let idle_menu = menu_items(false);
+	let idle_ids: Vec<u8> = idle_menu.iter().map(|m| m.id).collect();
+	assert_eq!(idle_ids, vec![1, 2, 3, 4, 5]);
+	let live_menu = menu_items(true);
+	let live_ids: Vec<u8> = live_menu.iter().map(|m| m.id).collect();
+	assert_eq!(live_ids, vec![1, 2, 3, 4, 5, 6, 7]);
+
+	// Menu ID 0 MUST be ignored cleanly.
 	assert_eq!(
-		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 100)),
-		HudCmd::QueueList
+		hud.on_gesture("menu", "ring", Some(0), ctx(false, false, false, 0, 50)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Dashboard);
+
+	// Hold on Home (`Dashboard`) MUST NOT cycle views (reserved for G2 PTT → Carly).
+	assert_eq!(
+		hud.on_gesture_v2("hold_start", "glasses_r", None, None, None, None, Some("ptt-1"), 0, ctx(false, false, false, 0, 100)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Dashboard);
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 110)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Dashboard);
+
+	// FocusCard emits bare status ("ЖДЁТ" / "тихо"), never double-prefixed "Tern · ...".
+	let idle_card = hud.focus_card(&[], true, 120);
+	assert_eq!(idle_card.status, "тихо");
+	assert!(!idle_card.status.starts_with("Tern"));
+	let busy_card = hud.focus_card(
+		&[bridge::HudSession {
+			id: "1".into(),
+			harness: "AGY".into(),
+			title: "G2".into(),
+			name: "G2".into(),
+			status: "waiting".into(),
+			state: "ЖДЁТ".into(),
+			activity: "2 или 3 ряда?".into(),
+			turn_started_at: 100,
+			state_since: 100,
+			origin: "owner".into(),
+			urgent: true,
+		}],
+		true,
+		120,
+	);
+	assert_eq!(busy_card.status, "ЖДЁТ");
+
+	// Non-Home hold_start cycles non-PTT views, while `ptt-*` hold never cycles views.
+	hud.view = HudView::Queue;
+	assert_eq!(
+		hud.on_gesture_v2("hold_start", "glasses_r", None, None, None, None, Some("ptt-2"), 0, ctx(false, false, false, 0, 130)),
+		HudCmd::None
 	);
 	assert_eq!(hud.view, HudView::Queue);
+	assert_eq!(
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 150)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Sessions);
 	assert_eq!(
 		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, 200)),
 		HudCmd::None
@@ -47,7 +103,7 @@ fn hud_cycles_views_on_hold_and_back_never_hangs_up_a_live_call() {
 	);
 	assert_eq!(hud.view, HudView::Dashboard);
 
-	// Select on Dashboard refreshes limits when waiting == 0, jumps to Queue when waiting > 0.
+	// Select on Dashboard without listIndex refreshes limits when waiting == 0, jumps to Queue when waiting > 0.
 	assert_eq!(
 		hud.on_gesture("select", "glasses_r", None, ctx(false, false, false, 0, 500)),
 		HudCmd::RefreshLimits
@@ -58,9 +114,19 @@ fn hud_cycles_views_on_hold_and_back_never_hangs_up_a_live_call() {
 	);
 	assert_eq!(hud.view, HudView::Queue);
 
-	// Menu direct view jump & call controls.
+	// Non-zero Menu direct jumps: 1=Home, 2=Queue, 3=Sessions, 4=Notices, 5=Carly, 6=Mute, 7=EndCall.
 	assert_eq!(
-		hud.on_gesture("menu", "ring", Some(2), ctx(true, false, false, 0, 700)),
+		hud.on_gesture("menu", "ring", Some(3), ctx(true, false, false, 0, 650)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Sessions);
+	assert_eq!(
+		hud.on_gesture("menu", "ring", Some(4), ctx(true, false, false, 0, 675)),
+		HudCmd::None
+	);
+	assert_eq!(hud.view, HudView::Telegram);
+	assert_eq!(
+		hud.on_gesture("menu", "ring", Some(5), ctx(true, false, false, 0, 700)),
 		HudCmd::None
 	);
 	assert_eq!(hud.view, HudView::Call);
@@ -71,7 +137,11 @@ fn hud_cycles_views_on_hold_and_back_never_hangs_up_a_live_call() {
 	);
 	assert_eq!(hud.view, HudView::Dashboard);
 	assert_eq!(
-		hud.on_gesture("menu", "ring", Some(6), ctx(true, false, false, 0, 900)),
+		hud.on_gesture("menu", "ring", Some(6), ctx(true, false, false, 0, 850)),
+		HudCmd::Mute(true)
+	);
+	assert_eq!(
+		hud.on_gesture("menu", "ring", Some(7), ctx(true, false, false, 0, 900)),
 		HudCmd::EndCall
 	);
 }
@@ -145,17 +215,32 @@ fn incoming_telegram_toast_shows_for_4500ms_and_suppresses_during_review_or_spee
 	// Expires after 4.5s.
 	assert!(hud.toast_banner(6500, false, false).is_none());
 
-	// Tapping Dashboard while toast is active opens Telegram Level 3 thread directly.
+	// Transient toast banner MUST NOT hijack 1× tap on Dashboard!
+	// Tapping with waiting == 2 opens Queue (the shown focus), NOT Bob's Telegram thread!
 	assert_eq!(
 		hud.on_gesture("select", "glasses_r", None, ctx(false, false, false, 2, 3000)),
+		HudCmd::QueueList
+	);
+	assert_eq!(hud.view, HudView::Queue);
+
+	// Explicit `listIndex = 0` on Home `Входящие` opens AyuGram cleanly!
+	hud.view = HudView::Dashboard;
+	assert_eq!(
+		hud.on_gesture_v2(
+			"select",
+			"glasses_r",
+			None,
+			None,
+			None,
+			Some(0),
+			None,
+			1,
+			ctx(false, false, false, 2, 3100),
+		),
 		HudCmd::None
 	);
 	assert_eq!(hud.view, HudView::Telegram);
-	assert_eq!(hud.tg_level, NoticeLevel::Thread { app: "ayugram".into(), notice_id: "n2".into() });
-	let mut m = Model::default();
-	hud.render_telegram(&mut m, true, 3000);
-	assert_eq!(m.title, "Bob");
-	assert!(m.lines.join(" ").contains("Деплой готов"));
+	assert_eq!(hud.tg_level, NoticeLevel::Chats { app: "ayugram".into() });
 }
 
 #[test]
@@ -254,7 +339,7 @@ fn three_level_notification_tree_navigates_apps_chats_thread_and_pops_on_phone_s
 }
 
 #[test]
-fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
+fn voice_reply_review_confirms_via_voice_and_2x_back_never_sends() {
 	let mut hud = Hud::default();
 	let now = 1_735_661_640_000u64;
 	let notice = TelegramNotice {
@@ -272,7 +357,8 @@ fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
 	hud.view = HudView::Telegram;
 	hud.tg_level = NoticeLevel::Thread { app: "ayugram".into(), notice_id: "tg42".into() };
 
-	// Hold inside Level 3 AyuGram thread starts voice reply dictation.
+	// Saying "устраивает" INSIDE the dictation body MUST NOT trigger send!
+	// It must enter Review displaying the literal dictated text.
 	assert_eq!(
 		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now)),
 		HudCmd::TgReplyStart { notice_id: "tg42".into(), chat: "Алекс".into(), is_confirm: false }
@@ -281,17 +367,16 @@ fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
 		hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 500)),
 		HudCmd::TgReplyFinish
 	);
-
-	// STT completes -> enters bordered review screen (`review = true`) showing FULL text.
-	assert_eq!(hud.on_reply_stt(Ok("Буду через 10 минут".into()), now + 900), HudCmd::None);
+	assert_eq!(hud.on_reply_stt(Ok("Меня устраивает завтра".into()), now + 900), HudCmd::None);
 	let mut m = Model::default();
 	hud.render_telegram(&mut m, true, now + 1000);
 	assert!(m.review);
 	assert_eq!(m.title, "ОТВЕТ › Алекс");
-	assert_eq!(m.lines.join(" "), "Буду через 10 минут");
-	assert!(m.footer.contains("Устраивает"));
+	assert_eq!(m.lines.join(" "), "Меня устраивает завтра");
+	assert!(m.footer.contains("Устраивает") && m.footer.contains("2×: Черновик"));
+	assert!(!m.footer.contains("2×: Отпр"));
 
-	// Path 1: Voice confirmation ("устраивает") -> sends via RemoteInput!
+	// Path 1: Separate Review confirmation phase ("устраивает") -> sends via RemoteInput!
 	assert_eq!(
 		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 1100)),
 		HudCmd::TgReplyStart { notice_id: "tg42".into(), chat: "Алекс".into(), is_confirm: true }
@@ -305,30 +390,35 @@ fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
 		HudCmd::TgReplySend {
 			notice_id: "tg42".into(),
 			chat:      "Алекс".into(),
-			text:      "Буду через 10 минут".into(),
+			text:      "Меня устраивает завтра".into(),
 		}
 	);
 	assert!(!hud.tg_reply_active());
 
-	// Path 2: Double-tap (`back` from lens.ts) in Review -> sends directly!
-	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 2000));
-	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 2200));
-	hud.on_reply_stt(Ok("Ок, выхожу".into()), now + 2400);
-	assert_eq!(
-		hud.on_gesture("back", "ring", None, ctx(false, false, false, 0, now + 2500)),
-		HudCmd::TgReplySend {
-			notice_id: "tg42".into(),
-			chat:      "Алекс".into(),
-			text:      "Ок, выхожу".into(),
-		}
-	);
+	// Path 2: Safety invariant (D9): 2× Back (`back` or `double`) in Review ALWAYS saves draft — NEVER sends!
+	for gesture in ["back", "double"] {
+		hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 2000));
+		hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 2200));
+		hud.on_reply_stt(Ok("Ок, выхожу".into()), now + 2400);
+		assert_eq!(
+			hud.on_gesture(gesture, "ring", None, ctx(false, false, false, 0, now + 2500)),
+			HudCmd::TgReplyDraft {
+				notice_id: "tg42".into(),
+				chat:      "Алекс".into(),
+				text:      "Ок, выхожу".into(),
+			},
+			"{gesture} in Review must ALWAYS save draft and NEVER send"
+		);
+	}
 
-	// Path 3: Single-tap (`select`) in Review -> saves cloud/local draft!
+	// Path 3: Uncertain transcript in Review confirmation safely saves draft (never sends!).
 	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 3000));
 	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 3200));
 	hud.on_reply_stt(Ok("Перезвоню позже".into()), now + 3400);
+	hud.on_gesture("hold_start", "ring", None, ctx(false, false, false, 0, now + 3500));
+	hud.on_gesture("hold_end", "ring", None, ctx(false, false, false, 0, now + 3600));
 	assert_eq!(
-		hud.on_gesture("select", "ring", None, ctx(false, false, false, 0, now + 3500)),
+		hud.on_reply_stt(Ok("какая погода".into()), now + 3700),
 		HudCmd::TgReplyDraft {
 			notice_id: "tg42".into(),
 			chat:      "Алекс".into(),
@@ -336,16 +426,17 @@ fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
 		}
 	);
 
-	// Voice confirmation classifier edge cases (negations must NEVER trigger Send!).
+	// Voice confirmation classifier edge cases (negations & uncertain must NEVER trigger Send!).
 	assert_eq!(classify_review_voice("устраивает"), ReviewVoiceDecision::Send);
 	assert_eq!(classify_review_voice("Отправляй!"), ReviewVoiceDecision::Send);
 	assert_eq!(classify_review_voice("Ок, да"), ReviewVoiceDecision::Send);
 	assert_eq!(classify_review_voice("Не устраивает"), ReviewVoiceDecision::Draft);
+	assert_eq!(classify_review_voice("не ок"), ReviewVoiceDecision::Draft);
 	assert_eq!(classify_review_voice("не отправляй, в черновик"), ReviewVoiceDecision::Draft);
 	assert_eq!(classify_review_voice("черновик"), ReviewVoiceDecision::Draft);
 	assert_eq!(classify_review_voice("отмена"), ReviewVoiceDecision::Draft);
 	assert_eq!(classify_review_voice("нет"), ReviewVoiceDecision::Draft);
-	assert_eq!(classify_review_voice("какая погода"), ReviewVoiceDecision::KeepReview);
+	assert_eq!(classify_review_voice("какая погода"), ReviewVoiceDecision::Uncertain);
 
 	// Fast hold_end before recorder starts (`finish_g2_reply == false` -> empty STT)
 	// must unwind Transcribing cleanly without wedging, and in ConfirmTranscribing
@@ -366,6 +457,50 @@ fn voice_reply_review_confirms_via_voice_or_double_tap_and_drafts_otherwise() {
 	hud.render_telegram(&mut m2, true, now + 4650);
 	assert!(m2.review);
 	assert_eq!(m2.lines.join(" "), "Сохранённый текст");
+}
+
+#[test]
+fn carly_audio_privacy_playback_gate_blocks_speaker_leak_on_headset_drop() {
+	let connected = Status {
+		active: true,
+		headset: true,
+		private_audio_ready: Some(true),
+		headset_dropped: false,
+		speaker_override: false,
+		..Status::default()
+	};
+	assert!(connected.playback_allowed());
+
+	let dropped = Status {
+		active: true,
+		headset: false,
+		private_audio_ready: Some(false),
+		headset_dropped: true,
+		speaker_override: false,
+		..Status::default()
+	};
+	assert!(!dropped.playback_allowed());
+
+	// Even if speaker_override was set, an active headset_dropped event stops playback immediately.
+	let dropped_override = Status { speaker_override: true, ..dropped };
+	assert!(!dropped_override.playback_allowed());
+
+	// No headset and no speaker override -> silent G2 text fallback (no speaker leak).
+	let no_headset = Status {
+		active: true,
+		headset: false,
+		private_audio_ready: Some(false),
+		headset_dropped: false,
+		speaker_override: false,
+		..Status::default()
+	};
+	assert!(!no_headset.playback_allowed());
+
+	// Yandex Go normalization accepts yandex, yandex_go, and yandexgo uniformly.
+	for raw in ["yandex", "yandex_go", "YANDEX_GO", "yandexgo"] {
+		let n = TelegramNotice { app: raw.into(), ..TelegramNotice::default() };
+		assert_eq!(n.normalized_app(), "yandex");
+	}
 }
 
 #[test]
@@ -511,18 +646,24 @@ fn telegram_text_is_scrubbed_from_desktop_projection_and_opus_frames_are_bounded
 		battery:       Some(92),
 		unread_total:  3,
 		week_pct:      Some(64),
-		limits_sub:    "CLD 72% · CDX 37%".into(),
-		usdt_rub:      "88.1₽".into(),
+		limits_sub:    "CDX 37% · AGY 12%".into(),
 		omp_count:     2,
 		agy_count:     1,
 		waiting_count: 1,
 		rtt:           "OK <50ms".into(),
 		online:        true,
 		sessions:      vec![bridge::HudSession {
-			harness: "AGY".into(),
-			name:    "tern-g2".into(),
-			state:   "RUN".into(),
-			urgent:  false,
+			id:              "7".into(),
+			harness:         "AGY".into(),
+			title:           "tern-g2".into(),
+			name:            "tern-g2".into(),
+			status:          "working".into(),
+			state:           "РАБОТА".into(),
+			activity:        "В работе".into(),
+			turn_started_at: 1000,
+			state_since:     1000,
+			origin:          "owner".into(),
+			urgent:          false,
 		}],
 		chats:         vec![bridge::HudChat {
 			id:      "c1".into(),

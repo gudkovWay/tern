@@ -1044,6 +1044,41 @@ fn toggle(app: &mut Tern, target: VoiceTarget) {
 	}
 }
 
+/// Submits raw 16 kHz mono PCM16LE audio captured from the Even G2 glasses mic
+/// (`POST /audio`) directly into the host GigaAM STT pipeline, routing the
+/// transcript back through `super::g2::on_reply_stt`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn transcribe_g2_pcm(
+	app: &mut Tern,
+	host: HostId,
+	mut pcm_16k: Vec<u8>,
+) -> Result<(), String> {
+	if pcm_16k.len() < 1600 {
+		pcm_16k.fill(0);
+		return Err(String::from("Запись слишком короткая"));
+	}
+	if matches!(
+		app.phone_ui.voice.phase,
+		Phase::Starting | Phase::Recording { .. } | Phase::Transcribing
+	) {
+		cancel(app);
+	}
+	ensure_channel(app);
+	let next_capture = app.phone_ui.voice.capture_id.wrapping_add(1).max(1);
+	let vc = &mut app.phone_ui.voice;
+	vc.capture_id = next_capture;
+	vc.request_id = vc.request_id.wrapping_add(1);
+	vc.turn_epoch = vc.turn_epoch.wrapping_add(1);
+	vc.target = Some(VoiceTarget::G2Reply { host });
+	vc.phase = Phase::Transcribing;
+	vc.started_at = None;
+	vc.elapsed_ms = 0;
+	vc.last_pcm = Some(pcm_16k);
+	vc.pending_delivery = None;
+	dispatch_stt(app);
+	Ok(())
+}
+
 /// Starts voice dictation routed back into Even G2's notification reply review.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) fn start_g2_reply(app: &mut Tern, host: HostId, chat: &str) -> Result<(), String> {
@@ -1258,7 +1293,9 @@ fn dismiss_silent(app: &mut Tern) {
 	vc.target = None;
 	vc.started_at = None;
 	vc.elapsed_ms = 0;
-	vc.last_pcm = None;
+	if let Some(mut pcm) = vc.last_pcm.take() {
+		pcm.fill(0);
+	}
 	render(app);
 }
 

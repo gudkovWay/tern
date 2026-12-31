@@ -406,7 +406,8 @@ fn open_surface(app: &mut Tern, host: HostId) {
 fn grace(agents: &AgentSettings, hosts: &[Host], panes: &[Pane]) -> bool {
 	super::notices::asks_ahead(agents, hosts)
 		&& panes.iter().any(|pane| {
-			pane.busy()
+			!super::notices::is_peer_agent_pane(pane)
+				&& pane.busy()
 				&& hosts.iter().any(|h| {
 					h.id == host_of(pane.id) && !h.is_local() && h.link.state == HostState::Connected
 				})

@@ -264,6 +264,9 @@ impl Queue {
 		let mut waits = Vec::new();
 		let mut previous = std::mem::take(&mut self.waiting);
 		for pane in &app.session.panes {
+			if super::notices::is_peer_agent_pane(pane) {
+				continue;
+			}
 			let item = app
 				.needs
 				.model
@@ -635,4 +638,65 @@ fn page_lines(text: &str, starts: &[usize], count: usize) -> Vec<String> {
 				.to_owned()
 		})
 		.collect()
+}
+
+#[cfg(all(test, native))]
+mod peer_exclusion_tests {
+	use stencil_term::{Inbox, Screen, Terminal};
+
+	use super::*;
+	use crate::{session::Session, settings::Settings};
+
+	struct NoopLink;
+	impl stencil_term::Link for NoopLink {
+		fn write(&mut self, _: &[u8]) {}
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+		fn exit_status(&mut self) -> Option<i32> {
+			None
+		}
+		fn clear(&mut self) {}
+	}
+
+	#[test]
+	fn queue_excludes_peer_agent_panes_but_keeps_manual_session_id_owner_panes() {
+		let mut session = Session::new(Settings::default(), std::env::temp_dir(), true);
+		session.set_wake(stencil_thread::Wake::Noop);
+		let waiting = b"\x1b]7501;state=blocked:kind=question:app=omp:msg=V2hpY2ggb25lPw==\x07";
+
+		// Pane 1: explicit peer agent (TERN_PEER_SESSION=1) -> MUST be excluded from g2_queue!
+		let peer_pane = session.focus_id().unwrap();
+		let peer_feed = Inbox::new();
+		{
+			let screen =
+				Screen::with_config(80, 24, stencil_term::Config { surfaces: true, ..Default::default() });
+			let block = session.pane_mut(peer_pane).unwrap();
+			block.agent.command = Some("TERN_PEER_SESSION=1 omp --session-id=peer-abc".into());
+			block.term = Some(Terminal::remote(screen, NoopLink, &peer_feed));
+		}
+
+		// Pane 2: manual owner session using --session-id -> MUST stay in g2_queue!
+		session.new_tab();
+		let owner_pane = session.focus_id().unwrap();
+		let owner_feed = Inbox::new();
+		{
+			let screen =
+				Screen::with_config(80, 24, stencil_term::Config { surfaces: true, ..Default::default() });
+			let block = session.pane_mut(owner_pane).unwrap();
+			block.agent.command = Some("omp --session-id=manual-owner-123".into());
+			block.term = Some(Terminal::remote(screen, NoopLink, &owner_feed));
+		}
+
+		let mut app = Tern::new(session);
+		app.stage.reclaim_terms(&mut app.session);
+		peer_feed.push(waiting);
+		owner_feed.push(waiting);
+		app.session.poll();
+
+		let mut queue = Queue::default();
+		queue.refresh(&mut app, 1_000);
+		let snap = queue.current();
+		assert_eq!(snap.waiting, 1, "only owner pane waits; peer pane excluded: {:?}", snap.lines);
+		assert!(snap.lines.iter().any(|l| l.contains("Which one?")));
+	}
 }

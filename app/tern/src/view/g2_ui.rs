@@ -44,6 +44,9 @@ enum Click {
 	Call,
 	Settings,
 	Close,
+	OpenAutostartSettings,
+	OpenDndPolicySettings,
+	OpenBatterySettings,
 	Act(Action),
 }
 
@@ -59,6 +62,15 @@ fn bind(doc: &mut Document, root: NodeId) {
 			Click::Settings if phone::on(app) => settings_phone(app),
 			Click::Call | Click::Settings => popup(app),
 			Click::Close => close_popup(app),
+			Click::OpenAutostartSettings => {
+				let _ = stencil_platform::android_bridge::open_autostart_settings();
+			},
+			Click::OpenDndPolicySettings => {
+				let _ = stencil_platform::android_bridge::open_dnd_policy_settings();
+			},
+			Click::OpenBatterySettings => {
+				let _ = stencil_platform::android_bridge::open_battery_optimization_settings();
+			},
 			Click::Act(action) => {
 				g2::act(app, seen, action);
 			},

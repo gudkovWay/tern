@@ -77,11 +77,111 @@ use crate::{
 	inbox::{Entry, notice_body},
 	needs::{Answered, Key},
 	session::{
-		Alert, Session,
-		hosts::{Host, HostId, HostState, host_of},
+		Alert, Pane, Session,
+		hosts::{self, Host, HostId, HostState, host_of},
 	},
 	settings::agents::AgentSettings,
 };
+
+/// Explicit pane origin shared by `notices.rs`, `push.rs`, `g2_queue.rs`, and
+/// `g2_dashboard.rs` across all targets (desktop, Android, wasm, test/non-test).
+/// Agent-spawned peer panes (`tern-peer` / `omp-agy-peer`) are excluded
+/// uniformly before any counters, queues, or pushes — strictly WITHOUT the
+/// brittle `--session-id` heuristic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PaneOrigin {
+	Owner,
+	AgentSpawned,
+	#[default]
+	Unknown,
+}
+
+impl PaneOrigin {
+	#[allow(dead_code)]
+	pub(crate) const fn as_str(self) -> &'static str {
+		match self {
+			Self::Owner => "owner",
+			Self::AgentSpawned => "agent_spawned",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+/// Explicit peer markers ONLY — NEVER treats `--session-id` as a peer marker,
+/// because owner-launched manual sessions commonly pass `--session-id`.
+pub(crate) fn is_peer_origin_marker(cmd: &str) -> bool {
+	cmd.contains("TERN_PEER_SESSION=1")
+		|| cmd.contains("TERN_PEER_SESSION=true")
+		|| cmd.contains("OMP_TEST_PEER=")
+		|| cmd.contains("TERN_PANE_ORIGIN=agent_spawned")
+}
+
+#[cfg(unix)]
+fn in_local_peer_registry(pane_id: u64) -> bool {
+	if host_of(pane_id) != hosts::LOCAL {
+		return false;
+	}
+	let native_id = hosts::native(pane_id);
+	let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") else {
+		return false;
+	};
+	let peer_dir = std::path::Path::new(&runtime_dir).join("omp-agy-peer");
+	let Ok(entries) = std::fs::read_dir(peer_dir) else {
+		return false;
+	};
+	let needle_block = format!("\"block\":{native_id}");
+	let needle_block_sp = format!("\"block\": {native_id}");
+	let needle_ref = format!("\"ref\":\"{native_id}-");
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if path.is_file()
+			&& let Ok(raw) = std::fs::read_to_string(&path)
+			&& (raw.contains(&needle_block)
+				|| raw.contains(&needle_block_sp)
+				|| raw.contains(&needle_ref))
+		{
+			return true;
+		}
+	}
+	false
+}
+
+#[cfg(not(unix))]
+fn in_local_peer_registry(_pane_id: u64) -> bool {
+	false
+}
+
+/// Unified `PaneOrigin` classification used across `notices.rs`, `push.rs`,
+/// `g2_queue.rs`, and `g2_dashboard.rs`.
+pub(crate) fn pane_origin(pane: &Pane) -> PaneOrigin {
+	if pane
+		.commands
+		.running
+		.as_ref()
+		.is_some_and(|r| is_peer_origin_marker(&r.line))
+		|| pane
+			.agent
+			.command
+			.as_deref()
+			.is_some_and(is_peer_origin_marker)
+		|| in_local_peer_registry(pane.id)
+	{
+		return PaneOrigin::AgentSpawned;
+	}
+	if pane.agent.command.is_some()
+		|| pane.commands.running.is_some()
+		|| pane.is_agent()
+		|| pane.term.is_some()
+	{
+		PaneOrigin::Owner
+	} else {
+		PaneOrigin::Unknown
+	}
+}
+
+pub(crate) fn is_peer_agent_pane(pane: &Pane) -> bool {
+	pane_origin(pane) == PaneOrigin::AgentSpawned
+}
 
 /// What a pane's host pushes to this phone by itself, through the push
 /// gateway.
@@ -275,7 +375,18 @@ pub fn sync(app: &mut Tern) {
 	}
 	let next = app.session.inbox.next();
 	let from = std::mem::replace(&mut app.notices.next, next);
-	let active = active(app.notices.phase, super::windows::any_focused(app));
+	#[cfg(any(desktop, target_os = "android"))]
+	let g2_relay_active = {
+		let m = super::g2::model(app);
+		m.lens || m.wearing || m.paired
+	};
+	#[cfg(not(any(desktop, target_os = "android")))]
+	let g2_relay_active = false;
+	let active = active_for_delivery(
+		app.notices.phase,
+		super::windows::any_focused(app),
+		g2_relay_active,
+	);
 	// With nothing new, `due` only forgets the panes whose entries are gone,
 	// and what the hosts push does not matter.
 	#[cfg(native)]
@@ -290,26 +401,19 @@ pub fn sync(app: &mut Tern) {
 		let Some(pane) = pane_of(&notification.id) else {
 			continue;
 		};
-		if app.session.pane(pane).is_some_and(|p| {
-			let has_marker = |s: &str| {
-				s.contains("TERN_PEER_SESSION=1")
-					|| s.contains("OMP_TEST_PEER=")
-					|| s.contains("--session-id=")
-					|| s.contains("--session-id ")
-			};
-			p.commands.running.as_ref().is_some_and(|r| has_marker(&r.line))
-				|| p.agent.command.as_deref().is_some_and(has_marker)
-		}) {
+		if app.session.pane(pane).is_some_and(is_peer_agent_pane) {
 			continue;
 		}
 		#[cfg(any(desktop, target_os = "android"))]
 		{
 			let m = super::g2::model(app);
-			// Preserve the native card and its bound actions. Its chime is
-			// redundant while the call or wearable owns the single cue.
-			notification.silent |= m.live
-				|| m.lens
-				|| (cfg!(target_os = "android") && super::phone_voice::active(app));
+			// Silence ONLY during an active live Carly call or active voice
+			// dictation — NEVER merely because Even G2 (`m.lens`) is enabled,
+			// so DND-priority owner pushes always wake the phone and G2!
+			notification.silent |= should_silence_for_voice(
+				m.live,
+				cfg!(target_os = "android") && super::phone_voice::active(app),
+			);
 		}
 		if app.notices.phase.is_some() && !app.notices.shown.contains(&pane) {
 			app.notices.shown.push(pane);
@@ -360,6 +464,24 @@ const fn active(phase: Option<AppPhase>, focused: bool) -> bool {
 	match phase {
 		Some(phase) => matches!(phase, AppPhase::Active),
 		None => focused,
+	}
+}
+
+/// Silence system notifications ONLY during an active live Carly call or active
+/// mobile voice dictation — NEVER merely because Even G2 (`m.lens`) is enabled.
+#[cfg(any(desktop, target_os = "android"))]
+const fn should_silence_for_voice(call_live: bool, voice_dictating: bool) -> bool {
+	call_live || voice_dictating
+}
+
+/// Like [`active`], but on desktop (`phase == None`) does NOT suppress
+/// notification delivery solely because a desktop window holds focus when
+/// Even G2 / mobile relay is active (the owner may be away from the PC
+/// wearing glasses).
+const fn active_for_delivery(phase: Option<AppPhase>, focused: bool, g2_relay_active: bool) -> bool {
+	match phase {
+		Some(phase) => matches!(phase, AppPhase::Active),
+		None => focused && !g2_relay_active,
 	}
 }
 
@@ -825,11 +947,15 @@ mod tests {
 	}
 
 	#[test]
-	fn defaults_post_waiting_but_not_finished_turns() {
+	fn defaults_post_both_waiting_and_finished_turns_for_dnd_delivery() {
 		let defaults = AgentSettings::default();
 		assert!(posts(Alert::Waiting, false, &defaults));
-		assert!(!posts(Alert::Finished, false, &defaults));
-		assert!(!posts(Alert::Failed, false, &defaults));
+		assert!(posts(Alert::Finished, false, &defaults));
+		assert!(posts(Alert::Failed, false, &defaults));
+		// Explicit opt-out still suppresses finished turns.
+		let off = agents(true, false);
+		assert!(!posts(Alert::Finished, false, &off));
+		assert!(!posts(Alert::Failed, false, &off));
 	}
 
 	#[test]
@@ -908,6 +1034,14 @@ mod tests {
 		for phase in [AppPhase::Inactive, AppPhase::Background] {
 			assert!(!active(Some(phase), true), "{phase:?}: the one window keeps its focus");
 		}
+		// With G2/mobile relay active, desktop window focus MUST NOT suppress pushes.
+		assert!(
+			!active_for_delivery(None, true, true),
+			"desktop focus must not suppress delivery when G2 relay is active"
+		);
+		assert!(active_for_delivery(None, true, false));
+		assert!(active_for_delivery(Some(AppPhase::Active), true, true));
+		assert!(!active_for_delivery(Some(AppPhase::Background), true, true));
 	}
 
 	#[test]
@@ -946,6 +1080,7 @@ mod tests {
 		s.set_host_state(host, HostState::Connected);
 		assert!(asks_ahead(&s.settings.agents, s.hosts()));
 		s.settings.agents.notify_needs_attention = false;
+		s.settings.agents.notify_turn_finished = false;
 		assert!(!asks_ahead(&s.settings.agents, s.hosts()));
 		s.settings.agents.notify_turn_finished = true;
 		assert!(asks_ahead(&s.settings.agents, s.hosts()), "a finished turn calls for the user too");
@@ -984,17 +1119,57 @@ mod tests {
 	}
 
 	#[test]
-	fn a_finished_turn_posts_only_once_asked_for() {
+	fn a_finished_turn_posts_by_default_and_respects_opt_out() {
 		let mut s = session(AgentSettings::default());
 		let pane = s.focus_id().expect("a pane");
 		let from = s.inbox.next();
 		s.record(pane, Alert::Finished, String::from("Refactored the parser"));
-		assert!(due(&s, from, false, &[], &mut HashMap::new()).is_empty(), "off by default");
-		s.settings.agents.notify_turn_finished = true;
 		let posted = due(&s, from, false, &[], &mut HashMap::new());
-		assert_eq!(posted.len(), 1);
+		assert_eq!(posted.len(), 1, "on by default for DND owner pushes");
 		assert_eq!(posted[0].body, "Finished: Refactored the parser");
 		assert_eq!(posted[0].subtitle, None, "the pane is in the current session");
+		s.settings.agents.notify_turn_finished = false;
+		assert!(
+			due(&s, from, false, &[], &mut HashMap::new()).is_empty(),
+			"opt-out still suppresses finished turns"
+		);
+	}
+
+	#[cfg(any(desktop, target_os = "android"))]
+	#[test]
+	fn g2_lens_enabled_does_not_silence_notices_and_peer_filter_respects_pane_origin() {
+		let mut s = session(AgentSettings::default());
+		let owner_pane = s.focus_id().expect("owner pane");
+		if let Some(p) = s.pane_mut(owner_pane) {
+			p.agent.command = Some(String::from("omp --session-id=owner-manual-99"));
+		}
+		s.new_tab();
+		let peer_pane = s.focus_id().expect("peer pane");
+		if let Some(p) = s.pane_mut(peer_pane) {
+			p.agent.command = Some(String::from("TERN_PEER_SESSION=1 omp --session-id=peer-1"));
+		}
+		let mut app = Tern::new(s);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.notices.phase = Some(AppPhase::Background);
+		mount(&mut app);
+		// Enable G2 lens (NOT live call): owner notice MUST NOT be silenced!
+		app.g2.model.lens = true;
+		app.g2.model.live = false;
+		assert!(
+			!should_silence_for_voice(app.g2.model.live, false),
+			"m.lens alone must never silence owner notices"
+		);
+		assert!(
+			should_silence_for_voice(true, false),
+			"active live Carly call must silence notices"
+		);
+		app.session
+			.record(owner_pane, Alert::Finished, String::from("Done"));
+		app.session
+			.record(peer_pane, Alert::Finished, String::from("Peer done"));
+		sync(&mut app);
+		// Owner pane posted; peer pane excluded!
+		assert_eq!(app.notices.shown, [owner_pane]);
 	}
 
 	#[test]

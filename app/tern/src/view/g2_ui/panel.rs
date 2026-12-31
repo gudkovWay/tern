@@ -257,9 +257,11 @@ fn master_note(m: &Model) -> String {
 	}
 	let mut parts = Vec::new();
 	if m.wearing {
-		parts.push(String::from("Надеты"));
+		parts.push(String::from("Очки подключены"));
 	} else if !m.wear.is_empty() && m.wear != "Выключены" {
 		parts.push(m.wear.clone());
+	} else if m.paired {
+		parts.push(String::from("Очки сопряжены"));
 	}
 	if let Some(pct) = m.battery {
 		parts.push(format!("{pct}%"));
@@ -267,10 +269,61 @@ fn master_note(m: &Model) -> String {
 	if m.ring {
 		parts.push(String::from("R1"));
 	}
+	if m.telegram_enabled {
+		parts.push(String::from("Уведомления работают"));
+	}
+	if cfg!(target_os = "android") && stencil_platform::android_bridge::has_widget_relay_config() {
+		parts.push(String::from("Синхронизация активна"));
+	}
 	if parts.is_empty() || !m.paired {
 		parts.push(String::from("127.0.0.1:47621 готов"));
 	}
 	parts.join(" · ")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AndroidHealth {
+	pub autostart_denied: bool,
+	pub dnd_missing:      bool,
+	pub battery_missing:  bool,
+}
+
+impl AndroidHealth {
+	pub(super) fn has_issues(&self) -> bool {
+		self.autostart_denied || self.dnd_missing || self.battery_missing
+	}
+}
+
+/// Parses `StencilActivity.androidHealthJson()` (`autostartStatus`,
+/// `dndPolicyGranted`, `channelsBypassDndReady`, `batteryWhitelisted`).
+pub(super) fn parse_android_health(raw: &str) -> AndroidHealth {
+	let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+		return AndroidHealth::default();
+	};
+	let autostart_denied = v
+		.get("autostartStatus")
+		.and_then(serde_json::Value::as_str)
+		.is_some_and(|s| s.eq_ignore_ascii_case("denied"));
+	let dnd_missing = v
+		.get("dndPolicyGranted")
+		.and_then(serde_json::Value::as_bool)
+		== Some(false)
+		|| v
+			.get("channelsBypassDndReady")
+			.and_then(serde_json::Value::as_bool)
+			== Some(false);
+	let battery_missing = v
+		.get("batteryWhitelisted")
+		.and_then(serde_json::Value::as_bool)
+		== Some(false);
+	AndroidHealth { autostart_denied, dnd_missing, battery_missing }
+}
+
+fn current_android_health() -> AndroidHealth {
+	if !cfg!(target_os = "android") {
+		return AndroidHealth::default();
+	}
+	parse_android_health(&stencil_platform::android_bridge::android_health_json())
 }
 
 /// Native phone-sheet Even G2 settings: 1 master toggle, pairing section with
@@ -278,6 +331,7 @@ fn master_note(m: &Model) -> String {
 pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId {
 	let state = status(m);
 	let note = master_note(m);
+	let health = if m.lens { current_android_health() } else { AndroidHealth::default() };
 	let pin_chars: Vec<String> = m.pin.chars().take(6).map(|c| c.to_string()).collect();
 	let has_pin = pin_chars.len() == 6;
 
@@ -291,6 +345,34 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 				</button>
 			</div>
 			<p class="ps-note">{note}</p>
+			if health.has_issues() {
+				<div class="ps-group g2-health-fixes">
+					if health.autostart_denied {
+						<button type="button" class="ps-row tp-press" on:click={Click::OpenAutostartSettings}>
+							<i:bell/>
+							<span class="ps-lbl">"HyperOS отключила автозапуск"</span>
+							<span class="ps-val">"Открыть"</span>
+							<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+						</button>
+					}
+					if health.dnd_missing {
+						<button type="button" class="ps-row tp-press" on:click={Click::OpenDndPolicySettings}>
+							<i:bell/>
+							<span class="ps-lbl">"Разрешить пуши в режиме DND"</span>
+							<span class="ps-val">"Открыть"</span>
+							<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+						</button>
+					}
+					if health.battery_missing {
+						<button type="button" class="ps-row tp-press" on:click={Click::OpenBatterySettings}>
+							<i:bell/>
+							<span class="ps-lbl">"Фоновая работа без ограничений"</span>
+							<span class="ps-val">"Открыть"</span>
+							<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+						</button>
+					}
+				</div>
+			}
 			if !state.is_empty() {
 				<p class="ps-note g2-state" role="status">{state}</p>
 			}
@@ -342,4 +424,32 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 			}
 		</div>
 	)
+}
+
+#[cfg(test)]
+mod health_tests {
+	use super::{AndroidHealth, parse_android_health};
+
+	#[test]
+	fn parses_hyperos_autostart_dnd_and_battery_health_json() {
+		let healthy = parse_android_health(
+			r#"{"autostartStatus":"allowed","autostartAllowed":true,"dndPolicyGranted":true,"channelsBypassDndReady":true,"batteryWhitelisted":true}"#,
+		);
+		assert_eq!(healthy, AndroidHealth::default());
+		assert!(!healthy.has_issues());
+
+		let broken = parse_android_health(
+			r#"{"autostartStatus":"denied","autostartAllowed":false,"dndPolicyGranted":false,"channelsBypassDndReady":false,"batteryWhitelisted":false}"#,
+		);
+		assert!(broken.autostart_denied);
+		assert!(broken.dnd_missing);
+		assert!(broken.battery_missing);
+		assert!(broken.has_issues());
+
+		let unknown_autostart = parse_android_health(
+			r#"{"autostartStatus":"unknown","dndPolicyGranted":true,"channelsBypassDndReady":true,"batteryWhitelisted":true}"#,
+		);
+		assert!(!unknown_autostart.autostart_denied);
+		assert!(!unknown_autostart.has_issues());
+	}
 }

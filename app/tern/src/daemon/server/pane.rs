@@ -1,5 +1,7 @@
 //! One pane's program as the daemon runs it ([`Pane`]).
 
+use serde::{Deserialize, Serialize};
+
 use super::*;
 
 /// How long keys typed into a pane wait for the command its shell is typed
@@ -23,6 +25,36 @@ impl Typed {
 	pub(super) fn new(line: String) -> Self {
 		Self { line: Some(line), since: Instant::now(), held: Vec::new() }
 	}
+}
+
+/// Explicit origin classification for a daemon pane so agent-spawned peer panes
+/// (`tern-peer` / `omp-agy-peer`) are excluded uniformly from owner pushes and
+/// dashboards without relying on brittle CLI flags like `--session-id`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PaneOrigin {
+	Owner,
+	AgentSpawned,
+	#[default]
+	Unknown,
+}
+
+impl PaneOrigin {
+	#[allow(dead_code)]
+	pub(crate) const fn as_str(self) -> &'static str {
+		match self {
+			Self::Owner => "owner",
+			Self::AgentSpawned => "agent_spawned",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+fn has_explicit_peer_marker(text: &str) -> bool {
+	text.contains("TERN_PEER_SESSION=1")
+		|| text.contains("TERN_PEER_SESSION=true")
+		|| text.contains("OMP_TEST_PEER=")
+		|| text.contains("TERN_PANE_ORIGIN=agent_spawned")
 }
 
 /// One pane's program.
@@ -229,32 +261,29 @@ impl Pane {
 		matches!(self.sleep, Sleep::Waking(_))
 	}
 
-	/// Whether this pane was spawned by another agent (e.g. `tern-peer` / `omp-agy-peer`),
-	/// so it should be excluded from owner push notifications and G2 agent dashboards.
-	pub(super) fn is_peer_agent(&self, pane_id: u64) -> bool {
-		fn has_peer_marker(text: &str) -> bool {
-			text.contains("TERN_PEER_SESSION=1")
-				|| text.contains("OMP_TEST_PEER=")
-				|| text.contains("--session-id=")
-				|| text.contains("--session-id ")
-		}
-		if self.args.iter().any(|a| has_peer_marker(a)) {
-			return true;
+	/// Classifies who originated this pane (`Owner | AgentSpawned | Unknown`).
+	///
+	/// Preserves `TERN_PEER_SESSION`, `OMP_TEST_PEER`, and `$XDG_RUNTIME_DIR/omp-agy-peer`
+	/// registry compatibility while deliberately NOT treating `--session-id` as a peer marker
+	/// (manual owner sessions frequently pass `--session-id`).
+	pub(super) fn origin(&self, pane_id: u64) -> PaneOrigin {
+		if self.args.iter().any(|a| has_explicit_peer_marker(a)) {
+			return PaneOrigin::AgentSpawned;
 		}
 		if self
 			.running
 			.as_ref()
-			.is_some_and(|(cmd, _)| has_peer_marker(cmd))
+			.is_some_and(|(cmd, _)| has_explicit_peer_marker(cmd))
 		{
-			return true;
+			return PaneOrigin::AgentSpawned;
 		}
 		#[cfg(target_os = "linux")]
 		if let Some(pid) = self.term.child_pid()
 			&& let Ok(env) = std::fs::read(format!("/proc/{pid}/environ"))
 		{
 			let env_str = String::from_utf8_lossy(&env);
-			if env_str.contains("TERN_PEER_SESSION=1") || env_str.contains("OMP_TEST_PEER=") {
-				return true;
+			if has_explicit_peer_marker(&env_str) {
+				return PaneOrigin::AgentSpawned;
 			}
 		}
 		if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
@@ -271,12 +300,22 @@ impl Pane {
 							|| raw.contains(&needle_block_sp)
 							|| raw.contains(&needle_ref))
 					{
-						return true;
+						return PaneOrigin::AgentSpawned;
 					}
 				}
 			}
 		}
-		false
+		if !self.identity.hops.is_empty() {
+			PaneOrigin::Owner
+		} else {
+			PaneOrigin::Unknown
+		}
+	}
+
+	/// Whether this pane was spawned by another agent (e.g. `tern-peer` / `omp-agy-peer`),
+	/// so it should be excluded from owner push notifications and G2 agent dashboards.
+	pub(super) fn is_peer_agent(&self, pane_id: u64) -> bool {
+		self.origin(pane_id) == PaneOrigin::AgentSpawned
 	}
 
 	/// Detects the coding agent running in this pane (`"agy"`, `"omp"`, etc.),
@@ -544,5 +583,34 @@ mod agent_kind_tests {
 		let mut omp_pane = mock_fish_pane();
 		omp_pane.handles.handle = Some(Handle::Omp(String::from("/tmp/s.jsonl")));
 		assert_eq!(omp_pane.info(2, false).agent_kind.as_deref(), Some("omp"));
+	}
+
+	#[test]
+	fn pane_origin_does_not_filter_manual_session_id_and_excludes_explicit_peers() {
+		let mut manual = mock_fish_pane();
+		manual.running = Some((
+			String::from("omp --session-id=9c8ffe0e-02b5-497f-9fcc-b61f582ff5c4"),
+			Instant::now(),
+		));
+		assert_eq!(manual.origin(10), PaneOrigin::Owner);
+		assert!(!manual.is_peer_agent(10));
+
+		let mut claude_manual = mock_fish_pane();
+		claude_manual.args = vec![String::from("--session-id"), String::from("abc-123")];
+		assert_eq!(claude_manual.origin(11), PaneOrigin::Owner);
+		assert!(!claude_manual.is_peer_agent(11));
+
+		let mut peer = mock_fish_pane();
+		peer.running = Some((
+			String::from("exec /usr/bin/env TERN_PEER_SESSION=1 omp --session-id=abc"),
+			Instant::now(),
+		));
+		assert_eq!(peer.origin(12), PaneOrigin::AgentSpawned);
+		assert!(peer.is_peer_agent(12));
+
+		let mut test_peer = mock_fish_pane();
+		test_peer.args = vec![String::from("OMP_TEST_PEER=1")];
+		assert_eq!(test_peer.origin(13), PaneOrigin::AgentSpawned);
+		assert!(test_peer.is_peer_agent(13));
 	}
 }

@@ -91,10 +91,11 @@ pub(super) mod hud {
 		g2::{
 			audio::TelegramNotice,
 			bridge::{
-				HudData, HudThread, HudThreadMsg, HudTree, HudTreeApp, HudTreeChat, HudVoice,
+				FocusCard, HudData, HudSession, HudThread, HudThreadMsg, HudTree, HudTreeApp,
+				HudTreeChat, HudVoice, ListItem, MenuItem,
 			},
 		},
-		g2_dashboard::{format_hhmm, relative_age},
+		g2_dashboard::{format_hhmm, relative_age, strip_tofu},
 	};
 
 	const TOAST_MS: u64 = 4_500;
@@ -103,11 +104,28 @@ pub(super) mod hud {
 	const SEEN_CAP: usize = 64;
 	const APP_ORDER: [&str; 3] = ["ayugram", "ozon", "yandex"];
 
+	/// Non-zero Even OS contextual menu items (`1..=7`; `0` is forbidden by SDK).
+	pub(crate) fn menu_items(live: bool) -> Vec<MenuItem> {
+		let mut items = vec![
+			MenuItem { id: 1, name: String::from("Домой") },
+			MenuItem { id: 2, name: String::from("Запросы") },
+			MenuItem { id: 3, name: String::from("Сессии") },
+			MenuItem { id: 4, name: String::from("Уведомления") },
+			MenuItem { id: 5, name: String::from("Carly") },
+		];
+		if live {
+			items.push(MenuItem { id: 6, name: String::from("Микрофон") });
+			items.push(MenuItem { id: 7, name: String::from("Завершить звонок") });
+		}
+		items
+	}
+
 	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 	pub(crate) enum HudView {
 		#[default]
 		Dashboard,
 		Queue,
+		Sessions,
 		Call,
 		Telegram,
 	}
@@ -116,7 +134,8 @@ pub(super) mod hud {
 		pub(crate) const fn next(self) -> Self {
 			match self {
 				Self::Dashboard => Self::Queue,
-				Self::Queue => Self::Call,
+				Self::Queue => Self::Sessions,
+				Self::Sessions => Self::Call,
 				Self::Call => Self::Telegram,
 				Self::Telegram => Self::Dashboard,
 			}
@@ -164,14 +183,15 @@ pub(super) mod hud {
 	pub(crate) enum ReviewVoiceDecision {
 		Send,
 		Draft,
-		KeepReview,
+		Uncertain,
 	}
 
 	/// Classifies a short spoken confirmation command in Review mode.
 	///
-	/// Negation / draft commands are checked before affirmative words so
-	/// `"не устраивает"` or `"не отправляй"` always saves a draft instead of
-	/// sending.
+	/// Negation / draft commands are checked BEFORE affirmative words so
+	/// `"не устраивает"`, `"не отправляй"`, or `"не ок"` ALWAYS saves a draft
+	/// instead of sending. Any uncertain or unrecognized speech returns
+	/// `Uncertain` (which also safely falls back to saving a draft).
 	pub(crate) fn classify_review_voice(spoken: &str) -> ReviewVoiceDecision {
 		let cleaned: String = spoken
 			.to_lowercase()
@@ -186,7 +206,7 @@ pub(super) mod hud {
 			.collect();
 		let words: Vec<&str> = cleaned.split_whitespace().collect();
 		if words.is_empty() {
-			return ReviewVoiceDecision::KeepReview;
+			return ReviewVoiceDecision::Uncertain;
 		}
 		let joined = words.join(" ");
 		for phrase in [
@@ -196,6 +216,7 @@ pub(super) mod hud {
 			"не отправь",
 			"не надо",
 			"в черновик",
+			"не то",
 		] {
 			if joined.contains(phrase) {
 				return ReviewVoiceDecision::Draft;
@@ -204,7 +225,8 @@ pub(super) mod hud {
 		for &word in &words {
 			if matches!(
 				word,
-				"черновик"
+				"не"
+					| "черновик"
 					| "черновике"
 					| "отмена"
 					| "отменить"
@@ -212,9 +234,12 @@ pub(super) mod hud {
 					| "нет"
 					| "сохрани"
 					| "сохранить"
+					| "исправь"
+					| "ошибка"
 					| "draft"
 					| "cancel"
 					| "no"
+					| "not"
 			) {
 				return ReviewVoiceDecision::Draft;
 			}
@@ -241,7 +266,7 @@ pub(super) mod hud {
 				return ReviewVoiceDecision::Send;
 			}
 		}
-		ReviewVoiceDecision::KeepReview
+		ReviewVoiceDecision::Uncertain
 	}
 
 	#[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +279,8 @@ pub(super) mod hud {
 		RefreshLimits,
 		QueueList,
 		QueueOpenSelected,
+		QueueOpenIndex(usize),
+		QueueSelectOption(usize),
 		QueueConfirm,
 		QueueBack,
 		QueueStep(bool),
@@ -297,23 +324,25 @@ pub(super) mod hud {
 	/// tree and voice reply review.
 	#[derive(Default)]
 	pub(crate) struct Hud {
-		pub view:           HudView,
-		pub ptt_active:     bool,
-		pub limits_page:    usize,
-		pub call_scroll:    usize,
-		pub tg_notices:     Vec<TelegramNotice>,
-		pub tg_level:       NoticeLevel,
-		pub tg_app_cursor:  usize,
-		pub tg_chat_cursor: usize,
-		pub tg_thread_page: usize,
-		pub tg_reply:       Option<ReplySession>,
-		tg_feedback:        Option<Feedback>,
-		tg_seeded:          bool,
-		tg_seen:            VecDeque<String>,
-		toast:              Option<Toast>,
+		pub view:            HudView,
+		pub ptt_active:      bool,
+		pub limits_page:     usize,
+		pub sessions_cursor: usize,
+		pub call_scroll:     usize,
+		pub tg_notices:      Vec<TelegramNotice>,
+		pub tg_level:        NoticeLevel,
+		pub tg_app_cursor:   usize,
+		pub tg_chat_cursor:  usize,
+		pub tg_thread_page:  usize,
+		pub tg_reply:        Option<ReplySession>,
+		tg_feedback:         Option<Feedback>,
+		tg_seeded:           bool,
+		tg_seen:             VecDeque<String>,
+		toast:               Option<Toast>,
 	}
 
 	impl Hud {
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 		pub(crate) fn clear_telegram(&mut self) {
 			self.tg_notices.clear();
 			self.tg_level = NoticeLevel::Apps;
@@ -390,18 +419,10 @@ pub(super) mod hud {
 				},
 				ReplyPhase::ConfirmDictating { text }
 				| ReplyPhase::ConfirmTranscribing { text } => match result {
-					Ok(spoken) => match classify_review_voice(&spoken) {
-						ReviewVoiceDecision::Send => HudCmd::TgReplySend {
-							notice_id: session.notice_id,
-							chat:      session.chat,
-							text,
-						},
-						ReviewVoiceDecision::Draft => HudCmd::TgReplyDraft {
-							notice_id: session.notice_id,
-							chat:      session.chat,
-							text,
-						},
-						ReviewVoiceDecision::KeepReview => {
+					Ok(spoken) => {
+						if spoken.trim().is_empty() {
+							// Accidental release before mic started: restore Review without
+							// losing the dictated reply text.
 							self.tg_reply = Some(ReplySession {
 								notice_id:  session.notice_id,
 								chat:       session.chat,
@@ -409,12 +430,24 @@ pub(super) mod hud {
 								started_ms: now_ms,
 								phase:      ReplyPhase::Review { text, scroll: 0 },
 							});
-							self.set_reply_feedback(
-								String::from("Скажите «устраивает» или «черновик»"),
-								now_ms,
-							);
-							HudCmd::None
-						},
+							return HudCmd::None;
+						}
+						match classify_review_voice(&spoken) {
+							ReviewVoiceDecision::Send => HudCmd::TgReplySend {
+								notice_id: session.notice_id,
+								chat:      session.chat,
+								text,
+							},
+							// Both explicit negation and uncertain non-empty speech safely
+							// save a draft — NEVER send on ambiguity!
+							ReviewVoiceDecision::Draft | ReviewVoiceDecision::Uncertain => {
+								HudCmd::TgReplyDraft {
+									notice_id: session.notice_id,
+									chat:      session.chat,
+									text,
+								}
+							},
+						}
 					},
 					Err(_) => {
 						self.tg_reply = Some(ReplySession {
@@ -581,11 +614,190 @@ pub(super) mod hud {
 			Some(clamp(&text, 36))
 		}
 
-		fn toast_active(&self, now_ms: u64) -> bool {
-			self.toast.as_ref().is_some_and(|t| now_ms < t.until_ms)
+		/// Builds the Astra v3 §5 Home `Входящие` native `ListContainer` items.
+		pub(crate) fn home_list_items(&self, waiting: usize, sessions_count: usize) -> Vec<ListItem> {
+			let mut items = Vec::with_capacity(5);
+			let ayu_count = self.app_notices("ayugram").len();
+			let ayu_label = if ayu_count > 0 {
+				format!("AyuGram ({ayu_count})")
+			} else {
+				String::from("AyuGram")
+			};
+			items.push(ListItem {
+				id:        String::from("inbox:ayugram"),
+				label:     ayu_label,
+				sub:       None,
+				target_id: Some(String::from("inbox:ayugram")),
+				badge:     (ayu_count > 0).then(|| ayu_count.to_string()),
+				selected:  items.is_empty(),
+			});
+			let ozon_count = self.app_notices("ozon").len();
+			if ozon_count > 0 {
+				items.push(ListItem {
+					id:        String::from("inbox:ozon"),
+					label:     if ozon_count > 1 {
+						format!("Ozon ({ozon_count})")
+					} else {
+						String::from("Ozon")
+					},
+					sub:       None,
+					target_id: Some(String::from("inbox:ozon")),
+					badge:     Some(ozon_count.to_string()),
+					selected:  false,
+				});
+			}
+			let yandex_count = self.app_notices("yandex").len();
+			if yandex_count > 0 {
+				items.push(ListItem {
+					id:        String::from("inbox:yandex"),
+					label:     if yandex_count > 1 {
+						format!("Яндекс Go ({yandex_count})")
+					} else {
+						String::from("Яндекс Go")
+					},
+					sub:       None,
+					target_id: Some(String::from("inbox:yandex")),
+					badge:     Some(yandex_count.to_string()),
+					selected:  false,
+				});
+			}
+			items.push(ListItem {
+				id:        String::from("inbox:queue"),
+				label:     if waiting > 0 {
+					format!("Запросы Tern ({waiting})")
+				} else {
+					String::from("Запросы Tern")
+				},
+				sub:       None,
+				target_id: Some(String::from("inbox:queue")),
+				badge:     (waiting > 0).then(|| waiting.to_string()),
+				selected:  false,
+			});
+			if sessions_count > 0 {
+				items.push(ListItem {
+					id:        String::from("inbox:sessions"),
+					label:     format!("Сессии ({sessions_count})"),
+					sub:       None,
+					target_id: Some(String::from("inbox:sessions")),
+					badge:     Some(sessions_count.to_string()),
+					selected:  false,
+				});
+			}
+			items.push(ListItem {
+				id:        String::from("inbox:carly"),
+				label:     String::from("Carly"),
+				sub:       None,
+				target_id: Some(String::from("inbox:carly")),
+				badge:     None,
+				selected:  false,
+			});
+			items
+		}
+
+		/// Builds the Astra v3 §5 left-column single-focus card (`ЖДЁТ`
+		/// / `БЛОК` / `РАБОТА` / `тихо`) from the highest-priority `HudSession`.
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+		pub(crate) fn focus_card(
+			&self,
+			sessions: &[HudSession],
+			online: bool,
+			now_ms: u64,
+		) -> FocusCard {
+			if let Some(top) = sessions.first() {
+				let status_label = match top.status.as_str() {
+					"waiting" => "ЖДЁТ",
+					"blocked" => "БЛОК",
+					_ => "РАБОТА",
+				};
+				let age = relative_age(top.state_since, now_ms);
+				FocusCard {
+					status:     status_label.to_owned(),
+					header:     clamp(&format!("{} · {} · {age}", top.harness, top.title), 24),
+					detail:     clamp(&strip_tofu(&top.activity), 24),
+					hint:       Some(String::from("Свайп: выбор")),
+					session_id: Some(top.id.clone()),
+				}
+			} else if online {
+				FocusCard {
+					status:     String::from("тихо"),
+					header:     String::from("Нет активных задач"),
+					detail:     String::from("ПК на связи"),
+					hint:       Some(String::from("Свайп: выбор")),
+					session_id: None,
+				}
+			} else {
+				FocusCard {
+					status:     String::from("тихо"),
+					header:     String::from("ПК не в сети"),
+					detail:     String::from("Откройте Tern"),
+					hint:       Some(String::from("Свайп: выбор")),
+					session_id: None,
+				}
+			}
+		}
+
+		/// Renders Screen 3 (`Сессии`) showing prioritized `ЖДЁТ → БЛОК → РАБОТА`
+		/// agent cards and returns native `ListItem` entries.
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+		pub(crate) fn render_sessions(
+			&mut self,
+			m: &mut Model,
+			sessions: &[HudSession],
+			now_ms: u64,
+		) -> Vec<ListItem> {
+			m.right_lines.clear();
+			m.review = false;
+			m.list = true;
+			m.sensitive = false;
+			if sessions.is_empty() {
+				self.sessions_cursor = 0;
+				m.title = String::from("СЕССИИ · тихо");
+				m.lines = vec![String::from("Нет активных агентов")];
+				m.page = 1;
+				m.pages = 1;
+				m.footer = String::from("2×: Домой");
+				return Vec::new();
+			}
+			self.sessions_cursor = self.sessions_cursor.min(sessions.len() - 1);
+			let page = self.sessions_cursor / TG_LINES;
+			let pages = sessions.len().div_ceil(TG_LINES).max(1);
+			m.title = format!("СЕССИИ · {}", sessions.len());
+			m.lines = sessions
+				.iter()
+				.enumerate()
+				.skip(page * TG_LINES)
+				.take(TG_LINES)
+				.map(|(i, s)| {
+					let mark = if i == self.sessions_cursor { "›" } else { " " };
+					let age = relative_age(s.state_since, now_ms);
+					clamp(
+						&format!("{mark}{} {} · {} · {age}", s.harness, s.title, s.state),
+						38,
+					)
+				})
+				.collect();
+			m.page = page + 1;
+			m.pages = pages;
+			m.footer = String::from("Свайп: выбор · 2×: Домой");
+			sessions
+				.iter()
+				.enumerate()
+				.map(|(i, s)| {
+					let age = relative_age(s.state_since, now_ms);
+					ListItem {
+						id:        format!("session:{}", s.id),
+						label:     clamp(&format!("{} · {} · {age}", s.harness, s.title), 28),
+						sub:       Some(clamp(&s.activity, 28)),
+						target_id: Some(format!("session:{}", s.id)),
+						badge:     Some(s.state.clone()),
+						selected:  i == self.sessions_cursor,
+					}
+				})
+				.collect()
 		}
 
 		/// Interaction key tuple for `Bridge` interaction-epoch invalidation.
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 		pub(crate) fn tg_state_key(&self) -> (u8, usize, usize, bool) {
 			let depth = match &self.tg_level {
 				NoticeLevel::Apps => 0,
@@ -608,18 +820,37 @@ pub(super) mod hud {
 			(depth, cursor, reply_stage, self.tg_review_active())
 		}
 
-		/// Handles one validated G2 / Even R1 Ring gesture and returns any
-		/// side-effect command the phone driver should execute.
+		/// Handles one validated G2 / Even R1 Ring gesture (legacy signature).
+		#[cfg_attr(not(test), allow(dead_code))]
 		pub(crate) fn on_gesture(
+			&mut self,
+			gesture: &str,
+			source: &str,
+			index: Option<usize>,
+			ctx: GestureCtx,
+		) -> HudCmd {
+			self.on_gesture_v2(gesture, source, index, None, None, None, None, 0, ctx)
+		}
+
+		/// Handles one validated G2 / Even R1 Ring gesture with full Astra v3
+		/// Protocol v2 targeting (`menu_item_id: 1..=7`, `target_id`,
+		/// `list_index`, `hold_id`).
+		#[allow(clippy::too_many_arguments)]
+		pub(crate) fn on_gesture_v2(
 			&mut self,
 			gesture: &str,
 			_source: &str,
 			index: Option<usize>,
+			menu_item_id: Option<u8>,
+			target_id: Option<&str>,
+			list_index: Option<usize>,
+			hold_id: Option<&str>,
+			sessions_count: usize,
 			ctx: GestureCtx,
 		) -> HudCmd {
 			// Active Telegram Voice Reply / Review intercepts gestures cleanly.
 			if self.view == HudView::Telegram && self.tg_reply.is_some() {
-				return self.on_reply_gesture(gesture, ctx);
+				return self.on_reply_gesture(gesture, target_id, ctx);
 			}
 
 			match gesture {
@@ -654,6 +885,13 @@ pub(super) mod hud {
 							};
 						}
 					}
+					// Hold on Home (`Dashboard`) is reserved for G2 PTT → Carly
+					// delegation (never legacy view-cycling mid-PTT!). Also skip
+					// view-cycling whenever `hold_id` belongs to a G2 glasses mic PTT.
+					let is_g2_ptt = hold_id.is_some_and(|h| h.starts_with("ptt-"));
+					if self.view == HudView::Dashboard || is_g2_ptt {
+						return HudCmd::None;
+					}
 					if !ctx.review {
 						self.view = self.view.next();
 						if self.view == HudView::Telegram {
@@ -672,73 +910,150 @@ pub(super) mod hud {
 					}
 					HudCmd::None
 				},
-				"menu" => match index {
-					Some(0) => {
-						self.view = HudView::Dashboard;
-						HudCmd::None
-					},
-					Some(1) => {
-						self.view = HudView::Queue;
-						HudCmd::QueueList
-					},
-					Some(2) => {
-						self.view = HudView::Call;
-						HudCmd::None
-					},
-					Some(3) => {
-						self.view = HudView::Telegram;
-						self.tg_level = NoticeLevel::Apps;
-						HudCmd::None
-					},
-					Some(4) => {
-						if ctx.live {
-							self.ptt_active = false;
-							HudCmd::Mute(!ctx.muted)
-						} else {
-							HudCmd::RefreshLimits
-						}
-					},
-					Some(5) => {
-						if ctx.live {
-							HudCmd::Interrupt
-						} else {
+				// Non-zero Even OS contextual menu IDs `1..=7` (`0` is forbidden by SDK).
+				"menu" => {
+					let menu_id = menu_item_id.or_else(|| index.and_then(|i| u8::try_from(i).ok()));
+					match menu_id {
+						Some(1) => {
+							self.view = HudView::Dashboard;
 							HudCmd::None
-						}
-					},
-					Some(6) => {
-						if ctx.live {
-							self.ptt_active = false;
-							HudCmd::EndCall
-						} else {
+						},
+						Some(2) => {
+							self.view = HudView::Queue;
+							HudCmd::QueueList
+						},
+						Some(3) => {
+							self.view = HudView::Sessions;
+							self.sessions_cursor = 0;
 							HudCmd::None
-						}
-					},
-					_ => HudCmd::None,
+						},
+						Some(4) => {
+							self.view = HudView::Telegram;
+							self.tg_level = NoticeLevel::Apps;
+							HudCmd::None
+						},
+						Some(5) => {
+							self.view = HudView::Call;
+							HudCmd::None
+						},
+						Some(6) => {
+							if ctx.live {
+								self.ptt_active = false;
+								HudCmd::Mute(!ctx.muted)
+							} else {
+								HudCmd::None
+							}
+						},
+						Some(7) => {
+							if ctx.live {
+								self.ptt_active = false;
+								HudCmd::EndCall
+							} else {
+								HudCmd::None
+							}
+						},
+						_ => HudCmd::None,
+					}
 				},
 				"select" => match self.view {
 					HudView::Dashboard => {
-						if self.toast_active(ctx.now_ms)
-							&& let Some(newest) = self.tg_notices.first()
-						{
-							let app = newest.normalized_app().to_owned();
-							let notice_id = newest.id.clone();
-							self.toast = None;
-							self.view = HudView::Telegram;
-							self.tg_level = NoticeLevel::Thread { app, notice_id };
-							self.tg_thread_page = 0;
-							HudCmd::None
-						} else if ctx.waiting > 0 {
-							self.view = HudView::Queue;
-							HudCmd::QueueList
-						} else {
-							HudCmd::RefreshLimits
+						// 1× tap NEVER gets hijacked by a transient toast banner!
+						// Resolve explicit `targetId` or native `ListContainer` `listIndex`
+						// (including index 0) first.
+						let resolved_target: Option<String> = target_id
+							.filter(|s| !s.is_empty())
+							.map(str::to_owned)
+							.or_else(|| {
+								let idx = list_index.or(index)?;
+								self.home_list_items(ctx.waiting, sessions_count)
+									.get(idx)
+									.map(|item| item.id.clone())
+							});
+						match resolved_target.as_deref() {
+							Some("inbox:ayugram") => {
+								self.view = HudView::Telegram;
+								if self.app_notices("ayugram").is_empty() {
+									self.tg_level = NoticeLevel::Apps;
+								} else {
+									self.tg_level = NoticeLevel::Chats { app: String::from("ayugram") };
+									self.tg_chat_cursor = 0;
+								}
+								HudCmd::None
+							},
+							Some("inbox:ozon") => {
+								self.view = HudView::Telegram;
+								let list = self.app_notices("ozon");
+								if let Some(first) = list.first() && list.len() == 1 {
+									self.tg_level = NoticeLevel::Thread {
+										app:       String::from("ozon"),
+										notice_id: first.id.clone(),
+									};
+									self.tg_thread_page = 0;
+								} else {
+									self.tg_level = NoticeLevel::Chats { app: String::from("ozon") };
+									self.tg_chat_cursor = 0;
+								}
+								HudCmd::None
+							},
+							Some("inbox:yandex") => {
+								self.view = HudView::Telegram;
+								let list = self.app_notices("yandex");
+								if let Some(first) = list.first() && list.len() == 1 {
+									self.tg_level = NoticeLevel::Thread {
+										app:       String::from("yandex"),
+										notice_id: first.id.clone(),
+									};
+									self.tg_thread_page = 0;
+								} else {
+									self.tg_level = NoticeLevel::Chats { app: String::from("yandex") };
+									self.tg_chat_cursor = 0;
+								}
+								HudCmd::None
+							},
+							Some("inbox:queue") => {
+								self.view = HudView::Queue;
+								HudCmd::QueueList
+							},
+							Some("inbox:sessions") => {
+								self.view = HudView::Sessions;
+								self.sessions_cursor = 0;
+								HudCmd::None
+							},
+							Some("inbox:carly") => {
+								self.view = HudView::Call;
+								HudCmd::None
+							},
+							_ if ctx.waiting > 0 => {
+								self.view = HudView::Queue;
+								HudCmd::QueueList
+							},
+							_ => HudCmd::RefreshLimits,
 						}
 					},
 					HudView::Queue => {
 						if ctx.review {
 							HudCmd::QueueConfirm
+						} else if let Some(idx) = list_index.or(index) {
+							if ctx.list {
+								HudCmd::QueueOpenIndex(idx)
+							} else {
+								HudCmd::QueueSelectOption(idx)
+							}
 						} else {
 							HudCmd::QueueOpenSelected
+						}
+					},
+					HudView::Sessions => {
+						if let Some(idx) = list_index.or(index)
+							&& sessions_count > 0
+						{
+							self.sessions_cursor = idx.min(sessions_count - 1);
+						}
+						if ctx.waiting > 0 {
+							self.view = HudView::Queue;
+							HudCmd::QueueList
+						} else {
+							HudCmd::None
 						}
 					},
 					HudView::Call => {
@@ -759,32 +1074,44 @@ pub(super) mod hud {
 						match self.tg_level.clone() {
 							NoticeLevel::Apps => {
 								let groups = self.active_apps();
-								if let Some((app, count)) =
-									groups.get(self.tg_app_cursor.min(groups.len().saturating_sub(1)))
-								{
-									if *app != "ayugram" && *count == 1 {
-										if let Some(first) = self.app_notices(app).first() {
-											self.tg_level = NoticeLevel::Thread {
-												app:       (*app).to_owned(),
-												notice_id: first.id.clone(),
-											};
-											self.tg_thread_page = 0;
-										}
+								let chosen_idx = list_index
+									.or(index)
+									.unwrap_or(self.tg_app_cursor)
+									.min(groups.len().saturating_sub(1));
+								if let Some(&(app, count)) = groups.get(chosen_idx) {
+									let single_id = if app != "ayugram" && count == 1 {
+										self.app_notices(app).first().map(|n| n.id.clone())
 									} else {
-										self.tg_level = NoticeLevel::Chats { app: (*app).to_owned() };
+										None
+									};
+									self.tg_app_cursor = chosen_idx;
+									if let Some(notice_id) = single_id {
+										self.tg_level = NoticeLevel::Thread {
+											app: app.to_owned(),
+											notice_id,
+										};
+										self.tg_thread_page = 0;
+									} else {
+										self.tg_level = NoticeLevel::Chats { app: app.to_owned() };
 										self.tg_chat_cursor = 0;
 									}
 								}
 							},
 							NoticeLevel::Chats { app } => {
-								let list = self.app_notices(&app);
-								if let Some(notice) =
-									list.get(self.tg_chat_cursor.min(list.len().saturating_sub(1)))
-								{
-									self.tg_level = NoticeLevel::Thread {
-										app,
-										notice_id: notice.id.clone(),
-									};
+								let (chosen, chosen_id) = {
+									let list = self.app_notices(&app);
+									let idx = target_id
+										.and_then(|tid| tid.strip_prefix("chat:").or(Some(tid)))
+										.and_then(|nid| list.iter().position(|n| n.id == nid))
+										.or(list_index)
+										.or(index)
+										.unwrap_or(self.tg_chat_cursor)
+										.min(list.len().saturating_sub(1));
+									(idx, list.get(idx).map(|n| n.id.clone()))
+								};
+								if let Some(notice_id) = chosen_id {
+									self.tg_chat_cursor = chosen;
+									self.tg_level = NoticeLevel::Thread { app, notice_id };
 									self.tg_thread_page = 0;
 								}
 							},
@@ -793,7 +1120,7 @@ pub(super) mod hud {
 						HudCmd::None
 					},
 				},
-				"back" => match self.view {
+				"back" | "double" => match self.view {
 					HudView::Dashboard => HudCmd::None,
 					HudView::Queue => {
 						if !ctx.list {
@@ -802,6 +1129,10 @@ pub(super) mod hud {
 							self.view = HudView::Dashboard;
 							HudCmd::None
 						}
+					},
+					HudView::Sessions => {
+						self.view = HudView::Dashboard;
+						HudCmd::None
 					},
 					HudView::Telegram => {
 						match self.tg_level.clone() {
@@ -847,6 +1178,15 @@ pub(super) mod hud {
 							HudCmd::None
 						},
 						HudView::Queue => HudCmd::QueueStep(down),
+						HudView::Sessions => {
+							let max_idx = sessions_count.saturating_sub(1);
+							if down {
+								self.sessions_cursor = (self.sessions_cursor + 1).min(max_idx);
+							} else {
+								self.sessions_cursor = self.sessions_cursor.saturating_sub(1);
+							}
+							HudCmd::None
+						},
 						HudView::Call => {
 							if ctx.reading {
 								HudCmd::StepReading(down)
@@ -895,7 +1235,12 @@ pub(super) mod hud {
 			}
 		}
 
-		fn on_reply_gesture(&mut self, gesture: &str, ctx: GestureCtx) -> HudCmd {
+		fn on_reply_gesture(
+			&mut self,
+			gesture: &str,
+			target_id: Option<&str>,
+			ctx: GestureCtx,
+		) -> HudCmd {
 			let Some(session) = self.tg_reply.take() else {
 				return HudCmd::None;
 			};
@@ -922,19 +1267,31 @@ pub(super) mod hud {
 					},
 				},
 				ReplyPhase::Review { text, scroll } => match gesture {
-					// Double-tap (`back` from lens.ts or `double` in tests): Confirm & Send!
-					"back" | "double" => HudCmd::TgReplySend {
+					// Safety invariant: 2× (`back` / `double`) ALWAYS saves draft & goes
+					// back — NEVER sends!
+					"back" | "double" => HudCmd::TgReplyDraft {
 						notice_id: session.notice_id,
 						chat:      session.chat,
 						text,
 					},
-					// Single-tap (`select`): Save as AyuGram cloud draft (+ local fallback)!
-					"select" => HudCmd::TgReplyDraft {
-						notice_id: session.notice_id,
-						chat:      session.chat,
-						text,
+					// 1× tap only sends when explicitly targeting `review_send`; plain tap
+					// defaults safely to saving a draft.
+					"select" => {
+						if target_id == Some("review_send") {
+							HudCmd::TgReplySend {
+								notice_id: session.notice_id,
+								chat:      session.chat,
+								text,
+							}
+						} else {
+							HudCmd::TgReplyDraft {
+								notice_id: session.notice_id,
+								chat:      session.chat,
+								text,
+							}
+						}
 					},
-					// Hold: Voice confirmation ("устраивает" / "черновик")!
+					// Hold: enters separate Review voice-confirmation stage ("устраивает").
 					"hold_start" => {
 						let notice_id = session.notice_id.clone();
 						let chat = session.chat.clone();
@@ -1054,7 +1411,7 @@ pub(super) mod hud {
 						}
 						m.page = *scroll + 1;
 						m.pages = pages;
-						m.footer = String::from("«Устраивает» / 2×: Отпр · 1×: Черновик");
+						m.footer = String::from("Удерж: «Устраивает» · 2×: Черновик");
 					},
 					ReplyPhase::ConfirmDictating { text } => {
 						m.review = true;
@@ -1451,7 +1808,7 @@ pub(super) mod hud {
 	fn app_display_name(app: &str) -> &'static str {
 		match app {
 			"ozon" => "Ozon Доставка",
-			"yandex" => "Yandex Go",
+			"yandex" => "Яндекс Go",
 			_ => "AyuGram",
 		}
 	}
@@ -1468,7 +1825,7 @@ pub(super) mod hud {
 				format!("AyuGram · {count} {word}")
 			},
 			"ozon" => format!("Ozon Доставка · {count}"),
-			"yandex" => format!("Yandex Go · {count}"),
+			"yandex" => format!("Яндекс Go · {count}"),
 			_ => format!("{app} · {count}"),
 		}
 	}

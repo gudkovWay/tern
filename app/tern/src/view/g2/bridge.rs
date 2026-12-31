@@ -7,7 +7,7 @@ mod http;
 mod tests;
 
 use std::{
-	collections::VecDeque,
+	collections::{HashMap, VecDeque},
 	net::{Ipv4Addr, TcpListener},
 	sync::Arc,
 	time::{Duration, Instant},
@@ -22,15 +22,29 @@ use stencil_secrets::Secrets;
 use stencil_thread::Wake;
 use tokio::sync::oneshot;
 
-use self::http::{Action, Reply, Request};
+use self::http::{Action, AudioPhase, Reply, Request};
 
 const ACCOUNT: &str = "tern-g2-v1";
 const STORE_ERROR: &str = "G2 credential storage unavailable";
-const FRESH: Duration = Duration::from_secs(3);
+/// Device / client poll liveness window: if the Even Hub WebView stops polling
+/// for longer than this, mark glasses disconnected and wipe private state.
+const DEVICE_FRESH: Duration = Duration::from_secs(10);
+/// Business data lease: steady `/frame` polls keep the frame alive up to this
+/// bound, while waking the UI producer proactively at `DATA_RENEW` so valid
+/// frames never silently expire into `rev=0 / idle` + `HTTP 409`.
+const DATA_FRESH: Duration = Duration::from_secs(15);
+const DATA_RENEW: Duration = Duration::from_secs(5);
 const PIN_LIFE: Duration = Duration::from_secs(120);
 const ALERT_LIFE: Duration = Duration::from_secs(300);
+const LEDGER_TTL: Duration = Duration::from_secs(120);
+const LEDGER_CAP: usize = 1024;
 const MAX_GESTURES: usize = 16;
-const SENT_RING_CAP: usize = 3;
+const SENT_RING_CAP: usize = 6;
+/// 30 seconds of 16 kHz mono PCM16LE (`30 * 16_000 * 2`).
+const MAX_PTT_AUDIO_BYTES: usize = 960_000;
+/// Minimum 0.2 seconds of 16 kHz mono PCM16LE (`0.2 * 16_000 * 2`).
+const MIN_PTT_AUDIO_BYTES: usize = 6_400;
+const TRACE_RING_CAP: usize = 128;
 
 type Hash = [u8; 32];
 
@@ -77,7 +91,7 @@ struct Pin {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HudData {
-	/// "dashboard" | "tree" | "thread" | "voice_dictate" | "voice_review" | "call" | "queue"
+	/// "dashboard" | "tree" | "thread" | "voice_dictate" | "voice_review" | "call" | "queue" | "sessions"
 	pub kind:          String,
 	pub date:          String,
 	pub time:          String,
@@ -85,7 +99,6 @@ pub(crate) struct HudData {
 	pub unread_total:  usize,
 	pub week_pct:      Option<u8>,
 	pub limits_sub:    String,
-	pub usdt_rub:      String,
 	pub omp_count:     usize,
 	pub agy_count:     usize,
 	pub waiting_count: usize,
@@ -117,13 +130,29 @@ impl HudData {
 	}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Authoritative agent session contract shared across Rust, PC collector, and
+/// Astra v3 Plugin (`ЖДЁТ → БЛОК → РАБОТА`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HudSession {
-	pub harness: String,
-	pub name:    String,
-	pub state:   String,
-	pub urgent:  bool,
+	pub id:              String,
+	pub harness:         String,
+	pub title:           String,
+	/// Backward-compatible alias for `title`.
+	pub name:            String,
+	/// Authoritative status: `"waiting" | "blocked" | "working"`.
+	pub status:          String,
+	/// Display badge (`"ЖДЁТ" | "БЛОК" | "РАБОТА"` or `"<pct>%"`).
+	pub state:           String,
+	/// Safe sanitized activity stage label (never raw terminal output).
+	pub activity:        String,
+	/// Turn start epoch ms (preserved across Working <-> Blocked).
+	pub turn_started_at: u64,
+	/// Current state entry epoch ms.
+	pub state_since:     u64,
+	/// `"owner" | "agent_spawned" | "unknown"`.
+	pub origin:          String,
+	pub urgent:          bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -195,17 +224,203 @@ pub(crate) struct HudThreadMsg {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HudVoice {
 	pub chat:        String,
-	/// "dictating" | "review"
+	/// "dictating" | "review" | "confirm"
 	pub stage:       String,
 	pub elapsed_sec: u32,
 	pub text:        String,
 }
 
+/// Non-zero Even OS contextual menu entry (`1..=7`; `0` is forbidden by SDK).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MenuItem {
+	pub id:   u8,
+	pub name: String,
+}
+
+/// Native `ListContainer` item in Astra v3 §5 screens (Home `Входящие`, Queue,
+/// Sessions, Question options, AyuGram).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListItem {
+	pub id:        String,
+	pub label:     String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sub:       Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub target_id: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub badge:     Option<String>,
+	#[serde(default)]
+	pub selected:  bool,
+}
+
+/// Left-column single-focus card on Astra v3 §5 Home / AyuGram.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FocusCard {
+	pub status:     String,
+	pub header:     String,
+	pub detail:     String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub hint:       Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+}
+
+/// Latest command receipt echoed on `/frame` and `/gesture`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Receipt {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub command_id: Option<String>,
+	pub status:     LedgerStatus,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub text:       Option<String>,
+}
+
+/// Audio routing & G2 PTT permission snapshot for the Even Hub Plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AudioPolicy {
+	pub ptt_allowed:         bool,
+	pub carly_call_active:   bool,
+	pub private_audio_ready: bool,
+	pub text_fallback:       bool,
+	pub sample_rate:         u32,
+	pub max_duration_ms:     u32,
+	pub silence_timeout_ms:  u32,
+}
+
+/// Explicit idempotent command status returned by [`RequestLedger`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LedgerStatus {
+	Applied,
+	Stale,
+	Rejected,
+	#[default]
+	Unknown,
+}
+
+#[derive(Clone, Debug)]
+struct LedgerEntry {
+	status:     LedgerStatus,
+	revision:   u64,
+	receipt:    Option<String>,
+	created_at: Instant,
+}
+
+/// Bounded TTL idempotency ledger (`120s`, max `1024` entries) keyed by
+/// `commandId` so retries/reconnects never duplicate sends or answers.
+#[derive(Default)]
+pub(crate) struct RequestLedger {
+	order:   VecDeque<String>,
+	entries: HashMap<String, LedgerEntry>,
+}
+
+impl RequestLedger {
+	fn prune(&mut self, now: Instant) {
+		while let Some(front) = self.order.front() {
+			let expired = self
+				.entries
+				.get(front)
+				.is_none_or(|e| now.saturating_duration_since(e.created_at) >= LEDGER_TTL);
+			if expired {
+				if let Some(key) = self.order.pop_front() {
+					self.entries.remove(&key);
+				}
+			} else {
+				break;
+			}
+		}
+		while self.entries.len() > LEDGER_CAP {
+			if let Some(key) = self.order.pop_front() {
+				self.entries.remove(&key);
+			} else {
+				break;
+			}
+		}
+	}
+
+	pub(crate) fn lookup(
+		&mut self,
+		command_id: &str,
+		now: Instant,
+	) -> Option<(LedgerStatus, u64, Option<String>)> {
+		self.prune(now);
+		self.entries
+			.get(command_id)
+			.map(|e| (e.status, e.revision, e.receipt.clone()))
+	}
+
+	pub(crate) fn record(
+		&mut self,
+		command_id: String,
+		status: LedgerStatus,
+		revision: u64,
+		receipt: Option<String>,
+		now: Instant,
+	) {
+		self.prune(now);
+		if self.entries.contains_key(&command_id) {
+			if let Some(entry) = self.entries.get_mut(&command_id) {
+				entry.status = status;
+				entry.revision = revision;
+				entry.receipt = receipt;
+				entry.created_at = now;
+			}
+			return;
+		}
+		while self.entries.len() >= LEDGER_CAP {
+			if let Some(oldest) = self.order.pop_front() {
+				self.entries.remove(&oldest);
+			} else {
+				break;
+			}
+		}
+		self.order.push_back(command_id.clone());
+		self.entries.insert(command_id, LedgerEntry {
+			status,
+			revision,
+			receipt,
+			created_at: now,
+		});
+	}
+
+	#[cfg(test)]
+	pub(crate) fn len(&self) -> usize {
+		self.entries.len()
+	}
+}
+
+/// One queued gesture received over `/gesture`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GestureInput {
+	pub revision:          u64,
+	pub gesture:           String,
+	pub source:            String,
+	pub index:             Option<usize>,
+	pub command_id:        Option<String>,
+	pub interaction_epoch: Option<u64>,
+	pub target_id:         Option<String>,
+	pub list_index:        Option<usize>,
+	pub menu_item_id:      Option<u8>,
+	pub hold_id:           Option<String>,
+}
+
+/// One completed or cancelled 16 kHz mono PCM16LE G2 PTT audio stream from
+/// `POST /audio`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum G2AudioEvent {
+	Finished { hold_id: String, pcm: Vec<u8> },
+	Cancelled { hold_id: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Frame {
 	pub revision:          u64,
-	#[serde(skip)]
 	pub interaction_epoch: u64,
 	pub mode:              String,
 	pub title:             String,
@@ -217,21 +432,71 @@ pub(super) struct Frame {
 	pub pages:             usize,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub hud:               Option<HudData>,
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub screen:            String,
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub focus_id:          String,
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub primary_action:    String,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub menu_items:        Vec<MenuItem>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub list_items:        Vec<ListItem>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub focus_card:        Option<FocusCard>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub sessions:          Vec<HudSession>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub receipt:           Option<Receipt>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub audio_policy:      Option<AudioPolicy>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub recovery_hint:     Option<String>,
 }
 
+/// Dev/preview `/widget` payload carrying BOTH the 14 Astra v3 `manifest.json`
+/// keys and the legacy `title` / `summary` / `detail` fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WidgetSummary {
-	pub title:   String,
-	pub summary: String,
-	pub detail:  String,
+pub(crate) struct WidgetSummary {
+	pub title:        String,
+	pub summary:      String,
+	pub detail:       String,
+	pub terminal:     String,
+	pub message:      String,
+	pub week:         String,
+	pub bars:         String,
+	pub focus:        String,
+	pub notice:       String,
+	pub quota:        String,
+	pub tern_header:  String,
+	pub agent1:       String,
+	pub agent2:       String,
+	pub phone_header: String,
+	pub notice1:      String,
+	pub notice2:      String,
+	pub notice3:      String,
 }
 
 impl Default for WidgetSummary {
 	fn default() -> Self {
 		Self {
-			title:   String::from("Tern"),
-			summary: String::from("Ожидают: 0"),
-			detail:  String::from("Откройте Tern на телефоне"),
+			title:        String::from("Tern"),
+			summary:      String::from("Ожидают: 0"),
+			detail:       String::from("Откройте Tern на телефоне"),
+			terminal:     String::new(),
+			message:      String::new(),
+			week:         String::new(),
+			bars:         String::new(),
+			focus:        String::from("Нет активных задач\nTern подключён"),
+			notice:       String::from("Новых сообщений нет\nAyuGram · Ozon · Go"),
+			quota:        String::from("CDX --\nAGY --"),
+			tern_header:  String::from("Tern"),
+			agent1:       String::from("Нет активных задач"),
+			agent2:       String::new(),
+			phone_header: String::from("Телефон"),
+			notice1:      String::from("Новых сообщений нет"),
+			notice2:      String::new(),
+			notice3:      String::new(),
 		}
 	}
 }
@@ -254,58 +519,120 @@ struct SentFrame {
 	at:                Instant,
 }
 
+struct ActivePttAudio {
+	hold_id: String,
+	pcm:     Vec<u8>,
+}
+
+impl ActivePttAudio {
+	fn clear_zero(&mut self) {
+		self.pcm.fill(0);
+		self.pcm.clear();
+	}
+}
+
+impl Drop for ActivePttAudio {
+	fn drop(&mut self) {
+		self.pcm.fill(0);
+	}
+}
+
 #[derive(Default)]
 struct Lens {
-	last_poll:   Option<Instant>,
-	wear:        Option<String>,
-	ready:       bool,
-	seen:        u64,
-	battery:     Option<u8>,
-	ring:        bool,
+	/// Last `/frame` poll timestamp (client / device liveness).
+	last_poll:         Option<Instant>,
+	wear:              Option<String>,
+	ready:             bool,
+	seen:              u64,
+	battery:           Option<u8>,
+	ring:              bool,
+	carly_call_active: bool,
+	data_expired:      bool,
 	#[cfg(target_os = "android")]
-	dirty:       bool,
-	frame:       Option<(Instant, Frame)>,
-	sent_recent: VecDeque<SentFrame>,
-	gestures:    VecDeque<(u64, String, String, Option<usize>)>,
+	dirty:             bool,
+	/// `(data_updated_at, Frame)` — business data freshness is tracked
+	/// separately from `last_poll` device liveness.
+	frame:             Option<(Instant, Frame)>,
+	sent_recent:       VecDeque<SentFrame>,
+	gestures:          VecDeque<GestureInput>,
+	ptt_active:        Option<ActivePttAudio>,
+	audio_events:      VecDeque<G2AudioEvent>,
+	traces:            VecDeque<serde_json::Value>,
 }
 
 impl Lens {
-	fn clear(&mut self) {
+	fn zero_ptt(&mut self) {
+		if let Some(mut active) = self.ptt_active.take() {
+			active.clear_zero();
+		}
+		for ev in self.audio_events.drain(..) {
+			if let G2AudioEvent::Finished { mut pcm, .. } = ev {
+				pcm.fill(0);
+			}
+		}
+	}
+
+	fn clear_private_frame(&mut self, preserve_holds: bool) {
 		self.frame = None;
 		self.sent_recent.clear();
 		self.seen = 0;
-		self.gestures.clear();
+		if preserve_holds {
+			self.gestures
+				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some());
+		} else {
+			self.gestures.clear();
+			self.zero_ptt();
+		}
 	}
 
-	fn expire(&mut self) {
-		if self.last_poll.is_some_and(|t| t.elapsed() >= FRESH) {
+	/// Separates device liveness (`DEVICE_FRESH`) from business data freshness
+	/// (`DATA_FRESH`). Returns `true` if the producer should be woken to renew
+	/// an approaching lease before expiry.
+	fn expire(&mut self) -> bool {
+		if self.last_poll.is_some_and(|t| t.elapsed() >= DEVICE_FRESH) {
 			self.ready = false;
 			self.wear = Some("disconnected".into());
 			self.battery = None;
 			self.ring = false;
 			self.last_poll = None;
-			self.clear();
-		} else if self
-			.frame
-			.as_ref()
-			.is_some_and(|(t, _)| t.elapsed() >= FRESH)
-		{
-			self.clear();
+			self.data_expired = false;
+			self.clear_private_frame(false);
+			return false;
 		}
+		if let Some((updated, _)) = &self.frame {
+			let age = updated.elapsed();
+			if age >= DATA_FRESH {
+				self.data_expired = true;
+				self.clear_private_frame(true);
+				return true;
+			}
+			if age >= DATA_RENEW {
+				return true;
+			}
+		}
+		false
 	}
 
 	fn present(&mut self, frame: Frame) {
-		self.expire();
+		let _ = self.expire();
 		if !self.ready {
 			return;
 		}
+		self.data_expired = false;
+		self.carly_call_active = frame
+			.audio_policy
+			.as_ref()
+			.is_some_and(|p| p.carly_call_active);
 		let same_interaction = self.frame.as_ref().is_some_and(|(_, prev)| {
 			prev.mode == frame.mode
 				&& prev.review == frame.review
 				&& prev.interaction_epoch == frame.interaction_epoch
 		});
 		if !same_interaction {
-			self.gestures.clear();
+			// NEVER drop `hold_end` / `holdId`-bound releases across
+			// interaction_epoch transitions!
+			self.gestures
+				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some());
 			self.sent_recent.clear();
 		}
 		self.frame = Some((Instant::now(), frame));
@@ -346,13 +673,30 @@ impl Lens {
 		})
 	}
 
-	fn can_gesture(&self, revision: u64, accepted: Instant) -> bool {
+	fn can_gesture(
+		&self,
+		revision: u64,
+		gesture: &str,
+		interaction_epoch: Option<u64>,
+		hold_id: Option<&str>,
+		accepted: Instant,
+	) -> bool {
+		// `hold_end` is decoupled from revision/interactionEpoch so a page update
+		// mid-hold NEVER strands an active recording or PTT session.
+		if gesture == "hold_end" && (self.ready || hold_id.is_some()) {
+			return true;
+		}
 		if !self.ready {
 			return false;
 		}
 		let Some((_, frame)) = &self.frame else {
 			return false;
 		};
+		if let Some(req_epoch) = interaction_epoch
+			&& req_epoch != frame.interaction_epoch
+		{
+			return false;
+		}
 		self.sent_recent.iter().any(|s| {
 			s.revision == revision
 				&& s.interaction_epoch == frame.interaction_epoch
@@ -444,6 +788,7 @@ struct State {
 	pin:         Option<Pin>,
 	lens:        Lens,
 	widget:      Widget,
+	ledger:      RequestLedger,
 }
 
 impl State {
@@ -469,6 +814,38 @@ struct Shared {
 fn save(store: &Secrets, credentials: Credentials) -> Result<(), u16> {
 	let data = serde_json::to_vec(&credentials).map_err(|_| 500u16)?;
 	store.set(ACCOUNT, &data).map_err(|_| 503u16)
+}
+
+fn ledger_reply(
+	command_id: Option<&str>,
+	status: LedgerStatus,
+	revision: u64,
+	text: Option<&str>,
+) -> Reply {
+	let ok = matches!(status, LedgerStatus::Applied);
+	let http_status = match status {
+		LedgerStatus::Applied | LedgerStatus::Unknown => 200,
+		LedgerStatus::Stale => 409,
+		LedgerStatus::Rejected => 400,
+	};
+	let mut payload = json!({
+		"ok": ok,
+		"status": status,
+		"revision": revision,
+	});
+	if text.is_some() || command_id.is_some() {
+		let receipt = Receipt {
+			command_id: command_id.map(str::to_owned),
+			status,
+			text: text.map(str::to_owned),
+		};
+		if let Some(obj) = payload.as_object_mut()
+			&& let Ok(val) = serde_json::to_value(receipt)
+		{
+			obj.insert("receipt".into(), val);
+		}
+	}
+	Reply::json_status(http_status, &payload)
 }
 
 impl Shared {
@@ -532,11 +909,25 @@ impl Shared {
 			}
 			state.credentials = Some(credentials);
 		}
-		let summary = self.state.lock().widget.summary.clone();
+		let s = self.state.lock().widget.summary.clone();
 		Ok(Reply::json(&json!({
-			"title": summary.title,
-			"summary": summary.summary,
-			"detail": summary.detail,
+			"title": s.title,
+			"summary": s.summary,
+			"detail": s.detail,
+			"terminal": s.terminal,
+			"message": s.message,
+			"week": s.week,
+			"bars": s.bars,
+			"focus": s.focus,
+			"notice": s.notice,
+			"quota": s.quota,
+			"ternHeader": s.tern_header,
+			"agent1": s.agent1,
+			"agent2": s.agent2,
+			"phoneHeader": s.phone_header,
+			"notice1": s.notice1,
+			"notice2": s.notice2,
+			"notice3": s.notice3,
 		})))
 	}
 
@@ -595,9 +986,12 @@ impl Shared {
 				(Some(c), Some(got)) => ct_eq(&c.lens, got),
 				_ => false,
 			} => Reply::empty(401),
-			Action::Frame { wear, ready, seen, battery, ring } => {
+			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open } => {
+				if launch_source.is_some() || os_overlay_open.is_some() {
+					tracing::trace!(?launch_source, ?os_overlay_open, "g2 frame poll metadata");
+				}
 				let lens = &mut state.lens;
-				lens.expire();
+				let renew_due = lens.expire();
 				if lens.last_poll.is_some_and(|t| accepted < t) {
 					Reply::empty(409)
 				} else {
@@ -613,7 +1007,8 @@ impl Shared {
 					lens.battery = battery;
 					lens.ring = ring;
 					if !lens.ready {
-						lens.clear();
+						lens.data_expired = false;
+						lens.clear_private_frame(false);
 					}
 					lens.seen = if lens
 						.sent_recent
@@ -629,7 +1024,8 @@ impl Shared {
 						|| lens.battery != prev_battery
 						|| lens.ring != prev_ring
 						|| lens.seen != prev_seen
-						|| (lens.frame.is_none() && lens.ready);
+						|| (lens.frame.is_none() && lens.ready)
+						|| (renew_due && lens.ready);
 					wake = state_changed;
 					#[cfg(target_os = "android")]
 					if state_changed {
@@ -644,9 +1040,16 @@ impl Shared {
 						));
 						Reply::json(frame)
 					} else {
-						Reply::json(&json!({
+						let hint = if lens.ready && lens.data_expired {
+							Some("Восстанавливаю связь")
+						} else {
+							None
+						};
+						let mut idle = json!({
 							"revision": 0,
+							"interactionEpoch": 0,
 							"mode": "idle",
+							"screen": "idle",
 							"title": "",
 							"lines": [],
 							"rightLines": [],
@@ -654,26 +1057,222 @@ impl Shared {
 							"review": false,
 							"page": 0,
 							"pages": 0,
-						}))
+						});
+						if let Some(h) = hint
+							&& let Some(obj) = idle.as_object_mut()
+						{
+							obj.insert("recoveryHint".into(), json!(h));
+						}
+						Reply::json(&idle)
 					}
 				}
 			},
-			Action::Gesture { revision, gesture, source, index } => {
-				let lens = &mut state.lens;
-				lens.expire();
-				if !lens.can_gesture(revision, accepted) {
-					Reply::empty(409)
-				} else if lens.gestures.len() == MAX_GESTURES {
-					Reply::empty(429)
+			Action::Gesture {
+				revision,
+				gesture,
+				source,
+				index,
+				command_id,
+				interaction_epoch,
+				target_id,
+				list_index,
+				menu_item_id,
+				hold_id,
+			} => {
+				if let Some(cid) = command_id.as_deref()
+					&& let Some((status, rev, receipt)) = state.ledger.lookup(cid, accepted)
+				{
+					ledger_reply(Some(cid), status, rev, receipt.as_deref())
 				} else {
-					lens.gestures.push_back((revision, gesture, source, index));
-					wake = true;
-					#[cfg(target_os = "android")]
-					{
-						lens.dirty = true;
+					let _ = state.lens.expire();
+					let current_rev = state
+						.lens
+						.frame
+						.as_ref()
+						.map_or(0, |(_, f)| f.revision);
+					let invalid_menu = gesture == "menu"
+						&& menu_item_id.is_some_and(|id| id == 0 || id > 7);
+					if invalid_menu {
+						if let Some(cid) = command_id.as_deref() {
+							state.ledger.record(
+								cid.to_owned(),
+								LedgerStatus::Rejected,
+								current_rev,
+								Some("invalid_menu_id".into()),
+								accepted,
+							);
+						}
+						ledger_reply(
+							command_id.as_deref(),
+							LedgerStatus::Rejected,
+							current_rev,
+							Some("invalid_menu_id"),
+						)
+					} else if !state.lens.can_gesture(
+						revision,
+						&gesture,
+						interaction_epoch,
+						hold_id.as_deref(),
+						accepted,
+					) {
+						if let Some(cid) = command_id.as_deref() {
+							state.ledger.record(
+								cid.to_owned(),
+								LedgerStatus::Stale,
+								current_rev,
+								None,
+								accepted,
+							);
+						}
+						ledger_reply(command_id.as_deref(), LedgerStatus::Stale, current_rev, None)
+					} else if state.lens.gestures.len() == MAX_GESTURES {
+						Reply::empty(429)
+					} else {
+						if let Some(cid) = command_id.clone() {
+							state.ledger.record(
+								cid,
+								LedgerStatus::Applied,
+								revision,
+								None,
+								accepted,
+							);
+						}
+						let cid_copy = command_id.clone();
+						state.lens.gestures.push_back(GestureInput {
+							revision,
+							gesture,
+							source,
+							index,
+							command_id,
+							interaction_epoch,
+							target_id,
+							list_index,
+							menu_item_id,
+							hold_id,
+						});
+						wake = true;
+						#[cfg(target_os = "android")]
+						{
+							state.lens.dirty = true;
+						}
+						ledger_reply(cid_copy.as_deref(), LedgerStatus::Applied, revision, None)
 					}
-					Reply::json(&json!({"ok":true}))
 				}
+			},
+			Action::Audio { hold_id, sample_rate, phase, mut pcm } => {
+				let _ = state.lens.expire();
+				if state.lens.carly_call_active {
+					pcm.fill(0);
+					Reply::json_status(
+						409,
+						&json!({"ok": false, "status": "rejected", "reason": "carly_call_active"}),
+					)
+				} else if !state.lens.ready && !matches!(phase, AudioPhase::Cancel) {
+					pcm.fill(0);
+					Reply::json_status(
+						409,
+						&json!({"ok": false, "status": "rejected", "reason": "glasses_not_ready"}),
+					)
+				} else {
+					let lens = &mut state.lens;
+					match phase {
+						AudioPhase::Cancel => {
+							pcm.fill(0);
+							if let Some(mut active) = lens.ptt_active.take() {
+								active.clear_zero();
+							}
+							lens.audio_events
+								.push_back(G2AudioEvent::Cancelled { hold_id });
+							wake = true;
+							#[cfg(target_os = "android")]
+							{
+								lens.dirty = true;
+							}
+							Reply::json(&json!({"ok": true, "status": "applied", "phase": "cancel"}))
+						},
+						AudioPhase::Chunk => {
+							let need_reset = lens
+								.ptt_active
+								.as_ref()
+								.is_none_or(|a| a.hold_id != hold_id);
+							if need_reset {
+								if let Some(mut old) = lens.ptt_active.take() {
+									old.clear_zero();
+								}
+								lens.ptt_active = Some(ActivePttAudio {
+									hold_id: hold_id.clone(),
+									pcm:     Vec::with_capacity(pcm.len().max(16_000)),
+								});
+							}
+							let active = lens.ptt_active.as_mut().expect("active ptt buffer");
+							if active.pcm.len().saturating_add(pcm.len()) > MAX_PTT_AUDIO_BYTES {
+								pcm.fill(0);
+								Reply::json_status(
+									413,
+									&json!({"ok": false, "status": "rejected", "reason": "audio_too_long"}),
+								)
+							} else {
+								active.pcm.extend_from_slice(&pcm);
+								pcm.fill(0);
+								let total = active.pcm.len();
+								Reply::json(&json!({
+									"ok": true,
+									"status": "applied",
+									"sampleRate": sample_rate,
+									"bytes": total,
+								}))
+							}
+						},
+						AudioPhase::End => {
+							let mut collected = match lens.ptt_active.take() {
+								Some(mut active) if active.hold_id == hold_id => {
+									std::mem::take(&mut active.pcm)
+								},
+								Some(mut other) => {
+									other.clear_zero();
+									Vec::new()
+								},
+								None => Vec::new(),
+							};
+							if collected.len().saturating_add(pcm.len()) <= MAX_PTT_AUDIO_BYTES {
+								collected.extend_from_slice(&pcm);
+							}
+							pcm.fill(0);
+							let total = collected.len();
+							if total < MIN_PTT_AUDIO_BYTES {
+								collected.fill(0);
+								lens.audio_events
+									.push_back(G2AudioEvent::Cancelled { hold_id });
+							} else {
+								lens.audio_events.push_back(G2AudioEvent::Finished {
+									hold_id,
+									pcm: collected,
+								});
+							}
+							wake = true;
+							#[cfg(target_os = "android")]
+							{
+								lens.dirty = true;
+							}
+							Reply::json(&json!({
+								"ok": true,
+								"status": "applied",
+								"phase": "end",
+								"sampleRate": sample_rate,
+								"bytes": total,
+							}))
+						},
+					}
+				}
+			},
+			Action::Trace { payload } => {
+				let lens = &mut state.lens;
+				if lens.traces.len() >= TRACE_RING_CAP {
+					lens.traces.pop_front();
+				}
+				lens.traces.push_back(payload);
+				tracing::debug!(count = lens.traces.len(), "g2 plugin trace recorded");
+				Reply::json(&json!({"ok": true}))
 			},
 		};
 		if reply.send(stream, origin)
@@ -738,8 +1337,10 @@ impl Bridge {
 		let store = self.shared.store.lock();
 		store.delete(ACCOUNT).map_err(|_| STORE_ERROR)?;
 		let mut state = self.shared.state.lock();
+		state.lens.zero_ptt();
 		state.lens = Lens::default();
 		state.widget = Widget::default();
+		state.ledger = RequestLedger::default();
 		state.credentials = None;
 		state.pin = Some(Pin { code: code.clone(), issued: Instant::now(), attempts: 5 });
 		Ok(code)
@@ -758,7 +1359,10 @@ impl Bridge {
 
 	pub(super) fn unpair(&self) -> Result<(), String> {
 		let store = self.shared.store.lock();
-		*self.shared.state.lock() = State::default();
+		let mut state = self.shared.state.lock();
+		state.lens.zero_ptt();
+		*state = State::default();
+		drop(state);
 		store.delete(ACCOUNT).map_err(|_| STORE_ERROR.to_owned())?;
 		Ok(())
 	}
@@ -766,7 +1370,7 @@ impl Bridge {
 	pub(super) fn status(&self) -> Status {
 		let mut state = self.shared.state.lock();
 		state.expire_pin();
-		state.lens.expire();
+		let _ = state.lens.expire();
 		Status {
 			paired:  state.credentials.is_some(),
 			pin:     state
@@ -796,14 +1400,42 @@ impl Bridge {
 		}
 	}
 
-	pub(super) fn take_gesture(&self) -> Option<(u64, String, String, Option<usize>)> {
+	/// Pops the next queued gesture, preserving `hold_end` (`holdId`) across
+	/// revision / `interaction_epoch` transitions while filtering stale regular
+	/// gestures.
+	pub(super) fn take_gesture(&self) -> Option<GestureInput> {
 		let mut state = self.shared.state.lock();
 		let lens = &mut state.lens;
-		lens.expire();
-		lens
-			.gestures
-			.pop_front()
-			.filter(|(revision, ..)| lens.current(*revision))
+		let _ = lens.expire();
+		while let Some(input) = lens.gestures.pop_front() {
+			if input.gesture == "hold_end" || lens.current(input.revision) {
+				return Some(input);
+			}
+		}
+		None
+	}
+
+	/// Pops the next completed or cancelled 16 kHz G2 PTT audio event.
+	#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+	pub(super) fn take_audio_event(&self) -> Option<G2AudioEvent> {
+		let mut state = self.shared.state.lock();
+		state.lens.audio_events.pop_front()
+	}
+
+	/// Updates a command's ledger status (e.g. `Unknown` when host receipt is
+	/// pending/lost) so retries never duplicate mutations.
+	#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+	pub(super) fn record_command_status(
+		&self,
+		command_id: &str,
+		status: LedgerStatus,
+		revision: u64,
+		receipt: Option<String>,
+	) {
+		let mut state = self.shared.state.lock();
+		state
+			.ledger
+			.record(command_id.to_owned(), status, revision, receipt, Instant::now());
 	}
 
 	/// Refreshes the active frame timestamp without cloning or rewriting its
@@ -811,7 +1443,7 @@ impl Bridge {
 	#[cfg(target_os = "android")]
 	pub(super) fn touch(&self) -> bool {
 		let mut state = self.shared.state.lock();
-		state.lens.expire();
+		let _ = state.lens.expire();
 		if let Some((at, _)) = &mut state.lens.frame {
 			*at = Instant::now();
 			true
@@ -820,13 +1452,14 @@ impl Bridge {
 		}
 	}
 
-	/// Returns `true` if a gesture or wear/status transition arrived since last
-	/// checked.
+	/// Returns `true` if a gesture, audio event, or wear/status transition
+	/// arrived since last checked.
 	#[cfg(target_os = "android")]
 	pub(super) fn take_dirty(&self) -> bool {
 		let mut state = self.shared.state.lock();
-		let dirty = std::mem::take(&mut state.lens.dirty) || !state.lens.gestures.is_empty();
-		dirty
+		std::mem::take(&mut state.lens.dirty)
+			|| !state.lens.gestures.is_empty()
+			|| !state.lens.audio_events.is_empty()
 	}
 }
 

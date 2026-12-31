@@ -1,12 +1,12 @@
-//! Tern Personal HUD (Variant A: Split Mirror) data layer for Even G2:
-//! - Left column (`w=236`, up to 6 rows): Date/Battery, Clock, Weekly AI usage %,
-//!   compact CLD/CDX breakdown, Rapira USDT/RUB, OMP/AGY chat counts, Connection/TG.
-//!   Optional Page 2+ paginates detailed `ai-limits` rows.
-//! - Right column (`w=314`, up to 6 rows): Active/waiting Tern sessions, top 3
-//!   latest grouped AyuGram chats with relative age, and active Ozon/Yandex courier line.
-//! - Even Hub Home Widget (`/widget`, binding-authenticated): rich live summary.
+//! Tern Personal HUD & Astra v3 data layer for Even G2:
+//! - Unified `PaneOrigin` classification (`owner | agent_spawned | unknown`,
+//!   strictly without the false `--session-id` heuristic) shared across
+//!   `notices.rs`, `push.rs`, `g2_queue.rs`, and `g2_dashboard.rs`.
+//! - Authoritative `HudSession` (`ЖДЁТ → БЛОК → РАБОТА`) with `strip_tofu()`.
+//! - Separate CDX / AGY weekly quotas (zero USDT/RUB).
+//! - Dev/preview `/widget` summary matching all 14 Astra v3 `manifest.json` keys.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use jiff::{Timestamp, tz::TimeZone};
 use stencil_term::{ProgressState, status::State};
@@ -16,12 +16,14 @@ use super::{
 	Tern,
 	g2::{
 		audio::TelegramNotice,
-		bridge::{HudChat, HudData, HudDelivery, HudSession},
+		bridge::{HudChat, HudData, HudDelivery, HudSession, WidgetSummary},
 	},
 	inbox,
+	notices::{PaneOrigin, is_peer_agent_pane, pane_origin},
 };
 use crate::{
 	daemon::{agent_kind_from_command, normalize_agent_kind},
+	needs::Key,
 	program::Program,
 	session::{
 		Pane,
@@ -36,7 +38,37 @@ const LEFT_WIDTH: usize = 20;
 const RIGHT_WIDTH: usize = 28;
 const LIMIT_ROW_WIDTH: usize = 22;
 
-/// Parsed live metrics from the host `ai-limits/limits` widget.
+/// Preserves `turnStartedAt` across `Working <-> Blocked` transitions while
+/// updating `stateSince` whenever a pane's authoritative status changes.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SessionTracker {
+	entries: HashMap<u64, (String, u64, u64)>,
+}
+
+impl SessionTracker {
+	pub(super) fn observe(&mut self, pane_id: u64, status: &str, now_ms: u64) -> (u64, u64) {
+		match self.entries.get_mut(&pane_id) {
+			Some((prev_status, turn_started_at, state_since)) => {
+				if prev_status != status {
+					*prev_status = status.to_owned();
+					*state_since = now_ms;
+				}
+				(*turn_started_at, *state_since)
+			},
+			None => {
+				self.entries
+					.insert(pane_id, (status.to_owned(), now_ms, now_ms));
+				(now_ms, now_ms)
+			},
+		}
+	}
+
+	pub(super) fn retain_active(&mut self, active_ids: &HashSet<u64>) {
+		self.entries.retain(|id, _| active_ids.contains(id));
+	}
+}
+
+/// Parsed live metrics from the host `ai-limits/limits` widget (no USDT/RUB).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct LimitsSnapshot {
 	/// Compact individual limit/balance rows (`CLAUDE 72% 5h`, `CODEX 36% 7d`, ...).
@@ -49,27 +81,26 @@ pub(super) struct LimitsSnapshot {
 	pub cdx_pct:  Option<u16>,
 	/// Antigravity % (prefers weekly `7d`, falls back to `5h`/any).
 	pub agy_pct:  Option<u16>,
-	/// Live Rapira USDT/RUB rate string (e.g. `"88.1₽"`).
-	pub usdt_rub: Option<String>,
 }
 
-/// One snapshot of the Variant A Personal HUD ready for Even G2's Split Mirror
-/// 2-column layout and the Even Hub Home widget.
+/// One snapshot of the HUD ready for Even G2 Astra v3 and dev `/widget`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Dashboard {
-	/// Left column pages (Page 1: Variant A Personal HUD; Page 2+: detailed AI Limits).
+	/// Left column pages (Page 1: compact summary; Page 2+: detailed AI Limits).
 	pub left_pages:   Vec<Vec<String>>,
 	/// All compact AI Limits rows (unpaginated).
 	pub limits:       Vec<String>,
 	/// Compact right-column rows (active Tern sessions, top 3 AyuGram chats, delivery).
 	pub right_lines:  Vec<String>,
-	/// Structured `/widget` title (`Tern · Wk 64% · 88.1₽`).
+	/// Structured `/widget` title (`Tern · Wk 64%`).
 	pub widget_title: String,
 	/// Structured `/widget` summary line 1 (`OMP 2 · AGY 3 · 1 ждёт`).
 	pub summary:      String,
 	/// Structured `/widget` summary line 2 (top AyuGram chats + courier tag).
 	pub detail:       String,
-	/// Structured Variant A HUD payload for the 576×288 Even G2 canvas renderer.
+	/// Complete 14-key Astra v3 dev `/widget` summary.
+	pub widget:       WidgetSummary,
+	/// Structured HUD payload for the 576×288 Even G2 plugin.
 	pub hud:          HudData,
 }
 
@@ -175,25 +206,6 @@ enum AgentKind {
 	Omp,
 	Agy,
 	Other,
-}
-
-fn is_peer_agent_command(cmd: &str) -> bool {
-	cmd.contains("TERN_PEER_SESSION=1")
-		|| cmd.contains("--session-id=")
-		|| cmd.contains("--session-id ")
-		|| cmd.contains("OMP_TEST_PEER=")
-}
-
-pub(super) fn is_peer_agent_pane(pane: &Pane) -> bool {
-	pane.commands
-		.running
-		.as_ref()
-		.is_some_and(|r| is_peer_agent_command(&r.line))
-		|| pane
-			.agent
-			.command
-			.as_deref()
-			.is_some_and(is_peer_agent_command)
 }
 
 fn classify_agent_pane(pane: &Pane) -> Option<AgentKind> {
@@ -439,7 +451,9 @@ fn short_delivery_tag(notice: &TelegramNotice) -> &'static str {
 	}
 }
 
-/// Collects the Variant A Personal HUD snapshot for Even G2 and `/widget`.
+/// Collects the HUD snapshot for Even G2 and `/widget` (tracking session turn
+/// timestamps across `Working <-> Blocked`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) fn collect_hud(
 	app: &Tern,
 	waiting: usize,
@@ -447,12 +461,32 @@ pub(super) fn collect_hud(
 	battery: Option<u8>,
 	online: bool,
 	now_ms: u64,
+	tracker: &mut SessionTracker,
 ) -> Dashboard {
 	let limits_snap = find_limits_widget(app)
 		.and_then(|(_, w)| w.view.as_ref())
 		.map(parse_limits_snapshot)
 		.unwrap_or_default();
-	collect_hud_with_limits(app, limits_snap, waiting, notices, battery, online, now_ms)
+	collect_hud_with_limits(app, limits_snap, waiting, notices, battery, online, now_ms, tracker)
+}
+
+fn safe_activity_label(pane: &Pane, status: &str, pct: Option<u8>) -> String {
+	if let Some(detail) = pane
+		.status()
+		.and_then(|r| r.msg.as_deref().or(r.title.as_deref()))
+		.map(|s| clamp(&strip_tofu(s), 28))
+		.filter(|s| !s.is_empty())
+	{
+		return detail;
+	}
+	match status {
+		"waiting" => String::from("Ждёт ответа"),
+		"blocked" => String::from("Требует внимания"),
+		_ => match pct {
+			Some(p) => format!("В работе · {p}%"),
+			None => String::from("В работе"),
+		},
+	}
 }
 
 fn collect_hud_with_limits(
@@ -463,14 +497,16 @@ fn collect_hud_with_limits(
 	battery: Option<u8>,
 	online: bool,
 	now_ms: u64,
+	tracker: &mut SessionTracker,
 ) -> Dashboard {
-
 	let (date_str, clock_str) = format_local_date_clock(now_ms);
 
 	let mut seen_panes = HashSet::new();
+	let mut active_session_ids = HashSet::new();
 	let mut omp_count = 0usize;
 	let mut agy_count = 0usize;
-	let mut sessions: Vec<(bool, &'static str, String, Option<u8>)> = Vec::new();
+	// (status_rank, state_since, HudSession, pct)
+	let mut ranked_sessions: Vec<(u8, u64, HudSession, Option<u8>)> = Vec::new();
 	for tab in &app.session.tabs {
 		for id in tab.root.leaves() {
 			if !seen_panes.insert(id) {
@@ -479,7 +515,8 @@ fn collect_hud_with_limits(
 			let Some(pane) = app.session.pane(id) else {
 				continue;
 			};
-			if is_peer_agent_pane(pane) {
+			let origin = pane_origin(pane);
+			if origin == PaneOrigin::AgentSpawned {
 				continue;
 			}
 			let kind = classify_agent_pane(pane);
@@ -489,27 +526,77 @@ fn collect_hud_with_limits(
 				_ => {},
 			}
 			let progress = pane.progress();
-			let is_waiting = pane.state() == Some(State::Blocked);
-			let is_busy = pane.state() == Some(State::Working)
+			let needs_item = app
+				.needs
+				.model
+				.item(Key::Waits(id))
+				.filter(|i| i.answered.is_none());
+			let has_waiting_prompt = needs_item
+				.is_some_and(|i| i.prompt.is_some())
+				|| matches!(
+					pane.status().and_then(|r| r.blocker),
+					Some(stencil_term::status::Blocker::Question | stencil_term::status::Blocker::Permission)
+				)
+				|| app
+					.session
+					.inbox
+					.entries()
+					.iter()
+					.any(|e| e.pane == id && e.alert == crate::session::Alert::Waiting);
+			let is_blocked = pane.state() == Some(State::Blocked)
+				|| matches!(progress, Some((ProgressState::Error, _)));
+			let is_working = pane.state() == Some(State::Working)
 				|| pane.carly_working()
 				|| matches!(progress, Some((ProgressState::Set | ProgressState::Indeterminate, _)));
-			if !is_waiting && !is_busy {
+			let (status, rank, badge) = if has_waiting_prompt {
+				("waiting", 0u8, String::from("ЖДЁТ"))
+			} else if is_blocked {
+				("blocked", 1u8, String::from("БЛОК"))
+			} else if is_working {
+				let b = match progress {
+					Some((ProgressState::Set, pct)) => format!("{}%", pct.min(100)),
+					_ => String::from("РАБОТА"),
+				};
+				("working", 2u8, b)
+			} else {
 				continue;
-			}
-			let tag = match kind {
+			};
+			active_session_ids.insert(id);
+			let (turn_started_at, state_since) = tracker.observe(id, status, now_ms);
+			let harness = match kind {
 				Some(AgentKind::Omp) => "OMP",
 				Some(AgentKind::Agy) => "AGY",
-				_ => "AI",
+				_ => "TERN",
 			};
-			let name = inbox::label(&app.session, id).unwrap_or_else(|| format!("P{id}"));
+			let raw_title = inbox::label(&app.session, id).unwrap_or_else(|| format!("P{id}"));
+			let clean_title = clamp(&strip_tofu(&raw_title), 22);
 			let pct = match progress {
 				Some((ProgressState::Set, pct)) => Some(pct.min(100)),
 				_ => None,
 			};
-			sessions.push((is_waiting, tag, name, pct));
+			let activity = needs_item
+				.map(|i| clamp(&strip_tofu(&i.title), 28))
+				.filter(|s| !s.is_empty())
+				.unwrap_or_else(|| safe_activity_label(pane, status, pct));
+			let session = HudSession {
+				id: id.to_string(),
+				harness: harness.to_owned(),
+				title: clean_title.clone(),
+				name: clean_title,
+				status: status.to_owned(),
+				state: badge,
+				activity,
+				turn_started_at,
+				state_since,
+				origin: origin.as_str().to_owned(),
+				urgent: rank <= 1,
+			};
+			ranked_sessions.push((rank, state_since, session, pct));
 		}
 	}
-	sessions.sort_by_key(|(is_waiting, ..)| !*is_waiting);
+	tracker.retain_active(&active_session_ids);
+	// Rank strictly: ЖДЁТ (0) → БЛОК (1) → РАБОТА (2), oldest waiting first.
+	ranked_sessions.sort_by_key(|(rank, state_since, ..)| (*rank, *state_since));
 
 	let rtt_ms = app
 		.session
@@ -533,7 +620,7 @@ fn collect_hud_with_limits(
 		.sum();
 	let unread_total = tg_unread.saturating_add(delivery_unread);
 
-	// ── Left column (Page 1: Variant A Split Mirror, 6 compact rows for w=236) ──
+	// ── Left column (Page 1: compact summary without USDT/RUB) ──
 	let row1 = match battery {
 		Some(pct) => format!("{date_str} · {pct}%"),
 		None => date_str.clone(),
@@ -543,13 +630,13 @@ fn collect_hud_with_limits(
 		.map(|p| format!("{p}%"))
 		.unwrap_or_else(|| String::from("—"));
 
-	let breakdown = match (limits_snap.cld_pct, limits_snap.cdx_pct, limits_snap.agy_pct) {
-		(Some(c), Some(x), _) => Some(format!("CLD {c}% · CDX {x}%")),
-		(Some(c), None, Some(a)) => Some(format!("CLD {c}% · AGY {a}%")),
-		(None, Some(x), Some(a)) => Some(format!("CDX {x}% · AGY {a}%")),
-		(Some(c), None, None) => Some(format!("CLD {c}%")),
-		(None, Some(x), None) => Some(format!("CDX {x}%")),
-		(None, None, Some(a)) => Some(format!("AGY {a}%")),
+	let breakdown = match (limits_snap.cdx_pct, limits_snap.agy_pct, limits_snap.cld_pct) {
+		(Some(x), Some(a), _) => Some(format!("CDX {x}% · AGY {a}%")),
+		(Some(x), None, Some(c)) => Some(format!("CLD {c}% · CDX {x}%")),
+		(None, Some(a), Some(c)) => Some(format!("CLD {c}% · AGY {a}%")),
+		(Some(x), None, None) => Some(format!("CDX {x}%")),
+		(None, Some(a), None) => Some(format!("AGY {a}%")),
+		(None, None, Some(c)) => Some(format!("CLD {c}%")),
 		(None, None, None) => None,
 	};
 
@@ -558,12 +645,7 @@ fn collect_hud_with_limits(
 		None => (clock_str.clone(), format!("WEEK {week_str}")),
 	};
 
-	let row4 = match &limits_snap.usdt_rub {
-		Some(rate) => format!("USDT {rate}"),
-		None => String::from("USDT —"),
-	};
-
-	let row5 = if waiting > 0 {
+	let row4 = if waiting > 0 {
 		format!("OMP {omp_count} · AGY {agy_count} · {waiting}W")
 	} else {
 		format!("OMP {omp_count} · AGY {agy_count}")
@@ -576,7 +658,7 @@ fn collect_hud_with_limits(
 	} else {
 		String::from("OK LIVE")
 	};
-	let row6 = if tg_unread > 0 {
+	let row5 = if tg_unread > 0 {
 		format!("{conn} · TG: {tg_unread}")
 	} else {
 		conn.clone()
@@ -588,7 +670,6 @@ fn collect_hud_with_limits(
 		clamp(&row3, LEFT_WIDTH),
 		clamp(&row4, LEFT_WIDTH),
 		clamp(&row5, LEFT_WIDTH),
-		clamp(&row6, LEFT_WIDTH),
 	];
 
 	let mut left_pages = vec![page1];
@@ -611,7 +692,7 @@ fn collect_hud_with_limits(
 		session_budget.min(4).max(1)
 	};
 
-	if sessions.is_empty() {
+	if ranked_sessions.is_empty() {
 		let idle = if waiting > 0 {
 			format!("● TERN · ЖДУТ {waiting}")
 		} else if online {
@@ -621,25 +702,32 @@ fn collect_hud_with_limits(
 		};
 		right_lines.push(clamp(&idle, RIGHT_WIDTH));
 	} else {
-		for (is_waiting, tag, name, pct) in sessions.iter().take(session_slots) {
-			let row = if *is_waiting {
-				let prefix = format!("● {tag} ");
+		for (_, _, sess, pct) in ranked_sessions.iter().take(session_slots) {
+			let row = if sess.status == "waiting" {
+				let prefix = format!("● {} ", sess.harness);
 				let suffix = " · ЖДЁТ";
 				let avail = RIGHT_WIDTH
 					.saturating_sub(prefix.chars().count() + suffix.chars().count())
 					.max(4);
-				format!("{prefix}{}{suffix}", clamp(name, avail))
+				format!("{prefix}{}{suffix}", clamp(&sess.title, avail))
+			} else if sess.status == "blocked" {
+				let prefix = format!("● {} ", sess.harness);
+				let suffix = " · БЛОК";
+				let avail = RIGHT_WIDTH
+					.saturating_sub(prefix.chars().count() + suffix.chars().count())
+					.max(4);
+				format!("{prefix}{}{suffix}", clamp(&sess.title, avail))
 			} else if let Some(p) = pct {
-				let prefix = format!("● {tag} ");
+				let prefix = format!("● {} ", sess.harness);
 				let suffix = format!(" {p}%");
 				let avail = RIGHT_WIDTH
 					.saturating_sub(prefix.chars().count() + suffix.chars().count())
 					.max(4);
-				format!("{prefix}{}{suffix}", clamp(name, avail))
+				format!("{prefix}{}{suffix}", clamp(&sess.title, avail))
 			} else {
-				let prefix = format!("● {tag} ");
+				let prefix = format!("● {} ", sess.harness);
 				let avail = RIGHT_WIDTH.saturating_sub(prefix.chars().count()).max(4);
-				format!("{prefix}{}", clamp(name, avail))
+				format!("{prefix}{}", clamp(&sess.title, avail))
 			};
 			right_lines.push(clamp(&row, RIGHT_WIDTH));
 		}
@@ -660,13 +748,10 @@ fn collect_hud_with_limits(
 		right_lines.push(format_delivery_row(del, RIGHT_WIDTH));
 	}
 
-	// ── Even Hub Home Widget (`/widget`, token-bound) ───────────────────────────
+	// ── Even Hub Home Widget (`/widget`, 14 Astra v3 keys + legacy fields) ───────
 	let mut title_parts = vec![String::from("Tern")];
 	if let Some(wk) = limits_snap.week_pct {
 		title_parts.push(format!("Wk {wk}%"));
-	}
-	if let Some(rate) = &limits_snap.usdt_rub {
-		title_parts.push(rate.clone());
 	}
 	if !online && title_parts.len() == 1 {
 		title_parts.push(String::from("Офлайн"));
@@ -693,11 +778,11 @@ fn collect_hud_with_limits(
 		detail_parts.push(short_delivery_tag(del).to_owned());
 	}
 	if detail_parts.is_empty() {
-		if let Some(c) = limits_snap.cld_pct {
-			detail_parts.push(format!("CLD {c}%"));
-		}
 		if let Some(x) = limits_snap.cdx_pct {
 			detail_parts.push(format!("CDX {x}%"));
+		}
+		if let Some(a) = limits_snap.agy_pct {
+			detail_parts.push(format!("AGY {a}%"));
 		}
 		detail_parts.push(format!("TAB {}", app.session.tabs.len()));
 		if tg_unread > 0 {
@@ -706,25 +791,93 @@ fn collect_hud_with_limits(
 	}
 	let detail = detail_parts.join(" · ");
 
-	let hud_sessions: Vec<HudSession> = sessions
-		.iter()
-		.take(2)
-		.map(|(is_waiting, tag, name, pct)| {
-			let state = if *is_waiting {
-				String::from("ЖДЁТ")
-			} else if let Some(p) = pct {
-				format!("{p}%")
-			} else {
-				String::from("RUN")
-			};
-			HudSession {
-				harness: (*tag).to_owned(),
-				name:    clamp(name, 22),
-				state,
-				urgent:  *is_waiting,
-			}
-		})
+	let hud_sessions: Vec<HudSession> = ranked_sessions
+		.into_iter()
+		.take(6)
+		.map(|(_, _, sess, _)| sess)
 		.collect();
+
+	let cdx_label = limits_snap
+		.cdx_pct
+		.map(|p| format!("{p}%"))
+		.unwrap_or_else(|| String::from("--"));
+	let agy_label = limits_snap
+		.agy_pct
+		.map(|p| format!("{p}%"))
+		.unwrap_or_else(|| String::from("--"));
+	let widget_quota = format!("CDX {cdx_label}\nAGY {agy_label}");
+	let top_session = hud_sessions.first();
+	let widget_tern_header = match top_session {
+		Some(s) if s.status == "waiting" => String::from("Tern · ЖДЁТ"),
+		Some(s) if s.status == "blocked" => String::from("Tern · БЛОК"),
+		Some(_) => String::from("Tern · РАБОТА"),
+		None if online => String::from("Tern"),
+		None => String::from("Tern · Офлайн"),
+	};
+	let format_agent_row = |s: &HudSession| -> String {
+		let dur = relative_age(s.state_since, now_ms);
+		clamp(&format!("{} · {} · {dur}", s.harness, s.title), 28)
+	};
+	let widget_focus = match top_session {
+		Some(s) => format!("{}\n{}", format_agent_row(s), clamp(&s.activity, 28)),
+		None if online => String::from("Нет активных задач\nTern подключён"),
+		None => String::from("Нет активных задач\nПК не в сети"),
+	};
+	let widget_agent1 = top_session
+		.map(format_agent_row)
+		.unwrap_or_else(|| String::from("Нет активных задач"));
+	let widget_agent2 = hud_sessions
+		.get(1)
+		.map(format_agent_row)
+		.unwrap_or_default();
+
+	let mut notice_rows: Vec<String> = Vec::with_capacity(3);
+	if let Some(del) = delivery {
+		notice_rows.push(format_delivery_row(del, 28));
+	}
+	for chat in grouped_chats.iter().take(3) {
+		if notice_rows.len() >= 3 {
+			break;
+		}
+		let age = relative_age(chat.time_ms, now_ms);
+		notice_rows.push(format_chat_row(&chat.title, chat.count, &age, 28));
+	}
+	let widget_phone_header = if unread_total > 0 {
+		format!("Телефон · {unread_total}")
+	} else {
+		String::from("Телефон")
+	};
+	let widget_notice = if let Some(first) = notice_rows.first() {
+		let second = notice_rows
+			.get(1)
+			.cloned()
+			.unwrap_or_else(|| String::from("AyuGram · Ozon · Go"));
+		format!("{first}\n{second}")
+	} else {
+		String::from("Шторка чиста\nAyuGram · Ozon · Go")
+	};
+	let widget = WidgetSummary {
+		title:        widget_title.clone(),
+		summary:      summary.clone(),
+		detail:       detail.clone(),
+		terminal:     String::new(),
+		message:      String::new(),
+		week:         week_str,
+		bars:         String::new(),
+		focus:        widget_focus,
+		notice:       widget_notice,
+		quota:        widget_quota,
+		tern_header:  widget_tern_header,
+		agent1:       widget_agent1,
+		agent2:       widget_agent2,
+		phone_header: widget_phone_header,
+		notice1:      notice_rows
+			.first()
+			.cloned()
+			.unwrap_or_else(|| String::from("Шторка чиста")),
+		notice2:      notice_rows.get(1).cloned().unwrap_or_default(),
+		notice3:      notice_rows.get(2).cloned().unwrap_or_default(),
+	};
 
 	let hud_chats: Vec<HudChat> = grouped_chats
 		.iter()
@@ -741,7 +894,7 @@ fn collect_hud_with_limits(
 	let hud_delivery = delivery.map(|del| {
 		let app = match del.normalized_app() {
 			"ozon" => String::from("OZON ДОСТАВКА"),
-			"yandex" => String::from("YANDEX GO"),
+			"yandex" => String::from("ЯНДЕКС GO"),
 			other => other.to_uppercase(),
 		};
 		let body = notice_preview(del);
@@ -761,9 +914,6 @@ fn collect_hud_with_limits(
 		unread_total,
 		week_pct:      limits_snap.week_pct.map(|p| p.min(100) as u8),
 		limits_sub:    breakdown.unwrap_or_default(),
-		usdt_rub:      limits_snap
-			.usdt_rub
-			.unwrap_or_else(|| String::from("—")),
 		omp_count,
 		agy_count,
 		waiting_count: waiting,
@@ -785,6 +935,7 @@ fn collect_hud_with_limits(
 		widget_title,
 		summary,
 		detail,
+		widget,
 		hud,
 	}
 }
@@ -823,22 +974,14 @@ pub(super) fn parse_limits_snapshot(view: &WidgetView) -> LimitsSnapshot {
 			continue;
 		}
 
-		// Rapira USDT/RUB row (`id = "usdt-rub"`, `label = "USDT/RUB"`, `text = "88.1₽"`).
+		// USDT/RUB is intentionally omitted from Even G2 surfaces (owner invariant).
 		let is_usdt = row.id.as_deref() == Some("usdt-rub")
-			|| (row
+			|| row
 				.label
 				.as_deref()
 				.is_some_and(|l| l.trim().eq_ignore_ascii_case("usdt/rub"))
-				&& row.text.contains('₽'));
+			|| row.text.to_ascii_lowercase().contains("usdt");
 		if is_usdt {
-			let rate = extract_metric(&row.text, None);
-			if !rate.is_empty() && rate.chars().any(|c| c.is_ascii_digit()) {
-				snap.usdt_rub = Some(rate.clone());
-				let compact = clamp(&format!("USDT/RUB {rate}"), LIMIT_ROW_WIDTH);
-				if !snap.rows.contains(&compact) {
-					snap.rows.push(compact);
-				}
-			}
 			continue;
 		}
 
@@ -936,7 +1079,7 @@ pub(super) fn parse_limits_snapshot(view: &WidgetView) -> LimitsSnapshot {
 
 /// Parses `ai-limits` [`WidgetView`] into compact single-line rows like
 /// `CLAUDE   72% 5h`, `CODEX    41% 7d`, `DEEPSEEK $14.20`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(super) fn parse_limits(view: &WidgetView) -> Vec<String> {
 	parse_limits_snapshot(view).rows
 }
@@ -1084,9 +1227,19 @@ fn extract_metric(text: &str, meter: Option<f32>) -> String {
 fn is_g2_unsupported_glyph(ch: char) -> bool {
 	let cp = ch as u32;
 	cp > 0xFFFF
+		|| (0xE000..=0xF8FF).contains(&cp)
 		|| (0x2600..=0x27BF).contains(&cp)
 		|| (0xFE00..=0xFE0F).contains(&cp)
 		|| matches!(cp, 0x200D | 0x20E3 | 0xFEFF)
+}
+
+/// Strips emoji (`> U+FFFF`), PUA Nerd Font glyphs (`U+E000..=U+F8FF`),
+/// dingbats, variation selectors, and ZWJ before line-width measurement so
+/// Even G2 never renders tofu squares (`□`).
+pub(crate) fn strip_tofu(text: &str) -> String {
+	text.chars()
+		.filter(|&c| !is_g2_unsupported_glyph(c))
+		.collect()
 }
 
 fn collapse_spaces(text: &str) -> String {
@@ -1098,10 +1251,7 @@ fn collapse_spaces(text: &str) -> String {
 }
 
 fn clamp(text: &str, max_chars: usize) -> String {
-	let cleaned: String = text
-		.chars()
-		.filter(|&c| !is_g2_unsupported_glyph(c))
-		.collect();
+	let cleaned = strip_tofu(text);
 	let trimmed = cleaned.trim();
 	let mut chars = trimmed.chars();
 	let mut out: String = chars.by_ref().take(max_chars).collect();
@@ -1183,29 +1333,32 @@ mod tests {
 		assert_eq!(snap.cld_pct, Some(72));
 		assert_eq!(snap.cdx_pct, Some(36));
 		assert_eq!(snap.agy_pct, Some(12));
-		assert_eq!(snap.usdt_rub.as_deref(), Some("88.1₽"));
 		assert!(snap.rows.contains(&String::from("CLAUDE   72% 7d")));
 		assert!(snap.rows.contains(&String::from("CODEX    36% 7d")));
 		assert!(snap.rows.contains(&String::from("DEEPSEEK $14.20")));
-		assert!(snap.rows.contains(&String::from("USDT/RUB 88.1₽")));
+		assert!(
+			!snap.rows.iter().any(|r| r.contains("USDT")),
+			"USDT must be completely omitted from G2 limits: {:?}",
+			snap.rows
+		);
 	}
 
 	#[test]
-	fn omitted_usdt_rub_error_row_yields_none_cleanly() {
+	fn usdt_rub_rows_are_completely_stripped() {
 		let view = WidgetView {
 			card: vec![
 				CardRow { heading: true, text: "Рынок".into(), label: Some("RAPIRA".into()), ..CardRow::default() },
 				CardRow {
-					id: None,
+					id: Some("usdt-rub".into()),
 					label: Some("USDT/RUB".into()),
-					text: "курс недоступен".into(),
+					text: "88.1₽".into(),
 					..CardRow::default()
 				},
 			],
 			..WidgetView::default()
 		};
 		let snap = parse_limits_snapshot(&view);
-		assert_eq!(snap.usdt_rub, None);
+		assert!(!snap.rows.iter().any(|r| r.contains("USDT")));
 	}
 
 	#[test]
@@ -1225,6 +1378,13 @@ mod tests {
 					label: Some("Неделя".into()),
 					text: "41%".into(),
 					meter: Some(0.41),
+					..CardRow::default()
+				},
+				CardRow {
+					id: Some("antigravity:7d".into()),
+					label: Some("Неделя".into()),
+					text: "18%".into(),
+					meter: Some(0.18),
 					..CardRow::default()
 				},
 				CardRow {
@@ -1298,17 +1458,27 @@ mod tests {
 			},
 		];
 
-		let dash = collect_hud_with_limits(&app, limits_snap, 1, &notices, Some(85), true, now);
+		let mut tracker = SessionTracker::default();
+		let dash = collect_hud_with_limits(
+			&app,
+			limits_snap,
+			1,
+			&notices,
+			Some(85),
+			true,
+			now,
+			&mut tracker,
+		);
 		let (left, cur, total) = dash.page_lines(0);
 		assert_eq!(cur, 1);
 		assert!(total >= 2);
-		assert_eq!(left.len(), 6);
+		assert_eq!(left.len(), 5);
 		assert!(left[0].contains("85%"), "row1={}", left[0]);
 		assert!(left[1].contains("WEEK 64%"), "row2={}", left[1]);
-		assert_eq!(left[2], "CLD 64% · CDX 41%");
-		assert_eq!(left[3], "USDT 88.1₽");
-		assert_eq!(left[4], "OMP 0 · AGY 0 · 1W");
-		assert!(left[5].contains("TG: 5"), "row6={}", left[5]);
+		assert_eq!(left[2], "CDX 41% · AGY 18%");
+		assert_eq!(left[3], "OMP 0 · AGY 0 · 1W");
+		assert!(left[4].contains("TG: 5"), "row5={}", left[4]);
+		assert!(!left.iter().any(|r| r.contains("USDT")), "left={left:?}");
 
 		// Right column: grouped Алекс (3) · 2м (no duplicates!), Дизайн, Мама, and OZON courier line!
 		assert!(dash.right_lines.len() <= 6);
@@ -1317,13 +1487,17 @@ mod tests {
 		assert!(dash.right_lines.iter().any(|l| l == "Мама (1) · 1ч"));
 		assert_eq!(dash.right_lines.last().map(String::as_str), Some("OZON: Курьер 4м"));
 
-		// Enriched widget summary (privacy-safe: no full message bodies!).
-		assert_eq!(dash.widget_title, "Tern · Wk 64% · 88.1₽");
+		// Enriched widget summary without USDT (and with all 14 Astra v3 keys populated).
+		assert_eq!(dash.widget_title, "Tern · Wk 64%");
+		assert!(!dash.widget_title.contains("USDT"));
 		assert_eq!(dash.summary, "OMP 0 · AGY 0 · 1 ждёт");
 		assert!(dash.detail.contains("Алекс (3) 2м"));
 		assert!(dash.detail.contains("Дизайн (1) 14м"));
 		assert!(dash.detail.contains("Ozon курьер"));
 		assert!(!dash.detail.contains("Макет готов"));
+		assert_eq!(dash.widget.quota, "CDX 41%\nAGY 18%");
+		assert_eq!(dash.widget.phone_header, "Телефон · 6");
+		assert!(dash.widget.notice1.contains("OZON"));
 
 		// Relative age helper edge cases.
 		assert_eq!(relative_age(now, now), "сейчас");
@@ -1337,13 +1511,12 @@ mod tests {
 		assert_eq!(rtt_bucket(140), "100ms");
 		assert_eq!(rtt_bucket(250), "200ms+");
 
-		// Structured Variant A HudData payload.
+		// Structured HudData payload (no USDT).
 		assert_eq!(dash.hud.kind, "dashboard");
 		assert_eq!(dash.hud.battery, Some(85));
 		assert_eq!(dash.hud.unread_total, 6); // 5 AyuGram + 1 Ozon
 		assert_eq!(dash.hud.week_pct, Some(64));
-		assert_eq!(dash.hud.limits_sub, "CLD 64% · CDX 41%");
-		assert_eq!(dash.hud.usdt_rub, "88.1₽");
+		assert_eq!(dash.hud.limits_sub, "CDX 41% · AGY 18%");
 		assert_eq!(dash.hud.omp_count, 0);
 		assert_eq!(dash.hud.agy_count, 0);
 		assert_eq!(dash.hud.waiting_count, 1);
@@ -1387,7 +1560,7 @@ mod tests {
 			term.screen_mut().feed(b"\x1b]7501;state=working:app=agy\x07");
 		}
 
-		// Pane 2: OMP agent pane with blocked (waiting) status.
+		// Pane 2: OMP agent pane with blocked status.
 		session.new_tab();
 		let omp_id = session.focus_id().expect("second pane");
 		if let Some(pane) = session.pane_mut(omp_id) {
@@ -1397,7 +1570,19 @@ mod tests {
 			term.screen_mut().feed(b"\x1b]7501;state=blocked:app=omp\x07");
 		}
 
+		// Pane 3: Owner OMP pane explicitly waiting in inbox -> ranks above blocked & working!
+		session.new_tab();
+		let waiting_id = session.focus_id().expect("third pane");
+		if let Some(pane) = session.pane_mut(waiting_id) {
+			pane.agent.command = Some(String::from("omp --session-id=owner-manual-1"));
+			pane.title = String::from("g2-ux");
+			let term = pane.term.as_mut().expect("wait terminal");
+			term.screen_mut().feed(b"\x1b]7501;state=blocked:app=omp\x07");
+		}
+		session.record(waiting_id, crate::session::Alert::Waiting, String::from("2 или 3 ряда?"));
+
 		let app = Tern::new(session);
+		let mut tracker = SessionTracker::default();
 		let dash = collect_hud_with_limits(
 			&app,
 			LimitsSnapshot::default(),
@@ -1406,32 +1591,36 @@ mod tests {
 			Some(99),
 			true,
 			now,
+			&mut tracker,
 		);
 		assert_eq!(dash.hud.agy_count, 1, "auto_acp AGY pane must increment agy_count");
-		assert_eq!(dash.hud.omp_count, 1, "OMP pane must increment omp_count");
-		assert_eq!(dash.hud.sessions.len(), 2);
-		// Urgent (waiting) session sorted first.
-		assert_eq!(dash.hud.sessions[0].harness, "OMP");
-		assert_eq!(dash.hud.sessions[0].state, "ЖДЁТ");
-		assert!(dash.hud.sessions[0].urgent);
-		assert_eq!(dash.hud.sessions[1].harness, "AGY");
-		assert_eq!(dash.hud.sessions[1].state, "RUN");
-		assert!(!dash.hud.sessions[1].urgent);
-		assert!(
-			dash.right_lines.iter().any(|l| l.starts_with("● AGY ")),
-			"right_lines={:?}",
-			dash.right_lines
+		assert_eq!(
+			dash.hud.omp_count, 2,
+			"manual --session-id OMP pane must NOT be filtered as peer"
 		);
+		assert_eq!(dash.hud.sessions.len(), 3);
+		// Strictly ranked: ЖДЁТ (waiting) -> БЛОК (blocked) -> РАБОТА (working).
+		assert_eq!(dash.hud.sessions[0].status, "waiting");
+		assert_eq!(dash.hud.sessions[0].state, "ЖДЁТ");
+		assert_eq!(dash.hud.sessions[0].origin, "owner");
+		assert!(dash.hud.sessions[0].urgent);
+		assert_eq!(dash.hud.sessions[1].status, "blocked");
+		assert_eq!(dash.hud.sessions[1].state, "БЛОК");
+		assert_eq!(dash.hud.sessions[2].harness, "AGY");
+		assert_eq!(dash.hud.sessions[2].status, "working");
+		assert_eq!(dash.hud.sessions[2].state, "РАБОТА");
+		assert!(!dash.hud.sessions[2].urgent);
+		assert_eq!(dash.hud.sessions[2].turn_started_at, now);
 	}
 
 	#[test]
-	fn hides_tern_peer_agent_panes_and_strips_emoji_tofu() {
+	fn hides_tern_peer_agent_panes_and_strips_emoji_and_pua_tofu() {
 		let now = 1_767_212_000_000u64;
 		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 		let mut session = Session::new(settings, std::env::temp_dir(), true);
 		session.set_wake(stencil_thread::Wake::Noop);
 
-		// Pane 1: tern-peer spawned OMP pane (--session-id=...) -> MUST be excluded.
+		// Pane 1: tern-peer spawned OMP pane (TERN_PEER_SESSION=1) -> MUST be excluded.
 		let peer_omp_id = session.focus_id().expect("initial pane");
 		if let Some(pane) = session.pane_mut(peer_omp_id) {
 			pane.agent.command = Some(String::from(
@@ -1441,26 +1630,38 @@ mod tests {
 			term.screen_mut().feed(b"\x1b]7501;state=blocked:app=omp\x07");
 		}
 
-		// Pane 2: owner AGY pane -> MUST be counted and shown.
+		// Pane 2: owner AGY pane with manual --session-id -> MUST be counted and shown.
 		session.new_tab();
 		let owner_agy_id = session.focus_id().expect("second pane");
 		if let Some(pane) = session.pane_mut(owner_agy_id) {
-			pane.agent.command = Some(String::from("tern acp --typed=agy"));
+			pane.agent.command = Some(String::from("tern acp --typed=agy --session-id=manual-42"));
 			pane.title = String::from("main-work");
 			let term = pane.term.as_mut().expect("term");
 			term.screen_mut().feed(b"\x1b]7501;state=working:app=agy\x07");
 		}
 
 		let app = Tern::new(session);
-		let dash = collect_hud_with_limits(&app, LimitsSnapshot::default(), 0, &[], Some(95), true, now);
+		let mut tracker = SessionTracker::default();
+		let dash = collect_hud_with_limits(
+			&app,
+			LimitsSnapshot::default(),
+			0,
+			&[],
+			Some(95),
+			true,
+			now,
+			&mut tracker,
+		);
 		assert_eq!(dash.hud.omp_count, 0, "peer OMP must be hidden");
-		assert_eq!(dash.hud.agy_count, 1, "owner AGY must be counted");
+		assert_eq!(dash.hud.agy_count, 1, "owner AGY with --session-id must be counted");
 		assert_eq!(dash.hud.waiting_count, 0, "peer blocked state must not trigger waiting");
 		assert_eq!(dash.hud.sessions.len(), 1);
 		assert_eq!(dash.hud.sessions[0].harness, "AGY");
+		assert_eq!(dash.hud.sessions[0].origin, "owner");
 
-		// Emoji / tofu stripping check
+		// Emoji + variation selector + ZWJ + PUA Nerd Font tofu stripping check.
 		assert_eq!(clamp("💋 Привет 🚀", 20), "Привет");
+		assert_eq!(strip_tofu("\u{E0B0} \u{F015} Терн 👩\u{200D}💻\u{FE0F}").trim(), "Терн");
 		assert_eq!(collapse_spaces("💋"), "");
 	}
 }

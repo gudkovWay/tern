@@ -18,15 +18,37 @@ const MAX_PENDING_BYTES: usize = FRAME_BYTES * 6;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-	pub active:      bool,
-	pub epoch:       u64,
-	pub muted:       bool,
-	pub silenced:    bool,
-	pub headset:     bool,
-	pub speaking:    bool,
-	pub level:       f32,
-	pub captured_ms: u64,
-	pub error:       Option<String>,
+	pub active:              bool,
+	pub epoch:               u64,
+	pub muted:               bool,
+	pub silenced:            bool,
+	pub headset:             bool,
+	pub speaking:            bool,
+	pub level:               f32,
+	pub captured_ms:         u64,
+	pub error:               Option<String>,
+	#[serde(default)]
+	pub private_audio_ready: Option<bool>,
+	#[serde(default)]
+	pub speaker_override:    bool,
+	#[serde(default)]
+	pub headset_dropped:     bool,
+}
+
+impl Status {
+	/// Strict private playback gate (M0.4): playback is permitted ONLY when a
+	/// private headset route is active (or explicit user speaker override is
+	/// set) and the headset has not dropped. Never leak Carly speech into the
+	/// phone's built-in speaker!
+	pub fn playback_allowed(&self) -> bool {
+		if self.headset_dropped {
+			return false;
+		}
+		match self.private_audio_ready {
+			Some(ready) => ready || self.speaker_override,
+			None => self.headset || self.speaker_override,
+		}
+	}
 }
 
 /// Dictation only, excluding overlay and call audio.
@@ -86,7 +108,12 @@ impl TelegramNotice {
 	pub fn normalized_app(&self) -> &str {
 		match self.app.trim() {
 			s if s.eq_ignore_ascii_case("ozon") => "ozon",
-			s if s.eq_ignore_ascii_case("yandex") => "yandex",
+			s if s.eq_ignore_ascii_case("yandex")
+				|| s.eq_ignore_ascii_case("yandex_go")
+				|| s.eq_ignore_ascii_case("yandexgo") =>
+			{
+				"yandex"
+			},
 			_ => "ayugram",
 		}
 	}
@@ -183,6 +210,7 @@ impl OpusCodec {
 	}
 
 	/// Drops buffered partial PCM samples (e.g. on mute or interruption).
+	#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 	pub fn clear_capture(&mut self) {
 		self.pending.fill(0);
 		self.pending.clear();

@@ -116,7 +116,8 @@ impl Server {
 			status,
 		);
 		if status == 200 {
-			assert_eq!(reply, json!({"ok":true}));
+			assert_eq!(reply["ok"], true);
+			assert_eq!(reply["status"], "applied");
 		}
 	}
 
@@ -146,13 +147,22 @@ impl Server {
 				page: 1,
 				pages: 2,
 				hud: None,
+				screen: mode.into(),
+				focus_id: "home".into(),
+				primary_action: "open".into(),
+				menu_items: vec![
+					MenuItem { id: 1, name: "Домой".into() },
+					MenuItem { id: 2, name: "Запросы".into() },
+				],
+				..Frame::default()
 			},
 			7,
 			alert,
 			WidgetSummary {
-				title:   "Tern".into(),
+				title: "Tern".into(),
 				summary: "CLAUDE 72% · Ждут: 7".into(),
-				detail:  "RUN 2 · TAB 5 · TG: 3".into(),
+				detail: "RUN 2 · TAB 5 · TG: 3".into(),
+				..WidgetSummary::default()
 			},
 		);
 	}
@@ -295,7 +305,9 @@ fn strict_loopback_json_and_preflight() {
 	assert!(preflight.contains("Access-Control-Allow-Origin: null\r\n"));
 	assert!(!preflight.contains("Access-Control-Allow-Origin: *\r\n"));
 	assert!(preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
-	assert!(preflight.contains("Access-Control-Allow-Headers: Content-Type, Authorization\r\n"));
+	assert!(preflight.contains(
+		"Access-Control-Allow-Headers: Content-Type, Authorization, X-Hold-Id, X-Sample-Rate, X-Phase\r\n"
+	));
 	assert!(!preflight.contains("Allow-Credentials"));
 	for allowed in [
 		"http://127.0.0.1:47621",
@@ -447,14 +459,10 @@ fn frame_exposes_battery_ring_columns_and_gestures_carry_source_and_index() {
 		"",
 		200,
 	);
-	assert_eq!(
-		s.bridge.take_gesture(),
-		Some((3, "hold_start".into(), "ring".into(), None))
-	);
-	assert_eq!(
-		s.bridge.take_gesture(),
-		Some((3, "menu".into(), "glasses_l".into(), Some(2)))
-	);
+	let g1 = s.bridge.take_gesture().expect("hold_start");
+	assert_eq!((g1.revision, g1.gesture.as_str(), g1.source.as_str(), g1.index), (3, "hold_start", "ring", None));
+	let g2 = s.bridge.take_gesture().expect("menu");
+	assert_eq!((g2.revision, g2.gesture.as_str(), g2.source.as_str(), g2.index), (3, "menu", "glasses_l", Some(2)));
 	assert!(s.bridge.take_gesture().is_none());
 
 	s.poll(&token, 3);
@@ -506,11 +514,18 @@ fn frame_exposes_battery_ring_columns_and_gestures_carry_source_and_index() {
 		s.present(4, None);
 		s.poll(&token, 0);
 	}
-	s.bridge.shared.state.lock().lens.frame.as_mut().unwrap().0 -= FRESH;
-	assert_eq!(s.poll(&token, 4)["mode"], "idle");
+	s.bridge.shared.state.lock().lens.frame.as_mut().unwrap().0 -= DATA_FRESH;
+	let expired = s.poll(&token, 4);
+	assert_eq!(expired["mode"], "idle");
+	assert_eq!(expired["recoveryHint"], "Восстанавливаю связь");
+	// Still paired — recovers cleanly when producer presents fresh frame without re-pairing!
+	assert!(s.bridge.status().paired);
 	s.present(5, None);
-	s.poll(&token, 0);
-	s.bridge.shared.state.lock().lens.last_poll = Some(Instant::now() - FRESH);
+	let recovered = s.poll(&token, 0);
+	assert_eq!(recovered["mode"], "dashboard");
+	assert_eq!(recovered["revision"], 5);
+
+	s.bridge.shared.state.lock().lens.last_poll = Some(Instant::now() - DEVICE_FRESH);
 	let status = s.bridge.status();
 	assert_eq!(status.wear, "disconnected");
 	assert_eq!(status.battery, None);
@@ -631,9 +646,10 @@ fn clock_ticks_preserve_gestures_while_mode_or_review_changes_reject_409() {
 	s.present_epoch(101, 10, "call", "CARLY · LIVE  00:02", false, None);
 	// Gesture sent against the previous 1s clock frame (100) MUST succeed (no HTTP 409).
 	s.gesture(&token, 100, 200);
+	let taken = s.bridge.take_gesture().expect("clock tick gesture");
 	assert_eq!(
-		s.bridge.take_gesture(),
-		Some((100, "select".into(), "glasses_r".into(), None))
+		(taken.revision, taken.gesture.as_str(), taken.source.as_str(), taken.index),
+		(100, "select", "glasses_r", None)
 	);
 
 	// Another clock tick after delivering 101 keeps both 100 and 101 valid.
@@ -670,18 +686,24 @@ fn frame_hud_serializes_exact_camel_case_contract_and_omits_optional_none_fields
 		battery:       Some(100),
 		unread_total:  5,
 		week_pct:      Some(64),
-		limits_sub:    "CLD 72% · CDX 37%".into(),
-		usdt_rub:      "88.1₽".into(),
+		limits_sub:    "CDX 37% · AGY 12%".into(),
 		omp_count:     2,
 		agy_count:     1,
 		waiting_count: 1,
 		rtt:           "OK <50ms".into(),
 		online:        true,
 		sessions:      vec![HudSession {
-			harness: "AGY".into(),
-			name:    "tern-g2".into(),
-			state:   "ЖДЁТ".into(),
-			urgent:  true,
+			id:              "42".into(),
+			harness:         "AGY".into(),
+			title:           "tern-g2".into(),
+			name:            "tern-g2".into(),
+			status:          "waiting".into(),
+			state:           "ЖДЁТ".into(),
+			activity:        "2 или 3 ряда?".into(),
+			turn_started_at: 1_700_000_000_000,
+			state_since:     1_700_000_060_000,
+			origin:          "owner".into(),
+			urgent:          true,
 		}],
 		chats:         vec![HudChat {
 			id:      "c1".into(),
@@ -708,18 +730,57 @@ fn frame_hud_serializes_exact_camel_case_contract_and_omits_optional_none_fields
 			title:             "TERN · LIVE".into(),
 			lines:             vec!["ЧТ 31 ДЕК · 100%".into()],
 			right_lines:       vec!["● AGY tern-g2 · ЖДЁТ".into()],
-			footer:            "Tap: Очередь · Hold: Вид".into(),
+			footer:            "Свайп: выбор".into(),
 			review:            false,
 			page:              1,
 			pages:             2,
 			hud:               Some(hud),
+			screen:            "home".into(),
+			focus_id:          "inbox:ayugram".into(),
+			primary_action:    "open".into(),
+			menu_items:        vec![
+				MenuItem { id: 1, name: "Домой".into() },
+				MenuItem { id: 2, name: "Запросы".into() },
+			],
+			focus_card:        Some(FocusCard {
+				status:     "ЖДЁТ".into(),
+				header:     "AGY · tern-g2 · 1м".into(),
+				detail:     "2 или 3 ряда?".into(),
+				hint:       Some("Свайп: выбор".into()),
+				session_id: Some("42".into()),
+			}),
+			..Frame::default()
 		},
 		1,
 		None,
 		WidgetSummary::default(),
 	);
 
-	let shown = s.poll(&token, 10);
+	// Also verify /frame accepts optional TS v2 `launchSource` & `osOverlayOpen` fields.
+	let shown = s.post(
+		"/frame",
+		json!({
+			"wear": "worn",
+			"ready": true,
+			"seen": 10,
+			"battery": 100,
+			"ring": true,
+			"launchSource": "glassesMenu",
+			"osOverlayOpen": false
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(shown["interactionEpoch"], 11);
+	assert_eq!(shown["screen"], "home");
+	assert_eq!(shown["focusId"], "inbox:ayugram");
+	assert_eq!(shown["primaryAction"], "open");
+	assert_eq!(shown["menuItems"][0]["id"], 1);
+	assert_eq!(shown["menuItems"][0]["name"], "Домой");
+	assert_eq!(shown["focusCard"]["status"], "ЖДЁТ");
+	assert_eq!(shown["focusCard"]["header"], "AGY · tern-g2 · 1м");
+	assert_eq!(shown["focusCard"]["detail"], "2 или 3 ряда?");
 	let h = &shown["hud"];
 	assert_eq!(h["kind"], "dashboard");
 	assert_eq!(h["date"], "ЧТ 31 ДЕК");
@@ -727,15 +788,19 @@ fn frame_hud_serializes_exact_camel_case_contract_and_omits_optional_none_fields
 	assert_eq!(h["battery"], 100);
 	assert_eq!(h["unreadTotal"], 5);
 	assert_eq!(h["weekPct"], 64);
-	assert_eq!(h["limitsSub"], "CLD 72% · CDX 37%");
-	assert_eq!(h["usdtRub"], "88.1₽");
+	assert_eq!(h["limitsSub"], "CDX 37% · AGY 12%");
+	assert!(h.get("usdtRub").is_none(), "USDT must be absent from HudData");
 	assert_eq!(h["ompCount"], 2);
 	assert_eq!(h["agyCount"], 1);
 	assert_eq!(h["waitingCount"], 1);
 	assert_eq!(h["rtt"], "OK <50ms");
 	assert_eq!(h["online"], true);
 	assert_eq!(h["selectedChat"], 0);
+	assert_eq!(h["sessions"][0]["id"], "42");
 	assert_eq!(h["sessions"][0]["harness"], "AGY");
+	assert_eq!(h["sessions"][0]["title"], "tern-g2");
+	assert_eq!(h["sessions"][0]["status"], "waiting");
+	assert_eq!(h["sessions"][0]["origin"], "owner");
 	assert_eq!(h["sessions"][0]["urgent"], true);
 	assert_eq!(h["chats"][0]["id"], "c1");
 	assert_eq!(h["chats"][0]["preview"], "Жду у входа");
@@ -743,4 +808,221 @@ fn frame_hud_serializes_exact_camel_case_contract_and_omits_optional_none_fields
 	assert!(h.get("tree").is_none());
 	assert!(h.get("thread").is_none());
 	assert!(h.get("voice").is_none());
+}
+
+#[test]
+fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_end() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	s.present_epoch(20, 5, "dashboard", "Home", false, None);
+	assert_eq!(s.poll(&token, 0)["revision"], 20);
+
+	// 1. Idempotent retry with same commandId MUST execute once and return cached applied.
+	let body = json!({
+		"commandId": "cmd-001",
+		"revision": 20,
+		"interactionEpoch": 5,
+		"gesture": "select",
+		"source": "ring",
+		"index": null,
+		"targetId": "inbox:ayugram",
+		"listIndex": 0
+	});
+	let r1 = s.post("/gesture", body.clone(), &token, "", 200);
+	assert_eq!(r1["ok"], true);
+	assert_eq!(r1["status"], "applied");
+	let r2 = s.post("/gesture", body, &token, "", 200);
+	assert_eq!(r2["ok"], true);
+	assert_eq!(r2["status"], "applied");
+	// Exactly ONE gesture queued despite two POSTs!
+	let g = s.bridge.take_gesture().expect("single queued gesture");
+	assert_eq!(g.command_id.as_deref(), Some("cmd-001"));
+	assert_eq!(g.target_id.as_deref(), Some("inbox:ayugram"));
+	assert_eq!(g.list_index, Some(0));
+	assert!(s.bridge.take_gesture().is_none());
+
+	// 2. Menu ID 0 is forbidden by Even SDK -> rejected (400).
+	s.post(
+		"/gesture",
+		json!({"commandId":"cmd-bad-menu","revision":20,"gesture":"menu","source":"ring","menuItemId":0}),
+		&token,
+		"",
+		400,
+	);
+	// Valid menu ID 1..=7 succeeds.
+	let m_ok = s.post(
+		"/gesture",
+		json!({"commandId":"cmd-menu-3","revision":20,"gesture":"menu","source":"ring","menuItemId":3}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(m_ok["status"], "applied");
+	assert_eq!(s.bridge.take_gesture().unwrap().menu_item_id, Some(3));
+
+	// 3. `hold_end` with `holdId` survives `interaction_epoch` transition!
+	s.post(
+		"/gesture",
+		json!({"commandId":"cmd-hold-end","revision":20,"interactionEpoch":5,"gesture":"hold_end","source":"ring","holdId":"hold-42"}),
+		&token,
+		"",
+		200,
+	);
+	// Advance interaction_epoch BEFORE take_gesture(): hold_end MUST NOT be wiped!
+	s.present_epoch(21, 6, "telegram", "Thread", false, None);
+	let he = s.bridge.take_gesture().expect("hold_end preserved across epoch change");
+	assert_eq!(he.gesture, "hold_end");
+	assert_eq!(he.hold_id.as_deref(), Some("hold-42"));
+
+	// Even a late `hold_end` referencing an old revision/epoch is STILL accepted!
+	let late = s.post(
+		"/gesture",
+		json!({"commandId":"cmd-hold-late","revision":20,"interactionEpoch":5,"gesture":"hold_end","source":"ring","holdId":"hold-43"}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(late["status"], "applied");
+	assert_eq!(s.bridge.take_gesture().unwrap().hold_id.as_deref(), Some("hold-43"));
+
+	// 4. Direct RequestLedger capacity & TTL invariants (120s TTL, max 1024 entries).
+	let mut ledger = RequestLedger::default();
+	let t0 = Instant::now();
+	for i in 0..(LEDGER_CAP + 25) {
+		ledger.record(format!("c-{i}"), LedgerStatus::Applied, i as u64, None, t0);
+	}
+	assert_eq!(ledger.len(), LEDGER_CAP);
+	assert!(ledger.lookup("c-0", t0).is_none(), "oldest evicted beyond 1024");
+	assert!(ledger.lookup(&format!("c-{}", LEDGER_CAP + 24), t0).is_some());
+	assert!(
+		ledger
+			.lookup(&format!("c-{}", LEDGER_CAP + 24), t0 + LEDGER_TTL)
+			.is_none(),
+		"expired after 120s TTL"
+	);
+}
+
+#[test]
+fn fresh_keepalive_wakes_producer_before_expiry_without_dropping_valid_frame() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	s.present(30, None);
+	assert_eq!(s.poll(&token, 0)["revision"], 30);
+	// Drain any earlier wakes.
+	while s.wake.try_recv().is_ok() {}
+
+	// Steady poll well before DATA_RENEW: first poll acks seen 0->30 (wakes once),
+	// subsequent identical steady poll keeps frame alive and does NOT wake UI.
+	assert_eq!(s.poll(&token, 30)["revision"], 30);
+	let _ = s.wake.recv_timeout(Duration::from_secs(1));
+	assert_eq!(s.poll(&token, 30)["revision"], 30);
+	assert!(s.wake.try_recv().is_err());
+
+	// Age frame past DATA_RENEW (5s) but still under DATA_FRESH (15s):
+	// frame MUST still be returned (NO idle reset / NO 409) AND UI producer wakes proactively!
+	s.bridge.shared.state.lock().lens.frame.as_mut().unwrap().0 -= DATA_RENEW + Duration::from_secs(1);
+	let alive = s.poll(&token, 30);
+	assert_eq!(alive["mode"], "dashboard");
+	assert_eq!(alive["revision"], 30);
+	assert!(s.wake.recv_timeout(Duration::from_secs(1)).is_ok(), "proactive renewal wake");
+	// Gestures against rev 30 STILL succeed!
+	s.gesture(&token, 30, 200);
+	assert!(s.bridge.take_gesture().is_some());
+}
+
+#[test]
+fn widget_endpoint_exposes_all_14_astra_v3_manifest_keys() {
+	let s = server(memory());
+	let (_, widget) = s.pair();
+	let data = s.post("/widget", json!({"binding": widget}), "", "rec-1", 200);
+	for key in [
+		"terminal",
+		"message",
+		"week",
+		"bars",
+		"focus",
+		"notice",
+		"quota",
+		"ternHeader",
+		"agent1",
+		"agent2",
+		"phoneHeader",
+		"notice1",
+		"notice2",
+		"notice3",
+	] {
+		assert!(data.get(key).is_some(), "missing Astra v3 widget key: {key}");
+	}
+}
+
+#[test]
+fn audio_ptt_route_buffers_16khz_pcm_and_serializes_against_carly_call() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	s.present(40, None);
+	s.poll(&token, 0);
+
+	let post_audio = |hold_id: &str, rate: &str, phase: &str, body: &[u8], expect_status: u16| {
+		let mut stream = socket(s.addr);
+		let req_head = format!(
+			"POST /audio HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: \
+			 application/octet-stream\r\nX-Hold-Id: {hold_id}\r\nX-Sample-Rate: {rate}\r\nX-Phase: \
+			 {phase}\r\nContent-Length: {}\r\n\r\n",
+			s.addr,
+			body.len()
+		);
+		stream.write_all(req_head.as_bytes()).unwrap();
+		stream.write_all(body).unwrap();
+		response(stream, expect_status)
+	};
+
+	// Reject non-16000 sample rate.
+	post_audio("h1", "48000", "chunk", &[], 400);
+
+	// Stream two chunks + end (>= 0.2s = 6400 bytes).
+	let chunk = vec![0x2Au8; 4000];
+	post_audio("h1", "16000", "chunk", &chunk, 200);
+	post_audio("h1", "16000", "chunk", &chunk, 200);
+	post_audio("h1", "16000", "end", &[], 200);
+	match s.bridge.take_audio_event().expect("finished audio event") {
+		G2AudioEvent::Finished { hold_id, pcm } => {
+			assert_eq!(hold_id, "h1");
+			assert_eq!(pcm.len(), 8000);
+		},
+		other => panic!("unexpected audio event: {other:?}"),
+	}
+
+	// Cancel empties buffer and emits Cancelled.
+	post_audio("h2", "16000", "chunk", &chunk, 200);
+	post_audio("h2", "16000", "cancel", &[], 200);
+	assert_eq!(
+		s.bridge.take_audio_event(),
+		Some(G2AudioEvent::Cancelled { hold_id: "h2".into() })
+	);
+
+	// Active 48 kHz Carly call strictly rejects 16 kHz G2 PTT with 409!
+	s.bridge.present(
+		Frame {
+			revision: 41,
+			interaction_epoch: 41,
+			mode: "call".into(),
+			audio_policy: Some(AudioPolicy {
+				ptt_allowed:         false,
+				carly_call_active:   true,
+				private_audio_ready: true,
+				text_fallback:       false,
+				sample_rate:         16_000,
+				max_duration_ms:     30_000,
+				silence_timeout_ms:  8_000,
+			}),
+			..Frame::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	post_audio("h3", "16000", "chunk", &chunk, 409);
 }

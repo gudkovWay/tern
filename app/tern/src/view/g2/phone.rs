@@ -2,22 +2,28 @@
 //!
 //! Full-duplex 48 kHz mono 20 ms Opus audio streams directly over the active
 //! host's `OmpSession` (`voice_start`/`voice_mute`/`voice_stop`/`voice_interrupt`
-//! + `send_voice_opus`/`take_voice_opus`/`take_voice_event`). No GigaAM HTTP
-//! STT and no offline Android TTS.
+//! + `send_voice_opus`/`take_voice_opus`/`take_voice_event`). Separate 16 kHz
+//! mono PCM16LE G2 PTT audio (`POST /audio`) feeds host GigaAM STT strictly
+//! serialized against an active 48 kHz Carly call.
 
 use std::{
 	collections::VecDeque,
 	time::{Duration, Instant},
 };
 
+use stencil_platform::android_bridge::{self, VoiceCallStartError};
+
 use super::{
 	Action, Capability, Driver, Message, Model, OmpSession, Snapshot, Tern,
 	audio::OpusCodec,
-	bridge::{Bridge, Frame, HudData, HudVoice, WidgetSummary},
+	bridge::{
+		AudioPolicy, Bridge, Frame, G2AudioEvent, HudData, HudVoice, LedgerStatus, ListItem,
+		Receipt, WidgetSummary,
+	},
 	carly,
 	display::{
 		self,
-		hud::{GestureCtx, Hud, HudCmd, HudView, recording_status},
+		hud::{GestureCtx, Hud, HudCmd, HudView, NoticeLevel, ReplyPhase, menu_items, recording_status},
 	},
 	now_ms, scrub_telegram_projection,
 };
@@ -28,19 +34,24 @@ use crate::{
 };
 
 struct Call {
-	host:          (HostId, u64),
-	claiming:      Option<Instant>,
-	epoch:         u64,
-	voice_started: bool,
-	codec:         OpusCodec,
-	phase:         String,
+	host:              (HostId, u64),
+	claiming:          Option<Instant>,
+	epoch:             u64,
+	voice_started:     bool,
+	voice_started_at:  Option<Instant>,
+	phase_received:    bool,
+	playback_flushed:  bool,
+	private_audio_was: bool,
+	codec:             OpusCodec,
+	phase:             String,
 }
 
 const TG_ENABLED_TTL: Duration = Duration::from_secs(30);
 const FULL_CALL_SYNC: Duration = Duration::from_millis(200);
 const WIDGET_CACHE_TTL: Duration = Duration::from_secs(5);
-const BRIDGE_KEEPALIVE: Duration = Duration::from_secs(1);
-const RECENT_REV_CAP: usize = 3;
+const BRIDGE_KEEPALIVE: Duration = Duration::from_secs(2);
+const CALL_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const RECENT_REV_CAP: usize = 6;
 
 struct PendingCloudDraft {
 	ticket:    u64,
@@ -73,14 +84,38 @@ pub(super) struct Phone {
 	tg_epoch:          Option<u64>,
 	tg_active:         bool,
 	limits_pages:      usize,
+	session_tracker:   g2_dashboard::SessionTracker,
 	dash:              g2_dashboard::Dashboard,
 	dash_at:           Option<Instant>,
 	dash_key:          (usize, Option<u64>, Option<u8>, bool, u64),
 	widget_summary:    WidgetSummary,
-	last_bridge:       Option<(Frame, usize, Option<String>, WidgetSummary)>,
+	last_receipt:       Option<Receipt>,
+	ptt_carly_pending:  bool,
+	g2_ptt_reply_owner: bool,
+	last_bridge:        Option<(Frame, usize, Option<String>, WidgetSummary)>,
 	last_bridge_at:    Option<Instant>,
 	next_draft_ticket: u64,
 	pending_drafts:    Vec<PendingCloudDraft>,
+}
+
+fn format_call_start_error(raw: &str) -> String {
+	match android_bridge::parse_voice_call_start(raw) {
+		Ok(()) => String::new(),
+		Err(VoiceCallStartError::BackgroundLocked) => {
+			String::from("Android заблокировал старт микрофона из фона — откройте Tern")
+		},
+		Err(VoiceCallStartError::NoMicPermission) => {
+			String::from("Нет доступа к микрофону — разрешите в настройках Android")
+		},
+		Err(VoiceCallStartError::AlreadyActive) => String::from("Звонок Carly уже активен"),
+		Err(VoiceCallStartError::AudioUnavailable(detail)) => {
+			if detail.is_empty() || detail == "audio_unavailable" {
+				String::from("Аудиоустройство недоступно")
+			} else {
+				detail
+			}
+		},
+	}
 }
 
 impl Phone {
@@ -101,6 +136,9 @@ impl Phone {
 		self.fault = None;
 		if enabled {
 			self.last_tg_poll = None;
+			if android_bridge::has_widget_relay_config() {
+				android_bridge::push_widget_relay_now();
+			}
 		} else {
 			audio::telegram_active(false);
 			self.tg_active = false;
@@ -111,6 +149,9 @@ impl Phone {
 			self.last_draft = None;
 			self.last_bridge = None;
 			self.last_bridge_at = None;
+			self.last_receipt = None;
+			self.ptt_carly_pending = false;
+			self.g2_ptt_reply_owner = false;
 			self.recent_revs.clear();
 		}
 	}
@@ -273,24 +314,39 @@ impl Phone {
 		m.telegram_unread = self.hud.tg_notices.len();
 
 		let dictation = !m.live && self.dictation(app, m);
-		let quiet = m.live || m.lens || dictation;
+		// M0.3: Silence Android notices ONLY during an active live call or active
+		// voice dictation — NEVER merely because Even G2 (`m.lens`) is enabled!
+		let quiet = m.live || dictation || phone_voice::active(app);
 		if quiet != self.quiet {
 			audio::quiet_notices(quiet);
 			self.quiet = quiet;
 		}
 
+		let private_audio_ok = self.audio.playback_allowed();
 		if m.live {
 			let phase = self
 				.call
 				.as_ref()
 				.map(|c| c.phase.as_str())
 				.unwrap_or("connecting");
+			let connect_stalled = self.call.as_ref().is_some_and(|c| {
+				c.voice_started
+					&& !c.phase_received
+					&& c.voice_started_at
+						.is_some_and(|at| at.elapsed() >= CALL_CONNECT_TIMEOUT)
+			});
 			m.muted = self.audio.muted;
-			m.speaking = self.audio.speaking || phase == "speaking";
+			m.speaking = private_audio_ok && (self.audio.speaking || phase == "speaking");
 			m.recording = !self.audio.muted && !self.audio.silenced && self.audio.captured_ms > 0;
 			m.level = display::level(self.audio.level);
 			if m.status.is_empty() {
-				m.status = if m.muted {
+				m.status = if self.audio.headset_dropped {
+					"Гарнитура отключена · текст на G2"
+				} else if !private_audio_ok {
+					"Только текст на G2 (нет гарнитуры)"
+				} else if connect_stalled {
+					"ПК не отвечает на звонок Carly (проверьте демон ПК)"
+				} else if m.muted {
 					"Микрофон выключен"
 				} else if self.call.as_ref().is_some_and(|c| c.claiming.is_some()) {
 					"Подключаю Carly…"
@@ -315,6 +371,7 @@ impl Phone {
 
 		let dash_key = (m.waiting, self.tg_epoch, m.battery, m.online, now / 60_000);
 		let refresh_dash = self.hud.view == HudView::Dashboard
+			|| self.hud.view == HudView::Sessions
 			|| self.dash_at.is_none_or(|t| t.elapsed() >= WIDGET_CACHE_TTL)
 			|| self.dash_key != dash_key;
 		if refresh_dash {
@@ -325,14 +382,11 @@ impl Phone {
 				m.battery,
 				m.online,
 				now,
+				&mut self.session_tracker,
 			);
 			self.dash_at = Some(now_inst);
 			self.dash_key = dash_key;
-			self.widget_summary = WidgetSummary {
-				title:   self.dash.widget_title.clone(),
-				summary: self.dash.summary.clone(),
-				detail:  self.dash.detail.clone(),
-			};
+			self.widget_summary = self.dash.widget.clone();
 		}
 		self.limits_pages = self.dash.pages();
 		if self.hud.limits_page >= self.limits_pages {
@@ -340,7 +394,17 @@ impl Phone {
 		}
 
 		let mut non_toast_title: Option<String> = None;
+		let mut list_items: Vec<ListItem> = Vec::new();
+		let mut screen_name = String::from("idle");
+		let mut focus_id = String::new();
+		let mut primary_action = String::new();
+		let sessions_snapshot = self.dash.hud.sessions.clone();
+		let focus_card = self.hud.focus_card(&sessions_snapshot, m.online, now);
+
 		let hud_mode = if dictation {
+			screen_name = String::from("dictation");
+			focus_id = String::from("dictation");
+			primary_action = String::from("dictate");
 			"pulse"
 		} else {
 			match self.hud.view {
@@ -374,33 +438,75 @@ impl Phone {
 						} else {
 							"● CALL · Hold: Мик"
 						}
-					} else if m.waiting > 0 {
-						"Tap: Очередь · Hold: Вид"
 					} else {
-						"Tap: Обновить · Hold: Вид"
+						"Свайп: выбор"
 					}
 					.into();
+					list_items = self.hud.home_list_items(m.waiting, sessions_snapshot.len());
+					screen_name = String::from("home");
+					focus_id = list_items
+						.first()
+						.map(|i| i.id.clone())
+						.unwrap_or_else(|| String::from("home"));
+					primary_action = String::from("open");
 					"dashboard"
 				},
 				HudView::Queue => {
-					// Keep queue snapshot content from Driver::compose / content()
 					m.right_lines.clear();
 					non_toast_title = Some(m.title.clone());
 					if let Some(banner) = self.hud.toast_banner(now, m.review, m.speaking) {
 						m.title = banner;
 					}
 					m.footer = if m.review {
-						"Tap: Подтвердить · 2×: Назад"
+						"1×: Подтвердить · 2×: Назад"
 					} else if m.list {
-						"Tap: Открыть · Hold: Вид"
+						"1×: Открыть · 2×: Домой"
 					} else {
-						"Tap: Выбрать · 2×: Назад"
+						"1×: Выбрать · 2×: Назад"
 					}
 					.into();
+					screen_name = if m.list {
+						String::from("queue")
+					} else {
+						String::from("question")
+					};
+					focus_id = format!("queue:{}", m.target);
+					primary_action = if m.review {
+						String::from("confirm")
+					} else {
+						String::from("open")
+					};
+					list_items = m
+						.lines
+						.iter()
+						.enumerate()
+						.map(|(i, line)| ListItem {
+							id:        format!("queue:{i}"),
+							label:     line.trim_start_matches(['›', ' ']).to_owned(),
+							sub:       None,
+							target_id: Some(format!("queue:{i}")),
+							badge:     None,
+							selected:  line.starts_with('›'),
+						})
+						.collect();
 					"queue"
+				},
+				HudView::Sessions => {
+					list_items = self.hud.render_sessions(m, &sessions_snapshot, now);
+					screen_name = String::from("sessions");
+					focus_id = sessions_snapshot
+						.get(self.hud.sessions_cursor)
+						.map(|s| format!("session:{}", s.id))
+						.unwrap_or_else(|| String::from("sessions"));
+					primary_action = String::from("open");
+					// Keep wire `mode` inside Protocol v1+v2 MODES (`dashboard`); `screen`
+					// carries `"sessions"` for Astra v3 §5!
+					"dashboard"
 				},
 				HudView::Call => {
 					m.right_lines.clear();
+					screen_name = String::from("call");
+					focus_id = String::from("call");
 					if !m.live {
 						m.title = "CARLY · Звонок".into();
 						let hint = if !m.status.is_empty() {
@@ -411,16 +517,27 @@ impl Phone {
 							"Подключите компьютер в Tern".into()
 						};
 						m.lines = display::wrap_lines(&hint, 36).into_iter().take(3).collect();
-						m.lines.push("Tap: Начать звонок".into());
+						m.lines.push("1×: Начать звонок".into());
 						m.page = 1;
 						m.pages = 1;
 						m.review = false;
-						m.footer = "Tap: Старт · 2×: Дашборд".into();
+						m.footer = "1×: Старт · 2×: Домой".into();
+						primary_action = String::from("start_call");
 					} else if m.review {
-						m.footer = "Tap: Подтвердить · 2×: Назад".into();
+						m.footer = "1×: Подтвердить · 2×: Назад".into();
+						primary_action = String::from("confirm");
 					} else {
 						let clock = format!("{:02}:{:02}", m.elapsed_sec / 60, m.elapsed_sec % 60);
-						m.title = format!("CARLY · {}  {clock}", if m.muted { "MUTE" } else if m.speaking { "SPEAK" } else { "LIVE" });
+						let badge = if !private_audio_ok {
+							"TEXT"
+						} else if m.muted {
+							"MUTE"
+						} else if m.speaking {
+							"SPEAK"
+						} else {
+							"LIVE"
+						};
+						m.title = format!("CARLY · {badge}  {clock}");
 						let mut body = Vec::new();
 						if !m.transcript.is_empty() {
 							body.extend(display::wrap_lines(&format!("> {}", m.transcript), 36));
@@ -441,20 +558,99 @@ impl Phone {
 						m.page = self.hud.call_scroll + 1;
 						m.pages = pages;
 						m.footer = if m.speaking {
-							"Tap: Перебить · Hold: Мик"
+							"1×: Перебить · Hold: Мик"
 						} else if m.muted {
-							"Hold: PTT · 2×: Дашборд"
-						} else if m.waiting > 0 {
-							"Tap: Очередь · Hold: Мик"
+							"Hold: PTT · 2×: Домой"
 						} else {
-							"Hold: Мик · 2×: Дашборд"
+							"Hold: Мик · 2×: Домой"
 						}
 						.into();
+						primary_action = if m.speaking {
+							String::from("interrupt")
+						} else {
+							String::from("mute")
+						};
 					}
 					"call"
 				},
 				HudView::Telegram => {
 					self.hud.render_telegram(m, self.tg_enabled, now);
+					if let Some(reply) = &self.hud.tg_reply {
+						match &reply.phase {
+							ReplyPhase::Dictating | ReplyPhase::Transcribing => {
+								screen_name = String::from("dictation");
+								focus_id = format!("dictation:{}", reply.notice_id);
+								primary_action = String::from("dictate");
+							},
+							ReplyPhase::Review { .. }
+							| ReplyPhase::ConfirmDictating { .. }
+							| ReplyPhase::ConfirmTranscribing { .. } => {
+								screen_name = String::from("review");
+								focus_id = format!("review:{}", reply.notice_id);
+								primary_action = String::from("review_confirm");
+							},
+						}
+					} else {
+						match &self.hud.tg_level {
+							NoticeLevel::Apps => {
+								screen_name = String::from("ayugram");
+								focus_id = String::from("notices:apps");
+								primary_action = String::from("open");
+								let groups = self.hud.active_apps();
+								list_items = groups
+									.iter()
+									.enumerate()
+									.map(|(i, (app, count))| ListItem {
+										id:        format!("app:{app}"),
+										label:     match *app {
+											"ozon" => format!("Ozon ({count})"),
+											"yandex" => format!("Яндекс Go ({count})"),
+											_ => format!("AyuGram ({count})"),
+										},
+										sub:       None,
+										target_id: Some(format!("app:{app}")),
+										badge:     Some(count.to_string()),
+										selected:  i == self.hud.tg_app_cursor,
+									})
+									.collect();
+							},
+							NoticeLevel::Chats { app } => {
+								screen_name = String::from("ayugram");
+								focus_id = format!("notices:{app}");
+								primary_action = String::from("open");
+								let notices = self.hud.app_notices(app);
+								list_items = notices
+									.iter()
+									.enumerate()
+									.map(|(i, n)| ListItem {
+										id:        format!("chat:{}", n.id),
+										label:     format!(
+											"{} ({})",
+											n.chat_title(),
+											n.message_count()
+										),
+										sub:       Some(g2_dashboard::relative_age(n.time_ms, now)),
+										target_id: Some(format!("chat:{}", n.id)),
+										badge:     Some(n.message_count().to_string()),
+										selected:  i == self.hud.tg_chat_cursor,
+									})
+									.collect();
+							},
+							NoticeLevel::Thread { app, notice_id } => {
+								screen_name = if app == "ayugram" {
+									String::from("thread")
+								} else {
+									String::from("delivery")
+								};
+								focus_id = format!("thread:{notice_id}");
+								primary_action = if app == "ayugram" {
+									String::from("reply")
+								} else {
+									String::from("read")
+								};
+							},
+						}
+					}
 					"telegram"
 				},
 			}
@@ -481,6 +677,7 @@ impl Phone {
 						h.kind = String::from("queue");
 						Some(h)
 					},
+					HudView::Sessions => Some(self.dash.hud.clone()),
 					HudView::Call => {
 						let mut h = self.dash.hud.clone();
 						h.kind = String::from("call");
@@ -522,17 +719,30 @@ impl Phone {
 		// Never flood the host link at the audio callback rate.
 		page.level = page.level / 20 * 20;
 
+		let audio_policy = AudioPolicy {
+			ptt_allowed:         show && !m.live,
+			carly_call_active:   m.live,
+			private_audio_ready: private_audio_ok,
+			text_fallback:       m.live && !private_audio_ok,
+			sample_rate:         16_000,
+			max_duration_ms:     30_000,
+			silence_timeout_ms:  8_000,
+		};
+
 		let frame_changed = self.last_bridge.as_ref().is_none_or(|(prev, ..)| {
 			prev.mode != frame_mode
+				|| prev.screen != (if show { screen_name.as_str() } else { "idle" })
 				|| prev.interaction_epoch != self.interaction_epoch
 				|| prev.review != (show && m.review)
 				|| prev.page != m.page
 				|| prev.pages != m.pages
+				|| prev.audio_policy.as_ref() != Some(&audio_policy)
 				|| (show
 					&& (prev.title != m.title
 						|| prev.lines != m.lines
 						|| prev.right_lines != m.right_lines
 						|| prev.footer != m.footer
+						|| prev.list_items != list_items
 						|| prev.hud != hud_data))
 		});
 		let page_changed = self.queue_rev != snapshot.revision
@@ -590,6 +800,16 @@ impl Phone {
 					page:              m.page,
 					pages:             m.pages,
 					hud:               hud_data,
+					screen:            if show { screen_name } else { String::from("idle") },
+					focus_id:          if show { focus_id } else { String::new() },
+					primary_action:    if show { primary_action } else { String::new() },
+					menu_items:        if show { menu_items(m.live) } else { Vec::new() },
+					list_items:        if show { list_items } else { Vec::new() },
+					focus_card:        if show { Some(focus_card) } else { None },
+					sessions:          if show { sessions_snapshot } else { Vec::new() },
+					receipt:           self.last_receipt.clone(),
+					audio_policy:      Some(audio_policy),
+					recovery_hint:     None,
 				};
 				bridge.present(frame.clone(), m.waiting, alert, self.widget_summary.clone());
 				self.last_bridge = Some((
@@ -684,11 +904,15 @@ impl Driver {
 				audio::telegram_active(false);
 				self.phone.tg_active = false;
 				audio::clear_telegram();
+				let _ = android_bridge::clear_widget_relay_config();
 				self.phone.hud.clear_telegram();
 				self.phone.tg_epoch = None;
 				self.phone.bridge = None;
 				self.phone.last_bridge = None;
 				self.phone.last_bridge_at = None;
+				self.phone.last_receipt = None;
+				self.phone.ptt_carly_pending = false;
+				self.phone.g2_ptt_reply_owner = false;
 				self.phone.recent_revs.clear();
 				self.phone.fault = None;
 				self.notice.clear();
@@ -719,28 +943,38 @@ impl Driver {
 			return Err("Нет активной сессии с ПК".into());
 		}
 		let codec = OpusCodec::new()?;
-		audio::start(app.service_wake(Capability::Call))?;
+		audio::start(app.service_wake(Capability::Call))
+			.map_err(|raw| format_call_start_error(&raw))?;
 		let status = audio::status();
 		if !status.active || status.epoch == 0 {
 			audio::end();
-			return Err(
-				status
-					.error
-					.unwrap_or_else(|| "Не удалось запустить микрофон".into()),
-			);
+			let reason = status
+				.error
+				.as_deref()
+				.map(format_call_start_error)
+				.filter(|s| !s.is_empty())
+				.unwrap_or_else(|| "Не удалось запустить микрофон".into());
+			return Err(reason);
 		}
 		let held = carly::claim_call(app).inspect_err(|_| audio::end())?;
 		let mut voice_started = false;
+		let mut voice_started_at = None;
 		if held && let Some(link) = &self.link {
 			link.voice_start(&app.session.settings.carly.voice);
 			voice_started = true;
+			voice_started_at = Some(Instant::now());
 		}
+		let private_ok = status.playback_allowed();
 		self.started = Some(Instant::now());
 		self.phone.call = Some(Call {
 			host,
 			claiming: (!held).then(Instant::now),
 			epoch: status.epoch,
 			voice_started,
+			voice_started_at,
+			phase_received: false,
+			playback_flushed: !private_ok,
+			private_audio_was: private_ok,
 			codec,
 			phase: String::from("connecting"),
 		});
@@ -749,16 +983,18 @@ impl Driver {
 		self.phone.last_full = None;
 		self.phone.hud.view = HudView::Call;
 		self.phone.hud.call_scroll = 0;
-		self.notice.clear();
+		self.notice = if private_ok {
+			String::new()
+		} else {
+			String::from("Нет гарнитуры · ответы текстом на G2")
+		};
 		self.queue.list(app, now_ms());
 		Ok(())
 	}
 
 	/// 20 ms audio fast-path: drains mic PCM → Opus → host and batches all
-	/// downstream Opus → PCM → single `write_playback` JNI call without
-	/// running `audio::status()`, `queue.refresh()`, `dashboard::collect()`,
-	/// `bridge.present()`, or `g2_ui::sync()`. Returns `true` when a full sync
-	/// is due (every 200 ms or immediately on discrete events/gestures).
+	/// downstream Opus → PCM → single `write_playback` JNI call (strictly gated
+	/// on private headset audio).
 	pub(super) fn pump_voice_fast(&mut self, _app: &mut Tern) -> bool {
 		self.phone.last = Some(Instant::now());
 		let events = self.drain_voice_events();
@@ -808,36 +1044,132 @@ impl Driver {
 				_ => {},
 			}
 		}
-		let Some((revision, gesture, source, index)) =
-			self.phone.bridge.as_ref().and_then(Bridge::take_gesture)
-		else {
-			return;
-		};
-		if !self.phone.recent_revs.contains(&revision) || !app.session.settings.carly.g2_lens {
-			return;
+
+		// Drain G2 PTT 16 kHz PCM16LE audio events (`POST /audio`), strictly
+		// serialized against 48 kHz Carly calls.
+		while let Some(audio_ev) = self.phone.bridge.as_ref().and_then(Bridge::take_audio_event) {
+			self.handle_g2_audio_event(app, audio_ev);
 		}
-		let snap = self.queue.current();
-		let ctx = GestureCtx {
-			live:         self.started.is_some(),
-			muted:        self.phone.audio.muted,
-			speaking:     self.phone.audio.speaking
-				|| self
-					.phone
-					.call
-					.as_ref()
-					.is_some_and(|c| c.phase == "speaking"),
-			waiting:      snap.waiting,
-			list:         snap.list,
-			review:       snap.review,
-			reading:      self.reading.is_some(),
-			limits_pages: self.phone.limits_pages.max(1),
-			now_ms:       now_ms(),
-		};
-		let cmd = self.phone.hud.on_gesture(&gesture, &source, index, ctx);
-		self.run_hud_cmd(app, cmd);
+
+		// Drain ALL queued gestures cleanly (never lose `hold_end` across
+		// `interaction_epoch` / revision transitions!).
+		for _ in 0..16 {
+			let Some(input) = self.phone.bridge.as_ref().and_then(Bridge::take_gesture) else {
+				break;
+			};
+			if !app.session.settings.carly.g2_lens {
+				continue;
+			}
+			let is_hold_end = input.gesture == "hold_end";
+			if !is_hold_end && !self.phone.recent_revs.contains(&input.revision) {
+				if let Some(cid) = &input.command_id
+					&& let Some(bridge) = &self.phone.bridge
+				{
+					bridge.record_command_status(cid, LedgerStatus::Stale, self.phone.revision, None);
+				}
+				continue;
+			}
+			let snap = self.queue.current();
+			let ctx = GestureCtx {
+				live:         self.started.is_some(),
+				muted:        self.phone.audio.muted,
+				speaking:     self.phone.audio.speaking
+					|| self
+						.phone
+						.call
+						.as_ref()
+						.is_some_and(|c| c.phase == "speaking"),
+				waiting:      snap.waiting,
+				list:         snap.list,
+				review:       snap.review,
+				reading:      self.reading.is_some(),
+				limits_pages: self.phone.limits_pages.max(1),
+				now_ms:       now_ms(),
+			};
+			let sessions_count = self.phone.dash.hud.sessions.len();
+			let is_g2_ptt = input
+				.hold_id
+				.as_deref()
+				.is_some_and(|h| h.starts_with("ptt-"));
+			let cmd = self.phone.hud.on_gesture_v2(
+				&input.gesture,
+				&input.source,
+				input.index,
+				input.menu_item_id,
+				input.target_id.as_deref(),
+				input.list_index,
+				input.hold_id.as_deref(),
+				sessions_count,
+				ctx,
+			);
+			if let Some(cid) = input.command_id {
+				self.phone.last_receipt = Some(Receipt {
+					command_id: Some(cid),
+					status:     LedgerStatus::Applied,
+					text:       None,
+				});
+			}
+			self.run_hud_cmd(app, cmd, is_g2_ptt);
+		}
 	}
 
-	fn run_hud_cmd(&mut self, app: &mut Tern, cmd: HudCmd) {
+	fn handle_g2_audio_event(&mut self, app: &mut Tern, event: G2AudioEvent) {
+		if self.started.is_some() {
+			// Strict serialization: 48 kHz Carly call owns audio.
+			if let G2AudioEvent::Finished { mut pcm, .. } = event {
+				pcm.fill(0);
+			}
+			return;
+		}
+		self.phone.g2_ptt_reply_owner = false;
+		match event {
+			G2AudioEvent::Cancelled { .. } => {
+				self.phone.ptt_carly_pending = false;
+				if self.phone.hud.tg_reply_active() {
+					let cmd = self.phone.hud.on_reply_stt(Ok(String::new()), now_ms());
+					self.run_hud_cmd(app, cmd, false);
+				}
+			},
+			G2AudioEvent::Finished { pcm, .. } => {
+				let host = self
+					.host
+					.map(|(id, _)| id)
+					.unwrap_or_else(|| app.session.current_host());
+				let is_tg_context = self.phone.hud.tg_reply_active()
+					|| (self.phone.hud.view == HudView::Telegram
+						&& matches!(self.phone.hud.tg_level, NoticeLevel::Thread { .. }));
+				if is_tg_context {
+					self.phone.ptt_carly_pending = false;
+					// Ensure a ReplySession exists if G2 PTT streamed directly
+					// without a phone-side `start_g2_reply` capture.
+					if !self.phone.hud.tg_reply_active()
+						&& let NoticeLevel::Thread { app: ref a, ref notice_id } =
+							self.phone.hud.tg_level
+						&& a == "ayugram"
+						&& let Some(notice) =
+							self.phone.hud.tg_notices.iter().find(|n| n.id == *notice_id)
+					{
+						let chat = notice.chat_title().to_owned();
+						let id = notice.id.clone();
+						self.phone.hud.tg_reply = Some(display::hud::ReplySession {
+							notice_id:  id,
+							chat,
+							can_reply:  notice.can_reply,
+							started_ms: now_ms(),
+							phase:      ReplyPhase::Transcribing,
+						});
+					}
+				} else {
+					self.phone.ptt_carly_pending = true;
+				}
+				if let Err(err) = phone_voice::transcribe_g2_pcm(app, host, pcm) {
+					self.on_tg_reply_stt(app, Err(err));
+				}
+			},
+		}
+	}
+
+	fn run_hud_cmd(&mut self, app: &mut Tern, cmd: HudCmd, is_g2_ptt: bool) {
 		match cmd {
 			HudCmd::None => {},
 			HudCmd::StartCall => self.act(app, Action::Start),
@@ -857,6 +1189,16 @@ impl Driver {
 			HudCmd::QueueOpenSelected => {
 				self.reading = None;
 				let effect = self.queue.open_selected(app, now_ms());
+				self.apply_effect(app, effect);
+			},
+			HudCmd::QueueOpenIndex(idx) => {
+				self.reading = None;
+				let effect = self.queue.open_index(app, idx, now_ms());
+				self.apply_effect(app, effect);
+			},
+			HudCmd::QueueSelectOption(idx) => {
+				self.reading = None;
+				let effect = self.queue.select_option(app, idx, now_ms());
 				self.apply_effect(app, effect);
 			},
 			HudCmd::QueueConfirm => {
@@ -880,32 +1222,52 @@ impl Driver {
 				self.reading = None;
 			},
 			HudCmd::TgReplyStart { chat, .. } => {
-				let host = self
-					.host
-					.map(|(id, _)| id)
-					.unwrap_or_else(|| app.session.current_host());
-				if let Err(err) = phone_voice::start_g2_reply(app, host, &chat) {
-					let cmd = self.phone.hud.on_reply_stt(Err(err), now_ms());
-					self.run_hud_cmd(app, cmd);
+				if is_g2_ptt {
+					// G2 glasses microphone (`POST /audio`) owns audio capture;
+					// do NOT open the phone microphone or collide with it.
+					self.phone.g2_ptt_reply_owner = true;
+				} else {
+					self.phone.g2_ptt_reply_owner = false;
+					let host = self
+						.host
+						.map(|(id, _)| id)
+						.unwrap_or_else(|| app.session.current_host());
+					if let Err(err) = phone_voice::start_g2_reply(app, host, &chat) {
+						let cmd = self.phone.hud.on_reply_stt(Err(err), now_ms());
+						self.run_hud_cmd(app, cmd, false);
+					}
 				}
 			},
 			HudCmd::TgReplyFinish => {
-				if !phone_voice::finish_g2_reply(app) {
+				if is_g2_ptt || self.phone.g2_ptt_reply_owner {
+					// Wait for `POST /audio` `X-Phase: end` to deliver PCM into
+					// `transcribe_g2_pcm` — never race ahead and clear `tg_reply`!
+				} else if !phone_voice::finish_g2_reply(app) {
 					self.on_tg_reply_stt(app, Ok(String::new()));
 				}
 			},
 			HudCmd::TgReplyCancel => {
+				self.phone.g2_ptt_reply_owner = false;
 				phone_voice::cancel_g2_reply(app);
 			},
 			HudCmd::TgReplySend { notice_id, chat, text } => {
 				let now = now_ms();
-				if audio::reply_notice(&notice_id, &text) {
+				// Safety invariant (M2.2): ONLY send via RemoteInput if the exact
+				// source Android notification still exists and supports reply —
+				// NEVER send by display name!
+				let source_still_exists = self
+					.phone
+					.hud
+					.tg_notices
+					.iter()
+					.any(|n| n.id == notice_id && n.can_reply);
+				if source_still_exists && audio::reply_notice(&notice_id, &text) {
 					self.phone
 						.hud
 						.set_reply_feedback(format!("Отправлено › {chat}"), now);
 					self.phone.tg_epoch = None;
 				} else {
-					// Notification expired or has no RemoteInput: never drop dictated text!
+					// Notification vanished or RemoteInput rejected: save draft safely!
 					self.save_tg_draft(notice_id, chat, text, now);
 				}
 			},
@@ -916,8 +1278,33 @@ impl Driver {
 	}
 
 	pub(super) fn on_tg_reply_stt(&mut self, app: &mut Tern, result: Result<String, String>) {
+		self.phone.g2_ptt_reply_owner = false;
+		if self.phone.ptt_carly_pending {
+			self.phone.ptt_carly_pending = false;
+			match result {
+				Ok(raw) => {
+					let text = raw.trim();
+					if !text.is_empty() {
+						self.transcript = text.to_owned();
+						match carly::call_ask(app, text.to_owned(), "g2-ptt", None) {
+							Ok(id) => {
+								self.turn = Some(id);
+								self.notice = String::from("Поручение передано Carly");
+							},
+							Err(err) => {
+								self.notice = err;
+							},
+						}
+					}
+				},
+				Err(err) => {
+					self.notice = err;
+				},
+			}
+			return;
+		}
 		let cmd = self.phone.hud.on_reply_stt(result, now_ms());
-		self.run_hud_cmd(app, cmd);
+		self.run_hud_cmd(app, cmd, false);
 	}
 
 	fn save_tg_draft(&mut self, notice_id: String, chat: String, text: String, now: u64) {
@@ -931,9 +1318,10 @@ impl Driver {
 				chat: chat.clone(),
 				text,
 			});
+			// Never claim fake success before `ayugram_draft.rs` confirms or falls back!
 			self.phone
 				.hud
-				.set_reply_feedback(format!("Черновик › {chat}"), now);
+				.set_reply_feedback(format!("Сохраняю черновик › {chat}"), now);
 		} else {
 			let ok = audio::open_draft(&notice_id, &text);
 			let msg = if ok {
@@ -950,10 +1338,13 @@ impl Driver {
 			if !self.phone.pending_drafts.is_empty() {
 				let now = now_ms();
 				for pending in self.phone.pending_drafts.drain(..) {
-					let _ = audio::open_draft(&pending.notice_id, &pending.text);
-					self.phone
-						.hud
-						.set_reply_feedback(format!("Черновик (буфер) › {}", pending.chat), now);
+					let ok = audio::open_draft(&pending.notice_id, &pending.text);
+					let msg = if ok {
+						format!("Черновик (буфер) › {}", pending.chat)
+					} else {
+						String::from("Не удалось сохранить черновик")
+					};
+					self.phone.hud.set_reply_feedback(msg, now);
 				}
 			}
 			return;
@@ -999,6 +1390,7 @@ impl Driver {
 				VoiceBridgeEvent::Phase(phase) => {
 					if let Some(call) = &mut self.phone.call {
 						call.phase = phase;
+						call.phase_received = true;
 					}
 				},
 				VoiceBridgeEvent::Heard(text, _is_final) => {
@@ -1044,8 +1436,20 @@ impl Driver {
 			call.codec.clear_capture();
 		}
 
-		// 2. Decode ALL queued downstream 20 ms Opus packets into one contiguous
-		//    PCM batch → ONE audio::write_playback(&batch) JNI call.
+		// 2. M0.4 strict private playback gate: NEVER write Carly speech PCM to
+		//    Android playback unless a private headset route (or explicit user
+		//    speaker override) is active! On drop, immediately flush and drain.
+		let allow_playback = self.phone.audio.playback_allowed();
+		if !allow_playback {
+			while link.take_voice_opus().is_some() {}
+			if !call.playback_flushed {
+				audio::flush();
+				call.playback_flushed = true;
+			}
+			return;
+		}
+		call.playback_flushed = false;
+
 		let mut batch = Vec::new();
 		while let Some(packet) = link.take_voice_opus() {
 			if let Some(pcm) = call.codec.decode_opus(&packet) {
@@ -1069,6 +1473,18 @@ impl Driver {
 			self.finish(status.error.as_deref().unwrap_or("Звонок завершён"));
 			return;
 		}
+		// M0.4: Detect headset drop immediately and switch to silent G2 text fallback.
+		let now_private = status.playback_allowed();
+		if call.private_audio_was && !now_private {
+			audio::flush();
+			call.playback_flushed = true;
+			if let Some(link) = &self.link {
+				while link.take_voice_opus().is_some() {}
+			}
+			self.notice = String::from("Гарнитура отключена · текст на G2");
+		}
+		call.private_audio_was = now_private;
+
 		let owner = carly::call_host(app);
 		if self.host == Some(call.host)
 			&& owner == Some((call.host.0, false))
@@ -1085,7 +1501,7 @@ impl Driver {
 				link.voice_stop();
 			}
 			let reason = if call.claiming.is_some() {
-				"Не удалось подключить Carly · звонок завершён"
+				"Не удалось подключить Carly · проверьте демон ПК"
 			} else {
 				"Потеряна связь с ПК · звонок завершён"
 			};
@@ -1104,6 +1520,7 @@ impl Driver {
 		if !call.voice_started {
 			link.voice_start(&app.session.settings.carly.voice);
 			call.voice_started = true;
+			call.voice_started_at = Some(Instant::now());
 		}
 
 		let _ = self.drain_voice_events();
