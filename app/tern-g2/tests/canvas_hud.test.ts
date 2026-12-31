@@ -241,22 +241,23 @@ test('renderHudFrame renders Variant A Dashboard (populated + empty states), Tre
    expect(dashTexts).toContain('20:27');
    expect(dashTexts).toContain('OK <50ms');
    expect(dashTexts).toContain('5');
-   expect(dashTexts).toContain('WEEK USAGE');
-   expect(dashTexts).toContain('64%');
-   expect(dashTexts).toContain('CDX 37% · AGY 0%');
-   expect(dashTexts).toContain('88.1₽');
+   expect(dashTexts).toContain('CDX');
+   expect(dashTexts).toContain('37%');
+   expect(dashTexts).toContain('AGY');
+   expect(dashTexts).toContain('0%');
+   expect(dashTexts).not.toContain('USDT');
+   expect(dashTexts).not.toContain('88.1₽');
    expect(dashTexts).toContain('OMP 2 · AGY 3');
    expect(dashTexts).toContain('TERN · СЕССИИ');
    expect(dashTexts).toContain('1 ЖДЁТ');
-   expect(dashTexts).toContain('AGY');
    expect(dashTexts).toContain('tern-g2');
    expect(dashTexts).toContain('AYUGRAM · 3 ЧАТА');
    expect(dashTexts).toContain('Алекс');
-   expect(dashTexts).toContain('(3) · 2м');
+   expect(dashTexts).toContain('(3) 2м');
    expect(dashTexts).toContain('OZON ДОСТАВКА');
-   // Vertical divider at x=223 and horizontal divider at y=136
-   expect(dash.ops).toContainEqual({ op: 'fillRect', x: 223, y: 12, w: 1, h: 264, fill: PALETTE.G1 });
-   expect(dash.ops).toContainEqual({ op: 'fillRect', x: 12, y: 136, w: 198, h: 1, fill: PALETTE.G1 });
+   // Vertical divider at x=220 and horizontal divider inside telemetry card at y=229
+   expect(dash.ops).toContainEqual({ op: 'fillRect', x: 220, y: 8, w: 1, h: 274, fill: PALETTE.G1 });
+   expect(dash.ops).toContainEqual({ op: 'fillRect', x: 16, y: 229, w: 188, h: 1, fill: PALETTE.G1 });
    // Every drawn text stays inside 576x288 bounds
    for (const op of dash.ops) {
       if (op.op === 'fillText') {
@@ -280,8 +281,8 @@ test('renderHudFrame renders Variant A Dashboard (populated + empty states), Tre
    })));
    const emptyTexts = emptyDash.ops.filter(o => o.op === 'fillText').map(o => o.text);
    expect(emptyTexts).toContain('IDLE · Нет активных задач');
-   expect(emptyTexts).toContain('AyuGram · Новых сообщений нет');
-   expect(emptyTexts).toContain('Hold: Уведомления · 2×: Обновить');
+   expect(emptyTexts).toContain('AyuGram · Новых нет');
+   expect(emptyTexts).toContain('Hold: Уведомления · 2×: Обн.');
 
    // 3. Tree view
    const tree = createRecordingCtx();
@@ -302,7 +303,7 @@ test('renderHudFrame renders Variant A Dashboard (populated + empty states), Tre
    expect(treeTexts).toContain('УВЕДОМЛЕНИЯ · ДЕРЕВО');
    expect(treeTexts).toContain('AyuGram');
    expect(treeTexts).toContain('Ozon Доставка');
-   expect(treeTexts).toContain('[3 сообщ.] · 2м');
+   expect(treeTexts).toContain('(3) 2м');
 
    // 4. Thread view
    const thread = createRecordingCtx();
@@ -320,7 +321,7 @@ test('renderHudFrame renders Variant A Dashboard (populated + empty states), Tre
       },
    })));
    const threadTexts = thread.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(threadTexts).toContain('AYUGRAM  ›  АЛЕКС');
+   expect(threadTexts).toContain('AYUGRAM › АЛЕКС');
    expect(threadTexts).toContain('ПОСЛЕДНЕЕ');
    expect(threadTexts).toContain('УДЕРЖ.: ОТВЕТИТЬ ГОЛОСОМ В ЭТОТ ЧАТ');
 
@@ -341,8 +342,8 @@ test('renderHudFrame renders Variant A Dashboard (populated + empty states), Tre
       voice: { chat: 'Алекс', stage: 'review', elapsedSec: 14, text: 'Да, выхожу через 5 минут, бери два капучино.' },
    })));
    const reviewTexts = review.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(reviewTexts).toContain('«УСТРАИВАЕТ» / 2×: Отпр');
-   expect(reviewTexts).toContain('«ЧЕРНОВИК» / 1×: Черновик');
+   expect(reviewTexts).toContain('«УСТРАИВАЕТ» / 2×');
+   expect(reviewTexts).toContain('«ЧЕРНОВИК» / 1×');
    expect(review.ops.some(o => o.op === 'stroke' && o.lineWidth === 2 && o.stroke === PALETTE.G4)).toBe(true);
 
    // 7. Null / idle clears canvas cleanly to pure black

@@ -66,9 +66,14 @@ export type HudTileRenderer = {
    render(frame: Frame): EncodedTile[];
 };
 
-const MONO = '"JetBrains Mono", "SFMono-Regular", Menlo, Consolas, ui-monospace, monospace';
+const SANS = '"Roboto", "Inter", "Noto Sans", system-ui, -apple-system, sans-serif';
+const MONO = '"JetBrains Mono", "Roboto Mono", "SFMono-Regular", Menlo, Consolas, ui-monospace, monospace';
 
-function fontSpec(size: number, weight: 500 | 600 | 700 = 500): string {
+function fontSpec(size: number, weight: 500 | 600 | 700 = 600): string {
+   return `${weight} ${size}px ${SANS}`;
+}
+
+function monoSpec(size: number, weight: 600 | 700 = 700): string {
    return `${weight} ${size}px ${MONO}`;
 }
 
@@ -203,15 +208,15 @@ function drawTriangle(ctx: HudCanvas2D, x: number, cy: number, size: number, col
 
 function drawBatteryIcon(ctx: HudCanvas2D, x: number, y: number, pct: number | null) {
    const outlineColor = pct !== null ? PALETTE.G3 : PALETTE.G1;
-   drawCard(ctx, x, y, 18, 9, 2, outlineColor, PALETTE.G0, 1);
+   drawCard(ctx, x, y, 22, 11, 2, outlineColor, PALETTE.G0, 1);
    // Terminal nub
    ctx.fillStyle = outlineColor;
-   ctx.fillRect(x + 18, y + 2, 2, 5);
+   ctx.fillRect(x + 22, y + 3, 2, 5);
    if (pct !== null && pct > 0) {
       const clamped = Math.max(0, Math.min(100, pct));
-      const fillW = Math.max(2, Math.round((14 * clamped) / 100));
+      const fillW = Math.max(3, Math.round((18 * clamped) / 100));
       ctx.fillStyle = clamped <= 20 ? PALETTE.G3 : PALETTE.G4;
-      ctx.fillRect(x + 2, y + 2, fillW, 5);
+      ctx.fillRect(x + 2, y + 2, fillW, 7);
    }
 }
 
@@ -242,155 +247,174 @@ function renderChatCard(
    h: number,
    active: boolean,
 ) {
-   drawCard(ctx, x, y, w, h, 5, active ? PALETTE.G3 : PALETTE.G1, active ? PALETTE.G_CARD : PALETTE.G0, 1);
+   drawCard(ctx, x, y, w, h, 6, active ? PALETTE.G4 : PALETTE.G2, active ? PALETTE.G_CARD : PALETTE.G0, active ? 1.5 : 1);
 
-   const meta = `(${chat.count}) · ${chat.age}`;
-   ctx.font = fontSpec(10, 600);
+   const meta = `(${chat.count}) ${chat.age}`;
+   ctx.font = fontSpec(14, 700);
    const metaW = ctx.measureText(meta).width;
-   drawText(ctx, meta, x + w - 10, y + 8, active ? PALETTE.G3 : PALETTE.G2, fontSpec(10, 600), 'right');
+   drawText(ctx, meta, x + w - 10, y + 8, active ? PALETTE.G4 : PALETTE.G3, fontSpec(14, 700), 'right');
 
-   const textX = active ? x + 22 : x + 10;
-   if (active) drawTriangle(ctx, x + 10, y + 13, 7, PALETTE.G4);
+   const textX = active ? x + 24 : x + 10;
+   if (active) drawTriangle(ctx, x + 10, y + 16, 9, PALETTE.G4);
    const nameMaxW = Math.max(20, x + w - 10 - metaW - 8 - textX);
-   drawText(ctx, chat.name, textX, y + 7, active ? PALETTE.G4 : PALETTE.G3, fontSpec(11, active ? 700 : 600), 'left', nameMaxW);
+   drawText(ctx, chat.name, textX, y + 6, active ? PALETTE.G4 : PALETTE.G3, fontSpec(17, 700), 'left', nameMaxW);
 
    const previewMaxW = Math.max(20, x + w - 10 - textX);
-   drawText(ctx, chat.preview, textX, y + 23, active ? PALETTE.G3 : PALETTE.G2, fontSpec(10, 500), 'left', previewMaxW);
+   drawText(ctx, chat.preview, textX, y + 31, active ? PALETTE.G3 : PALETTE.G3, fontSpec(15, 600), 'left', previewMaxW);
+}
+
+function parseUsageBars(hud: HudData): readonly [
+   { label: string; pct: number | null },
+   { label: string; pct: number | null },
+] {
+   const sub = cleanText(hud.limitsSub);
+   const map = new Map<string, number>();
+   const re = /([A-Za-zА-Яа-я0-9]+)\s+(\d{1,3})\s*%/g;
+   for (const match of sub.matchAll(re)) {
+      const key = match[1]!.toUpperCase();
+      const val = Math.max(0, Math.min(100, Number(match[2])));
+      if (!map.has(key)) map.set(key, val);
+   }
+   const cdx = map.has('CDX') ? map.get('CDX')! : (map.has('OMP') ? map.get('OMP')! : null);
+   const agy = map.has('AGY') ? map.get('AGY')! : null;
+   return [
+      { label: 'CDX', pct: cdx ?? (agy === null ? hud.weekPct : null) },
+      { label: 'AGY', pct: agy },
+   ];
+}
+
+function drawUsageBarRow(
+   ctx: HudCanvas2D,
+   label: string,
+   pct: number | null,
+   y: number,
+) {
+   drawText(ctx, label, 16, y + 2, PALETTE.G3, fontSpec(15, 700), 'left');
+   const pctStr = pct !== null ? `${pct}%` : '—';
+   drawText(ctx, pctStr, 204, y, PALETTE.G4, fontSpec(18, 700), 'right');
+
+   const barY = y + 24;
+   drawCard(ctx, 16, barY, 188, 12, 6, PALETTE.G2, PALETTE.G0, 1);
+   if (pct !== null && pct > 0) {
+      const clamped = Math.max(0, Math.min(100, pct));
+      const fillW = Math.max(8, Math.round((184 * clamped) / 100));
+      roundRectPath(ctx, 18, barY + 2, fillW, 8, 4);
+      ctx.fillStyle = PALETTE.G4;
+      ctx.fill();
+   }
 }
 
 function renderDashboard(ctx: HudCanvas2D, hud: HudData) {
-   // --- Left column (x: 0..223) ---
+   // --- Left column (x: 0..216) ---
    // Top row: date + battery icon + pct
-   drawText(ctx, hud.date, 12, 12, PALETTE.G3, fontSpec(11, 600), 'left', 120);
+   drawText(ctx, hud.date, 8, 8, PALETTE.G3, fontSpec(14, 700), 'left', 112);
    const battLabel = hud.battery !== null ? `${hud.battery}%` : '—%';
-   ctx.font = fontSpec(11, 600);
+   ctx.font = fontSpec(14, 700);
    const battW = ctx.measureText(battLabel).width;
-   drawText(ctx, battLabel, 210, 12, hud.battery !== null ? PALETTE.G3 : PALETTE.G1, fontSpec(11, 600), 'right');
-   drawBatteryIcon(ctx, Math.round(210 - battW - 25), 13, hud.battery);
+   drawText(ctx, battLabel, 212, 8, hud.battery !== null ? PALETTE.G4 : PALETTE.G2, fontSpec(14, 700), 'right');
+   drawBatteryIcon(ctx, Math.round(212 - battW - 29), 10, hud.battery);
 
    // Giant bold clock
    const timeStr = cleanText(hud.time) || '--:--';
    let clockSize = 54;
-   ctx.font = fontSpec(clockSize, 700);
-   if (ctx.measureText(timeStr).width > 198) {
-      clockSize = 44;
-      ctx.font = fontSpec(clockSize, 700);
+   ctx.font = monoSpec(clockSize, 700);
+   if (ctx.measureText(timeStr).width > 204) {
+      clockSize = 46;
+      ctx.font = monoSpec(clockSize, 700);
    }
-   drawText(ctx, timeStr, 12, 54, PALETTE.G4, fontSpec(clockSize, 700), 'left', 198);
-
-   // Hairline horizontal divider
-   drawHLine(ctx, 12, 210, 136, PALETTE.G1);
+   drawText(ctx, timeStr, 8, 30, PALETTE.G4, monoSpec(clockSize, 700), 'left', 204);
 
    // Status row: RTT / offline + unread pill
    const unreadStr = String(hud.unreadTotal);
-   ctx.font = fontSpec(10, 700);
-   const pillW = Math.max(36, Math.ceil(ctx.measureText(unreadStr).width) + 22);
-   const pillX = 210 - pillW;
+   ctx.font = fontSpec(14, 700);
+   const pillW = Math.max(46, Math.ceil(ctx.measureText(unreadStr).width) + 26);
+   const pillX = 212 - pillW;
    const hasUnread = hud.unreadTotal > 0;
-   drawCard(ctx, pillX, 144, pillW, 18, 9, hasUnread ? PALETTE.G3 : PALETTE.G1, hasUnread ? PALETTE.G_CARD : PALETTE.G0, 1);
-   drawDot(ctx, pillX + 10, 153, 2.5, hasUnread ? PALETTE.G4 : PALETTE.G1);
-   drawText(ctx, unreadStr, 210 - 8, 148, hasUnread ? PALETTE.G4 : PALETTE.G2, fontSpec(10, 700), 'right');
+   drawCard(ctx, pillX, 92, pillW, 24, 12, hasUnread ? PALETTE.G4 : PALETTE.G2, hasUnread ? PALETTE.G_CARD : PALETTE.G0, hasUnread ? 1.5 : 1);
+   drawDot(ctx, pillX + 12, 104, 3.5, hasUnread ? PALETTE.G4 : PALETTE.G2);
+   drawText(ctx, unreadStr, 212 - 9, 97, hasUnread ? PALETTE.G4 : PALETTE.G3, fontSpec(14, 700), 'right');
 
-   const rttMaxW = Math.max(40, pillX - 18);
-   drawText(ctx, hud.rtt, 12, 148, hud.online ? PALETTE.G3 : PALETTE.G2, fontSpec(11, 600), 'left', rttMaxW);
+   const rttMaxW = Math.max(40, pillX - 14);
+   drawText(ctx, hud.rtt, 8, 97, hud.online ? PALETTE.G3 : PALETTE.G2, fontSpec(14, 700), 'left', rttMaxW);
 
-   // Bordered telemetry card (x: 10, y: 176, w: 202, h: 100, r: 6)
-   drawCard(ctx, 10, 176, 202, 100, 6, PALETTE.G1, PALETTE.G0, 1);
-   drawText(ctx, 'WEEK USAGE', 18, 187, PALETTE.G2, fontSpec(9, 600), 'left');
-   const weekText = hud.weekPct !== null ? `${hud.weekPct}%` : '—';
-   drawText(ctx, weekText, 204, 182, PALETTE.G4, fontSpec(15, 700), 'right');
-
-   // Real filled progress bar (x: 18, y: 204, w: 186, h: 6)
-   drawCard(ctx, 18, 204, 186, 6, 3, PALETTE.G1, PALETTE.G0, 1);
-   if (hud.weekPct !== null && hud.weekPct > 0) {
-      const clamped = Math.max(0, Math.min(100, hud.weekPct));
-      const fillW = Math.max(4, Math.round((184 * clamped) / 100));
-      roundRectPath(ctx, 19, 205, fillW, 4, 2);
-      ctx.fillStyle = PALETTE.G4;
-      ctx.fill();
-   }
-
-   // Breakdown line
-   drawText(ctx, hud.limitsSub || '—', 18, 217, PALETTE.G2, fontSpec(10, 500), 'left', 186);
+   // Bordered telemetry card: dual weekly usage bars (CDX + AGY) + OMP/AGY session counts
+   drawCard(ctx, 8, 124, 204, 158, 6, PALETTE.G2, PALETTE.G0, 1);
+   const [cdxBar, agyBar] = parseUsageBars(hud);
+   drawUsageBarRow(ctx, cdxBar.label, cdxBar.pct, 133);
+   drawUsageBarRow(ctx, agyBar.label, agyBar.pct, 179);
 
    // Hairline divider inside telemetry card
-   drawHLine(ctx, 18, 204, 236, PALETTE.G1);
+   drawHLine(ctx, 16, 204, 229, PALETTE.G1);
 
-   // Bottom row: USDT + OMP/AGY counts
+   // OMP / AGY counts row (centered, large & bold)
    const countsStr = `OMP ${hud.ompCount} · AGY ${hud.agyCount}`;
-   ctx.font = fontSpec(10, 600);
-   const countsW = ctx.measureText(countsStr).width;
-   drawText(ctx, countsStr, 204, 249, PALETTE.G3, fontSpec(10, 600), 'right', 96);
-
-   drawText(ctx, 'USDT', 18, 250, PALETTE.G2, fontSpec(9, 600), 'left');
-   const usdtMaxW = Math.max(32, 204 - Math.min(countsW, 96) - 6 - 46);
-   drawText(ctx, hud.usdtRub || '—', 46, 246, PALETTE.G4, fontSpec(13, 700), 'left', usdtMaxW);
+   drawText(ctx, countsStr, 110, 243, PALETTE.G4, fontSpec(19, 700), 'center', 188);
 
    // --- Vertical hairline divider ---
-   drawVLine(ctx, 223, 12, 276, PALETTE.G1);
+   drawVLine(ctx, 220, 8, 282, PALETTE.G1);
 
-   // --- Right column (x: 234..566, w: 332) ---
+   // --- Right column (x: 228..568, w: 340) ---
    // Sessions header
-   drawText(ctx, 'TERN · СЕССИИ', 234, 12, PALETTE.G3, fontSpec(11, 700), 'left', 210);
+   drawText(ctx, 'TERN · СЕССИИ', 228, 7, PALETTE.G4, fontSpec(15, 700), 'left', 235);
    const sessBadge = hud.waitingCount > 0 ? `${hud.waitingCount} ЖДЁТ` : 'LIVE';
-   const sessBadgeColor = hud.waitingCount > 0 ? PALETTE.G4 : (hud.online ? PALETTE.G2 : PALETTE.G1);
-   drawText(ctx, sessBadge, 566, 13, sessBadgeColor, fontSpec(10, hud.waitingCount > 0 ? 700 : 600), 'right');
+   const sessBadgeColor = hud.waitingCount > 0 ? PALETTE.G4 : (hud.online ? PALETTE.G3 : PALETTE.G2);
+   drawText(ctx, sessBadge, 568, 8, sessBadgeColor, fontSpec(14, 700), 'right');
 
-   // Bordered sessions card (x: 234, y: 30, w: 332, h: 52, r: 5)
-   drawCard(ctx, 234, 30, 332, 52, 5, hud.waitingCount > 0 ? PALETTE.G2 : PALETTE.G1, PALETTE.G0, 1);
+   // Bordered sessions card (x: 228, y: 28, w: 340, h: 68, r: 6)
+   drawCard(ctx, 228, 28, 340, 68, 6, hud.waitingCount > 0 ? PALETTE.G3 : PALETTE.G2, PALETTE.G0, 1);
    const sessions = hud.sessions.slice(0, 2);
    if (sessions.length === 0) {
-      drawDot(ctx, 248, 56, 3, PALETTE.G1);
-      drawText(ctx, 'IDLE · Нет активных задач', 258, 50, PALETTE.G2, fontSpec(11, 500), 'left', 298);
+      drawDot(ctx, 244, 62, 4, PALETTE.G2);
+      drawText(ctx, 'IDLE · Нет активных задач', 256, 53, PALETTE.G3, fontSpec(16, 600), 'left', 302);
    } else {
       sessions.forEach((sess, idx) => {
-         const rowY = sessions.length === 1 ? 50 : (idx === 0 ? 40 : 61);
-         drawDot(ctx, 246, rowY + 5, 3, sess.urgent ? PALETTE.G4 : PALETTE.G2);
+         const rowY = sessions.length === 1 ? 52 : (idx === 0 ? 37 : 67);
+         drawDot(ctx, 241, rowY + 9, 4, sess.urgent ? PALETTE.G4 : PALETTE.G3);
          const harness = cleanText(sess.harness) || 'AI';
-         drawText(ctx, harness, 256, rowY + 1, sess.urgent ? PALETTE.G4 : PALETTE.G3, fontSpec(10, 700), 'left', 32);
+         drawText(ctx, harness, 252, rowY + 1, sess.urgent ? PALETTE.G4 : PALETTE.G4, fontSpec(15, 700), 'left', 42);
 
          const state = cleanText(sess.state);
-         ctx.font = fontSpec(10, 700);
+         ctx.font = fontSpec(14, 700);
          const stateW = ctx.measureText(state).width;
-         drawText(ctx, state, 556, rowY + 1, sess.urgent ? PALETTE.G4 : PALETTE.G2, fontSpec(10, 700), 'right');
+         drawText(ctx, state, 558, rowY + 2, sess.urgent ? PALETTE.G4 : PALETTE.G3, fontSpec(14, 700), 'right');
 
-         const nameMaxW = Math.max(40, 556 - stateW - 10 - 290);
-         drawText(ctx, sess.name, 290, rowY, sess.urgent ? PALETTE.G4 : PALETTE.G3, fontSpec(11, 500), 'left', nameMaxW);
+         const nameMaxW = Math.max(40, 558 - stateW - 10 - 298);
+         drawText(ctx, sess.name, 298, rowY, sess.urgent ? PALETTE.G4 : PALETTE.G3, fontSpec(16, 600), 'left', nameMaxW);
       });
    }
 
    // AyuGram header
    const chatCountLabel = `AYUGRAM · ${hud.chats.length} ${pluralChats(hud.chats.length)}`;
-   drawText(ctx, chatCountLabel, 234, 92, PALETTE.G3, fontSpec(11, 700), 'left', 240);
-   drawText(ctx, 'СИНК', 566, 94, PALETTE.G2, fontSpec(9, 600), 'right');
+   drawText(ctx, chatCountLabel, 228, 102, PALETTE.G4, fontSpec(15, 700), 'left', 260);
+   drawText(ctx, 'СИНК', 568, 104, PALETTE.G3, fontSpec(13, 700), 'right');
 
-   // 3 bordered chat cards or clean empty state
-   const chats = hud.chats.slice(0, 3);
+   // 2 large readable chat cards (h=57 each) or clean empty state
+   const chats = hud.chats.slice(0, 2);
    if (chats.length === 0) {
-      drawCard(ctx, 234, 110, 332, 128, 5, PALETTE.G1, PALETTE.G0, 1);
-      drawText(ctx, 'AyuGram · Новых сообщений нет', 400, 158, PALETTE.G2, fontSpec(11, 600), 'center', 310);
-      drawText(ctx, 'Удержание: дерево уведомлений', 400, 178, PALETTE.G1, fontSpec(10, 500), 'center', 310);
+      drawCard(ctx, 228, 124, 340, 118, 6, PALETTE.G2, PALETTE.G0, 1);
+      drawText(ctx, 'AyuGram · Новых нет', 398, 158, PALETTE.G3, fontSpec(17, 700), 'center', 316);
+      drawText(ctx, 'Удерж.: дерево уведомлений', 398, 186, PALETTE.G2, fontSpec(14, 600), 'center', 316);
    } else {
       const selected = Math.min(hud.selectedChat, chats.length - 1);
       chats.forEach((chat, idx) => {
-         const cardY = 110 + idx * 44;
-         renderChatCard(ctx, chat, 234, cardY, 332, 40, idx === selected);
+         const cardY = 124 + idx * 61;
+         renderChatCard(ctx, chat, 228, cardY, 340, 57, idx === selected);
       });
    }
 
-   // Bottom bordered delivery / gesture bar (x: 234, y: 244, w: 332, h: 32, r: 5)
+   // Bottom bordered delivery / gesture bar (x: 228, y: 248, w: 340, h: 34, r: 6)
    if (hud.delivery) {
-      drawCard(ctx, 234, 244, 332, 32, 5, PALETTE.G3, PALETTE.G_CARD, 1);
+      drawCard(ctx, 228, 248, 340, 34, 6, PALETTE.G4, PALETTE.G_CARD, 1.5);
       const appText = cleanText(hud.delivery.app);
-      ctx.font = fontSpec(10, 700);
-      const appW = Math.min(126, ctx.measureText(appText).width);
-      drawText(ctx, appText, 244, 255, PALETTE.G4, fontSpec(10, 700), 'left', 126);
-      const bodyX = 244 + appW + 10;
-      const bodyMaxW = Math.max(40, 556 - bodyX);
-      drawText(ctx, hud.delivery.text, bodyX, 255, PALETTE.G3, fontSpec(10, 500), 'left', bodyMaxW);
+      ctx.font = fontSpec(14, 700);
+      const appW = Math.min(130, ctx.measureText(appText).width);
+      drawText(ctx, appText, 238, 256, PALETTE.G4, fontSpec(14, 700), 'left', 130);
+      const bodyX = 238 + appW + 10;
+      const bodyMaxW = Math.max(40, 558 - bodyX);
+      drawText(ctx, hud.delivery.text, bodyX, 256, PALETTE.G3, fontSpec(14, 600), 'left', bodyMaxW);
    } else {
-      drawCard(ctx, 234, 244, 332, 32, 5, PALETTE.G1, PALETTE.G0, 1);
-      drawText(ctx, 'Hold: Уведомления · 2×: Обновить', 244, 255, PALETTE.G2, fontSpec(10, 500), 'left', 312);
+      drawCard(ctx, 228, 248, 340, 34, 6, PALETTE.G2, PALETTE.G0, 1);
+      drawText(ctx, 'Hold: Уведомления · 2×: Обн.', 238, 256, PALETTE.G3, fontSpec(14, 700), 'left', 320);
    }
 }
 
@@ -398,82 +422,82 @@ function renderTree(ctx: HudCanvas2D, hud: HudData) {
    const tree: HudTree = hud.tree ?? { level: 'apps', apps: [], chats: [] };
 
    // Header + hairline
-   drawText(ctx, 'УВЕДОМЛЕНИЯ · ДЕРЕВО', 12, 12, PALETTE.G4, fontSpec(12, 700), 'left', 400);
-   drawText(ctx, 'LIVE SYNC ✓', 564, 14, PALETTE.G3, fontSpec(10, 600), 'right');
-   drawHLine(ctx, 12, 564, 32, PALETTE.G1);
+   drawText(ctx, 'УВЕДОМЛЕНИЯ · ДЕРЕВО', 10, 8, PALETTE.G4, fontSpec(16, 700), 'left', 410);
+   drawText(ctx, 'LIVE SYNC ✓', 566, 10, PALETTE.G3, fontSpec(13, 700), 'right');
+   drawHLine(ctx, 10, 566, 32, PALETTE.G1);
 
-   // Vertical divider between apps (w:176) and chats (w:356)
-   drawVLine(ctx, 198, 42, 254, PALETTE.G1);
+   // Vertical divider between apps (w:184) and chats (w:356)
+   drawVLine(ctx, 202, 38, 258, PALETTE.G1);
 
    // Left column: Apps
-   drawText(ctx, 'ПРИЛОЖЕНИЯ', 12, 42, PALETTE.G2, fontSpec(9, 600), 'left');
+   drawText(ctx, 'ПРИЛОЖЕНИЯ', 10, 38, PALETTE.G3, fontSpec(13, 700), 'left');
    const apps = tree.apps.slice(0, 3);
    if (apps.length === 0) {
-      drawCard(ctx, 12, 58, 176, 188, 6, PALETTE.G1, PALETTE.G0, 1);
-      drawText(ctx, 'Уведомлений нет', 100, 146, PALETTE.G2, fontSpec(10, 500), 'center', 160);
+      drawCard(ctx, 10, 58, 184, 198, 6, PALETTE.G2, PALETTE.G0, 1);
+      drawText(ctx, 'Пусто', 102, 148, PALETTE.G3, fontSpec(15, 600), 'center', 164);
    } else {
       apps.forEach((app, idx) => {
-         const cardY = 58 + idx * 66;
+         const cardY = 58 + idx * 67;
          const focusApps = tree.level === 'apps';
          drawCard(
             ctx,
-            12,
+            10,
             cardY,
-            176,
-            58,
+            184,
+            62,
             6,
-            app.active ? PALETTE.G3 : PALETTE.G1,
+            app.active ? PALETTE.G4 : PALETTE.G2,
             app.active ? PALETTE.G_CARD : PALETTE.G0,
             app.active && focusApps ? 1.5 : 1,
          );
-         const labelX = app.active ? 34 : 22;
-         if (app.active) drawTriangle(ctx, 22, cardY + 19, 7, PALETTE.G4);
-         drawText(ctx, app.label, labelX, cardY + 12, app.active ? PALETTE.G4 : PALETTE.G3, fontSpec(12, app.active ? 700 : 600), 'left', 178 - labelX);
-         drawText(ctx, app.sub, labelX, cardY + 34, app.active ? PALETTE.G3 : PALETTE.G2, fontSpec(10, 500), 'left', 178 - labelX);
+         const labelX = app.active ? 34 : 20;
+         if (app.active) drawTriangle(ctx, 20, cardY + 20, 9, PALETTE.G4);
+         drawText(ctx, app.label, labelX, cardY + 10, app.active ? PALETTE.G4 : PALETTE.G3, fontSpec(16, 700), 'left', 186 - labelX);
+         drawText(ctx, app.sub, labelX, cardY + 35, app.active ? PALETTE.G3 : PALETTE.G3, fontSpec(13, 600), 'left', 186 - labelX);
       });
    }
 
    // Right column: Chats for active app
    const activeApp = apps.find(a => a.active) ?? apps[0];
-   const rightHeader = activeApp ? `${cleanText(activeApp.label).toUpperCase()}  ›  ЧАТЫ` : 'ЧАТЫ';
-   drawText(ctx, rightHeader, 208, 42, PALETTE.G3, fontSpec(9, 600), 'left', 356);
+   const rightHeader = activeApp ? `${cleanText(activeApp.label).toUpperCase()} › ЧАТЫ` : 'ЧАТЫ';
+   drawText(ctx, rightHeader, 210, 38, PALETTE.G4, fontSpec(13, 700), 'left', 356);
 
    const chats = tree.chats.slice(0, 3);
    if (chats.length === 0) {
-      drawCard(ctx, 208, 58, 356, 188, 6, PALETTE.G1, PALETTE.G0, 1);
-      drawText(ctx, 'Нет активных чатов', 386, 146, PALETTE.G2, fontSpec(11, 500), 'center', 330);
+      drawCard(ctx, 210, 58, 356, 198, 6, PALETTE.G2, PALETTE.G0, 1);
+      drawText(ctx, 'Нет активных чатов', 388, 148, PALETTE.G3, fontSpec(16, 600), 'center', 330);
    } else {
       const focusChats = tree.level === 'chats';
       chats.forEach((chat, idx) => {
-         const cardY = 58 + idx * 66;
+         const cardY = 58 + idx * 67;
          drawCard(
             ctx,
-            208,
+            210,
             cardY,
             356,
-            58,
+            62,
             6,
-            chat.selected ? PALETTE.G3 : PALETTE.G1,
+            chat.selected ? PALETTE.G4 : PALETTE.G2,
             chat.selected ? PALETTE.G_CARD : PALETTE.G0,
             chat.selected && focusChats ? 1.5 : 1,
          );
-         const meta = `[${chat.count} сообщ.] · ${chat.age}`;
-         ctx.font = fontSpec(10, 600);
+         const meta = `(${chat.count}) ${chat.age}`;
+         ctx.font = fontSpec(14, 700);
          const metaW = ctx.measureText(meta).width;
-         drawText(ctx, meta, 554, cardY + 13, chat.selected ? PALETTE.G3 : PALETTE.G2, fontSpec(10, 600), 'right');
+         drawText(ctx, meta, 556, cardY + 11, chat.selected ? PALETTE.G4 : PALETTE.G3, fontSpec(14, 700), 'right');
 
-         const textX = chat.selected ? 232 : 220;
-         if (chat.selected) drawTriangle(ctx, 220, cardY + 19, 7, PALETTE.G4);
-         const nameMaxW = Math.max(40, 554 - metaW - 8 - textX);
-         drawText(ctx, chat.name, textX, cardY + 12, chat.selected ? PALETTE.G4 : PALETTE.G3, fontSpec(12, chat.selected ? 700 : 600), 'left', nameMaxW);
+         const textX = chat.selected ? 236 : 222;
+         if (chat.selected) drawTriangle(ctx, 222, cardY + 20, 9, PALETTE.G4);
+         const nameMaxW = Math.max(40, 556 - metaW - 8 - textX);
+         drawText(ctx, chat.name, textX, cardY + 10, chat.selected ? PALETTE.G4 : PALETTE.G3, fontSpec(16, 700), 'left', nameMaxW);
 
-         const preview = chat.preview ? `«${cleanText(chat.preview)}»` : '';
-         drawText(ctx, preview, textX, cardY + 34, chat.selected ? PALETTE.G3 : PALETTE.G2, fontSpec(10, 500), 'left', 554 - textX);
+         const preview = chat.preview ? cleanText(chat.preview) : '';
+         drawText(ctx, preview, textX, cardY + 35, PALETTE.G3, fontSpec(14, 600), 'left', 556 - textX);
       });
    }
 
    // Footer hint
-   drawText(ctx, 'СВАЙП: ВЫБОР  ·  1× ТАП: ОТКРЫТЬ  ·  2× ТАП: НАЗАД', 12, 266, PALETTE.G2, fontSpec(9, 500), 'left', 552);
+   drawText(ctx, 'СВАЙП: ВЫБОР · 1× ТАП: ОТКРЫТЬ · 2×: НАЗАД', 10, 265, PALETTE.G3, fontSpec(13, 600), 'left', 556);
 }
 
 function renderThread(ctx: HudCanvas2D, hud: HudData) {
@@ -485,80 +509,85 @@ function renderThread(ctx: HudCanvas2D, hud: HudData) {
       messages: [],
    };
 
-   const title = `${cleanText(thread.app).toUpperCase()}  ›  ${cleanText(thread.chat).toUpperCase()}`;
-   drawText(ctx, title, 12, 12, PALETTE.G4, fontSpec(12, 700), 'left', 370);
-   drawText(ctx, `${thread.count} НОВЫХ · СИНК`, 564, 14, PALETTE.G3, fontSpec(10, 600), 'right');
-   drawHLine(ctx, 12, 564, 32, PALETTE.G1);
+   const title = `${cleanText(thread.app).toUpperCase()} › ${cleanText(thread.chat).toUpperCase()}`;
+   drawText(ctx, title, 10, 8, PALETTE.G4, fontSpec(16, 700), 'left', 390);
+   drawText(ctx, `${thread.count} НОВЫХ`, 566, 10, PALETTE.G3, fontSpec(14, 700), 'right');
+   drawHLine(ctx, 10, 566, 32, PALETTE.G1);
 
-   const messages = thread.messages.slice(-3);
+   // Show 2 most recent messages with large 16px wrapped text (readable on G2 lenses)
+   const messages = thread.messages.slice(-2);
    if (messages.length === 0) {
-      drawCard(ctx, 12, 42, 552, 174, 6, PALETTE.G1, PALETTE.G0, 1);
-      drawText(ctx, 'Нет непрочитанных сообщений', 288, 122, PALETTE.G2, fontSpec(11, 500), 'center', 520);
+      drawCard(ctx, 10, 40, 556, 174, 6, PALETTE.G2, PALETTE.G0, 1);
+      drawText(ctx, 'Нет непрочитанных сообщений', 288, 118, PALETTE.G3, fontSpec(17, 600), 'center', 520);
    } else {
       messages.forEach((msg, idx) => {
-         const cardY = 42 + idx * 60;
+         const cardY = 40 + idx * 90;
          drawCard(
             ctx,
-            12,
+            10,
             cardY,
-            552,
-            54,
+            556,
+            84,
             6,
-            msg.latest ? PALETTE.G3 : PALETTE.G1,
+            msg.latest ? PALETTE.G4 : PALETTE.G2,
             msg.latest ? PALETTE.G_CARD : PALETTE.G0,
-            1,
+            msg.latest ? 1.5 : 1,
          );
          const meta = `${cleanText(msg.sender)} · ${cleanText(msg.time)}`;
-         drawText(ctx, meta, 24, cardY + 9, msg.latest ? PALETTE.G3 : PALETTE.G2, fontSpec(10, 500), 'left', 420);
+         drawText(ctx, meta, 22, cardY + 8, msg.latest ? PALETTE.G3 : PALETTE.G3, fontSpec(13, 700), 'left', 400);
          if (msg.latest) {
-            drawText(ctx, 'ПОСЛЕДНЕЕ', 552, cardY + 9, PALETTE.G4, fontSpec(9, 700), 'right');
+            drawText(ctx, 'ПОСЛЕДНЕЕ', 554, cardY + 8, PALETTE.G4, fontSpec(13, 700), 'right');
          }
-         drawText(ctx, msg.text, 24, cardY + 28, msg.latest ? PALETTE.G4 : PALETTE.G3, fontSpec(12, 500), 'left', 528);
+         ctx.font = fontSpec(16, 600);
+         const lines = wrapText(ctx, msg.text, 530, 2);
+         lines.forEach((line, lIdx) => {
+            drawText(ctx, line, 22, cardY + 30 + lIdx * 23, msg.latest ? PALETTE.G4 : PALETTE.G3, fontSpec(16, 600), 'left');
+         });
       });
    }
 
    // Bottom action pill
    drawCard(
       ctx,
-      12,
-      224,
-      552,
-      32,
+      10,
+      222,
+      556,
+      36,
       6,
-      thread.canReply ? PALETTE.G3 : PALETTE.G1,
+      thread.canReply ? PALETTE.G4 : PALETTE.G2,
       thread.canReply ? PALETTE.G_CARD : PALETTE.G0,
-      1,
+      thread.canReply ? 1.5 : 1,
    );
    if (thread.canReply) {
-      drawDot(ctx, 26, 240, 3.5, PALETTE.G4);
-      drawText(ctx, 'УДЕРЖ.: ОТВЕТИТЬ ГОЛОСОМ В ЭТОТ ЧАТ', 38, 235, PALETTE.G4, fontSpec(10, 700), 'left', 514);
+      drawDot(ctx, 26, 240, 4.5, PALETTE.G4);
+      drawText(ctx, 'УДЕРЖ.: ОТВЕТИТЬ ГОЛОСОМ В ЭТОТ ЧАТ', 40, 231, PALETTE.G4, fontSpec(15, 700), 'left', 514);
    } else {
-      drawText(ctx, 'ТОЛЬКО ЧТЕНИЕ  ·  2× ТАП: НАЗАД', 24, 235, PALETTE.G2, fontSpec(10, 600), 'left', 528);
+      drawText(ctx, 'ТОЛЬКО ЧТЕНИЕ · 2× ТАП: НАЗАД', 22, 231, PALETTE.G3, fontSpec(15, 700), 'left', 530);
    }
 
-   drawText(ctx, 'СВАЙП: ПРОКРУТКА  ·  ОТВЕТ С ТЕЛЕФОНА СИНХРОНИЗИРУЕТСЯ', 12, 266, PALETTE.G1, fontSpec(9, 500), 'left', 552);
+   drawText(ctx, 'СВАЙП: ПРОКРУТКА · СИНК С ТЕЛЕФОНОМ', 10, 265, PALETTE.G2, fontSpec(13, 600), 'left', 556);
 }
 
 function renderVoiceDictate(ctx: HudCanvas2D, hud: HudData) {
    const voice: HudVoice = hud.voice ?? { chat: 'ЧАТ', stage: 'dictating', elapsedSec: 0, text: '' };
 
-   drawDot(ctx, 18, 18, 4, PALETTE.G4);
-   drawText(ctx, `ДИКТОВКА  ›  ${cleanText(voice.chat).toUpperCase()}`, 28, 12, PALETTE.G4, fontSpec(12, 700), 'left', 430);
-   drawText(ctx, formatDuration(voice.elapsedSec), 564, 13, PALETTE.G4, fontSpec(11, 700), 'right');
-   drawHLine(ctx, 12, 564, 32, PALETTE.G1);
+   drawDot(ctx, 18, 17, 5, PALETTE.G4);
+   drawText(ctx, `ДИКТОВКА › ${cleanText(voice.chat).toUpperCase()}`, 30, 8, PALETTE.G4, fontSpec(16, 700), 'left', 430);
+   drawText(ctx, formatDuration(voice.elapsedSec), 566, 9, PALETTE.G4, monoSpec(15, 700), 'right');
+   drawHLine(ctx, 10, 566, 32, PALETTE.G1);
 
    // Vector waveform bars
-   drawCard(ctx, 12, 44, 552, 48, 6, PALETTE.G2, PALETTE.G_CARD, 1);
+   drawCard(ctx, 10, 40, 556, 46, 6, PALETTE.G3, PALETTE.G_CARD, 1);
    const barCount = 36;
    const barSpacing = 14;
-   const startX = 12 + Math.floor((552 - (barCount - 1) * barSpacing - 6) / 2);
-   const centerY = 68;
+   const startX = 10 + Math.floor((556 - (barCount - 1) * barSpacing - 6) / 2);
+   const centerY = 63;
    const seed = voice.elapsedSec * 7 + voice.text.length * 3;
    for (let i = 0; i < barCount; i++) {
       const dist = Math.abs(i - (barCount - 1) / 2) / ((barCount - 1) / 2);
       const envelope = 1 - dist * 0.62;
       const wave = 0.35 + 0.65 * Math.abs(Math.sin((i + 1) * 0.65 + seed * 0.45));
-      const h = Math.max(4, Math.round(32 * envelope * wave));
+      const h = Math.max(4, Math.round(30 * envelope * wave));
       const color = dist < 0.35 ? PALETTE.G4 : dist < 0.7 ? PALETTE.G3 : PALETTE.G2;
       roundRectPath(ctx, startX + i * barSpacing, centerY - h / 2, 6, h, 3);
       ctx.fillStyle = color;
@@ -566,99 +595,99 @@ function renderVoiceDictate(ctx: HudCanvas2D, hud: HudData) {
    }
 
    // Live partial text card
-   drawCard(ctx, 12, 102, 552, 128, 7, PALETTE.G3, PALETTE.G0, 1);
-   drawText(ctx, 'РАСПОЗНАВАНИЕ:', 24, 114, PALETTE.G2, fontSpec(9, 600), 'left');
-   ctx.font = fontSpec(15, 600);
+   drawCard(ctx, 10, 94, 556, 142, 7, PALETTE.G4, PALETTE.G0, 1.5);
+   drawText(ctx, 'РАСПОЗНАВАНИЕ:', 22, 104, PALETTE.G3, fontSpec(13, 700), 'left');
+   ctx.font = fontSpec(18, 700);
    const spoken = cleanText(voice.text) || 'Говорите…';
-   const wrapped = wrapText(ctx, spoken, 524, 4);
+   const wrapped = wrapText(ctx, spoken, 530, 4);
    wrapped.forEach((line, idx) => {
-      drawText(ctx, line, 24, 134 + idx * 22, voice.text ? PALETTE.G4 : PALETTE.G2, fontSpec(15, 600), 'left');
+      drawText(ctx, line, 22, 126 + idx * 26, voice.text ? PALETTE.G4 : PALETTE.G3, fontSpec(18, 700), 'left');
    });
 
    // Bottom safety pill
-   drawCard(ctx, 12, 242, 552, 32, 6, PALETTE.G1, PALETTE.G0, 1);
-   drawText(ctx, 'ОТПУСТИТЕ ДЛЯ ПРОВЕРКИ  ·  ОТПРАВКА ТОЛЬКО ПОСЛЕ ПОДТВЕРЖДЕНИЯ', 24, 253, PALETTE.G2, fontSpec(9, 600), 'left', 528);
+   drawCard(ctx, 10, 244, 556, 36, 6, PALETTE.G2, PALETTE.G0, 1);
+   drawText(ctx, 'ОТПУСТИТЕ ДЛЯ ПРОВЕРКИ · ОТПРАВКА ПО ПОДТВЕРЖДЕНИЮ', 22, 253, PALETTE.G3, fontSpec(13, 700), 'left', 532);
 }
 
 function renderVoiceReview(ctx: HudCanvas2D, hud: HudData) {
    const voice: HudVoice = hud.voice ?? { chat: 'ЧАТ', stage: 'review', elapsedSec: 0, text: '' };
 
-   drawText(ctx, `ПРОВЕРКА ОТВЕТА  ›  ${cleanText(voice.chat).toUpperCase()}`, 12, 12, PALETTE.G4, fontSpec(12, 700), 'left', 360);
-   drawText(ctx, 'REVIEW · ЖДУ КОМАНДУ', 564, 14, PALETTE.G3, fontSpec(10, 600), 'right');
-   drawHLine(ctx, 12, 564, 32, PALETTE.G1);
+   drawText(ctx, `ПРОВЕРКА › ${cleanText(voice.chat).toUpperCase()}`, 10, 8, PALETTE.G4, fontSpec(16, 700), 'left', 360);
+   drawText(ctx, 'ЖДУ КОМАНДУ', 566, 10, PALETTE.G3, fontSpec(14, 700), 'right');
+   drawHLine(ctx, 10, 566, 32, PALETTE.G1);
 
    // Thick 2px bright-bordered full-text review card
-   drawCard(ctx, 12, 42, 552, 130, 8, PALETTE.G4, PALETTE.G_CARD, 2);
-   drawText(ctx, 'РАСПОЗНАННЫЙ ТЕКСТ:', 26, 55, PALETTE.G2, fontSpec(9, 600), 'left');
+   drawCard(ctx, 10, 40, 556, 134, 8, PALETTE.G4, PALETTE.G_CARD, 2);
+   drawText(ctx, 'РАСПОЗНАННЫЙ ТЕКСТ:', 22, 50, PALETTE.G3, fontSpec(13, 700), 'left');
    const quoted = voice.text ? `«${cleanText(voice.text)}»` : '«…»';
-   ctx.font = fontSpec(16, 700);
-   const wrapped = wrapText(ctx, quoted, 520, 4);
+   ctx.font = fontSpec(18, 700);
+   const wrapped = wrapText(ctx, quoted, 530, 4);
    wrapped.forEach((line, idx) => {
-      drawText(ctx, line, 26, 76 + idx * 22, PALETTE.G4, fontSpec(16, 700), 'left');
+      drawText(ctx, line, 22, 72 + idx * 25, PALETTE.G4, fontSpec(18, 700), 'left');
    });
 
    // Two side-by-side action cards
-   drawCard(ctx, 12, 184, 268, 66, 7, PALETTE.G3, PALETTE.G_CARD, 1.5);
-   drawText(ctx, '«УСТРАИВАЕТ» / 2×: Отпр', 24, 198, PALETTE.G4, fontSpec(11, 700), 'left', 244);
-   drawText(ctx, 'Отправить в AyuGram (RemoteInput)', 24, 222, PALETTE.G3, fontSpec(10, 500), 'left', 244);
+   drawCard(ctx, 10, 184, 272, 70, 7, PALETTE.G4, PALETTE.G_CARD, 1.5);
+   drawText(ctx, '«УСТРАИВАЕТ» / 2×', 22, 196, PALETTE.G4, fontSpec(16, 700), 'left', 248);
+   drawText(ctx, 'Отправить в AyuGram', 22, 224, PALETTE.G3, fontSpec(14, 600), 'left', 248);
 
-   drawCard(ctx, 296, 184, 268, 66, 7, PALETTE.G1, PALETTE.G0, 1);
-   drawText(ctx, '«ЧЕРНОВИК» / 1×: Черновик', 308, 198, PALETTE.G3, fontSpec(11, 700), 'left', 244);
-   drawText(ctx, 'Сохранить черновик в чат AyuGram', 308, 222, PALETTE.G2, fontSpec(10, 500), 'left', 244);
+   drawCard(ctx, 294, 184, 272, 70, 7, PALETTE.G2, PALETTE.G0, 1);
+   drawText(ctx, '«ЧЕРНОВИК» / 1×', 306, 196, PALETTE.G3, fontSpec(16, 700), 'left', 248);
+   drawText(ctx, 'Сохранить черновик', 306, 224, PALETTE.G3, fontSpec(14, 600), 'left', 248);
 
    // Bottom safety note
-   drawText(ctx, 'БЕЗ СЛУЧАЙНЫХ ОТПРАВОК — ОТПРАВКА ТОЛЬКО ПО ЯВНОМУ ПОДТВЕРЖДЕНИЮ', 12, 264, PALETTE.G2, fontSpec(9, 500), 'left', 552);
+   drawText(ctx, 'ОТПРАВКА ТОЛЬКО ПО ЯВНОМУ ПОДТВЕРЖДЕНИЮ', 10, 263, PALETTE.G3, fontSpec(13, 600), 'left', 556);
 }
 
 function renderGenericPane(ctx: HudCanvas2D, frame: Frame) {
    const isPulse = frame.mode === 'pulse';
    if (isPulse) {
-      drawCard(ctx, 12, 124, 552, 152, 8, PALETTE.G3, PALETTE.G_CARD, 1.5);
-      drawText(ctx, frame.title, 26, 140, PALETTE.G4, fontSpec(13, 700), 'left', 524);
-      drawHLine(ctx, 26, 550, 162, PALETTE.G1);
+      drawCard(ctx, 10, 104, 556, 174, 8, PALETTE.G4, PALETTE.G_CARD, 1.5);
+      drawText(ctx, frame.title, 24, 118, PALETTE.G4, fontSpec(17, 700), 'left', 528);
+      drawHLine(ctx, 24, 552, 144, PALETTE.G1);
       frame.lines.slice(0, 4).forEach((line, idx) => {
-         drawText(ctx, line, 26, 174 + idx * 22, PALETTE.G3, fontSpec(12, 500), 'left', 524);
+         drawText(ctx, line, 24, 156 + idx * 28, PALETTE.G3, fontSpec(16, 600), 'left', 528);
       });
       return;
    }
 
    const pageTag = frame.pages > 1 ? `${frame.page}/${frame.pages}` : '';
-   drawText(ctx, frame.title, 12, 12, PALETTE.G4, fontSpec(12, 700), 'left', pageTag ? 480 : 552);
+   drawText(ctx, frame.title, 10, 8, PALETTE.G4, fontSpec(16, 700), 'left', pageTag ? 480 : 556);
    if (pageTag && !frame.title.includes(pageTag)) {
-      drawText(ctx, pageTag, 564, 14, PALETTE.G2, fontSpec(10, 600), 'right');
+      drawText(ctx, pageTag, 566, 10, PALETTE.G3, fontSpec(14, 700), 'right');
    }
-   drawHLine(ctx, 12, 564, 32, PALETTE.G1);
+   drawHLine(ctx, 10, 566, 32, PALETTE.G1);
 
    if (frame.mode === 'dashboard' && frame.rightLines && frame.rightLines.length > 0) {
-      drawCard(ctx, 12, 42, 212, 198, 6, PALETTE.G1, PALETTE.G0, 1);
-      frame.lines.slice(0, 6).forEach((line, idx) => {
-         drawText(ctx, line, 22, 54 + idx * 30, idx === 1 ? PALETTE.G4 : PALETTE.G3, fontSpec(11, idx === 1 ? 700 : 500), 'left', 192);
+      drawCard(ctx, 10, 40, 212, 198, 6, PALETTE.G2, PALETTE.G0, 1);
+      frame.lines.slice(0, 5).forEach((line, idx) => {
+         drawText(ctx, line, 20, 52 + idx * 36, idx === 1 ? PALETTE.G4 : PALETTE.G3, fontSpec(15, idx === 1 ? 700 : 600), 'left', 192);
       });
-      drawVLine(ctx, 232, 42, 240, PALETTE.G1);
-      drawCard(ctx, 242, 42, 322, 198, 6, PALETTE.G1, PALETTE.G0, 1);
-      frame.rightLines.slice(0, 6).forEach((line, idx) => {
-         drawText(ctx, line, 252, 54 + idx * 30, PALETTE.G3, fontSpec(11, 500), 'left', 302);
+      drawVLine(ctx, 230, 40, 238, PALETTE.G1);
+      drawCard(ctx, 238, 40, 328, 198, 6, PALETTE.G2, PALETTE.G0, 1);
+      frame.rightLines.slice(0, 5).forEach((line, idx) => {
+         drawText(ctx, line, 248, 52 + idx * 36, PALETTE.G3, fontSpec(15, 600), 'left', 308);
       });
    } else {
       const review = frame.review === true;
-      drawCard(ctx, 12, 42, 552, 198, 7, review ? PALETTE.G4 : PALETTE.G1, review ? PALETTE.G_CARD : PALETTE.G0, review ? 2 : 1);
-      frame.lines.slice(0, 6).forEach((line, idx) => {
+      drawCard(ctx, 10, 40, 556, 198, 7, review ? PALETTE.G4 : PALETTE.G2, review ? PALETTE.G_CARD : PALETTE.G0, review ? 2 : 1);
+      frame.lines.slice(0, 5).forEach((line, idx) => {
          const trimmed = cleanText(line);
          const selected = trimmed.startsWith('›') || trimmed.startsWith('▸') || trimmed.startsWith('>');
          const bodyText = selected ? trimmed.slice(1).trim() : trimmed;
-         const rowY = 56 + idx * 30;
+         const rowY = 52 + idx * 36;
          if (selected) {
-            drawTriangle(ctx, 24, rowY + 6, 7, PALETTE.G4);
-            drawText(ctx, bodyText, 38, rowY, PALETTE.G4, fontSpec(12, 700), 'left', 514);
+            drawTriangle(ctx, 22, rowY + 9, 9, PALETTE.G4);
+            drawText(ctx, bodyText, 38, rowY, PALETTE.G4, fontSpec(16, 700), 'left', 514);
          } else {
-            drawText(ctx, bodyText, 24, rowY, review ? PALETTE.G4 : PALETTE.G3, fontSpec(12, 500), 'left', 528);
+            drawText(ctx, bodyText, 22, rowY, review ? PALETTE.G4 : PALETTE.G3, fontSpec(16, 600), 'left', 530);
          }
       });
    }
 
    if (frame.footer) {
-      drawCard(ctx, 12, 248, 552, 28, 5, PALETTE.G1, PALETTE.G0, 1);
-      drawText(ctx, frame.footer, 24, 257, PALETTE.G2, fontSpec(10, 500), 'left', 528);
+      drawCard(ctx, 10, 246, 556, 34, 6, PALETTE.G2, PALETTE.G0, 1);
+      drawText(ctx, frame.footer, 22, 254, PALETTE.G3, fontSpec(14, 700), 'left', 532);
    }
 }
 
