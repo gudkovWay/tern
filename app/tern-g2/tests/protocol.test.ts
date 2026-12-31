@@ -1,8 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { DeviceConnectType, type DeviceStatus } from '@evenrealities/even_hub_sdk';
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
 import { battery } from '../src/even';
 import {
-   companion, HttpError, pair, parseFrame, TOKEN, WIDGET,
+   companion, HttpError, pair, parseFrame, parseGestureResponse, TOKEN, WIDGET,
    type Frame, type Gesture, type HudData, type InputSource, type Mode, type Status, type StorageBridge,
 } from '../src/protocol';
 
@@ -17,6 +18,20 @@ function storage() {
 
 afterEach(() => { mock.restore(); });
 
+test('app.json declares both network and g2-microphone permissions cleanly', () => {
+   const manifest = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8')) as {
+      package_id: string;
+      permissions: Array<{ name: string; desc: string; whitelist?: string[] }>;
+   };
+   expect(manifest.package_id).toBe('so.stencil.tern.g2');
+   const names = manifest.permissions.map(p => p.name);
+   expect(names).toContain('network');
+   expect(names).toContain('g2-microphone');
+   const mic = manifest.permissions.find(p => p.name === 'g2-microphone')!;
+   expect(mic.desc.length).toBeGreaterThan(0);
+   expect(mic.desc.length).toBeLessThanOrEqual(300);
+});
+
 test('six digits including a leading zero; rejected pairing is not repeated or saved', async () => {
    const request = spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 401 }));
    const { bridge, values } = storage();
@@ -29,17 +44,19 @@ test('six digits including a leading zero; rejected pairing is not repeated or s
    expect(values.size).toBe(0);
 });
 
-test('widget capability is distinct from plugin bearer; gestures include source and index', async () => {
+test('widget capability is distinct from plugin bearer; gestures include source, index, and optional v2 metadata', async () => {
    const { bridge, values } = storage();
    const request = spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(Response.json({ token: 'a', widget: 'b' }))
       .mockResolvedValueOnce(Response.json({ ok: true }))
-      .mockResolvedValueOnce(Response.json({ ok: true }));
+      .mockResolvedValueOnce(Response.json({ ok: true, status: 'applied', revision: 9 }))
+      .mockResolvedValueOnce(Response.json({ ok: false, status: 'stale', revision: 10 }));
    const token = await pair(bridge, '123456');
    expect(values.get(TOKEN)).toBe('a');
    expect(values.get(WIDGET)).toBe('b');
 
    const link = companion(token);
+   // Legacy 4-arg gesture remains wire-compatible
    await link.gesture(7, 'select', 'ring', null);
    expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/gesture', expect.objectContaining({
       method: 'POST', redirect: 'error',
@@ -47,12 +64,26 @@ test('widget capability is distinct from plugin bearer; gestures include source 
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a' },
    }));
 
-   await link.gesture(8, 'menu', 'glasses_l', 3);
+   // Extended v2 metadata (commandId, interactionEpoch, targetId, listIndex, menuItemId, holdId)
+   const res = await link.gesture(8, 'menu', 'glasses_l', 3, {
+      commandId: 'cmd-1',
+      interactionEpoch: 2,
+      menuItemId: 3,
+   });
+   expect(res).toEqual({ ok: true, status: 'applied', revision: 9 });
    expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/gesture', expect.objectContaining({
       method: 'POST', redirect: 'error',
-      body: '{"revision":8,"gesture":"menu","source":"glasses_l","index":3}',
+      body: '{"revision":8,"gesture":"menu","source":"glasses_l","index":3,"commandId":"cmd-1","interactionEpoch":2,"menuItemId":3}',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a' },
    }));
+
+   // Explicit v2 non-ok status ('stale' | 'rejected' | 'unknown') parses cleanly without throwing
+   const staleRes = await link.gesture(8, 'select', 'ring', 0, {
+      commandId: 'cmd-2',
+      targetId: 'ayugram',
+      listIndex: 0,
+   });
+   expect(staleRes).toEqual({ ok: false, status: 'stale', revision: 10 });
 });
 
 test('all gesture kinds and input sources serialize to the wire contract', async () => {
@@ -72,7 +103,34 @@ test('all gesture kinds and input sources serialize to the wire contract', async
    }
 });
 
-test('frame wire contract covers all modes, battery, ring, rightLines, footer, and review', async () => {
+test('POST /audio streams 16 kHz PCM16LE with X-Hold-Id, X-Sample-Rate, and X-Phase headers', async () => {
+   const request = spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
+   const link = companion('secret-tok');
+   const pcm = new Uint8Array([1, 2, 3, 4, 5, 6]);
+   expect(await link.audio!('hold-42', 'chunk', pcm, 16000)).toBe(true);
+   expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/audio', expect.objectContaining({
+      method: 'POST',
+      credentials: 'omit',
+      redirect: 'error',
+      headers: {
+         'Content-Type': 'application/octet-stream',
+         Authorization: 'Bearer secret-tok',
+         'X-Hold-Id': 'hold-42',
+         'X-Sample-Rate': '16000',
+         'X-Phase': 'chunk',
+      },
+   }));
+
+   expect(await link.audio!('hold-42', 'end', new Uint8Array(0), 16000)).toBe(true);
+   expect(request).toHaveBeenLastCalledWith('http://127.0.0.1:47621/audio', expect.objectContaining({
+      headers: expect.objectContaining({
+         'X-Hold-Id': 'hold-42',
+         'X-Phase': 'end',
+      }),
+   }));
+});
+
+test('frame wire contract covers all modes, v2 optional Astra v3 fields, and rich HudSession', async () => {
    const request = spyOn(globalThis, 'fetch');
    const link = companion('token');
    const status: Status = { wear: 'worn', ready: true, seen: 1_798_000_000_001, battery: 84, ring: true };
@@ -82,7 +140,7 @@ test('frame wire contract covers all modes, battery, ring, rightLines, footer, a
          revision: status.seen + 1,
          mode,
          title: 'Сводка',
-         lines: ['CLAUDE 72%'],
+         lines: ['CDX 37%'],
          ...(mode === 'dashboard' ? { rightLines: ['АГЕНТЫ 3'] } : {}),
          ...(mode === 'queue' ? { review: true } : {}),
          ...(mode !== 'idle' && mode !== 'pulse' ? { footer: 'Тап: открыть' } : {}),
@@ -95,6 +153,62 @@ test('frame wire contract covers all modes, battery, ring, rightLines, footer, a
          method: 'POST', body: JSON.stringify(status), credentials: 'omit', redirect: 'error',
       }));
    }
+
+   // Full v2 Astra v3 Frame payload
+   const v2Frame = parseFrame({
+      revision: 42,
+      interactionEpoch: 7,
+      mode: 'dashboard',
+      screen: 'home',
+      title: 'Tern',
+      lines: [],
+      page: 1,
+      pages: 1,
+      focusId: 'ayugram',
+      primaryAction: 'open',
+      menuItems: [
+         { id: 1, name: 'Домой' },
+         { id: 2, name: 'Запросы' },
+      ],
+      listItems: [
+         { id: 'ayugram', label: 'AyuGram (2)', targetId: 'ayugram' },
+         { id: 'queue', label: 'Запросы Tern', targetId: 'queue' },
+      ],
+      focusCard: {
+         status: 'ЖДЁТ',
+         header: 'AGY · G2 · 4м',
+         detail: '2 или 3 ряда?',
+         hint: 'Свайп: выбор',
+         sessionId: 'pane-1',
+      },
+      sessions: [{
+         id: 'pane-1',
+         harness: 'AGY',
+         title: 'Виджет G2',
+         status: 'waiting',
+         activity: '2 или 3 ряда?',
+         turnStartedAt: 1700000000000,
+         stateSince: 1700000100000,
+         origin: 'owner',
+      }],
+      receipt: { commandId: 'cmd-7', status: 'applied', text: 'Отправлено' },
+      audioPolicy: { pttAllowed: true, carlyCallActive: false, sampleRate: 16000, maxDurationMs: 30000, silenceTimeoutMs: 8000 },
+   });
+   expect(v2Frame.screen).toBe('home');
+   expect(v2Frame.interactionEpoch).toBe(7);
+   expect(v2Frame.focusId).toBe('ayugram');
+   expect(v2Frame.listItems).toHaveLength(2);
+   expect(v2Frame.sessions?.[0]).toMatchObject({
+      id: 'pane-1',
+      harness: 'AGY',
+      name: 'Виджет G2',
+      title: 'Виджет G2',
+      status: 'waiting',
+      state: 'ЖДЁТ',
+      urgent: true,
+      origin: 'owner',
+   });
+   expect(v2Frame.audioPolicy?.pttAllowed).toBe(true);
 });
 
 test('frame validation rejects legacy or malformed payloads and tolerates null optionals', async () => {
@@ -112,12 +226,21 @@ test('frame validation rejects legacy or malformed payloads and tolerates null o
    }));
    await expect(link.frame(status)).rejects.toThrow('frame');
 
+   // Invalid menuItem id=0 fails closed
+   expect(() => parseFrame({
+      revision: 2, mode: 'dashboard', title: 'Ok', lines: [], page: 1, pages: 1,
+      menuItems: [{ id: 0, name: 'Bad' }],
+   })).toThrow('frame');
+
    request.mockResolvedValueOnce(Response.json({
       revision: 3, mode: 'queue', title: 'Ok', lines: ['A'], rightLines: null, footer: null, review: null, page: 1, pages: 1,
    }));
    expect(await link.frame(status)).toEqual({
       revision: 3, mode: 'queue', title: 'Ok', lines: ['A'], page: 1, pages: 1,
    });
+
+   expect(() => parseGestureResponse({ ok: false })).toThrow('gesture');
+   expect(parseGestureResponse({ ok: false, status: 'unknown' })).toEqual({ ok: false, status: 'unknown' });
 });
 
 test('invalid capability pair and SDK write refusal fail closed', async () => {
@@ -178,7 +301,7 @@ test('frame wire contract parses full camelCase HudData for dashboard, tree, thr
       unreadTotal: 5,
       weekPct: 64,
       limitsSub: 'CDX 37% · AGY 0%',
-      usdtRub: '88.1₽',
+      usdtRub: '',
       ompCount: 2,
       agyCount: 3,
       waitingCount: 1,
@@ -193,10 +316,8 @@ test('frame wire contract parses full camelCase HudData for dashboard, tree, thr
    const parsedDash = parseFrame({
       revision: 10,
       mode: 'dashboard',
-      title: 'TERN · HUD',
-      lines: ['20:27'],
-      rightLines: ['Алекс (3)'],
-      footer: 'Hold',
+      title: 'Tern',
+      lines: [],
       page: 1,
       pages: 1,
       hud: baseHud,
@@ -206,7 +327,7 @@ test('frame wire contract parses full camelCase HudData for dashboard, tree, thr
    const parsedTree = parseFrame({
       revision: 11,
       mode: 'telegram',
-      title: 'ДЕРЕВО',
+      title: 'AyuGram',
       lines: [],
       page: 1,
       pages: 1,
@@ -217,7 +338,7 @@ test('frame wire contract parses full camelCase HudData for dashboard, tree, thr
          weekPct: null,
          delivery: null,
          tree: {
-            level: 'apps',
+            level: 'chats',
             apps: [{ id: 'ayugram', label: 'AyuGram', sub: '3 чата', active: true }],
             chats: [{ id: 'c1', name: 'Алекс', count: 3, age: '2м', preview: 'Привет', selected: true }],
          },

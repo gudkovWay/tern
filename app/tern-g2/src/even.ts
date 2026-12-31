@@ -1,17 +1,20 @@
 import {
    CreateStartUpPageContainer, DeviceConnectType, DeviceModel, EventSourceType, ImageContainerProperty,
-   ImageRawDataUpdate, ImageRawDataUpdateResult, OsEventTypeList as Event, RebuildPageContainer,
+   ImageRawDataUpdate, ImageRawDataUpdateResult, ListContainerProperty, ListItemContainerProperty,
+   MenuContainerProperty, MenuItemProperty, OsEventTypeList as Event, RebuildPageContainer,
    StartUpPageCreateResult, TextContainerProperty, TextContainerUpgrade,
    type DeviceStatus, type EvenAppBridge, type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk';
 import {
-   createBrowserHudTileRenderer, HUD_HEIGHT, HUD_WIDTH, TILE_GRID,
-   type EncodedTile, type HudTileRenderer,
+   encodeGrayscalePng, HUD_HEIGHT, HUD_WIDTH, packGray4, TILE_GRID,
 } from './canvas_hud';
 import {
-   ACTIVE_POLL_MS, layout, type Device, type DeviceKind, type Lens, type Page, type PageLayout, type Topology,
+   ACTIVE_POLL_MS, layout, resolveScreen, type Device, type DeviceKind, type Lens, type LensAction,
+   type Page, type PageLayout, type Topology,
 } from './lens';
 import type { Frame, InputSource, Wear } from './protocol';
+import { buildTerminalIconGray4, buildTerminalIconPng } from './terminal_icon';
+import type { TraceRingBuffer } from './trace';
 
 export function wear(status: DeviceStatus): Wear {
    if (status.connectType === DeviceConnectType.Disconnected || status.connectType === DeviceConnectType.ConnectionFailed) {
@@ -44,28 +47,69 @@ export function mapSource(source?: EventSourceType): InputSource {
 }
 
 export function toPageContainers(spec: PageLayout) {
-   return {
-      containerTotalNum: spec.containers.length,
-      textObject: spec.containers.map(c => new TextContainerProperty({
-         containerID: c.id,
-         containerName: c.name,
-         xPosition: c.x,
-         yPosition: c.y,
-         width: c.w,
-         height: c.h,
-         textColor: c.textColor,
-         isEventCapture: c.capture ? 1 : 0,
-         borderWidth: c.border ? 2 : 0,
-         borderColor: 3,
-         borderRadius: 8,
-         paddingLength: c.border ? 10 : 0,
-         content: c.content,
+   const textObject = spec.containers.map(c => new TextContainerProperty({
+      containerID: c.id,
+      containerName: c.name,
+      xPosition: c.x,
+      yPosition: c.y,
+      width: c.w,
+      height: c.h,
+      textColor: c.textColor,
+      isEventCapture: c.capture ? 1 : 0,
+      borderWidth: c.borderWidth,
+      borderColor: c.borderColor,
+      borderRadius: c.borderRadius,
+      paddingLength: c.paddingLength,
+      content: c.content,
+   }));
+
+   const listObject = spec.lists.map(l => {
+      const names = l.items.map(i => i.label);
+      return new ListContainerProperty({
+         containerID: l.id,
+         containerName: l.name,
+         xPosition: l.x,
+         yPosition: l.y,
+         width: l.w,
+         height: l.h,
+         isEventCapture: l.capture ? 1 : 0,
+         itemContainer: new ListItemContainerProperty({
+            itemCount: names.length,
+            itemWidth: l.itemWidth,
+            isItemSelectBorderEn: l.selectBorder ? 1 : 0,
+            itemName: names,
+         }),
+      });
+   });
+
+   const imageObject = spec.images.map(img => new ImageContainerProperty({
+      containerID: img.id,
+      containerName: img.name,
+      xPosition: img.x,
+      yPosition: img.y,
+      width: img.w,
+      height: img.h,
+   }));
+
+   const menuObject = new MenuContainerProperty({
+      menuItems: spec.menuItems.map(m => new MenuItemProperty({
+         itemID: m.id,
+         itemName: m.name,
       })),
+   });
+
+   return {
+      containerTotalNum: textObject.length + listObject.length + imageObject.length,
+      textObject,
+      ...(listObject.length > 0 ? { listObject } : {}),
+      ...(imageObject.length > 0 ? { imageObject } : {}),
+      menuObject,
    };
 }
 
 export const IMAGE_CAPTURE_ID = 5;
 
+// Kept for reference/tests verifying legacy tile-grid SDK compliance; never used as primary lens path.
 export function toImagePageContainers() {
    return {
       containerTotalNum: TILE_GRID.length + 1,
@@ -92,179 +136,122 @@ export function toImagePageContainers() {
    };
 }
 
-type ImageFormat = 'png' | 'gray4';
-
 function isImageFormatError(result: ImageRawDataUpdateResult): boolean {
    return ImageRawDataUpdateResult.isImageToGray4Failed(result) ||
       ImageRawDataUpdateResult.isImageSizeInvalid(result) ||
       ImageRawDataUpdateResult.isImageException(result);
 }
 
-export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | null): Page {
-   let activeTopology: Topology | 'image' = 'blank';
+function listSignature(spec: PageLayout): string {
+   if (spec.lists.length === 0) return '';
+   return spec.lists
+      .map(l => `${l.id}:${l.items.map(i => `${i.id}=${i.label}`).join('|')}`)
+      .join(';');
+}
+
+function menuSignature(spec: PageLayout): string {
+   return spec.menuItems.map(m => `${m.id}:${m.name}`).join('|');
+}
+
+function imageSignature(spec: PageLayout): string {
+   return spec.images.map(i => `${i.id}:${i.asset}`).join('|');
+}
+
+export type DisplayOptions = {
+   trace?: TraceRingBuffer;
+};
+
+/**
+ * Astra v3 §5 Hybrid Native-First display driver:
+ * - Immediate native containers (Text + List + Image placeholder + Menu 1..7)
+ * - `textContainerUpgrade` for same-topology text updates (zero flicker)
+ * - `rebuildPageContainer` ONLY on topology/list/review/menu change
+ * - Non-blocking asynchronous upload of small 24x24 `terminal.png` cancelled on
+ *   `pageGeneration` change and preempted by wear-off clear or G2 PTT BLE mutex.
+ */
+export function display(bridge: EvenAppBridge, _options?: DisplayOptions | null): Page {
+   let activeTopology: Topology = 'blank';
    let activeReview = false;
+   let activeListSig = '';
+   let activeMenuSig = '';
+   let activeImageSig = '';
    let rendered = new Map<number, string>();
-   let tileHashes = new Map<number, number>();
-   const tileByteCache = new Map<string, Uint8Array>();
-   const MAX_TILE_CACHE = 32;
-   let imageFormat: ImageFormat | null = null;
-   let imageFallback = false;
-   let surface: HudTileRenderer | null | undefined = tileRenderer;
+   let pageGeneration = 0;
+   let audioActive = false;
+   let iconFormat: 'png' | 'gray4' = 'png';
+   let inFlightBle: Promise<void> = Promise.resolve();
 
-   function resolveSurface(): HudTileRenderer | null {
-      if (surface === undefined) surface = createBrowserHudTileRenderer();
-      return surface;
+   function trackBle<T>(op: () => Promise<T>): Promise<T> {
+      const p = op();
+      inFlightBle = inFlightBle.then(() => p.then(() => undefined, () => undefined));
+      return p;
    }
 
-   async function encodeTileBytes(tile: EncodedTile, format: ImageFormat): Promise<Uint8Array> {
-      const key = `${format}:${tile.hash}`;
-      const cached = tileByteCache.get(key);
-      if (cached) {
-         // Refresh LRU recency
-         tileByteCache.delete(key);
-         tileByteCache.set(key, cached);
-         return cached;
+   async function uploadIcon(id: number, name: string, generation: number): Promise<void> {
+      if (generation !== pageGeneration || audioActive || typeof bridge.updateImageRawData !== 'function') {
+         return;
       }
-      const bytes = format === 'png' ? await tile.encodePng() : tile.encodeGray4();
-      if (tileByteCache.size >= MAX_TILE_CACHE) {
-         const oldest = tileByteCache.keys().next().value;
-         if (oldest !== undefined) tileByteCache.delete(oldest);
+      const sendBytes = async (bytes: Uint8Array): Promise<ImageRawDataUpdateResult> => {
+         try {
+            const raw = await trackBle(() => bridge.updateImageRawData(new ImageRawDataUpdate({
+               containerID: id,
+               containerName: name,
+               imageData: bytes,
+            })));
+            return ImageRawDataUpdateResult.normalize(raw);
+         } catch {
+            return ImageRawDataUpdateResult.sendFailed;
+         }
+      };
+
+      const primaryBytes = iconFormat === 'png'
+         ? buildTerminalIconPng(encodeGrayscalePng)
+         : buildTerminalIconGray4(packGray4);
+      const res = await sendBytes(primaryBytes);
+      if (ImageRawDataUpdateResult.isSuccess(res)) return;
+      if (generation !== pageGeneration || audioActive) return;
+
+      if (isImageFormatError(res)) {
+         const alt = iconFormat === 'png' ? 'gray4' : 'png';
+         const altBytes = alt === 'png'
+            ? buildTerminalIconPng(encodeGrayscalePng)
+            : buildTerminalIconGray4(packGray4);
+         const altRes = await sendBytes(altBytes);
+         if (ImageRawDataUpdateResult.isSuccess(altRes)) {
+            iconFormat = alt;
+         }
       }
-      tileByteCache.set(key, bytes);
-      return bytes;
    }
 
-   async function sendTile(tile: EncodedTile, format: ImageFormat, preEncoded?: Uint8Array): Promise<ImageRawDataUpdateResult> {
-      try {
-         const bytes = preEncoded ?? await encodeTileBytes(tile, format);
-         const raw = await bridge.updateImageRawData(new ImageRawDataUpdate({
-            containerID: tile.id,
-            containerName: tile.name,
-            imageData: bytes,
-         }));
-         return ImageRawDataUpdateResult.normalize(raw);
-      } catch {
-         return ImageRawDataUpdateResult.sendFailed;
+   function scheduleIconUpload(spec: PageLayout, generation: number) {
+      if (spec.images.length === 0 || audioActive || typeof bridge.updateImageRawData !== 'function') {
+         return;
       }
+      // Schedule asynchronously AFTER native startup/rebuild returns so user input is NEVER blocked.
+      queueMicrotask(() => {
+         if (generation !== pageGeneration || audioActive) return;
+         for (const img of spec.images) {
+            void uploadIcon(img.id, img.name, generation);
+         }
+      });
    }
 
-   async function showText(frame: Frame | null): Promise<boolean> {
-      const next = layout(frame);
-      if (next.topology !== 'blank' && next.topology === activeTopology && next.review === activeReview) {
-         for (const c of next.containers) {
-            if (rendered.get(c.id) === c.content) continue;
-            const sendUpgrade = () => bridge.textContainerUpgrade(new TextContainerUpgrade({
-               containerID: c.id,
-               containerName: c.name,
-               content: c.content,
-            })).catch(() => false);
-            const ok = (await sendUpgrade()) || (await sendUpgrade());
-            if (!ok) {
-               rendered.delete(c.id);
-               return false;
-            }
-            rendered.set(c.id, c.content);
-         }
-         return true;
-      }
-      const page = new RebuildPageContainer(toPageContainers(next));
-      if (!(await bridge.rebuildPageContainer(page))) return false;
-      activeTopology = next.topology;
-      activeReview = next.review;
-      rendered = new Map(next.containers.map(c => [c.id, c.content]));
-      tileHashes.clear();
-      return true;
-   }
-
-   async function showImage(frame: Frame): Promise<boolean> {
-      const activeSurface = resolveSurface();
-      if (!activeSurface) return showText(frame);
-
-      let tiles: EncodedTile[];
-      try {
-         tiles = activeSurface.render(frame);
-      } catch {
-         imageFallback = true;
-         return showText(frame);
-      }
-
-      if (activeTopology !== 'image') {
-         const page = new RebuildPageContainer(toImagePageContainers());
-         const ok = await bridge.rebuildPageContainer(page).catch(() => false);
-         if (!ok) {
-            imageFallback = true;
-            return showText(frame);
-         }
-         activeTopology = 'image';
-         activeReview = false;
-         rendered.clear();
-         tileHashes.clear();
-      }
-
-      const dirty = tiles.filter(tile => tileHashes.get(tile.id) !== tile.hash);
-      if (dirty.length === 0) return true;
-
-      // Pre-encode all dirty tiles in parallel (and warm LRU cache) before sequential BLE dispatch.
-      const preEncoded = new Map<number, Uint8Array>();
-      if (imageFormat !== null) {
-         const fmt = imageFormat;
-         const encodedList = await Promise.all(
-            dirty.map(async tile => [tile.id, await encodeTileBytes(tile, fmt)] as const),
-         );
-         for (const [id, bytes] of encodedList) preEncoded.set(id, bytes);
-      }
-
-      for (const tile of dirty) {
-         if (imageFormat === null) {
-            const pngResult = await sendTile(tile, 'png');
-            if (ImageRawDataUpdateResult.isSuccess(pngResult)) {
-               imageFormat = 'png';
-               tileHashes.set(tile.id, tile.hash);
-               continue;
-            }
-            const grayResult = await sendTile(tile, 'gray4');
-            if (ImageRawDataUpdateResult.isSuccess(grayResult)) {
-               imageFormat = 'gray4';
-               tileHashes.set(tile.id, tile.hash);
-               continue;
-            }
-            imageFallback = true;
-            tileHashes.clear();
-            return showText(frame);
-         }
-
-         const res = await sendTile(tile, imageFormat, preEncoded.get(tile.id));
-         if (ImageRawDataUpdateResult.isSuccess(res)) {
-            tileHashes.set(tile.id, tile.hash);
-            continue;
-         }
-
-         if (isImageFormatError(res)) {
-            const alt: ImageFormat = imageFormat === 'png' ? 'gray4' : 'png';
-            const altRes = await sendTile(tile, alt);
-            if (ImageRawDataUpdateResult.isSuccess(altRes)) {
-               imageFormat = alt;
-               tileHashes.set(tile.id, tile.hash);
-               continue;
-            }
-            imageFallback = true;
-            tileHashes.clear();
-            return showText(frame);
-         }
-
-         const retry = await sendTile(tile, imageFormat, preEncoded.get(tile.id));
-         if (ImageRawDataUpdateResult.isSuccess(retry)) {
-            tileHashes.set(tile.id, tile.hash);
-            continue;
-         }
-         tileHashes.delete(tile.id);
-         return false;
-      }
-
-      return true;
+   function commitState(spec: PageLayout) {
+      activeTopology = spec.topology;
+      activeReview = spec.review;
+      activeListSig = listSignature(spec);
+      activeMenuSig = menuSignature(spec);
+      activeImageSig = imageSignature(spec);
+      rendered = new Map(spec.containers.map(c => [c.id, c.content]));
    }
 
    return {
+      async waitForIdle() {
+         await inFlightBle;
+      },
+      setAudioActive(active: boolean) {
+         audioActive = active;
+      },
       async snapshot() {
          const info = await bridge.getDeviceInfo();
          if (!info || !info.sn) return null;
@@ -277,91 +264,309 @@ export function display(bridge: EvenAppBridge, tileRenderer?: HudTileRenderer | 
             ? device(info.status, 'glasses')
             : null;
       },
-      async start() {
-         // Start directly in 4-tile image topology when supported to avoid an extra
-         // ~1s startup rebuildPageContainer cycle before the first HUD frame.
-         if (!imageFallback && typeof bridge.updateImageRawData === 'function' && resolveSurface()) {
-            const imgStart = new CreateStartUpPageContainer(toImagePageContainers());
-            const imgOk = await bridge.createStartUpPageContainer(imgStart) === StartUpPageCreateResult.success;
-            if (imgOk) {
-               activeTopology = 'image';
-               activeReview = false;
-               rendered.clear();
-               tileHashes.clear();
-               return true;
-            }
-         }
-         const initial = layout(null);
-         const blank = new CreateStartUpPageContainer(toPageContainers(initial));
-         const ok = await bridge.createStartUpPageContainer(blank) === StartUpPageCreateResult.success;
+      async start(initialFrame: Frame | null = null) {
+         const initial = layout(initialFrame);
+         const startup = new CreateStartUpPageContainer(toPageContainers(initial));
+         const gen = ++pageGeneration;
+         const ok = await trackBle(() => bridge.createStartUpPageContainer(startup)) === StartUpPageCreateResult.success;
          if (ok) {
-            activeTopology = initial.topology;
-            activeReview = initial.review;
-            rendered = new Map(initial.containers.map(c => [c.id, c.content]));
-            tileHashes.clear();
+            commitState(initial);
+            scheduleIconUpload(initial, gen);
          }
          return ok;
       },
-      async show(frame) {
-         if (!frame || frame.mode === 'idle') {
-            tileHashes.clear();
-            return showText(frame);
+      async show(frame: Frame | null) {
+         const next = layout(frame);
+         const nextListSig = listSignature(next);
+         const nextMenuSig = menuSignature(next);
+         const nextImageSig = imageSignature(next);
+
+         // Wear-off / idle blank ALWAYS preempts pending icon uploads and BLE audio suppression.
+         if (next.topology === 'blank') {
+            pageGeneration++;
+            const page = new RebuildPageContainer(toPageContainers(next));
+            const ok = await trackBle(() => bridge.rebuildPageContainer(page)).catch(() => false);
+            if (!ok) return false;
+            commitState(next);
+            return true;
          }
-         if (frame.hud && !imageFallback && typeof bridge.updateImageRawData === 'function') {
-            return showImage(frame);
+
+         const sameStructure = next.topology === activeTopology &&
+            next.review === activeReview &&
+            nextListSig === activeListSig &&
+            nextMenuSig === activeMenuSig &&
+            nextImageSig === activeImageSig;
+
+         if (sameStructure) {
+            for (const c of next.containers) {
+               if (rendered.get(c.id) === c.content) continue;
+               const sendUpgrade = () => trackBle(() => bridge.textContainerUpgrade(new TextContainerUpgrade({
+                  containerID: c.id,
+                  containerName: c.name,
+                  content: c.content,
+               }))).catch(() => false);
+               const ok = (await sendUpgrade()) || (await sendUpgrade());
+               if (!ok) {
+                  rendered.delete(c.id);
+                  return false;
+               }
+               rendered.set(c.id, c.content);
+            }
+            return true;
          }
-         return showText(frame);
+
+         // During active G2 PTT mic capture, suppress heavy non-blank page rebuilds to keep BLE clean.
+         if (audioActive) {
+            return true;
+         }
+
+         const gen = ++pageGeneration;
+         const page = new RebuildPageContainer(toPageContainers(next));
+         const ok = await trackBle(() => bridge.rebuildPageContainer(page)).catch(() => false);
+         if (!ok) return false;
+         commitState(next);
+         scheduleIconUpload(next, gen);
+         return true;
       },
       exit() {
+         pageGeneration++;
          void bridge.shutDownPageContainer(1).catch(() => false);
       },
    };
 }
 
-const CAPTURE_IDS = new Set([2, IMAGE_CAPTURE_ID]);
-const CAPTURE_NAMES = new Set(['body', 'left', 'capture']);
+export type LifecycleCallbacks = {
+   overlay(open: boolean): void;
+   background(bg: boolean): void;
+};
 
-export function handleEvent(event: EvenHubEvent, lens: Lens, foreground: (active: boolean) => void) {
-   if (event.sysEvent) {
-      const source = mapSource(event.sysEvent.eventSource);
-      if (source === 'ring') lens.noteRing();
-      // Protobuf may omit zero only inside an existing tap envelope.
-      switch (event.sysEvent.eventType ?? Event.CLICK_EVENT) {
-         case Event.FOREGROUND_EXIT_EVENT:
-         case Event.SYSTEM_EXIT_EVENT:
-         case Event.ABNORMAL_EXIT_EVENT: return foreground(false);
-         case Event.FOREGROUND_ENTER_EVENT: return foreground(true);
-         case Event.CLICK_EVENT: return void lens.input('select', source, null);
-         case Event.DOUBLE_CLICK_EVENT: return void lens.input('double', source, null);
-         case Event.LONG_PRESS_EVENT: return void lens.input('hold_start', source, null);
-         case Event.LONG_PRESS_RELEASE_EVENT: return void lens.input('hold_end', source, null);
+export type EventDedupState = {
+   lastEnvelope: 'list' | 'sys' | 'text' | 'menu' | null;
+   lastAction: LensAction | null;
+   lastTs: number;
+};
+
+export function createEventDedupState(): EventDedupState {
+   return { lastEnvelope: null, lastAction: null, lastTs: -Infinity };
+}
+
+export type HandleEventOptions = {
+   trace?: TraceRingBuffer;
+   dedup?: EventDedupState;
+   now?: () => number;
+};
+
+const CROSS_ENVELOPE_DEDUP_MS = 50;
+
+function hasServiceSysPayload(event: EvenHubEvent): string | null {
+   const sys = event.sysEvent;
+   if (!sys) return null;
+   const raw = event.jsonData ?? {};
+   if (sys.imuData !== undefined && sys.imuData !== null) return 'imu_payload';
+   if (raw.imuData !== undefined && raw.imuData !== null) return 'imu_payload';
+   if (raw.IMU_Data !== undefined && raw.IMU_Data !== null) return 'imu_payload';
+   if (sys.eventType === Event.IMU_DATA_REPORT) return 'imu_report';
+   // Only filter systemExitReasonCode / service keys when eventType is omitted so
+   // explicit SYSTEM_EXIT_EVENT / ABNORMAL_EXIT_EVENT still trigger teardown!
+   if (sys.eventType === undefined) {
+      if (sys.systemExitReasonCode !== undefined ||
+         raw.systemExitReasonCode !== undefined ||
+         raw.SystemExitReasonCode !== undefined) {
+         return 'system_exit_reason_payload';
       }
+      if (raw.heartbeat !== undefined || raw.servicePayload !== undefined || raw.batteryLevel !== undefined) {
+         return 'service_payload';
+      }
+   }
+   return null;
+}
+
+function isValidMenuId(id: unknown): id is number {
+   return typeof id === 'number' && Number.isSafeInteger(id) && id >= 1 && id <= 7;
+}
+
+export function handleEvent(
+   event: EvenHubEvent,
+   lens: Lens,
+   lifecycle: LifecycleCallbacks | ((active: boolean) => void),
+   options: HandleEventOptions = {},
+) {
+   const cb: LifecycleCallbacks = typeof lifecycle === 'function'
+      ? {
+         overlay: open => lens.overlay(open),
+         background: bg => lifecycle(!bg),
+      }
+      : lifecycle;
+   const trace = options.trace;
+   const dedup = options.dedup;
+   const now = options.now ?? (() =>
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+         ? performance.now()
+         : Date.now());
+
+   const recordRaw = (
+      rawEnvelope: 'sys' | 'text' | 'list' | 'menu' | 'audio',
+      eventType: string | number | null,
+      source: InputSource | 'system',
+      cid: number | null,
+      dropReason: string | null,
+   ) => {
+      trace?.record({
+         rawEnvelope,
+         eventType,
+         source,
+         cid,
+         stateFlags: lens.stateFlags(),
+         screen: lens.activeScreen(),
+         dropReason,
+         resultStatus: dropReason ? 'dropped' : 'routed',
+      });
+   };
+
+   // 0. Audio PCM stream (M3.1 G2 PTT)
+   if (event.audioEvent) {
+      lens.handleAudioEvent(event.audioEvent);
       return;
    }
+
+   // 1. Contextual OS menu selection (IDs 1..7; 0 is reserved/invalid)
    if (event.menuItemClickEvent) {
-      const index = typeof event.menuItemClickEvent.itemID === 'number'
-         ? event.menuItemClickEvent.itemID
-         : null;
-      return void lens.input('menu', 'unknown', index);
+      const id = event.menuItemClickEvent.itemID;
+      if (!isValidMenuId(id)) {
+         recordRaw('menu', typeof id === 'number' ? id : null, 'unknown', null, 'invalid_menu_id');
+         return;
+      }
+      recordRaw('menu', id, 'unknown', null, null);
+      if (dedup) {
+         dedup.lastEnvelope = 'menu';
+         dedup.lastAction = 'menu';
+         dedup.lastTs = now();
+      }
+      void lens.input('menu', 'unknown', id);
+      return;
    }
+
+   // 2. Native ListContainer event (highest interaction priority; recovers omitted 0 for both eventType and currentSelectItemIndex)
    if (event.listEvent) {
       const list = event.listEvent;
-      const index = typeof list.currentSelectItemIndex === 'number'
-         ? list.currentSelectItemIndex
-         : null;
-      switch (list.eventType ?? Event.CLICK_EVENT) {
-         case Event.CLICK_EVENT: return void lens.input('select', 'unknown', index);
-         case Event.DOUBLE_CLICK_EVENT: return void lens.input('double', 'unknown', index);
-         case Event.SCROLL_TOP_EVENT: return void lens.input('up', 'unknown', index);
-         case Event.SCROLL_BOTTOM_EVENT: return void lens.input('down', 'unknown', index);
+      // Step 2 & 3: prefer explicit eventType, else recover protobuf omitted 0 (CLICK_EVENT),
+      // and recover protobuf omitted 0 on currentSelectItemIndex!
+      const eventType = list.eventType ?? Event.CLICK_EVENT;
+      const index = typeof list.currentSelectItemIndex === 'number' && Number.isSafeInteger(list.currentSelectItemIndex)
+         ? Math.max(0, list.currentSelectItemIndex)
+         : 0;
+      const cid = list.containerID ?? null;
+      let action: LensAction | null = null;
+      switch (eventType) {
+         case Event.CLICK_EVENT: action = 'select'; break;
+         case Event.DOUBLE_CLICK_EVENT: action = 'double'; break;
+         case Event.SCROLL_TOP_EVENT: action = 'up'; break;
+         case Event.SCROLL_BOTTOM_EVENT: action = 'down'; break;
       }
+      if (!action) {
+         recordRaw('list', eventType, 'unknown', cid, 'unsupported_list_event');
+         return;
+      }
+      recordRaw('list', eventType, 'unknown', cid, null);
+      if (dedup) {
+         dedup.lastEnvelope = 'list';
+         dedup.lastAction = action;
+         dedup.lastTs = now();
+      }
+      void lens.input(action, 'unknown', index);
       return;
    }
+
+   // 3. System event — strict 3-step protobuf default-zero guard
+   if (event.sysEvent) {
+      const sys = event.sysEvent;
+      const source = mapSource(sys.eventSource);
+      if (source === 'ring') lens.noteRing();
+
+      // Step 1: Filter IMU, systemExitReasonCode (without explicit exit type), and service payloads FIRST!
+      const serviceDrop = hasServiceSysPayload(event);
+      if (serviceDrop !== null) {
+         recordRaw('sys', sys.eventType ?? null, source, null, serviceDrop);
+         return;
+      }
+
+      // Step 2 & 3: Prefer explicit eventType; only then recover omitted protobuf 0 as CLICK_EVENT.
+      const eventType = sys.eventType ?? Event.CLICK_EVENT;
+      switch (eventType) {
+         // Official Even Contextual Menu polarity:
+         // FOREGROUND_ENTER_EVENT => OS overlay opened (DO NOT clear page or stop poll)
+         // FOREGROUND_EXIT_EVENT  => OS overlay closed (refresh active frame immediately)
+         case Event.FOREGROUND_ENTER_EVENT:
+            recordRaw('sys', eventType, source, null, null);
+            cb.overlay(true);
+            return;
+         case Event.FOREGROUND_EXIT_EVENT:
+            recordRaw('sys', eventType, source, null, null);
+            cb.overlay(false);
+            return;
+         // Only SYSTEM_EXIT_EVENT / ABNORMAL_EXIT_EVENT set appBackground = true & tear down!
+         case Event.SYSTEM_EXIT_EVENT:
+         case Event.ABNORMAL_EXIT_EVENT:
+            recordRaw('sys', eventType, source, null, null);
+            cb.background(true);
+            return;
+         case Event.IMU_DATA_REPORT:
+            recordRaw('sys', eventType, source, null, 'imu_report');
+            return;
+      }
+
+      let action: LensAction | null = null;
+      switch (eventType) {
+         case Event.CLICK_EVENT: action = 'select'; break;
+         case Event.DOUBLE_CLICK_EVENT: action = 'double'; break;
+         case Event.LONG_PRESS_EVENT: action = 'hold_start'; break;
+         case Event.LONG_PRESS_RELEASE_EVENT: action = 'hold_end'; break;
+         case Event.SCROLL_TOP_EVENT: action = 'up'; break;
+         case Event.SCROLL_BOTTOM_EVENT: action = 'down'; break;
+      }
+      if (!action) {
+         recordRaw('sys', eventType, source, null, 'unsupported_sys_event');
+         return;
+      }
+
+      // Deduplicate firmware echo where ListContainer tap emits both listEvent and a generic sysEvent.
+      const ts = now();
+      if (dedup && dedup.lastEnvelope === 'list' && dedup.lastAction === action &&
+         source === 'unknown' && ts - dedup.lastTs >= 0 && ts - dedup.lastTs < CROSS_ENVELOPE_DEDUP_MS) {
+         recordRaw('sys', eventType, source, null, 'dedup_list_sys');
+         return;
+      }
+      if (dedup) {
+         dedup.lastEnvelope = 'sys';
+         dedup.lastAction = action;
+         dedup.lastTs = ts;
+      }
+      recordRaw('sys', eventType, source, null, null);
+      void lens.input(action, source, null);
+      return;
+   }
+
+   // 4. Text container event (capture allowlist dynamically includes blank id=1 name='tern')
    const text = event.textEvent;
-   if (!text || (text.containerID != null && !CAPTURE_IDS.has(text.containerID)) ||
-      (text.containerName && !CAPTURE_NAMES.has(text.containerName))) return;
-   if (text.eventType === Event.SCROLL_TOP_EVENT) void lens.input('up', 'unknown', null);
-   if (text.eventType === Event.SCROLL_BOTTOM_EVENT) void lens.input('down', 'unknown', null);
+   if (!text) return;
+   const cid = text.containerID ?? null;
+   const cname = text.containerName ?? null;
+   const allowBlank = cid === 1 && cname === 'tern';
+   const allowImageCap = cid === IMAGE_CAPTURE_ID && (!cname || cname === 'capture');
+   if (!allowBlank && !allowImageCap && !lens.isCaptureContainer(cid, cname)) {
+      recordRaw('text', text.eventType ?? null, 'unknown', cid, 'non_capture_container');
+      return;
+   }
+   if (text.eventType === Event.SCROLL_TOP_EVENT) {
+      recordRaw('text', text.eventType, 'unknown', cid, null);
+      void lens.input('up', 'unknown', null);
+   } else if (text.eventType === Event.SCROLL_BOTTOM_EVENT) {
+      recordRaw('text', text.eventType, 'unknown', cid, null);
+      void lens.input('down', 'unknown', null);
+   } else {
+      // Per official Even Device APIs, text taps arrive via sysEvent; ignore text CLICK_EVENT to prevent double-fire.
+      recordRaw('text', text.eventType ?? null, 'unknown', cid, 'text_non_scroll_ignored');
+   }
 }
 
 export type PollTimers = {
@@ -369,19 +574,26 @@ export type PollTimers = {
    clearTimeout(id: ReturnType<typeof setTimeout>): void;
 };
 
+export type ObserveBridge = Pick<EvenAppBridge, 'onEvenHubEvent' | 'onDeviceStatusChanged'> &
+   Partial<Pick<EvenAppBridge, 'onLaunchSource'>>;
+
 export function observe(
-   bridge: Pick<EvenAppBridge, 'onEvenHubEvent' | 'onDeviceStatusChanged'>, lens: Lens,
-   phone: EventTarget = document, page: EventTarget = window,
+   bridge: ObserveBridge,
+   lens: Lens,
+   phone: EventTarget = document,
+   page: EventTarget = window,
    timers: PollTimers = {
       setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
       clearTimeout: id => globalThis.clearTimeout(id),
    },
+   trace?: TraceRingBuffer,
 ) {
-   let foreground = true;
+   let appBackground = false;
    let hidden = false;
    let stopped = false;
    let timer: ReturnType<typeof setTimeout> | null = null;
    let scheduledMs = 0;
+   const dedup = createEventDedupState();
 
    const cancelTimer = () => {
       if (timer !== null) {
@@ -393,7 +605,8 @@ export function observe(
 
    const schedule = (force = false) => {
       if (stopped) return;
-      if (!foreground || hidden) {
+      // Only appBackground or pagehide stops polling — osOverlayOpen NEVER stops polling!
+      if (appBackground || hidden) {
          cancelTimer();
          return;
       }
@@ -410,29 +623,45 @@ export function observe(
       }, nextMs);
    };
 
-   // A hidden phone screen is not an exit from the glasses. Continue
-   // validating fresh wear/frame data for as long as Android runs us.
-   // Only the SDK lifecycle or an actual page departure ends projection.
    const visibility = () => {
-      lens.visible(foreground && !hidden);
+      lens.visible(!appBackground && !hidden);
       schedule();
    };
+
    lens.onPollIntervalChange(() => schedule());
-   const offEvent = bridge.onEvenHubEvent(event => handleEvent(event, lens, active => {
-      foreground = active;
-      visibility();
-   }));
+
+   const offLaunch = bridge.onLaunchSource?.(source => {
+      lens.setLaunchSource(source);
+   });
+
+   const offEvent = bridge.onEvenHubEvent(event => handleEvent(
+      event,
+      lens,
+      {
+         overlay: open => {
+            lens.overlay(open);
+            schedule(!open);
+         },
+         background: bg => {
+            appBackground = bg;
+            visibility();
+         },
+      },
+      { ...(trace ? { trace } : {}), dedup },
+   ));
+
    const offStatus = bridge.onDeviceStatusChanged(status => {
       const dev = device(status);
       const wasIdle = lens.pollIntervalMs() > ACTIVE_POLL_MS;
       lens.changed(dev);
-      if (dev.wear === 'worn' && wasIdle && foreground && !hidden) {
+      if (dev.wear === 'worn' && wasIdle && !appBackground && !hidden) {
          lens.tick();
          schedule(true);
       } else {
          schedule();
       }
    });
+
    const onVisibility = () => {
       lens.tick();
       schedule();
@@ -443,10 +672,12 @@ export function observe(
    page.addEventListener('pagehide', onPageHide);
    page.addEventListener('pageshow', onPageShow);
    visibility();
+
    return () => {
       stopped = true;
       cancelTimer();
       lens.onPollIntervalChange(null);
+      offLaunch?.();
       offEvent?.();
       offStatus?.();
       phone.removeEventListener('visibilitychange', onVisibility);
@@ -454,3 +685,5 @@ export function observe(
       page.removeEventListener('pageshow', onPageShow);
    };
 }
+
+export { resolveScreen };

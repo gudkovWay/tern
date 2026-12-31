@@ -2,6 +2,8 @@ import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
 import { display, observe } from './even';
 import { applyCanvasMirror, Lens } from './lens';
 import { companion, HttpError, pair, TOKEN, WIDGET, type Frame, type Status, type Wear } from './protocol';
+import { G2PttController } from './ptt';
+import { exposeWindowTrace, TraceRingBuffer } from './trace';
 
 const pairCard = document.querySelector<HTMLElement>('#pair-card')!;
 const pairStatus = document.querySelector<HTMLElement>('#pair-status')!;
@@ -54,8 +56,8 @@ let lastStatus: Status = { wear: 'unknown', ready: false, seen: 0, battery: null
 let lastFresh = false;
 let lastFrame: Frame | null = null;
 
-function t(pair: readonly [string, string]): string {
-   return pair[english ? 1 : 0];
+function t(pairText: readonly [string, string]): string {
+   return pairText[english ? 1 : 0];
 }
 
 function setPairStatus(key: keyof typeof messages, kind = '') {
@@ -124,6 +126,9 @@ code.addEventListener('input', () => {
 });
 
 async function start() {
+   const trace = new TraceRingBuffer();
+   exposeWindowTrace(trace, window as unknown as Record<string, unknown>);
+
    const bridge = await waitForEvenAppBridge();
 
    function report(status: Status, fresh: boolean, frame: Frame | null) {
@@ -141,17 +146,33 @@ async function start() {
       return results.every(result => result.status === 'fulfilled' && result.value);
    }
 
-   // Native-first glasses rendering (instant atomic text containers, zero 4-tile BLE lag);
-   // phone WebView keeps the full graphical mirror via applyCanvasMirror().
-   const lens = new Lens(display(bridge, null), () => {
-      showUnpaired('expired', 'error', true);
-      submit.disabled = true;
-      void clearCredentials()
-         .then(ok => { if (!ok) setPairStatus('failed', 'error'); })
-         .finally(() => { submit.disabled = false; });
-   }, report);
+   // Astra v3 §5 Hybrid Native-First driver (instant native containers + async 24x24 terminal.png)
+   // with 1:1 Phone Mirror parity via applyCanvasMirror() and M3.1 G2 PTT support.
+   const page = display(bridge, { trace });
+   const ptt = new G2PttController(
+      bridge,
+      {
+         waitForIdle: () => page.waitForIdle ? page.waitForIdle() : Promise.resolve(),
+         setAudioActive: active => page.setAudioActive?.(active),
+      },
+      trace,
+   );
 
-   observe(bridge, lens);
+   const lens = new Lens(
+      page,
+      () => {
+         showUnpaired('expired', 'error', true);
+         submit.disabled = true;
+         void clearCredentials()
+            .then(ok => { if (!ok) setPairStatus('failed', 'error'); })
+            .finally(() => { submit.disabled = false; });
+      },
+      report,
+      Date.now,
+      { trace, ptt, bridgeReady: true },
+   );
+
+   observe(bridge, lens, document, window, undefined, trace);
 
    function connect(token: string) {
       paired = true;

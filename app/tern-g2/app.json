@@ -13,6 +13,10 @@
          "whitelist": [
             "http://127.0.0.1:47621"
          ]
+      },
+      {
+         "name": "g2-microphone",
+         "desc": "Голосовые ответы и поручения Carly с микрофона Even G2"
       }
    ],
    "supported_languages": [

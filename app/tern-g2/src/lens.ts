@@ -1,6 +1,13 @@
+import type { AudioEventPayload, LaunchSource } from '@evenrealities/even_hub_sdk';
 import { getTextWidth } from '@evenrealities/pretext';
 import { renderHudFrame, type HudCanvas2D } from './canvas_hud';
-import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Mode, type Status, type Wear } from './protocol';
+import type { G2PttController, PttContext } from './ptt';
+import {
+   HttpError, type FocusCard, type Frame, type FrameListItem, type Gesture, type GestureMeta,
+   type GestureResponse, type HudSession, type InputSource, type Link, type MenuItemSpec,
+   type Mode, type PluginScreen, type Status, type Wear,
+} from './protocol';
+import type { TraceRingBuffer, TraceStateFlags } from './trace';
 
 export type DeviceKind = 'glasses' | 'ring' | 'unknown';
 export type Device = {
@@ -12,12 +19,14 @@ export type Device = {
 
 export type Page = {
    snapshot(): Promise<Device | null>;
-   start(): Promise<boolean>;
+   start(initialFrame?: Frame | null): Promise<boolean>;
    show(frame: Frame | null): Promise<boolean>;
    exit(): void;
+   waitForIdle?(): Promise<void>;
+   setAudioActive?(active: boolean): void;
 };
 
-export type Topology = 'blank' | 'dashboard' | 'pane' | 'pulse';
+export type Topology = 'blank' | 'home' | 'ayugram' | 'list' | 'question' | 'full' | 'pulse';
 
 export type ContainerSpec = {
    id: number;
@@ -29,118 +38,622 @@ export type ContainerSpec = {
    textColor: number;
    capture: boolean;
    border: boolean;
+   borderWidth: number;
+   borderColor: number;
+   borderRadius: number;
+   paddingLength: number;
    content: string;
+};
+
+export type ListContainerSpec = {
+   id: number;
+   name: string;
+   x: number;
+   y: number;
+   w: number;
+   h: number;
+   capture: boolean;
+   selectBorder: boolean;
+   itemWidth: number;
+   items: FrameListItem[];
+};
+
+export type ImageContainerSpec = {
+   id: number;
+   name: string;
+   x: number;
+   y: number;
+   w: number;
+   h: number;
+   asset: 'terminal';
 };
 
 export type PageLayout = {
    topology: Topology;
+   screen: PluginScreen;
    review: boolean;
    containers: ContainerSpec[];
+   lists: ListContainerSpec[];
+   images: ImageContainerSpec[];
+   menuItems: MenuItemSpec[];
 };
 
 export type LensAction = 'up' | 'down' | 'select' | 'double' | 'hold_start' | 'hold_end' | 'menu';
 
+export const BASE_MENU_ITEMS: readonly MenuItemSpec[] = [
+   { id: 1, name: 'Домой' },
+   { id: 2, name: 'Запросы' },
+   { id: 3, name: 'Сессии' },
+   { id: 4, name: 'Уведомления' },
+   { id: 5, name: 'Carly' },
+];
+
+export const CALL_MENU_ITEMS: readonly MenuItemSpec[] = [
+   ...BASE_MENU_ITEMS,
+   { id: 6, name: 'Микрофон' },
+   { id: 7, name: 'Завершить звонок' },
+];
+
 const FRESH = 3000;
+const HOLD_WATCHDOG_MS = 35_000;
 export const ACTIVE_POLL_MS = 1000;
 export const IDLE_POLL_MS = 5000;
-export const WIDTH = 560;
-export const LEFT_WIDTH = 236;
-export const RIGHT_WIDTH = 314;
-export const REVIEW_INSET = 24; // 2 * (borderWidth:2 + paddingLength:10)
-export const MAX_ROWS = 6;
+export const WIDTH = 544;
+export const FOCUS_CARD_WIDTH = 216;
+export const FOCUS_CARD_INSET = 16; // 2 * (borderWidth:1 + paddingLength:7)
+export const REVIEW_INSET = 28; // 2 * (borderWidth:2 + paddingLength:12)
+export const HOME_LIST_WIDTH = 296;
+export const MAX_ROWS = 4;
 const MAX_PULSE_ROWS = 3;
 
-function sanitize(text: string): string {
-   return text.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ');
+// Strip emoji (> U+FFFF pictographs), variation selectors, ZWJ, PUA Nerd Font glyphs,
+// and control/line-separator characters BEFORE pixel-width calculation so lenses never render tofu (□).
+const TOFU_RE = /[\uFE00-\uFE0F\u200D\u20E3\uE000-\uF8FF\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}\u{1F1E6}-\u{1F1FF}]|\p{Extended_Pictographic}/gu;
+
+export function stripTofu(text: string): string {
+   return text
+      .replace(TOFU_RE, '')
+      .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
+      .replace(/ {2,}/g, ' ')
+      .trim();
 }
 
 // Clamp by pixel width using @evenrealities/pretext without splitting Unicode surrogate pairs.
 export function clampRow(text: string, maxWidth: number, suffix = ''): string {
-   const clean = sanitize(text);
-   if (getTextWidth(clean + suffix) <= maxWidth) return clean + suffix;
+   const clean = stripTofu(text);
+   const cleanSuffix = suffix ? suffix.replace(TOFU_RE, '') : '';
+   if (getTextWidth(clean + cleanSuffix) <= maxWidth) return clean + cleanSuffix;
    const chars = Array.from(clean);
    let lo = 0;
    let hi = chars.length;
    while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if (getTextWidth(chars.slice(0, mid).join('') + '…' + suffix) <= maxWidth) lo = mid;
+      if (getTextWidth(chars.slice(0, mid).join('') + '…' + cleanSuffix) <= maxWidth) lo = mid;
       else hi = mid - 1;
    }
-   const candidate = chars.slice(0, lo).join('') + '…' + suffix;
+   const candidate = chars.slice(0, lo).join('') + '…' + cleanSuffix;
    if (getTextWidth(candidate) <= maxWidth) return candidate;
-   const tail = Array.from('…' + suffix);
+   const tail = Array.from('…' + cleanSuffix);
    let end = tail.length;
    while (end > 0 && getTextWidth(tail.slice(0, end).join('')) > maxWidth) end--;
    return tail.slice(0, end).join('');
 }
 
-function formatHeader(frame: Frame): string {
-   const pageTag = `${frame.page}/${frame.pages}`;
-   const showCounter = frame.pages > 1 && frame.page > 0 && frame.page <= frame.pages && !frame.title.includes(pageTag);
-   return clampRow(frame.title, WIDTH, showCounter ? `  ${pageTag}` : '');
+function formatHeader(title: string, page: number, pages: number, maxWidth = WIDTH): string {
+   const pageTag = `${page}/${pages}`;
+   const cleanTitle = stripTofu(title);
+   const showCounter = pages > 1 && page > 0 && page <= pages && !cleanTitle.includes(pageTag);
+   return clampRow(cleanTitle, maxWidth, showCounter ? `  ${pageTag}` : '');
 }
 
 function formatLines(lines: readonly string[], maxRows: number, maxWidth: number): string {
    return lines.slice(0, maxRows).map(line => clampRow(line, maxWidth)).join('\n');
 }
 
+function isCallActive(frame: Frame | null): boolean {
+   if (!frame) return false;
+   return frame.mode === 'call' || frame.screen === 'call' || frame.audioPolicy?.carlyCallActive === true;
+}
+
+export function resolveMenuItems(frame: Frame | null): MenuItemSpec[] {
+   if (frame?.menuItems && frame.menuItems.length > 0) {
+      const seen = new Set<number>();
+      const valid: MenuItemSpec[] = [];
+      for (const item of frame.menuItems) {
+         if (!Number.isSafeInteger(item.id) || item.id < 1 || seen.has(item.id)) continue;
+         const name = stripTofu(item.name);
+         if (!name || new TextEncoder().encode(name).length > 32) continue;
+         seen.add(item.id);
+         valid.push({ id: item.id, name });
+         if (valid.length >= 10) break;
+      }
+      if (valid.length > 0) return valid;
+   }
+   return (isCallActive(frame) ? CALL_MENU_ITEMS : BASE_MENU_ITEMS).map(m => ({ ...m }));
+}
+
+export function resolveScreen(frame: Frame | null): PluginScreen {
+   if (!frame || frame.mode === 'idle' || frame.screen === 'idle') return 'idle';
+   if (frame.screen) return frame.screen;
+   if (frame.review === true || frame.hud?.kind === 'voice_review') return 'review';
+   if (frame.hud?.kind === 'voice_dictate') return 'dictation';
+   if (frame.hud?.kind === 'thread') return 'thread';
+   if (frame.hud?.kind === 'tree') return 'ayugram';
+   if (frame.mode === 'call' || frame.hud?.kind === 'call') return 'call';
+   if (frame.mode === 'pulse') return 'pulse';
+   if (frame.mode === 'queue' || frame.hud?.kind === 'queue') return 'queue';
+   if (frame.mode === 'telegram') return 'thread';
+   return 'home';
+}
+
+function sessionRank(s: HudSession): number {
+   if (s.status === 'waiting') return 0;
+   if (s.status === 'blocked') return 1;
+   if (s.status === 'working') return 2;
+   const upper = s.state.toUpperCase();
+   if (s.urgent || upper.includes('ЖДЁТ') || upper.includes('WAIT')) return 0;
+   if (upper.includes('БЛОК') || upper.includes('BLOCK')) return 1;
+   return 2;
+}
+
+function visibleSessions(frame: Frame): HudSession[] {
+   const raw = frame.sessions ?? frame.hud?.sessions ?? [];
+   return raw
+      .filter(s => s.origin !== 'agent_spawned')
+      .slice()
+      .sort((a, b) => sessionRank(a) - sessionRank(b));
+}
+
+function formatAgeMinutes(sinceMs?: number): string {
+   if (sinceMs === undefined || !Number.isFinite(sinceMs) || sinceMs <= 0) return '';
+   const mins = Math.max(0, Math.floor((Date.now() - sinceMs) / 60_000));
+   if (mins < 60) return `${mins}м`;
+   return `${Math.floor(mins / 60)}ч`;
+}
+
+function resolveFocusCard(frame: Frame): FocusCard {
+   if (frame.focusCard) return frame.focusCard;
+   const sessions = visibleSessions(frame);
+   const top = sessions[0];
+   if (top) {
+      const rank = sessionRank(top);
+      const status = rank === 0 ? 'ЖДЁТ' : rank === 1 ? 'БЛОК' : 'РАБОТА';
+      const title = stripTofu(top.title ?? top.name);
+      const age = formatAgeMinutes(top.stateSince ?? top.turnStartedAt);
+      const headerParts = [stripTofu(top.harness), title, age].filter(Boolean);
+      const detail = stripTofu(top.activity ?? (rank === 0 ? 'Нужен ответ' : top.state));
+      const hint = frame.audioPolicy?.pttAllowed ? 'Удерж.: Carly' : 'Свайп: выбор';
+      const card: FocusCard = { status, header: headerParts.join(' · '), detail, hint };
+      if (top.id) card.sessionId = top.id;
+      return card;
+   }
+   const waiting = frame.hud?.waitingCount ?? 0;
+   const status = waiting > 0 ? 'ЖДЁТ' : 'тихо';
+   return {
+      status,
+      header: waiting > 0 ? `Запросов: ${waiting}` : 'Нет срочных задач',
+      detail: waiting > 0 ? 'Откройте Запросы' : 'Всё под контролем',
+      hint: frame.audioPolicy?.pttAllowed ? 'Удерж.: Carly' : 'Свайп: выбор',
+   };
+}
+
+function sanitizeHint(hint: string | undefined, fallback: string): string {
+   const clean = hint ? stripTofu(hint) : '';
+   if (!clean || /2×\s*:\s*обн/i.test(clean) || /usdt/i.test(clean)) return fallback;
+   return clean;
+}
+
+function buildHomeListItems(frame: Frame): FrameListItem[] {
+   if (frame.listItems && frame.listItems.length > 0) {
+      return frame.listItems.map(item => ({
+         ...item,
+         label: clampRow(item.label, HOME_LIST_WIDTH - 24),
+      }));
+   }
+   const items: FrameListItem[] = [];
+   const unread = frame.hud?.unreadTotal ?? frame.hud?.chats.reduce((acc, c) => acc + c.count, 0) ?? 0;
+   items.push({
+      id: 'ayugram',
+      targetId: 'ayugram',
+      label: clampRow(unread > 0 ? `AyuGram (${unread})` : 'AyuGram', HOME_LIST_WIDTH - 24),
+   });
+   if (frame.hud?.delivery) {
+      const app = stripTofu(frame.hud.delivery.app) || 'Доставка';
+      items.push({
+         id: 'delivery',
+         targetId: 'delivery',
+         label: clampRow(app, HOME_LIST_WIDTH - 24),
+      });
+   }
+   const waiting = frame.hud?.waitingCount ?? visibleSessions(frame).filter(s => sessionRank(s) === 0).length;
+   items.push({
+      id: 'queue',
+      targetId: 'queue',
+      label: clampRow(waiting > 0 ? `Запросы Tern (${waiting})` : 'Запросы Tern', HOME_LIST_WIDTH - 24),
+   });
+   items.push({
+      id: 'sessions',
+      targetId: 'sessions',
+      label: 'Сессии',
+   });
+   items.push({
+      id: 'carly',
+      targetId: 'carly',
+      label: isCallActive(frame) ? 'Carly · звонок' : 'Carly',
+   });
+   return items;
+}
+
+function buildAyugramListItems(frame: Frame): FrameListItem[] {
+   if (frame.listItems && frame.listItems.length > 0) {
+      return frame.listItems.map(item => ({
+         ...item,
+         label: clampRow(item.label, HOME_LIST_WIDTH - 24),
+      }));
+   }
+   const treeChats = frame.hud?.tree?.chats ?? [];
+   if (treeChats.length > 0) {
+      return treeChats.map(c => ({
+         id: c.id,
+         targetId: c.id,
+         label: clampRow(`${stripTofu(c.name)} (${c.count}) · ${stripTofu(c.age)}`, HOME_LIST_WIDTH - 24),
+      }));
+   }
+   const hudChats = frame.hud?.chats ?? [];
+   if (hudChats.length > 0) {
+      return hudChats.map(c => ({
+         id: c.id,
+         targetId: c.id,
+         label: clampRow(`${stripTofu(c.name)} (${c.count}) · ${stripTofu(c.age)}`, HOME_LIST_WIDTH - 24),
+      }));
+   }
+   return [];
+}
+
+function buildQueueOrSessionListItems(frame: Frame, screen: 'queue' | 'sessions' | 'question'): FrameListItem[] {
+   if (frame.listItems && frame.listItems.length > 0) {
+      return frame.listItems.map(item => ({
+         ...item,
+         label: clampRow(item.label, WIDTH - 24),
+      }));
+   }
+   if (screen === 'sessions') {
+      return visibleSessions(frame).map((s, idx) => {
+         const rank = sessionRank(s);
+         const badge = rank === 0 ? 'ЖДЁТ' : rank === 1 ? 'БЛОК' : 'РАБОТА';
+         const title = stripTofu(s.title ?? s.name);
+         const act = s.activity ? ` · ${stripTofu(s.activity)}` : '';
+         const id = s.id ?? `session-${idx}`;
+         return {
+            id,
+            targetId: id,
+            label: clampRow(`${badge} · ${stripTofu(s.harness)} · ${title}${act}`, WIDTH - 24),
+         };
+      });
+   }
+   return frame.lines
+      .map(l => stripTofu(l).replace(/^[›▸>]\s*/, ''))
+      .filter(Boolean)
+      .map((line, idx) => ({
+         id: `${screen}-${idx}`,
+         targetId: `${screen}-${idx}`,
+         label: clampRow(line, WIDTH - 24),
+      }));
+}
+
+function defaultFooter(screen: PluginScreen, frame: Frame): string {
+   switch (screen) {
+      case 'review': return 'Удерж.: «Устраивает» · 2×: Черновик';
+      case 'dictation': return 'Отпустите для проверки · 2×: Отмена';
+      case 'thread': return frame.hud?.thread?.canReply === false
+         ? 'Только чтение · 2×: Назад'
+         : 'Удерж.: Ответ · 2×: Назад';
+      case 'delivery': return 'Только чтение · 2×: Назад';
+      case 'call': return '1×: Перебить · 2×: Домой · Меню: Отбой';
+      case 'question': return '1×: Ответить · 2×: Назад';
+      case 'sessions':
+      case 'queue': return '1×: Открыть · 2×: Назад';
+      default: return 'Свайп: выбор';
+   }
+}
+
+function buildFullBodyLines(screen: PluginScreen, frame: Frame): string[] {
+   if (frame.lines.length > 0) return frame.lines;
+   if (screen === 'thread' && frame.hud?.thread) {
+      return frame.hud.thread.messages.slice(-MAX_ROWS).map(m => `${m.sender}: ${m.text}`);
+   }
+   if ((screen === 'dictation' || screen === 'review') && frame.hud?.voice) {
+      const text = stripTofu(frame.hud.voice.text);
+      return text ? [text] : [screen === 'dictation' ? 'Говорите…' : 'Нет текста'];
+   }
+   if (screen === 'delivery' && frame.hud?.delivery) {
+      return [frame.hud.delivery.app, frame.hud.delivery.text];
+   }
+   return [];
+}
+
+function buildFullTitle(screen: PluginScreen, frame: Frame): string {
+   const raw = stripTofu(frame.title);
+   if (raw && !/^TERN\s*·\s*HUD$/i.test(raw)) return raw;
+   if (screen === 'thread' && frame.hud?.thread) {
+      return `${stripTofu(frame.hud.thread.app)} · ${stripTofu(frame.hud.thread.chat)}`;
+   }
+   if (screen === 'dictation' && frame.hud?.voice) {
+      return `Ответ для ${stripTofu(frame.hud.voice.chat)}`;
+   }
+   if (screen === 'review' && frame.hud?.voice) {
+      return `Проверка · ${stripTofu(frame.hud.voice.chat)}`;
+   }
+   if (screen === 'delivery' && frame.hud?.delivery) {
+      return stripTofu(frame.hud.delivery.app) || 'Доставка';
+   }
+   if (screen === 'call') return 'Carly';
+   return raw || 'Tern';
+}
+
+function makeTextContainer(
+   id: number,
+   name: string,
+   x: number,
+   y: number,
+   w: number,
+   h: number,
+   textColor: number,
+   capture: boolean,
+   content: string,
+   border?: { width: number; color: number; radius: number; padding: number },
+): ContainerSpec {
+   return {
+      id,
+      name,
+      x,
+      y,
+      w,
+      h,
+      textColor,
+      capture,
+      border: Boolean(border && border.width > 0),
+      borderWidth: border?.width ?? 0,
+      borderColor: border?.color ?? 0,
+      borderRadius: border?.radius ?? 0,
+      paddingLength: border?.padding ?? 0,
+      content,
+   };
+}
+
 export function layout(frame: Frame | null): PageLayout {
-   if (!frame || frame.mode === 'idle') {
+   const menuItems = resolveMenuItems(frame);
+   const screen = resolveScreen(frame);
+
+   if (!frame || screen === 'idle') {
+      const hint = frame?.recoveryHint ? stripTofu(frame.recoveryHint) : '';
+      if (hint) {
+         return {
+            topology: 'pulse',
+            screen: 'idle',
+            review: false,
+            containers: [
+               makeTextContainer(1, 'hdr', 16, 126, WIDTH, 42, 4, false, 'Tern'),
+               makeTextContainer(2, 'body', 16, 176, WIDTH, 100, 3, true, clampRow(hint, WIDTH)),
+            ],
+            lists: [],
+            images: [],
+            menuItems,
+         };
+      }
       return {
          topology: 'blank',
+         screen: 'idle',
          review: false,
-         containers: [{
-            id: 1, name: 'tern', x: 8, y: 126, w: WIDTH, h: 140,
-            textColor: 4, capture: true, border: false, content: '',
-         }],
+         containers: [makeTextContainer(1, 'tern', 8, 126, 560, 140, 4, true, '')],
+         lists: [],
+         images: [],
+         menuItems,
       };
    }
-   const header = formatHeader(frame);
-   if (frame.mode === 'dashboard') {
-      const left = formatLines(frame.lines, MAX_ROWS, LEFT_WIDTH);
-      const right = formatLines(frame.rightLines ?? [], MAX_ROWS, RIGHT_WIDTH);
-      const footer = clampRow(frame.footer ?? '', WIDTH);
-      return {
-         topology: 'dashboard',
-         review: false,
-         containers: [
-            { id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 34, textColor: 3, capture: false, border: false, content: header },
-            { id: 2, name: 'left', x: 8, y: 42, w: LEFT_WIDTH, h: 204, textColor: 4, capture: true, border: false, content: left },
-            { id: 3, name: 'right', x: 254, y: 42, w: RIGHT_WIDTH, h: 204, textColor: 4, capture: false, border: false, content: right },
-            { id: 4, name: 'foot', x: 8, y: 250, w: WIDTH, h: 32, textColor: 2, capture: false, border: false, content: footer },
-         ],
-      };
-   }
-   if (frame.mode === 'pulse') {
+
+   if (screen === 'pulse') {
+      const header = formatHeader(frame.title, frame.page, frame.pages, WIDTH);
       const body = formatLines(frame.lines, MAX_PULSE_ROWS, WIDTH);
       return {
          topology: 'pulse',
+         screen: 'pulse',
          review: false,
          containers: [
-            { id: 1, name: 'hdr', x: 8, y: 126, w: WIDTH, h: 42, textColor: 4, capture: false, border: false, content: header },
-            { id: 2, name: 'body', x: 8, y: 176, w: WIDTH, h: 100, textColor: 3, capture: true, border: false, content: body },
+            makeTextContainer(1, 'hdr', 16, 126, WIDTH, 42, 4, false, header),
+            makeTextContainer(2, 'body', 16, 176, WIDTH, 100, 3, true, body),
          ],
+         lists: [],
+         images: [],
+         menuItems,
       };
    }
-   // 'queue' | 'call' | 'telegram'
-   const review = frame.review === true;
+
+   // Astra v3 §5 Home Action Center (exact 6 containers: 1 Image + 4 Text + 1 List)
+   // and AyuGram split view (left Tern focus + right Native List of active chats).
+   if (screen === 'home' || screen === 'ayugram') {
+      const focus = resolveFocusCard(frame);
+      const listItems = screen === 'home' ? buildHomeListItems(frame) : buildAyugramListItems(frame);
+      // If AyuGram has 0 live chats, render a clean full-width empty state instead of an empty ListContainer.
+      if (screen === 'ayugram' && listItems.length === 0) {
+         return {
+            topology: 'full',
+            screen: 'ayugram',
+            review: false,
+            containers: [
+               makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, 'AyuGram'),
+               makeTextContainer(2, 'body', 16, 80, WIDTH, 112, 4, true, 'Новых сообщений нет'),
+               makeTextContainer(3, 'foot', 16, 232, WIDTH, 28, 2, false, '2×: Назад'),
+            ],
+            lists: [],
+            images: [],
+            menuItems,
+         };
+      }
+
+      const rawStatus = stripTofu(focus.status);
+      const brandRaw = /^Tern(?:\s*·|\s|$)/i.test(rawStatus)
+         ? rawStatus
+         : `Tern · ${rawStatus || 'тихо'}`;
+      const brandText = clampRow(brandRaw, 176);
+      const focusInnerW = FOCUS_CARD_WIDTH - FOCUS_CARD_INSET;
+      const focusContent = [
+         clampRow(focus.header, focusInnerW),
+         clampRow(focus.detail, focusInnerW),
+      ].join('\n');
+      const hintText = clampRow(
+         sanitizeHint(
+            screen === 'ayugram' ? '1×: Открыть · 2×: Назад' : (focus.hint ?? frame.footer),
+            screen === 'ayugram' ? '2×: Назад' : 'Свайп: выбор',
+         ),
+         FOCUS_CARD_WIDTH,
+      );
+      const rightHdr = clampRow(screen === 'ayugram' ? 'AyuGram' : 'Входящие', HOME_LIST_WIDTH);
+
+      return {
+         topology: screen,
+         screen,
+         review: false,
+         images: [{
+            id: 1,
+            name: 'terminal',
+            x: 16,
+            y: 26,
+            w: 24,
+            h: 24,
+            asset: 'terminal',
+         }],
+         containers: [
+            makeTextContainer(2, 'brand', 52, 24, 176, 28, 4, false, brandText),
+            makeTextContainer(3, 'focus', 16, 76, FOCUS_CARD_WIDTH, 72, 4, false, focusContent, {
+               width: 1,
+               color: 7,
+               radius: 7,
+               padding: 7,
+            }),
+            makeTextContainer(4, 'hint', 16, 212, FOCUS_CARD_WIDTH, 28, 2, false, hintText),
+            makeTextContainer(5, 'inbox_hdr', 264, 24, HOME_LIST_WIDTH, 28, 3, false, rightHdr),
+         ],
+         lists: [{
+            id: 6,
+            name: 'inbox',
+            x: 264,
+            y: 76,
+            w: HOME_LIST_WIDTH,
+            h: 168,
+            capture: true,
+            selectBorder: true,
+            itemWidth: HOME_LIST_WIDTH - 8,
+            items: listItems,
+         }],
+         menuItems,
+      };
+   }
+
+   // Native ListContainer screens: Question (prompt + options list), Queue (Запросы Tern), Sessions (Сессии).
+   if (screen === 'question') {
+      const options = buildQueueOrSessionListItems(frame, 'question');
+      if (options.length > 0) {
+         const header = formatHeader(frame.title || 'Вопрос', frame.page, frame.pages, WIDTH);
+         const promptText = formatLines(frame.lines, 2, WIDTH);
+         const footer = clampRow(sanitizeHint(frame.footer, defaultFooter('question', frame)), WIDTH);
+         return {
+            topology: 'question',
+            screen: 'question',
+            review: false,
+            images: [],
+            containers: [
+               makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, header),
+               makeTextContainer(2, 'prompt', 16, 60, WIDTH, 60, 4, false, promptText),
+               makeTextContainer(4, 'foot', 16, 232, WIDTH, 28, 2, false, footer),
+            ],
+            lists: [{
+               id: 3,
+               name: 'options',
+               x: 16,
+               y: 128,
+               w: WIDTH,
+               h: 96,
+               capture: true,
+               selectBorder: true,
+               itemWidth: WIDTH - 8,
+               items: options,
+            }],
+            menuItems,
+         };
+      }
+   }
+
+   if (screen === 'queue' || screen === 'sessions') {
+      const items = buildQueueOrSessionListItems(frame, screen);
+      if (items.length > 0) {
+         const title = frame.title || (screen === 'queue' ? 'Запросы Tern' : 'Сессии');
+         const header = formatHeader(title, frame.page, frame.pages, WIDTH);
+         const footer = clampRow(sanitizeHint(frame.footer, defaultFooter(screen, frame)), WIDTH);
+         return {
+            topology: 'list',
+            screen,
+            review: false,
+            images: [],
+            containers: [
+               makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, header),
+               makeTextContainer(3, 'foot', 16, 232, WIDTH, 28, 2, false, footer),
+            ],
+            lists: [{
+               id: 2,
+               name: 'list',
+               x: 16,
+               y: 68,
+               w: WIDTH,
+               h: 152,
+               capture: true,
+               selectBorder: true,
+               itemWidth: WIDTH - 8,
+               items,
+            }],
+            menuItems,
+         };
+      }
+   }
+
+   // Full-width 576x288 layouts (left panel REMOVED): Thread, Dictation, Review, Delivery, Carly Call, empty fallback.
+   const review = screen === 'review' || frame.review === true;
+   const header = formatHeader(buildFullTitle(screen, frame), frame.page, frame.pages, WIDTH);
    const bodyWidth = review ? WIDTH - REVIEW_INSET : WIDTH;
-   const body = formatLines(frame.lines, MAX_ROWS, bodyWidth);
-   const footer = clampRow(frame.footer ?? '', WIDTH);
+   const bodyLines = buildFullBodyLines(screen, frame);
+   const body = formatLines(bodyLines, MAX_ROWS, bodyWidth);
+   const footerText = clampRow(sanitizeHint(frame.footer, defaultFooter(screen, frame)), WIDTH);
+
    return {
-      topology: 'pane',
+      topology: 'full',
+      screen,
       review,
+      images: [],
+      lists: [],
       containers: [
-         { id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 36, textColor: 3, capture: false, border: false, content: header },
-         { id: 2, name: 'body', x: 8, y: 46, w: WIDTH, h: 196, textColor: 4, capture: true, border: review, content: body },
-         { id: 3, name: 'foot', x: 8, y: 248, w: WIDTH, h: 34, textColor: 2, capture: false, border: false, content: footer },
+         makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, header),
+         makeTextContainer(
+            2,
+            'body',
+            16,
+            80,
+            WIDTH,
+            112,
+            4,
+            true,
+            body,
+            review ? { width: 2, color: 12, radius: 8, padding: 12 } : undefined,
+         ),
+         makeTextContainer(3, 'foot', 16, 232, WIDTH, 28, review ? 3 : 2, false, footerText),
       ],
+      menuItems,
    };
 }
 
 export type MirrorState = {
    active: boolean;
    mode: Mode;
+   screen: PluginScreen;
    topology: Topology;
    review: boolean;
    dual: boolean;
@@ -149,6 +662,7 @@ export type MirrorState = {
    right: string;
    footer: string;
    showFooter: boolean;
+   listItems: string[];
 };
 
 export function mirrorState(frame: Frame | null): MirrorState {
@@ -157,6 +671,7 @@ export function mirrorState(frame: Frame | null): MirrorState {
       return {
          active: false,
          mode: 'idle',
+         screen: 'idle',
          topology: 'blank',
          review: false,
          dual: false,
@@ -165,21 +680,41 @@ export function mirrorState(frame: Frame | null): MirrorState {
          right: '',
          footer: '',
          showFooter: false,
+         listItems: [],
       };
    }
    const byName = new Map(spec.containers.map(c => [c.name, c.content]));
-   const dual = spec.topology === 'dashboard';
+   const listItems = spec.lists[0]?.items.map(i => i.label) ?? [];
+   const dual = spec.topology === 'home' || spec.topology === 'ayugram';
+   if (dual) {
+      return {
+         active: true,
+         mode: frame.mode,
+         screen: spec.screen,
+         topology: spec.topology,
+         review: false,
+         dual: true,
+         header: byName.get('brand') ?? '',
+         left: byName.get('focus') ?? '',
+         right: listItems.join('\n'),
+         footer: byName.get('hint') ?? '',
+         showFooter: true,
+         listItems,
+      };
+   }
    return {
       active: true,
       mode: frame.mode,
+      screen: spec.screen,
       topology: spec.topology,
       review: spec.review,
-      dual,
+      dual: false,
       header: byName.get('hdr') ?? '',
-      left: byName.get(dual ? 'left' : 'body') ?? '',
-      right: dual ? (byName.get('right') ?? '') : '',
+      left: byName.get('body') ?? byName.get('prompt') ?? listItems.join('\n'),
+      right: '',
       footer: byName.get('foot') ?? '',
       showFooter: spec.topology !== 'pulse',
+      listItems,
    };
 }
 
@@ -194,10 +729,10 @@ export type CanvasMirrorElements = {
 
 export function applyCanvasMirror(els: CanvasMirrorElements, frame: Frame | null): MirrorState {
    const state = mirrorState(frame);
-   const isReview = state.review || frame?.hud?.kind === 'voice_review';
    els.screen.dataset.mode = state.mode;
+   els.screen.dataset.screen = state.screen;
    els.screen.dataset.topology = state.topology;
-   els.screen.dataset.review = isReview ? 'true' : 'false';
+   els.screen.dataset.review = state.review ? 'true' : 'false';
    els.screen.dataset.hud = frame?.hud?.kind ?? '';
    els.empty.hidden = state.active;
    els.canvas.hidden = !state.active;
@@ -219,6 +754,7 @@ export type MirrorElements = {
 export function applyMirror(els: MirrorElements, frame: Frame | null): MirrorState {
    const state = mirrorState(frame);
    els.screen.dataset.mode = state.mode;
+   els.screen.dataset.screen = state.screen;
    els.screen.dataset.topology = state.topology;
    els.screen.dataset.review = state.review ? 'true' : 'false';
    els.empty.hidden = state.active;
@@ -241,6 +777,27 @@ export function applyMirror(els: MirrorElements, frame: Frame | null): MirrorSta
    return state;
 }
 
+type ActiveHold = {
+   holdId: string;
+   source: InputSource;
+   targetId: string | null;
+   startedAt: number;
+   pttStarted: boolean;
+};
+
+type PendingHoldEnd = {
+   holdId: string | null;
+   source: InputSource;
+   index: number | null;
+   targetId: string | null;
+};
+
+export type LensOptions = {
+   trace?: TraceRingBuffer;
+   ptt?: G2PttController;
+   bridgeReady?: boolean;
+};
+
 export class Lens {
    private glassesSn = '';
    private ringSn = '';
@@ -250,27 +807,148 @@ export class Lens {
    private ring = false;
    private sampledAt = -Infinity;
    private confirmedAt = -Infinity;
-   private started = false;
-   private attempted = false;
+
+   // Explicit M0.1 split state machine flags.
+   private pageMounted = false;
+   private osOverlayOpen = false;
+   private appBackground = false;
+   private bridgeReady = true;
+   private starting = false;
+
+   private launchSource: LaunchSource | null = null;
+   private launchPending = false;
    private link: Link | null = null;
    private epoch = 0;
    private request = 0;
    private highest = -1;
    private shown: Frame | null = null;
+   private shownLayout: PageLayout | null = null;
    private pendingFrame: Frame | null = null;
    private writing = false;
    private clearing = false;
    private acting = false;
-   private pendingRelease: { source: InputSource; index: number | null } | null = null;
+
+   private cmdSeq = 0;
+   private holdSeq = 0;
+   private activeHold: ActiveHold | null = null;
+   private pendingHoldEnd: PendingHoldEnd | null = null;
+   private holdWatchdog: ReturnType<typeof setTimeout> | null = null;
+
    private pollListener: ((ms: number) => void) | null = null;
    private lastPollMs = IDLE_POLL_MS;
+   private readonly trace?: TraceRingBuffer;
+   private readonly ptt?: G2PttController;
 
    constructor(
       private page: Page,
       private expired: () => void,
       private report: (status: Status, fresh: boolean, frame: Frame | null) => void,
       private now = Date.now,
-   ) {}
+      options: LensOptions = {},
+   ) {
+      if (options.trace) this.trace = options.trace;
+      if (options.ptt) this.ptt = options.ptt;
+      if (options.bridgeReady !== undefined) this.bridgeReady = options.bridgeReady;
+   }
+
+   stateFlags(): TraceStateFlags {
+      return {
+         mounted: this.pageMounted,
+         overlay: this.osOverlayOpen,
+         bg: this.appBackground,
+         worn: this.wear === 'worn',
+         bridgeReady: this.bridgeReady,
+         writing: this.writing,
+         acting: this.acting,
+      };
+   }
+
+   setBridgeReady(ready: boolean) {
+      this.bridgeReady = ready;
+      this.recordLifecycle('bridge_ready', ready ? 'ready' : 'not_ready');
+      this.update();
+   }
+
+   setLaunchSource(source: LaunchSource) {
+      this.launchSource = source;
+      this.launchPending = true;
+      this.recordLifecycle('launch_source', source);
+      if (this.link && !this.appBackground) {
+         void this.poll();
+      }
+   }
+
+   getLaunchSource(): LaunchSource | null {
+      return this.launchSource;
+   }
+
+   activeScreen(): PluginScreen {
+      return resolveScreen(this.shown);
+   }
+
+   activeLayout(): PageLayout {
+      return this.shownLayout ?? layout(this.shown);
+   }
+
+   isCaptureContainer(cid?: number | null, name?: string | null): boolean {
+      const current = this.activeLayout();
+      if (current.topology === 'blank') {
+         const idOk = cid == null || cid === 1;
+         const nameOk = !name || name === 'tern';
+         return idOk && nameOk;
+      }
+      for (const c of current.containers) {
+         if (!c.capture) continue;
+         const idMatch = cid == null || c.id === cid;
+         const nameMatch = !name || c.name === name;
+         if (idMatch && nameMatch) return true;
+      }
+      for (const l of current.lists) {
+         if (!l.capture) continue;
+         const idMatch = cid == null || l.id === cid;
+         const nameMatch = !name || l.name === name;
+         if (idMatch && nameMatch) return true;
+      }
+      return false;
+   }
+
+   private recordLifecycle(eventType: string, resultStatus: string | null = null, dropReason: string | null = null) {
+      this.trace?.record({
+         rawEnvelope: 'lifecycle',
+         eventType,
+         source: 'system',
+         stateFlags: this.stateFlags(),
+         screen: this.shown ? resolveScreen(this.shown) : 'idle',
+         focusId: this.shown?.focusId ?? null,
+         rev: this.shown?.revision ?? null,
+         epoch: this.shown?.interactionEpoch ?? null,
+         dropReason,
+         resultStatus,
+      });
+   }
+
+   private pttContext(): PttContext {
+      return {
+         worn: this.wear === 'worn',
+         osOverlayOpen: this.osOverlayOpen,
+         appBackground: this.appBackground,
+         carlyCallActive: isCallActive(this.shown),
+         audioPolicy: this.shown?.audioPolicy,
+         screen: this.shown ? resolveScreen(this.shown) : 'idle',
+         rev: this.shown?.revision ?? null,
+         epoch: this.shown?.interactionEpoch ?? null,
+         stateFlags: this.stateFlags(),
+         link: this.link,
+      };
+   }
+
+   handleAudioEvent(audio: AudioEventPayload): void {
+      if (!this.ptt) {
+         audio.audioPcm.fill(0);
+         return;
+      }
+      this.ptt.handleAudioEvent(audio, () => this.pttContext());
+   }
 
    pollIntervalMs(): number {
       if (this.wear === 'worn' || this.shown !== null || this.clearing) return ACTIVE_POLL_MS;
@@ -300,6 +978,7 @@ export class Lens {
    }
 
    disconnect() {
+      this.cancelActiveHold('disconnect');
       this.link = null;
       this.highest = -1;
       this.pendingFrame = null;
@@ -316,19 +995,61 @@ export class Lens {
    }
 
    private status(): Status {
-      const ready = this.started && this.wear === 'worn' && !this.clearing && this.now() - this.sampledAt < FRESH;
-      return {
-         wear: this.wear,
+      const ready = this.bridgeReady && this.pageMounted && this.wear === 'worn' &&
+         !this.appBackground && !this.clearing && this.now() - this.sampledAt < FRESH;
+      const base: Status = {
+         wear: this.appBackground ? 'background' : this.wear,
          ready,
          seen: ready ? this.shown?.revision ?? 0 : 0,
          battery: this.battery,
          ring: this.ring,
       };
+      if (this.launchSource !== null) base.launchSource = this.launchSource;
+      if (this.osOverlayOpen) base.osOverlayOpen = true;
+      return base;
    }
 
    private update() {
       this.syncPollInterval();
       this.report(this.status(), this.now() - this.confirmedAt < FRESH, this.shown);
+   }
+
+   private clearHoldWatchdog() {
+      if (this.holdWatchdog !== null) {
+         clearTimeout(this.holdWatchdog);
+         this.holdWatchdog = null;
+      }
+   }
+
+   private cancelActiveHold(reason: string) {
+      this.clearHoldWatchdog();
+      const active = this.activeHold;
+      this.activeHold = null;
+      this.pendingHoldEnd = null;
+      if (this.ptt?.isActive()) {
+         void this.ptt.cancel(this.pttContext(), reason);
+      }
+      if (active && this.link) {
+         const link = this.link;
+         const rev = this.shown?.revision ?? 0;
+         const meta: GestureMeta = {
+            commandId: `cmd-${++this.cmdSeq}-${this.now()}`,
+            holdId: active.holdId,
+         };
+         if (active.targetId !== null) meta.targetId = active.targetId;
+         void link.gesture(rev, 'hold_end', active.source, null, meta).catch(() => undefined);
+         this.trace?.record({
+            rawEnvelope: 'gesture',
+            eventType: 'hold_end',
+            source: active.source,
+            stateFlags: this.stateFlags(),
+            commandId: meta.commandId ?? null,
+            screen: this.shown ? resolveScreen(this.shown) : 'idle',
+            rev,
+            dropReason: reason,
+            resultStatus: 'cancelled',
+         });
+      }
    }
 
    // SDK writes are serial. A privacy clear outranks any pending redraw and is retried on failure.
@@ -338,6 +1059,7 @@ export class Lens {
       this.pendingFrame = null;
       if (this.shown || this.writing) this.clearing = true;
       this.shown = null;
+      this.shownLayout = null;
       this.clear();
       this.update();
    }
@@ -349,14 +1071,47 @@ export class Lens {
          this.writing = false;
          this.clearing = !ok;
          this.update();
+         this.flushPendingHoldEnd();
       });
    }
 
+   /**
+    * Even Contextual Menu lifecycle (SDK 0.0.16):
+    * - FOREGROUND_ENTER_EVENT => osOverlayOpen = true (DO NOT clear page or stop polling!)
+    * - FOREGROUND_EXIT_EVENT  => osOverlayOpen = false + immediate active frame refresh!
+    */
+   overlay(open: boolean) {
+      if (this.osOverlayOpen === open) return;
+      this.osOverlayOpen = open;
+      this.recordLifecycle(open ? 'foreground_enter_overlay' : 'foreground_exit_overlay', open ? 'overlay_open' : 'overlay_closed');
+      if (open) {
+         if (this.ptt?.isActive()) {
+            void this.ptt.cancel(this.pttContext(), 'os_overlay_open');
+         }
+         this.update();
+         return;
+      }
+      // Returning from system overlay: immediately refresh active frame without tearing down page.
+      this.update();
+      if (!this.appBackground && this.link) {
+         void this.poll();
+      }
+   }
+
+   /**
+    * App lifecycle (SYSTEM_EXIT_EVENT, ABNORMAL_EXIT_EVENT, pagehide, pageshow).
+    */
    visible(active: boolean) {
-      if (active === (this.wear !== 'background')) return;
+      if (active === !this.appBackground) return;
+      this.appBackground = !active;
+      if (!active) {
+         this.osOverlayOpen = false;
+         this.cancelActiveHold('app_background');
+      }
       this.sample++;
       this.wear = active ? 'unknown' : 'background';
       if (active) this.sampledAt = -Infinity;
+      this.recordLifecycle(active ? 'app_foreground' : 'app_background');
       this.invalidate();
       if (active) this.tick();
       else void this.poll(); // One final negative acknowledgement, never a background timer.
@@ -381,23 +1136,39 @@ export class Lens {
          return;
       }
       // Never overwrite G2 wear or cancel an in-flight getDeviceInfo() until glassesSn is known and matches.
-      if (this.wear === 'background' || !this.glassesSn || !device.sn || device.sn !== this.glassesSn) return;
+      if (this.appBackground || !this.glassesSn || !device.sn || device.sn !== this.glassesSn) return;
       this.sample++; // A verified G2 callback wins over every older getDeviceInfo.
       this.battery = device.wear === 'disconnected' ? null : (device.battery ?? this.battery);
       this.observe(device.wear);
+   }
+
+   private ensureStarted() {
+      if (this.wear !== 'worn' || this.pageMounted || this.starting || !this.link || this.appBackground || !this.bridgeReady) {
+         return;
+      }
+      this.starting = true;
+      const startFrame = this.pendingFrame ?? this.shown;
+      void this.page.start(startFrame).catch(() => false).then(ok => {
+         this.starting = false;
+         this.pageMounted = ok;
+         this.recordLifecycle('page_start', ok ? 'mounted' : 'failed');
+         this.update();
+         if (ok && !this.appBackground && this.link) {
+            void this.poll();
+         }
+      });
    }
 
    private observe(wear: Wear) {
       const lost = this.wear === 'worn' && (wear !== 'worn' || this.now() - this.sampledAt >= FRESH);
       this.wear = wear;
       this.sampledAt = this.now();
-      if (lost) this.invalidate();
-      if (wear === 'worn' && !this.attempted && this.link) {
-         this.attempted = true;
-         void this.page.start().catch(() => false).then(ok => {
-            this.started = ok;
-            this.update();
-         });
+      if (lost) {
+         this.cancelActiveHold('wear_lost');
+         this.invalidate();
+      }
+      if (wear === 'worn') {
+         this.ensureStarted();
       }
       this.update();
    }
@@ -408,7 +1179,7 @@ export class Lens {
    }
 
    tick() {
-      if (this.wear === 'background') return;
+      if (this.appBackground) return;
       this.clear();
       if (!this.link) return;
       this.checkFreshness();
@@ -416,13 +1187,11 @@ export class Lens {
       const before = this.now();
       void this.page.snapshot().catch(() => null).then(device => {
          if (id !== this.sample || this.now() - before >= FRESH) return;
+         // M0.1: DeviceModel.Ring1 snapshots MUST NEVER wipe glasses serial, battery, or wear!
          if (device?.kind === 'ring') {
             if (device.sn) this.ringSn = device.sn;
             this.ring = device.wear !== 'disconnected';
-            if (this.glassesSn) this.invalidate();
-            this.glassesSn = '';
-            this.battery = null;
-            this.observe('unknown');
+            this.update();
             return;
          }
          if (this.glassesSn && this.glassesSn !== device?.sn) this.invalidate();
@@ -431,10 +1200,20 @@ export class Lens {
          this.observe(device?.wear ?? 'unknown');
       });
       void this.poll();
+      this.flushTrace();
+   }
+
+   private flushTrace() {
+      if (!this.trace || !this.link?.trace) return;
+      const pending = this.trace.pendingFlush();
+      if (pending.length > 0) {
+         void this.link.trace(pending);
+      }
    }
 
    private denied(link: Link, error: unknown) {
       if (link !== this.link || !(error instanceof HttpError) || error.status !== 401) return;
+      this.cancelActiveHold('unauthorized');
       this.link = null;
       this.invalidate();
       this.expired();
@@ -454,40 +1233,151 @@ export class Lens {
          this.denied(link, error);
          return;
       }
+      const ackMs = Math.max(0, this.now() - before);
       this.checkFreshness();
+      const isRecoveryFrame = frame.revision === 0 && Boolean(frame.recoveryHint);
       if (id !== this.request || epoch !== this.epoch || !status.ready || !this.status().ready ||
-         this.now() - before >= FRESH || frame.revision < this.highest) return;
-      this.highest = frame.revision;
+         this.now() - before >= FRESH || (!isRecoveryFrame && frame.revision < this.highest)) {
+         return;
+      }
+      if (!isRecoveryFrame) {
+         this.highest = frame.revision;
+      }
       this.confirmedAt = before;
-      if (this.shown?.revision === frame.revision) return;
+      if (this.shown?.revision === frame.revision && this.shown?.recoveryHint === frame.recoveryHint) return;
       if (this.writing) {
          // Coalesce newer frames while an image/text write is in flight so we never
-         // wipe the glasses screen mid-draw; present() will send only dirty tiles next.
+         // wipe the glasses screen mid-draw.
          if (!this.pendingFrame || frame.revision > this.pendingFrame.revision) {
             this.pendingFrame = frame;
          }
          return;
       }
-      await this.present(frame, epoch);
+      await this.present(frame, epoch, ackMs);
    }
 
-   private async present(frame: Frame, epoch: number) {
+   private applyLaunchRouting(frame: Frame): Frame {
+      if (!this.launchPending) return frame;
+      this.launchPending = false;
+      // On launch via onLaunchSource, an active Carly call opens Carly Call directly; otherwise Home.
+      if (frame.audioPolicy?.carlyCallActive === true && frame.screen === undefined && frame.mode === 'dashboard') {
+         return { ...frame, mode: 'call', screen: 'call' };
+      }
+      return frame;
+   }
+
+   private async present(rawFrame: Frame, epoch: number, ackMs: number | null = null) {
+      const frame = this.applyLaunchRouting(rawFrame);
       this.writing = true;
+      const renderStart = this.now();
       const ok = await this.page.show(frame).catch(() => false);
+      const lensMs = Math.max(0, this.now() - renderStart);
       this.writing = false;
       this.checkFreshness();
       if (!ok || epoch !== this.epoch || !this.status().ready) {
          this.clearing = true;
          this.invalidate();
+         this.flushPendingHoldEnd();
          return;
       }
       this.shown = frame;
+      this.shownLayout = layout(frame);
+      this.trace?.record({
+         rawEnvelope: 'frame',
+         eventType: 'present',
+         source: 'system',
+         stateFlags: this.stateFlags(),
+         screen: this.shownLayout.screen,
+         focusId: frame.focusId ?? null,
+         rev: frame.revision,
+         epoch: frame.interactionEpoch ?? null,
+         resultStatus: 'applied',
+         ackMs,
+         lensMs,
+      });
       this.update();
+      this.flushPendingHoldEnd();
       const next = this.pendingFrame;
       this.pendingFrame = null;
       if (next && next.revision > frame.revision && epoch === this.epoch && this.status().ready) {
-         void this.present(next, epoch);
+         void this.present(next, epoch, null);
       }
+   }
+
+   private flushPendingHoldEnd() {
+      const release = this.pendingHoldEnd;
+      if (!release || this.acting) return;
+      this.pendingHoldEnd = null;
+      void this.dispatchHoldEnd(release);
+   }
+
+   private async dispatchHoldEnd(release: PendingHoldEnd) {
+      const link = this.link;
+      if (!link || this.appBackground) return;
+      const current = this.shown;
+      const rev = current?.revision ?? 0;
+      const commandId = `cmd-${++this.cmdSeq}-${this.now()}`;
+      const meta: GestureMeta = {
+         commandId,
+         holdId: release.holdId,
+      };
+      if (current?.interactionEpoch !== undefined) meta.interactionEpoch = current.interactionEpoch;
+      if (release.targetId !== null) meta.targetId = release.targetId;
+
+      this.acting = true;
+      const started = this.now();
+      try {
+         const res = await link.gesture(rev, 'hold_end', release.source, release.index, meta);
+         const ackMs = Math.max(0, this.now() - started);
+         this.recordGestureTrace('hold_end', release.source, commandId, res, ackMs, null);
+         if (link === this.link && !this.appBackground) {
+            void this.poll();
+         }
+      } catch (error) {
+         this.denied(link, error);
+         if (link === this.link && error instanceof HttpError && error.status === 409 && !this.appBackground) {
+            this.tick();
+         }
+      } finally {
+         this.acting = false;
+         this.flushPendingHoldEnd();
+      }
+   }
+
+   private recordGestureTrace(
+      gesture: Gesture,
+      source: InputSource,
+      commandId: string,
+      response: GestureResponse | void,
+      ackMs: number | null,
+      dropReason: string | null,
+   ) {
+      const status = response && typeof response === 'object' ? (response.status ?? (response.ok ? 'applied' : 'rejected')) : 'applied';
+      this.trace?.record({
+         rawEnvelope: 'gesture',
+         eventType: gesture,
+         source,
+         stateFlags: this.stateFlags(),
+         commandId,
+         screen: this.shown ? resolveScreen(this.shown) : 'idle',
+         focusId: this.shown?.focusId ?? null,
+         rev: this.shown?.revision ?? null,
+         epoch: this.shown?.interactionEpoch ?? null,
+         dropReason,
+         resultStatus: dropReason ? 'dropped' : status,
+         ackMs,
+      });
+   }
+
+   private resolveTargetId(action: LensAction, index: number | null): string | null {
+      const current = this.shown;
+      if (!current) return null;
+      if (action === 'select' && index !== null) {
+         const list = this.activeLayout().lists[0];
+         const item = list?.items[index];
+         if (item) return item.targetId ?? item.id;
+      }
+      return current.focusId ?? null;
    }
 
    async input(action: LensAction, source: InputSource = 'unknown', index: number | null = null) {
@@ -495,31 +1385,107 @@ export class Lens {
       this.checkFreshness();
       const link = this.link;
       const current = this.shown;
-      const atRoot = !current || current.mode === 'dashboard' || current.mode === 'idle';
+      const screen = resolveScreen(current);
+      const atRoot = !current || screen === 'home' || screen === 'idle';
       const gesture: Gesture = action === 'double' ? (atRoot ? 'exit' : 'back') : action;
-      if (gesture === 'exit' && this.wear !== 'background') this.page.exit();
-      if (!link || !current || this.writing || !this.status().ready) return;
-      if (this.acting) {
-         if (action === 'hold_end') this.pendingRelease = { source, index };
+
+      // M0.1 + M3.1: Protect hold_end across BOTH writing === true AND acting === true,
+      // independent of revision/interactionEpoch!
+      if (action === 'hold_end') {
+         this.clearHoldWatchdog();
+         const active = this.activeHold;
+         this.activeHold = null;
+         if (this.ptt?.isActive()) {
+            void this.ptt.stop(this.pttContext(), 'hold_end');
+         }
+         const release: PendingHoldEnd = {
+            holdId: active?.holdId ?? null,
+            source,
+            index,
+            targetId: active?.targetId ?? this.resolveTargetId(action, index),
+         };
+         if (!link || this.appBackground || (!current && !active)) {
+            this.recordGestureTrace('hold_end', source, `cmd-${++this.cmdSeq}`, undefined, null, 'not_ready');
+            return;
+         }
+         if (this.acting) {
+            this.pendingHoldEnd = release;
+            return;
+         }
+         await this.dispatchHoldEnd(release);
          return;
       }
+
+      if (gesture === 'exit' && !this.appBackground) this.page.exit();
+      if (!link || !current || this.writing || !this.status().ready) {
+         const reason = !link ? 'no_link' : !current ? 'no_frame' : this.writing ? 'writing' : 'not_ready';
+         this.recordGestureTrace(gesture, source, `cmd-${++this.cmdSeq}`, undefined, null, reason);
+         return;
+      }
+      if (this.acting) {
+         this.recordGestureTrace(gesture, source, `cmd-${++this.cmdSeq}`, undefined, null, 'acting_busy');
+         return;
+      }
+
+      const commandId = `cmd-${++this.cmdSeq}-${this.now()}`;
+      const targetId = this.resolveTargetId(action, index);
+      const meta: GestureMeta = { commandId };
+      if (current.interactionEpoch !== undefined) meta.interactionEpoch = current.interactionEpoch;
+      if (targetId !== null) meta.targetId = targetId;
+      if (action === 'menu' && index !== null) {
+         meta.menuItemId = index;
+      } else if (index !== null && this.activeLayout().lists.length > 0) {
+         meta.listIndex = index;
+      }
+
+      if (action === 'hold_start') {
+         const pttStarted = Boolean(this.ptt && this.ptt.canStart(this.pttContext()).ok);
+         const holdId = `${pttStarted ? 'ptt' : 'h'}-${++this.holdSeq}-${this.now()}`;
+         meta.holdId = holdId;
+         this.activeHold = {
+            holdId,
+            source,
+            targetId,
+            startedAt: this.now(),
+            pttStarted,
+         };
+         this.clearHoldWatchdog();
+         this.holdWatchdog = setTimeout(() => {
+            this.holdWatchdog = null;
+            if (this.activeHold?.holdId === holdId) {
+               this.cancelActiveHold('hold_watchdog');
+            }
+         }, HOLD_WATCHDOG_MS);
+         if (pttStarted && this.ptt) {
+            void this.ptt.start(holdId, () => this.pttContext());
+         }
+      }
+
       this.acting = true;
+      const started = this.now();
       try {
-         await link.gesture(current.revision, gesture, source, index);
-         // Immediately fetch the updated frame instead of waiting for the next 1s ACTIVE_POLL_MS tick.
-         if (link === this.link && this.wear !== 'background' && gesture !== 'exit') {
-            void this.poll();
+         const response = await link.gesture(current.revision, gesture, source, index, meta);
+         const ackMs = Math.max(0, this.now() - started);
+         this.recordGestureTrace(gesture, source, commandId, response, ackMs, null);
+
+         if (link === this.link && !this.appBackground && gesture !== 'exit') {
+            const status = response && typeof response === 'object' ? response.status : undefined;
+            if (status === 'stale') {
+               this.tick();
+            } else {
+               // Immediate refresh poll after /gesture (zero 1s ACTIVE_POLL_MS wait);
+               // on status === 'unknown', never auto-retry the gesture — only safe status poll.
+               void this.poll();
+            }
          }
       } catch (error) {
          this.denied(link, error);
-         if (link === this.link && error instanceof HttpError && error.status === 409 && this.wear !== 'background') {
+         if (link === this.link && error instanceof HttpError && error.status === 409 && !this.appBackground) {
             this.tick();
          }
       } finally {
          this.acting = false;
-         const release = this.pendingRelease;
-         this.pendingRelease = null;
-         if (release) void this.input('hold_end', release.source, release.index);
+         this.flushPendingHoldEnd();
       }
    }
 }

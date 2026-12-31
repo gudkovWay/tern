@@ -1,9 +1,26 @@
-import type { EvenAppBridge } from '@evenrealities/even_hub_sdk';
+import type { EvenAppBridge, LaunchSource } from '@evenrealities/even_hub_sdk';
+import type { TraceEntry } from './trace';
 
 export type Wear = 'worn' | 'off' | 'case' | 'charging' | 'unknown' | 'disconnected' | 'background';
 export type Mode = 'dashboard' | 'queue' | 'call' | 'telegram' | 'pulse' | 'idle';
 export type Gesture = 'up' | 'down' | 'select' | 'back' | 'exit' | 'hold_start' | 'hold_end' | 'menu';
 export type InputSource = 'glasses_r' | 'glasses_l' | 'ring' | 'unknown';
+export type GestureResultStatus = 'applied' | 'stale' | 'rejected' | 'unknown';
+export type AudioChunkPhase = 'chunk' | 'end' | 'cancel';
+
+export type PluginScreen =
+   | 'home'
+   | 'queue'
+   | 'sessions'
+   | 'question'
+   | 'ayugram'
+   | 'thread'
+   | 'dictation'
+   | 'review'
+   | 'delivery'
+   | 'call'
+   | 'pulse'
+   | 'idle';
 
 export type HudKind =
    | 'dashboard'
@@ -14,11 +31,21 @@ export type HudKind =
    | 'call'
    | 'queue';
 
+export type SessionStatus = 'waiting' | 'blocked' | 'working';
+export type SessionOrigin = 'owner' | 'agent_spawned' | 'unknown';
+
 export type HudSession = {
    harness: string;
    name: string;
    state: string;
    urgent: boolean;
+   id?: string;
+   title?: string;
+   status?: SessionStatus;
+   activity?: string;
+   turnStartedAt?: number;
+   stateSince?: number;
+   origin?: SessionOrigin;
 };
 
 export type HudChat = {
@@ -101,17 +128,56 @@ export type HudData = {
    voice?: HudVoice;
 };
 
+export type MenuItemSpec = {
+   id: number;
+   name: string;
+};
+
+export type FrameListItem = {
+   id: string;
+   label: string;
+   sub?: string;
+   targetId?: string;
+   badge?: string;
+};
+
+export type FocusCard = {
+   status: string;
+   header: string;
+   detail: string;
+   hint?: string;
+   sessionId?: string;
+};
+
+export type FrameReceipt = {
+   commandId?: string;
+   status: GestureResultStatus;
+   text?: string;
+};
+
+export type AudioPolicy = {
+   pttAllowed: boolean;
+   carlyCallActive?: boolean;
+   sampleRate?: number;
+   maxDurationMs?: number;
+   silenceTimeoutMs?: number;
+};
+
 export type Status = {
    wear: Wear;
    ready: boolean;
    seen: number;
    battery: number | null;
    ring: boolean;
+   launchSource?: LaunchSource;
+   osOverlayOpen?: boolean;
 };
 
 export type Frame = {
    revision: number;
+   interactionEpoch?: number;
    mode: Mode;
+   screen?: PluginScreen;
    title: string;
    lines: string[];
    rightLines?: string[];
@@ -120,12 +186,44 @@ export type Frame = {
    hud?: HudData;
    page: number;
    pages: number;
+   focusId?: string;
+   primaryAction?: string;
+   menuItems?: MenuItemSpec[];
+   listItems?: FrameListItem[];
+   focusCard?: FocusCard;
+   sessions?: HudSession[];
+   receipt?: FrameReceipt;
+   audioPolicy?: AudioPolicy;
+   recoveryHint?: string;
+};
+
+export type GestureMeta = {
+   commandId?: string;
+   interactionEpoch?: number;
+   targetId?: string | null;
+   listIndex?: number | null;
+   menuItemId?: number | null;
+   holdId?: string | null;
+};
+
+export type GestureResponse = {
+   ok: boolean;
+   status?: GestureResultStatus;
+   revision?: number;
+   receipt?: FrameReceipt;
 };
 
 const MODES: readonly Mode[] = ['dashboard', 'queue', 'call', 'telegram', 'pulse', 'idle'];
+const SCREENS: readonly PluginScreen[] = [
+   'home', 'queue', 'sessions', 'question', 'ayugram',
+   'thread', 'dictation', 'review', 'delivery', 'call', 'pulse', 'idle',
+];
 const HUD_KINDS: readonly HudKind[] = [
    'dashboard', 'tree', 'thread', 'voice_dictate', 'voice_review', 'call', 'queue',
 ];
+const SESSION_STATUSES: readonly SessionStatus[] = ['waiting', 'blocked', 'working'];
+const SESSION_ORIGINS: readonly SessionOrigin[] = ['owner', 'agent_spawned', 'unknown'];
+const RESULT_STATUSES: readonly GestureResultStatus[] = ['applied', 'stale', 'rejected', 'unknown'];
 
 export class HttpError extends Error {
    constructor(readonly status: number) {
@@ -133,7 +231,7 @@ export class HttpError extends Error {
    }
 }
 
-async function post(path: '/pair' | '/frame' | '/gesture', body: object, token?: string) {
+async function post(path: '/pair' | '/frame' | '/gesture' | '/trace', body: object, token?: string) {
    const controller = new AbortController();
    const timer = setTimeout(() => controller.abort(), path === '/pair' ? 5000 : 950);
    try {
@@ -152,7 +250,45 @@ async function post(path: '/pair' | '/frame' | '/gesture', body: object, token?:
          body: JSON.stringify(body),
       });
       if (!response.ok) throw new HttpError(response.status);
+      if (path === '/trace') return { ok: true };
       return (await response.json()) as unknown;
+   } finally {
+      clearTimeout(timer);
+   }
+}
+
+async function postAudio(
+   holdId: string,
+   phase: AudioChunkPhase,
+   pcm: Uint8Array,
+   sampleRate: number,
+   token: string,
+): Promise<boolean> {
+   const controller = new AbortController();
+   const timer = setTimeout(() => controller.abort(), 1500);
+   try {
+      // Copy into an isolated ArrayBuffer so zeroing the caller's Uint8Array cannot race fetch body reads.
+      const copy = new Uint8Array(pcm.byteLength);
+      copy.set(pcm);
+      const response = await fetch('http://127.0.0.1:47621/audio', {
+         method: 'POST',
+         credentials: 'omit',
+         redirect: 'error',
+         cache: 'no-store',
+         referrerPolicy: 'no-referrer',
+         signal: controller.signal,
+         headers: {
+            'Content-Type': 'application/octet-stream',
+            Authorization: `Bearer ${token}`,
+            'X-Hold-Id': holdId,
+            'X-Sample-Rate': String(sampleRate),
+            'X-Phase': phase,
+         },
+         body: copy,
+      });
+      copy.fill(0);
+      if (!response.ok) throw new HttpError(response.status);
+      return true;
    } finally {
       clearTimeout(timer);
    }
@@ -197,12 +333,46 @@ function parseOptionalPct(value: unknown): number | null {
    return Math.max(0, Math.min(100, Math.round(value)));
 }
 
-function parseHudSession(raw: unknown): HudSession {
-   if (!isRecord(raw) || typeof raw.harness !== 'string' || typeof raw.name !== 'string' ||
-      typeof raw.state !== 'string' || typeof raw.urgent !== 'boolean') {
+function statusToRuLabel(status: SessionStatus): string {
+   switch (status) {
+      case 'waiting': return 'ЖДЁТ';
+      case 'blocked': return 'БЛОК';
+      case 'working': return 'РАБОТА';
+   }
+}
+
+export function parseHudSession(raw: unknown): HudSession {
+   if (!isRecord(raw) || typeof raw.harness !== 'string') {
       throw new Error('frame');
    }
-   return { harness: raw.harness, name: raw.name, state: raw.state, urgent: raw.urgent };
+   const hasLegacy = typeof raw.name === 'string' && typeof raw.state === 'string' && typeof raw.urgent === 'boolean';
+   const hasV2 = typeof raw.title === 'string' && typeof raw.status === 'string' &&
+      SESSION_STATUSES.includes(raw.status as SessionStatus);
+   if (!hasLegacy && !hasV2) {
+      throw new Error('frame');
+   }
+   const v2Status = typeof raw.status === 'string' && SESSION_STATUSES.includes(raw.status as SessionStatus)
+      ? (raw.status as SessionStatus)
+      : undefined;
+   const name = typeof raw.name === 'string' ? raw.name : (raw.title as string);
+   const state = typeof raw.state === 'string'
+      ? raw.state
+      : (v2Status ? statusToRuLabel(v2Status) : 'РАБОТА');
+   const urgent = typeof raw.urgent === 'boolean'
+      ? raw.urgent
+      : (v2Status === 'waiting' || v2Status === 'blocked');
+
+   const session: HudSession = { harness: raw.harness, name, state, urgent };
+   if (typeof raw.id === 'string') session.id = raw.id;
+   if (typeof raw.title === 'string') session.title = raw.title;
+   if (v2Status !== undefined) session.status = v2Status;
+   if (typeof raw.activity === 'string') session.activity = raw.activity;
+   if (isNonNegInt(raw.turnStartedAt)) session.turnStartedAt = raw.turnStartedAt;
+   if (isNonNegInt(raw.stateSince)) session.stateSince = raw.stateSince;
+   if (typeof raw.origin === 'string' && SESSION_ORIGINS.includes(raw.origin as SessionOrigin)) {
+      session.origin = raw.origin as SessionOrigin;
+   }
+   return session;
 }
 
 function parseHudChat(raw: unknown): HudChat {
@@ -287,11 +457,64 @@ function parseHudVoice(raw: unknown): HudVoice {
    return { chat: raw.chat, stage: raw.stage, elapsedSec: raw.elapsedSec, text: raw.text };
 }
 
+function parseMenuItem(raw: unknown): MenuItemSpec {
+   if (!isRecord(raw) || !isNonNegInt(raw.id) || raw.id < 1 || typeof raw.name !== 'string' || !raw.name) {
+      throw new Error('frame');
+   }
+   return { id: raw.id, name: raw.name };
+}
+
+function parseListItem(raw: unknown): FrameListItem {
+   if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.label !== 'string') {
+      throw new Error('frame');
+   }
+   const item: FrameListItem = { id: raw.id, label: raw.label };
+   if (typeof raw.sub === 'string') item.sub = raw.sub;
+   if (typeof raw.targetId === 'string') item.targetId = raw.targetId;
+   if (typeof raw.badge === 'string') item.badge = raw.badge;
+   return item;
+}
+
+function parseFocusCard(raw: unknown): FocusCard {
+   if (!isRecord(raw) || typeof raw.status !== 'string' || typeof raw.header !== 'string' ||
+      typeof raw.detail !== 'string') {
+      throw new Error('frame');
+   }
+   const card: FocusCard = { status: raw.status, header: raw.header, detail: raw.detail };
+   if (typeof raw.hint === 'string') card.hint = raw.hint;
+   if (typeof raw.sessionId === 'string') card.sessionId = raw.sessionId;
+   return card;
+}
+
+function parseReceipt(raw: unknown): FrameReceipt {
+   if (!isRecord(raw) || typeof raw.status !== 'string' ||
+      !RESULT_STATUSES.includes(raw.status as GestureResultStatus)) {
+      throw new Error('frame');
+   }
+   const receipt: FrameReceipt = { status: raw.status as GestureResultStatus };
+   if (typeof raw.commandId === 'string') receipt.commandId = raw.commandId;
+   if (typeof raw.text === 'string') receipt.text = raw.text;
+   return receipt;
+}
+
+function parseAudioPolicy(raw: unknown): AudioPolicy {
+   if (!isRecord(raw) || typeof raw.pttAllowed !== 'boolean') {
+      throw new Error('frame');
+   }
+   const policy: AudioPolicy = { pttAllowed: raw.pttAllowed };
+   if (typeof raw.carlyCallActive === 'boolean') policy.carlyCallActive = raw.carlyCallActive;
+   if (isNonNegInt(raw.sampleRate) && raw.sampleRate > 0) policy.sampleRate = raw.sampleRate;
+   if (isNonNegInt(raw.maxDurationMs) && raw.maxDurationMs > 0) policy.maxDurationMs = raw.maxDurationMs;
+   if (isNonNegInt(raw.silenceTimeoutMs) && raw.silenceTimeoutMs > 0) policy.silenceTimeoutMs = raw.silenceTimeoutMs;
+   return policy;
+}
+
 export function parseHud(raw: unknown): HudData {
    if (!isRecord(raw) || typeof raw.kind !== 'string' || !HUD_KINDS.includes(raw.kind as HudKind) ||
       typeof raw.date !== 'string' || typeof raw.time !== 'string' ||
       !isNonNegInt(raw.unreadTotal) || typeof raw.limitsSub !== 'string' ||
-      typeof raw.usdtRub !== 'string' || !isNonNegInt(raw.ompCount) ||
+      (raw.usdtRub !== undefined && typeof raw.usdtRub !== 'string') ||
+      !isNonNegInt(raw.ompCount) ||
       !isNonNegInt(raw.agyCount) || !isNonNegInt(raw.waitingCount) ||
       typeof raw.rtt !== 'string' || typeof raw.online !== 'boolean' ||
       !Array.isArray(raw.sessions) || !Array.isArray(raw.chats) ||
@@ -306,7 +529,7 @@ export function parseHud(raw: unknown): HudData {
       unreadTotal: raw.unreadTotal,
       weekPct: parseOptionalPct(raw.weekPct),
       limitsSub: raw.limitsSub,
-      usdtRub: raw.usdtRub,
+      usdtRub: typeof raw.usdtRub === 'string' ? raw.usdtRub : '',
       ompCount: raw.ompCount,
       agyCount: raw.agyCount,
       waitingCount: raw.waitingCount,
@@ -326,7 +549,7 @@ export function parseHud(raw: unknown): HudData {
 export function parseFrame(raw: unknown): Frame {
    if (!isRecord(raw)) throw new Error('frame');
    const data = raw;
-   if (typeof data.revision !== 'number' || !Number.isSafeInteger(data.revision) || data.revision < 0 ||
+   if (!isNonNegInt(data.revision) ||
       typeof data.mode !== 'string' || !MODES.includes(data.mode as Mode) ||
       typeof data.title !== 'string' || !isStringArray(data.lines) ||
       typeof data.page !== 'number' || !Number.isSafeInteger(data.page) ||
@@ -341,6 +564,16 @@ export function parseFrame(raw: unknown): Frame {
       page: data.page,
       pages: data.pages,
    };
+   if (data.interactionEpoch !== undefined && data.interactionEpoch !== null) {
+      if (!isNonNegInt(data.interactionEpoch)) throw new Error('frame');
+      frame.interactionEpoch = data.interactionEpoch;
+   }
+   if (data.screen !== undefined && data.screen !== null) {
+      if (typeof data.screen !== 'string' || !SCREENS.includes(data.screen as PluginScreen)) {
+         throw new Error('frame');
+      }
+      frame.screen = data.screen as PluginScreen;
+   }
    if (data.rightLines !== undefined && data.rightLines !== null) {
       if (!isStringArray(data.rightLines)) throw new Error('frame');
       frame.rightLines = data.rightLines;
@@ -356,12 +589,70 @@ export function parseFrame(raw: unknown): Frame {
    if (data.hud !== undefined && data.hud !== null) {
       frame.hud = parseHud(data.hud);
    }
+   if (data.focusId !== undefined && data.focusId !== null) {
+      if (typeof data.focusId !== 'string') throw new Error('frame');
+      frame.focusId = data.focusId;
+   }
+   if (data.primaryAction !== undefined && data.primaryAction !== null) {
+      if (typeof data.primaryAction !== 'string') throw new Error('frame');
+      frame.primaryAction = data.primaryAction;
+   }
+   if (data.menuItems !== undefined && data.menuItems !== null) {
+      if (!Array.isArray(data.menuItems)) throw new Error('frame');
+      frame.menuItems = data.menuItems.map(parseMenuItem);
+   }
+   if (data.listItems !== undefined && data.listItems !== null) {
+      if (!Array.isArray(data.listItems)) throw new Error('frame');
+      frame.listItems = data.listItems.map(parseListItem);
+   }
+   if (data.focusCard !== undefined && data.focusCard !== null) {
+      frame.focusCard = parseFocusCard(data.focusCard);
+   }
+   if (data.sessions !== undefined && data.sessions !== null) {
+      if (!Array.isArray(data.sessions)) throw new Error('frame');
+      frame.sessions = data.sessions.map(parseHudSession);
+   }
+   if (data.receipt !== undefined && data.receipt !== null) {
+      frame.receipt = parseReceipt(data.receipt);
+   }
+   if (data.audioPolicy !== undefined && data.audioPolicy !== null) {
+      frame.audioPolicy = parseAudioPolicy(data.audioPolicy);
+   }
+   if (data.recoveryHint !== undefined && data.recoveryHint !== null) {
+      if (typeof data.recoveryHint !== 'string') throw new Error('frame');
+      frame.recoveryHint = data.recoveryHint;
+   }
    return frame;
+}
+
+export function parseGestureResponse(raw: unknown): GestureResponse {
+   if (!isRecord(raw) || typeof raw.ok !== 'boolean') {
+      throw new Error('gesture');
+   }
+   const status = typeof raw.status === 'string' && RESULT_STATUSES.includes(raw.status as GestureResultStatus)
+      ? (raw.status as GestureResultStatus)
+      : undefined;
+   if (!raw.ok && !status) {
+      throw new Error('gesture');
+   }
+   const response: GestureResponse = { ok: raw.ok };
+   if (status !== undefined) response.status = status;
+   if (isNonNegInt(raw.revision)) response.revision = raw.revision;
+   if (raw.receipt !== undefined && raw.receipt !== null) response.receipt = parseReceipt(raw.receipt);
+   return response;
 }
 
 export type Link = {
    frame(status: Status): Promise<Frame>;
-   gesture(revision: number, gesture: Gesture, source: InputSource, index: number | null): Promise<void>;
+   gesture(
+      revision: number,
+      gesture: Gesture,
+      source: InputSource,
+      index: number | null,
+      meta?: GestureMeta,
+   ): Promise<GestureResponse | void>;
+   audio?(holdId: string, phase: AudioChunkPhase, pcm?: Uint8Array, sampleRate?: number): Promise<boolean>;
+   trace?(entries: readonly TraceEntry[]): Promise<void>;
 };
 
 export function companion(token: string): Link {
@@ -369,11 +660,35 @@ export function companion(token: string): Link {
       async frame(status: Status) {
          return parseFrame(await post('/frame', status, token));
       },
-      async gesture(revision: number, gesture: Gesture, source: InputSource = 'unknown', index: number | null = null) {
-         const result = await post('/gesture', { revision, gesture, source, index }, token);
-         if (!result || typeof result !== 'object' || !('ok' in result) || result.ok !== true) {
-            throw new Error('gesture');
+      async gesture(
+         revision: number,
+         gesture: Gesture,
+         source: InputSource = 'unknown',
+         index: number | null = null,
+         meta?: GestureMeta,
+      ): Promise<GestureResponse> {
+         const payload: Record<string, unknown> = { revision, gesture, source, index };
+         if (meta) {
+            if (meta.commandId !== undefined) payload.commandId = meta.commandId;
+            if (meta.interactionEpoch !== undefined) payload.interactionEpoch = meta.interactionEpoch;
+            if (meta.targetId !== undefined) payload.targetId = meta.targetId;
+            if (meta.listIndex !== undefined) payload.listIndex = meta.listIndex;
+            if (meta.menuItemId !== undefined) payload.menuItemId = meta.menuItemId;
+            if (meta.holdId !== undefined) payload.holdId = meta.holdId;
          }
+         return parseGestureResponse(await post('/gesture', payload, token));
+      },
+      async audio(
+         holdId: string,
+         phase: AudioChunkPhase,
+         pcm: Uint8Array = new Uint8Array(0),
+         sampleRate = 16000,
+      ): Promise<boolean> {
+         return postAudio(holdId, phase, pcm, sampleRate, token);
+      },
+      async trace(entries: readonly TraceEntry[]): Promise<void> {
+         if (entries.length === 0) return;
+         await post('/trace', { entries }, token).catch(() => undefined);
       },
    };
 }

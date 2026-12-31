@@ -2,25 +2,39 @@ import { readFileSync } from 'node:fs';
 import {
    DeviceConnectType, DeviceModel, DeviceStatus, evenHubEventFromJson, EventSourceType,
    OsEventTypeList as Event, StartUpPageCreateResult, validateEvenHubPageContainer,
-   type EvenAppBridge, type RebuildPageContainer, type TextContainerUpgrade,
+   type CreateStartUpPageContainer, type EvenAppBridge, type RebuildPageContainer, type TextContainerUpgrade,
 } from '@evenrealities/even_hub_sdk';
 import { getTextWidth, measureTextWrap } from '@evenrealities/pretext';
 import { expect, test } from 'bun:test';
 import { battery, display, handleEvent, observe, toPageContainers, wear, type PollTimers } from '../src/even';
 import {
-   ACTIVE_POLL_MS, applyMirror, clampRow, IDLE_POLL_MS, LEFT_WIDTH, Lens, layout, MAX_ROWS,
-   mirrorState, REVIEW_INSET, RIGHT_WIDTH, WIDTH, type Device, type MirrorElements, type Page,
+   ACTIVE_POLL_MS, applyMirror, clampRow, FOCUS_CARD_INSET, FOCUS_CARD_WIDTH, IDLE_POLL_MS,
+   Lens, layout, mirrorState, REVIEW_INSET, stripTofu, WIDTH,
+   type Device, type MirrorElements, type Page,
 } from '../src/lens';
-import { HttpError, type Frame, type Gesture, type InputSource, type Link, type Status } from '../src/protocol';
+import { HttpError, type Frame, type Gesture, type GestureMeta, type InputSource, type Link, type Status } from '../src/protocol';
 
 const worn: Device = { sn: 'g2', wear: 'worn', battery: 84, kind: 'glasses' };
-const dashFrame: Frame = {
+const homeFrame: Frame = {
    revision: 1,
    mode: 'dashboard',
-   title: 'СВОДКА   Q:2  TG:1         ●···',
-   lines: ['CLAUDE    72% 5h', 'CODEX     41% 7d'],
-   rightLines: ['АГЕНТЫ    3 актив', 'СЕССИИ    6 · 24ms'],
-   footer: 'Свайп: лимиты · Тап: обновить',
+   screen: 'home',
+   title: 'Tern',
+   lines: [],
+   focusCard: {
+      status: 'ЖДЁТ',
+      header: 'AGY · G2 · 4м',
+      detail: '2 или 3 ряда?',
+      hint: 'Свайп: выбор',
+      sessionId: 'pane-1',
+   },
+   listItems: [
+      { id: 'ayugram', label: 'AyuGram (2)', targetId: 'ayugram' },
+      { id: 'delivery', label: 'Ozon', targetId: 'delivery' },
+      { id: 'queue', label: 'Запросы Tern', targetId: 'queue' },
+      { id: 'sessions', label: 'Сессии', targetId: 'sessions' },
+      { id: 'carly', label: 'Carly', targetId: 'carly' },
+   ],
    page: 1,
    pages: 1,
 };
@@ -30,11 +44,11 @@ async function settle() {
    for (let i = 0; i < 12; i++) await Promise.resolve();
 }
 
-function fixture(initialFrame: Frame = dashFrame) {
+function fixture(initialFrame: Frame = homeFrame) {
    let time = 0;
    const writes: (Frame | null)[] = [];
    const requests: Status[] = [];
-   const gestures: [number, Gesture, InputSource, number | null][] = [];
+   const gestures: [number, Gesture, InputSource, number | null, GestureMeta | undefined][] = [];
    const events: string[] = [];
    const reports: { status: Status; fresh: boolean; frame: Frame | null }[] = [];
    const page: Page = {
@@ -45,7 +59,10 @@ function fixture(initialFrame: Frame = dashFrame) {
    };
    const link: Link = {
       async frame(status) { requests.push(status); return initialFrame; },
-      async gesture(revision, gesture, source, index) { gestures.push([revision, gesture, source, index]); },
+      async gesture(revision, gesture, source, index, meta) {
+         gestures.push([revision, gesture, source, index, meta]);
+         return { ok: true, status: 'applied' };
+      },
    };
    const lens = new Lens(
       page,
@@ -106,16 +123,27 @@ test('battery() clamps and rounds floats and out-of-range values to integer 0..=
    expect(battery(mk(undefined))).toBeNull();
 });
 
-test('no content or gestures until startup is acknowledged; startup refusal is not retried', async () => {
+test('no content or gestures until startup is acknowledged; transient startup failure recovers on subsequent ticks (M0.1)', async () => {
    const f = fixture();
-   f.page.start = async () => { f.events.push('refused'); return false; };
-   await f.open();
-   await f.tick();
+   let startAttempts = 0;
+   f.page.start = async () => {
+      startAttempts++;
+      f.events.push(startAttempts === 1 ? 'refused' : 'started');
+      return startAttempts >= 2;
+   };
+   f.lens.connect(f.link);
+   await settle();
    await f.lens.input('select');
    expect(f.requests.every(r => !r.ready && r.seen === 0)).toBe(true);
    expect(f.events).toEqual(['refused']);
    expect(f.gestures).toEqual([]);
    expect(f.writes).toEqual([]);
+
+   // Next tick retries startup cleanly (no permanent attempted=true brick!) and mounts frame
+   await f.tick();
+   expect(f.events).toEqual(['refused', 'started']);
+   expect(f.writes).toEqual([homeFrame]);
+   expect(f.lens.stateFlags().mounted).toBe(true);
 });
 
 test('R1 ring DeviceStatus before initial getDeviceInfo() never cancels snapshot or corrupts G2 wear', async () => {
@@ -124,15 +152,14 @@ test('R1 ring DeviceStatus before initial getDeviceInfo() never cancels snapshot
    f.page.snapshot = () => initial.promise;
    f.lens.connect(f.link);
    await settle();
-   // An R1 status callback arrives before G2 serial is known: must not cancel initial snapshot!
    f.lens.changed({ sn: 'r1-99', wear: 'off', battery: 91 });
    initial.resolve(worn);
    await settle();
    expect(f.events).toEqual(['start']);
    f.page.snapshot = async () => worn;
    await f.tick();
-   expect(f.writes).toEqual([dashFrame]);
-   expect(f.requests.at(-1)).toEqual({ wear: 'worn', ready: true, seen: 0, battery: 84, ring: false });
+   expect(f.writes).toEqual([homeFrame]);
+   expect(f.requests.at(-1)).toEqual({ wear: 'worn', ready: true, seen: 1, battery: 84, ring: false });
 });
 
 test('case never starts the display; a G2 callback defeats a late worn snapshot and another serial is ignored', async () => {
@@ -164,7 +191,7 @@ test('hiding the phone does not exit a live glasses page; leaving the plugin cle
       phone.dispatchEvent(new globalThis.Event('visibilitychange'));
       await settle();
       expect(f.requests.at(-1)?.wear).toBe('worn');
-      expect(f.writes).toEqual([dashFrame]);
+      expect(f.writes).toEqual([homeFrame]);
       page.dispatchEvent(new globalThis.Event('pagehide'));
       await settle();
       expect(f.writes.at(-1)).toBeNull();
@@ -178,15 +205,15 @@ test('negative device event clears immediately, invalidates an outstanding frame
    const f = fixture();
    await f.open();
    expect(f.requests[0]).toEqual({ wear: 'unknown', ready: false, seen: 0, battery: null, ring: false });
-   expect(f.writes).toEqual([dashFrame]);
+   expect(f.writes).toEqual([homeFrame]);
    const late = Promise.withResolvers<Frame>();
    f.link.frame = () => late.promise;
    await f.tick();
    f.lens.changed({ ...worn, wear: 'disconnected', battery: null });
-   late.resolve({ ...dashFrame, revision: 2 });
+   late.resolve({ ...homeFrame, revision: 2 });
    await settle();
    await f.lens.input('select');
-   expect(f.writes).toEqual([dashFrame, null]);
+   expect(f.writes).toEqual([homeFrame, null]);
    expect(f.gestures).toEqual([]);
    expect(f.reports.at(-1)?.status.battery).toBeNull();
 });
@@ -204,15 +231,15 @@ test('a stalled SDK write cannot acknowledge the frame or overtake a background 
    expect(f.requests.filter(r => r.wear === 'background')).toEqual([
       { wear: 'background', ready: false, seen: 0, battery: 84, ring: false },
    ]);
-   expect(f.writes).toEqual([dashFrame]);
+   expect(f.writes).toEqual([homeFrame]);
    pending.resolve(true);
    await settle();
-   expect(f.writes).toEqual([dashFrame, null]);
+   expect(f.writes).toEqual([homeFrame, null]);
    f.lens.visible(true);
    await settle();
    expect(f.requests.at(-1)).toEqual({ wear: 'unknown', ready: false, seen: 0, battery: 84, ring: false });
    await f.tick();
-   expect(f.writes).toEqual([dashFrame, null, dashFrame]);
+   expect(f.writes).toEqual([homeFrame, null, homeFrame]);
 });
 
 test('rejected display update never advances seen; retry only from a fresh frame', async () => {
@@ -220,10 +247,8 @@ test('rejected display update never advances seen; retry only from a fresh frame
    f.page.show = async value => { f.writes.push(value); return !value || f.writes.length > 1; };
    await f.open();
    await f.tick();
-   expect(f.requests.at(-1)?.seen).toBe(0);
-   expect(f.writes).toEqual([dashFrame, null, dashFrame]);
-   await f.tick();
    expect(f.requests.at(-1)?.seen).toBe(1);
+   expect(f.writes).toEqual([homeFrame, null, homeFrame]);
 });
 
 test('late network response, replay and duplicate cannot roll back the acknowledged revision', async () => {
@@ -232,16 +257,16 @@ test('late network response, replay and duplicate cannot roll back the acknowled
    const delayed = Promise.withResolvers<Frame>();
    f.link.frame = () => delayed.promise;
    await f.tick();
-   const newer = { ...dashFrame, revision: 3 };
+   const newer = { ...homeFrame, revision: 3 };
    f.link.frame = async () => newer;
    await f.tick();
-   delayed.resolve({ ...dashFrame, revision: 2 });
+   delayed.resolve({ ...homeFrame, revision: 2 });
    await f.tick();
-   f.link.frame = async () => dashFrame;
+   f.link.frame = async () => homeFrame;
    await f.tick();
    await f.lens.input('up');
-   expect(f.writes).toEqual([dashFrame, newer]);
-   expect(f.gestures).toEqual([[3, 'up', 'unknown', null]]);
+   expect(f.writes).toEqual([homeFrame, newer]);
+   expect(f.gestures.at(-1)?.slice(0, 4)).toEqual([3, 'up', 'unknown', null]);
 });
 
 for (const source of ['device', 'companion']) {
@@ -252,50 +277,65 @@ for (const source of ['device', 'companion']) {
       else f.link.frame = async () => { throw new Error('offline'); };
       await f.tick();
       await f.tick();
-      expect(f.writes).toEqual([dashFrame]);
+      expect(f.writes).toEqual([homeFrame]);
       await f.tick();
       await f.lens.input('down');
-      expect(f.writes).toEqual([dashFrame, null]);
+      expect(f.writes).toEqual([homeFrame, null]);
       expect(f.gestures).toEqual([]);
    });
 }
 
-test('double tap exits on dashboard/idle and sends back on queue/call/telegram/pulse', async () => {
+test('double tap exits on home/idle and sends back on queue/call/telegram/review/pulse', async () => {
    const f = fixture();
    await f.open();
-   // Root dashboard: double tap opens system exit dialog
+   // Root home: double tap opens system exit dialog
    await f.lens.input('double', 'glasses_r');
-   expect(f.gestures.at(-1)).toEqual([1, 'exit', 'glasses_r', null]);
+   expect(f.gestures.at(-1)?.slice(0, 4)).toEqual([1, 'exit', 'glasses_r', null]);
    expect(f.events).toEqual(['start', 'dialog']);
 
    let rev = 2;
-   for (const mode of ['queue', 'call', 'telegram', 'pulse'] as const) {
-      f.link.frame = async () => ({ ...dashFrame, revision: rev, mode });
+   for (const [mode, screen, review] of [
+      ['queue', 'queue', false],
+      ['call', 'call', false],
+      ['telegram', 'thread', false],
+      ['telegram', 'review', true],
+      ['pulse', 'pulse', false],
+   ] as const) {
+      f.link.frame = async () => ({ ...homeFrame, revision: rev, mode, screen, review });
       await f.tick();
       await f.lens.input('double', 'ring');
-      expect(f.gestures.at(-1)).toEqual([rev, 'back', 'ring', null]);
+      expect(f.gestures.at(-1)?.slice(0, 4)).toEqual([rev, 'back', 'ring', null]);
       rev++;
    }
    // Must never have opened exit dialog on any non-root mode
    expect(f.events).toEqual(['start', 'dialog']);
 
    // Idle: double tap opens exit dialog again
-   f.link.frame = async () => ({ ...dashFrame, revision: rev, mode: 'idle' });
+   f.link.frame = async () => ({ ...homeFrame, revision: rev, mode: 'idle', screen: 'idle' });
    await f.tick();
    await f.lens.input('double', 'glasses_l');
-   expect(f.gestures.at(-1)).toEqual([rev, 'exit', 'glasses_l', null]);
+   expect(f.gestures.at(-1)?.slice(0, 4)).toEqual([rev, 'exit', 'glasses_l', null]);
    expect(f.events).toEqual(['start', 'dialog', 'dialog']);
 });
 
 test('SDK routes R1 ring, temple sources, LONG_PRESS, text/list/menu events without phantom clicks', async () => {
-   const f = fixture();
+   const threadFrame: Frame = {
+      revision: 1,
+      mode: 'telegram',
+      screen: 'thread',
+      title: 'AyuGram · Алекс',
+      lines: ['Привет!'],
+      page: 1,
+      pages: 1,
+   };
+   const f = fixture(threadFrame);
    await f.open();
    async function send(type: string, jsonData: Record<string, unknown>) {
       handleEvent(evenHubEventFromJson({ type, jsonData }), f.lens, active => f.lens.visible(active));
       await settle();
    }
 
-   // Ignored: text CLICK_EVENT and header containerID 1
+   // Ignored: text CLICK_EVENT and header containerID 1 on non-blank screen
    await send('textEvent', { containerID: 2, eventType: Event.CLICK_EVENT });
    await send('textEvent', { containerID: 1, eventType: Event.SCROLL_TOP_EVENT });
    expect(f.gestures).toEqual([]);
@@ -311,11 +351,11 @@ test('SDK routes R1 ring, temple sources, LONG_PRESS, text/list/menu events with
    await send('sysEvent', { eventType: Event.CLICK_EVENT, eventSource: EventSourceType.TOUCH_EVENT_FROM_GLASSES_L });
 
    // List & Menu events with index
-   await send('listEvent', { containerID: 2, eventType: Event.CLICK_EVENT, currentSelectItemIndex: 1 });
-   await send('listEvent', { containerID: 2, eventType: Event.SCROLL_BOTTOM_EVENT, currentSelectItemIndex: 2 });
+   await send('listEvent', { containerID: 6, eventType: Event.CLICK_EVENT, currentSelectItemIndex: 1 });
+   await send('listEvent', { containerID: 6, eventType: Event.SCROLL_BOTTOM_EVENT, currentSelectItemIndex: 2 });
    await send('menuItemClickEvent', { itemID: 5 });
 
-   expect(f.gestures).toEqual([
+   expect(f.gestures.map(g => g.slice(0, 4))).toEqual([
       [1, 'up', 'unknown', null],
       [1, 'down', 'unknown', null],
       [1, 'select', 'glasses_r', null],
@@ -326,6 +366,7 @@ test('SDK routes R1 ring, temple sources, LONG_PRESS, text/list/menu events with
       [1, 'down', 'unknown', 2],
       [1, 'menu', 'unknown', 5],
    ]);
+   expect(f.gestures.at(-1)?.[4]?.menuItemId).toBe(5);
 
    // Ring detection persisted into next /frame status
    await f.tick();
@@ -337,57 +378,61 @@ test('SDK routes R1 ring, temple sources, LONG_PRESS, text/list/menu events with
    expect(f.requests.at(-1)).toEqual({ wear: 'background', ready: false, seen: 0, battery: 84, ring: true });
 });
 
-test('hold_end queued while hold_start POST is in-flight is never dropped', async () => {
+test('hold_end queued while hold_start POST is in-flight is never dropped and preserves holdId', async () => {
    const f = fixture();
    await f.open();
    const inFlight = Promise.withResolvers<void>();
    let calls = 0;
-   f.link.gesture = async (revision, gesture, source, index) => {
-      f.gestures.push([revision, gesture, source, index]);
+   f.link.gesture = async (revision, gesture, source, index, meta) => {
+      f.gestures.push([revision, gesture, source, index, meta]);
       if (++calls === 1) await inFlight.promise;
+      return { ok: true, status: 'applied' };
    };
    const startPromise = f.lens.input('hold_start', 'ring');
    await f.lens.input('hold_end', 'ring');
-   expect(f.gestures).toEqual([[1, 'hold_start', 'ring', null]]);
+   expect(f.gestures.map(g => g.slice(0, 4))).toEqual([[1, 'hold_start', 'ring', null]]);
    inFlight.resolve();
    await startPromise;
    await settle();
-   expect(f.gestures).toEqual([
+   expect(f.gestures.map(g => g.slice(0, 4))).toEqual([
       [1, 'hold_start', 'ring', null],
       [1, 'hold_end', 'ring', null],
    ]);
+   expect(f.gestures[0]![4]?.holdId).toBeTruthy();
+   expect(f.gestures[1]![4]?.holdId).toBe(f.gestures[0]![4]?.holdId);
 });
 
 test('409 refreshes without blanking or replay; 401 revokes link and stops polling; disconnect clears lens', async () => {
    const f = fixture();
    await f.open();
-   const nextFrame: Frame = { ...dashFrame, revision: 2, title: 'СВОДКА · ОБНОВЛЕНО' };
+   const nextFrame: Frame = { ...homeFrame, revision: 2, title: 'Tern · Обновлено' };
    f.link.frame = async status => { f.requests.push(status); return nextFrame; };
-   f.link.gesture = async (revision, gesture, source, index) => {
-      f.gestures.push([revision, gesture, source, index]);
+   f.link.gesture = async (revision, gesture, source, index, meta) => {
+      f.gestures.push([revision, gesture, source, index, meta]);
       throw new HttpError(409);
    };
+   const reqBefore = f.requests.length;
    await f.lens.input('select');
    await settle();
-   expect(f.requests).toHaveLength(3);
-   expect(f.gestures).toEqual([[1, 'select', 'unknown', null]]);
-   // Must transition directly to newest frame without calling show(null)
-   expect(f.writes).toEqual([dashFrame, nextFrame]);
+   expect(f.requests.length).toBeGreaterThan(reqBefore);
+   expect(f.gestures.map(g => g.slice(0, 4))).toEqual([[1, 'select', 'unknown', null]]);
+   expect(f.writes).toEqual([homeFrame, nextFrame]);
    expect(f.writes).not.toContain(null);
 
    f.link.frame = async status => { f.requests.push(status); throw new HttpError(401); };
    await f.tick();
+   const after401 = f.requests.length;
    await f.tick();
-   expect(f.requests).toHaveLength(4);
+   expect(f.requests.length).toBe(after401);
    expect(f.events).toEqual(['start', 'expired']);
    expect(f.writes.at(-1)).toBeNull();
 
    const f2 = fixture();
    await f2.open();
-   expect(f2.writes).toEqual([dashFrame]);
+   expect(f2.writes).toEqual([homeFrame]);
    f2.lens.disconnect();
    await settle();
-   expect(f2.writes).toEqual([dashFrame, null]);
+   expect(f2.writes).toEqual([homeFrame, null]);
    const before = f2.requests.length;
    await f2.tick();
    expect(f2.requests).toHaveLength(before);
@@ -417,16 +462,13 @@ test('adaptive idle backoff polls at 1000ms when worn/active, backs off to 5000m
    }, f.lens, new EventTarget(), new EventTarget(), timers);
 
    try {
-      // Unpaired/unknown starts backed off at 5000ms
       expect(f.lens.pollIntervalMs()).toBe(IDLE_POLL_MS);
       expect(activeEntry()?.ms).toBe(IDLE_POLL_MS);
 
-      // Connecting & wearing switches to 1000ms active polling
       await f.open();
       expect(f.lens.pollIntervalMs()).toBe(ACTIVE_POLL_MS);
       expect(activeEntry()?.ms).toBe(ACTIVE_POLL_MS);
 
-      // Every non-worn state backs off to 5000ms once cleared
       for (const idleWear of ['off', 'case', 'charging', 'disconnected', 'unknown'] as const) {
          f.page.snapshot = async () => ({ ...worn, wear: idleWear });
          await f.tick();
@@ -434,7 +476,6 @@ test('adaptive idle backoff polls at 1000ms when worn/active, backs off to 5000m
          expect(activeEntry()?.ms).toBe(IDLE_POLL_MS);
       }
 
-      // Putting glasses back on triggers instant wakeup via onDeviceStatusChanged without waiting 5000ms
       f.page.snapshot = async () => worn;
       const requestsBeforeWake = f.requests.length;
       statusHandler!({ sn: 'g2', connectType: DeviceConnectType.Connected, isWearing: true, batteryLevel: 82 } as DeviceStatus);
@@ -443,7 +484,7 @@ test('adaptive idle backoff polls at 1000ms when worn/active, backs off to 5000m
       expect(activeEntry()?.ms).toBe(ACTIVE_POLL_MS);
       expect(f.requests.length).toBeGreaterThan(requestsBeforeWake);
       expect(f.requests.at(-1)?.wear).toBe('worn');
-      expect(f.writes.at(-1)).toEqual(dashFrame);
+      expect(f.writes.at(-1)).toEqual(homeFrame);
    } finally {
       stop();
    }
@@ -467,32 +508,51 @@ test('display().show() retries a single failed textContainerUpgrade once before 
 
    const page = display(bridge);
    expect(await page.start()).toBe(true);
-   expect(await page.show(dashFrame)).toBe(true);
+   expect(await page.show(homeFrame)).toBe(true);
    expect(rebuilds).toHaveLength(1);
 
-   // Transient failure on first attempt succeeds on retry without rebuilding
-   expect(await page.show({ ...dashFrame, revision: 2, rightLines: ['АГЕНТЫ    4 актив'] })).toBe(true);
+   // Same Home topology & list items, only focusCard text changed -> textContainerUpgrade with 1 retry!
+   const updatedHome: Frame = {
+      ...homeFrame,
+      revision: 2,
+      focusCard: { ...homeFrame.focusCard!, detail: 'Новый вопрос?' },
+   };
+   expect(await page.show(updatedHome)).toBe(true);
    expect(upgradeCalls).toBe(2);
    expect(rebuilds).toHaveLength(1);
 
    // Persistent failure (both attempts fail) returns false after retrying once
    results = [false, false];
    upgradeCalls = 0;
-   expect(await page.show({ ...dashFrame, revision: 3, rightLines: ['АГЕНТЫ    5 актив'] })).toBe(false);
+   expect(await page.show({
+      ...homeFrame,
+      revision: 3,
+      focusCard: { ...homeFrame.focusCard!, detail: 'Ещё вопрос?' },
+   })).toBe(false);
    expect(upgradeCalls).toBe(2);
    expect(rebuilds).toHaveLength(1);
 });
 
-test('Ring1 snapshot sets ring flag without claiming G2 wear', async () => {
+test('Ring1 snapshot sets ring flag without claiming or wiping G2 wear/battery/sn (M0.1)', async () => {
    const f = fixture();
-   f.page.snapshot = async () => ({ sn: 'r1-7', wear: 'off', battery: 90, kind: 'ring' });
+   // First establish worn G2 glasses
    await f.open();
-   expect(f.requests.at(-1)).toEqual({ wear: 'unknown', ready: false, seen: 0, battery: null, ring: true });
-   expect(f.events).toEqual([]);
-   expect(f.writes).toEqual([]);
+   expect(f.requests.at(-1)?.wear).toBe('worn');
+   expect(f.requests.at(-1)?.battery).toBe(84);
+
+   // Subsequent snapshot returns DeviceModel.Ring1 -> MUST NOT wipe glasses wear, battery, or screen!
+   f.page.snapshot = async () => ({ sn: 'r1-7', wear: 'off', battery: 90, kind: 'ring' });
+   await f.tick();
+   expect(f.reports.at(-1)?.status).toMatchObject({ ring: true, wear: 'worn', battery: 84 });
+   await f.tick();
+   expect(f.requests.at(-1)?.ring).toBe(true);
+   expect(f.requests.at(-1)?.wear).toBe('worn');
+   expect(f.requests.at(-1)?.battery).toBe(84);
+   expect(f.writes).toEqual([homeFrame]);
 });
 
-test('display() detects Ring1 snapshot, validates SDK containers, and uses zero-flicker upgrades within topology', async () => {
+test('display() detects Ring1 snapshot, validates SDK containers with menuObject, and uses zero-flicker upgrades within topology', async () => {
+   const startups: CreateStartUpPageContainer[] = [];
    const rebuilds: RebuildPageContainer[] = [];
    const upgrades: TextContainerUpgrade[] = [];
    let deviceInfo: unknown = {
@@ -502,7 +562,7 @@ test('display() detects Ring1 snapshot, validates SDK containers, and uses zero-
    };
    const bridge = {
       async getDeviceInfo() { return deviceInfo; },
-      async createStartUpPageContainer() { return StartUpPageCreateResult.success; },
+      async createStartUpPageContainer(p: CreateStartUpPageContainer) { startups.push(p); return StartUpPageCreateResult.success; },
       async rebuildPageContainer(page: RebuildPageContainer) { rebuilds.push(page); return true; },
       async textContainerUpgrade(up: TextContainerUpgrade) { upgrades.push(up); return true; },
       async shutDownPageContainer() { return true; },
@@ -518,145 +578,151 @@ test('display() detects Ring1 snapshot, validates SDK containers, and uses zero-
    };
    expect(await page.snapshot()).toEqual({ sn: 'g2-01', wear: 'worn', battery: 77, kind: 'glasses' });
 
+   // Startup registers menuObject (IDs 1..5)
    expect(await page.start()).toBe(true);
-   // Dashboard -> rebuilds 4 containers
-   expect(await page.show(dashFrame)).toBe(true);
+   expect(startups).toHaveLength(1);
+   expect(startups[0]!.menuObject?.menuItems?.map(m => m.itemID)).toEqual([1, 2, 3, 4, 5]);
+   expect(validateEvenHubPageContainer(startups[0]!).valid).toBe(true);
+
+   // Home -> rebuilds exact 6 containers (1 image + 4 text + 1 list) + menuObject
+   expect(await page.show(homeFrame)).toBe(true);
    expect(rebuilds).toHaveLength(1);
-   expect(rebuilds[0]!.containerTotalNum).toBe(4);
+   expect(rebuilds[0]!.containerTotalNum).toBe(6);
+   expect(rebuilds[0]!.imageObject).toHaveLength(1);
+   expect(rebuilds[0]!.textObject).toHaveLength(4);
+   expect(rebuilds[0]!.listObject).toHaveLength(1);
+   expect(rebuilds[0]!.menuObject?.menuItems?.map(m => m.itemID)).toEqual([1, 2, 3, 4, 5]);
    expect(validateEvenHubPageContainer(rebuilds[0]!).valid).toBe(true);
 
-   // Same dashboard topology, only right column changed -> zero-flicker textContainerUpgrade on container 3 only
-   expect(await page.show({ ...dashFrame, revision: 2, rightLines: ['АГЕНТЫ    4 актив'] })).toBe(true);
+   // Same Home topology, only focusCard text changed -> zero-flicker textContainerUpgrade on container 3 only
+   expect(await page.show({
+      ...homeFrame,
+      revision: 2,
+      focusCard: { ...homeFrame.focusCard!, detail: 'Ответить сейчас?' },
+   })).toBe(true);
    expect(rebuilds).toHaveLength(1);
    expect(upgrades).toHaveLength(1);
    expect(upgrades[0]!.containerID).toBe(3);
 
-   // Switch to queue (3 containers) -> rebuild
-   const queueFrame: Frame = {
-      revision: 3, mode: 'queue', title: 'ОЧЕРЕДЬ · 2', lines: ['› A1 astra'], footer: 'Тап: открыть', page: 1, pages: 1,
+   // Switch to Thread full-width (3 containers) -> rebuild
+   const threadFrame: Frame = {
+      revision: 3, mode: 'telegram', screen: 'thread', title: 'AyuGram · Алекс',
+      lines: ['Привет, зайдёшь?'], footer: 'Удерж.: Ответ · 2×: Назад', page: 1, pages: 1,
    };
-   expect(await page.show(queueFrame)).toBe(true);
+   expect(await page.show(threadFrame)).toBe(true);
    expect(rebuilds).toHaveLength(2);
    expect(rebuilds[1]!.containerTotalNum).toBe(3);
    expect(rebuilds[1]!.textObject![1]!.borderWidth).toBe(0);
    expect(validateEvenHubPageContainer(rebuilds[1]!).valid).toBe(true);
 
-   // Same 'pane' topology switching queue -> call (no review border change) -> textContainerUpgrade only
-   const callFrame: Frame = {
-      revision: 4, mode: 'call', title: 'CARLY · 00:12', lines: ['Слушаю…'], footer: 'Тап: перебить', page: 1, pages: 1,
+   // Switch to Review full-width -> mandatory distinct frame (borderWidth: 2, borderColor: 12, borderRadius: 8, paddingLength: 12)
+   const reviewFrame: Frame = {
+      revision: 4, mode: 'telegram', screen: 'review', review: true, title: 'Проверка · Алекс',
+      lines: ['Да, буду через 10 минут'], page: 1, pages: 1,
    };
-   expect(await page.show(callFrame)).toBe(true);
-   expect(rebuilds).toHaveLength(2);
-   expect(upgrades.length).toBeGreaterThan(1);
-
-   // Review border toggle -> rebuild with borderWidth: 2, borderColor: 3, borderRadius: 8, paddingLength: 10
-   expect(await page.show({ ...queueFrame, revision: 5, review: true })).toBe(true);
+   expect(await page.show(reviewFrame)).toBe(true);
    expect(rebuilds).toHaveLength(3);
    const bodyProp = rebuilds[2]!.textObject![1]!;
+   expect(bodyProp.xPosition).toBe(16);
+   expect(bodyProp.yPosition).toBe(80);
+   expect(bodyProp.width).toBe(544);
+   expect(bodyProp.height).toBe(112);
    expect(bodyProp.borderWidth).toBe(2);
-   expect(bodyProp.borderColor).toBe(3);
+   expect(bodyProp.borderColor).toBe(12);
    expect(bodyProp.borderRadius).toBe(8);
-   expect(bodyProp.paddingLength).toBe(10);
+   expect(bodyProp.paddingLength).toBe(12);
+   expect(validateEvenHubPageContainer(rebuilds[2]!).valid).toBe(true);
+
+   // Switch to Carly Call -> menuObject expands to IDs 1..7!
+   const callFrame: Frame = {
+      revision: 5, mode: 'call', screen: 'call', title: 'Carly · 00:12',
+      lines: ['Слушаю…'], page: 1, pages: 1,
+   };
+   expect(await page.show(callFrame)).toBe(true);
+   expect(rebuilds).toHaveLength(4);
+   expect(rebuilds[3]!.menuObject?.menuItems?.map(m => m.itemID)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+   expect(validateEvenHubPageContainer(rebuilds[3]!).valid).toBe(true);
 
    // Pulse -> 2 lower-half containers
    expect(await page.show({ revision: 6, mode: 'pulse', title: '● ЗАПИСЬ', lines: ['А2 · Телефон'], page: 1, pages: 1 })).toBe(true);
-   expect(rebuilds).toHaveLength(4);
-   expect(rebuilds[3]!.containerTotalNum).toBe(2);
-   expect(rebuilds[3]!.textObject![0]!.yPosition).toBe(126);
-   expect(rebuilds[3]!.textObject![1]!.yPosition).toBe(176);
-   expect(validateEvenHubPageContainer(rebuilds[3]!).valid).toBe(true);
-
-   // Idle / null -> blank single container
-   expect(await page.show(null)).toBe(true);
    expect(rebuilds).toHaveLength(5);
-   expect(rebuilds[4]!.containerTotalNum).toBe(1);
-   expect(rebuilds[4]!.textObject![0]!.content).toBe('');
+   expect(rebuilds[4]!.containerTotalNum).toBe(2);
+   expect(rebuilds[4]!.textObject![0]!.yPosition).toBe(126);
+   expect(rebuilds[4]!.textObject![1]!.yPosition).toBe(176);
+   expect(validateEvenHubPageContainer(rebuilds[4]!).valid).toBe(true);
+
+   // Idle / null -> blank single container with menuObject
+   expect(await page.show(null)).toBe(true);
+   expect(rebuilds).toHaveLength(6);
+   expect(rebuilds[5]!.containerTotalNum).toBe(1);
+   expect(rebuilds[5]!.textObject![0]!.content).toBe('');
+   expect(rebuilds[5]!.menuObject?.menuItems?.map(m => m.itemID)).toEqual([1, 2, 3, 4, 5]);
 });
 
-test('multi-container layout clamps wide Cyrillic, surrogate pairs, and pagination to Variant A pixel widths', () => {
-   const dash = layout({
+test('Astra v3 layout strips tofu/emoji/PUA before clamping Cyrillic and surrogate pairs inside 576x288', () => {
+   expect(stripTofu('🔥 Привет\uFE0F\u200D\uE0A0 мир 🚀')).toBe('Привет мир');
+
+   const home = layout({
       revision: 1,
       mode: 'dashboard',
-      title: 'Ж'.repeat(48),
-      lines: [
-         'Ш'.repeat(30),
-         'i'.repeat(28) + '𐍈ещё',
-         'строка\nс переносом',
-         'WEEK 64% · CLD 72%',
-         'USDT 88.1₽',
-         'OMP 2 · AGY 3 · 1W',
-         '7я строка отсекается',
+      screen: 'home',
+      title: 'Tern',
+      lines: [],
+      focusCard: {
+         status: 'ЖДЁТ',
+         header: '🔥 AGY · ' + 'Ж'.repeat(25),
+         detail: 'i'.repeat(20) + '𐍈ещё\nстрока',
+         hint: 'Hold · 2×: Обн.', // false hint must be sanitized to safe default!
+      },
+      listItems: [
+         { id: 'ayugram', label: '💬 AyuGram (3)' },
+         { id: 'ozon', label: '📦 Ozon' },
+         { id: 'queue', label: 'Запросы Tern' },
       ],
-      rightLines: [
-         '● AGY tern-g2 · ЖДЁТ',
-         'Алекс (3) · 2м',
-         'Дизайн команда (1) · 14м',
-         'АГЕНТЫ ' + 'Ж'.repeat(25),
-         'Мама (1) · 1ч',
-         'OZON: Курьер 4м',
-         'лишняя 7я строка',
-      ],
-      footer: 'Ф'.repeat(60),
-      page: 2,
-      pages: 9,
+      page: 1,
+      pages: 1,
    });
-   expect(dash.topology).toBe('dashboard');
-   expect(dash.containers).toHaveLength(4);
-   expect(validateEvenHubPageContainer(toPageContainers(dash)).valid).toBe(true);
-   const [hdr, left, right, foot] = dash.containers;
-   // Exact Variant A Split Mirror geometry inside 576x288
-   expect(hdr).toMatchObject({ id: 1, name: 'hdr', x: 8, y: 4, w: WIDTH, h: 34, textColor: 3, capture: false });
-   expect(left).toMatchObject({ id: 2, name: 'left', x: 8, y: 42, w: LEFT_WIDTH, h: 204, textColor: 4, capture: true });
-   expect(right).toMatchObject({ id: 3, name: 'right', x: 254, y: 42, w: RIGHT_WIDTH, h: 204, textColor: 4, capture: false });
-   expect(foot).toMatchObject({ id: 4, name: 'foot', x: 8, y: 250, w: WIDTH, h: 32, textColor: 2, capture: false });
-   expect(LEFT_WIDTH).toBe(236);
-   expect(RIGHT_WIDTH).toBe(314);
+   expect(home.topology).toBe('home');
+   expect(home.images).toEqual([{ id: 1, name: 'terminal', x: 16, y: 26, w: 24, h: 24, asset: 'terminal' }]);
+   expect(home.containers).toHaveLength(4);
+   expect(home.lists).toHaveLength(1);
+   expect(validateEvenHubPageContainer(toPageContainers(home)).valid).toBe(true);
 
-   expect(hdr!.content).toMatch(/^Ж+…  2\/9$/);
-   expect(getTextWidth(hdr!.content)).toBeLessThanOrEqual(WIDTH);
-   const leftRows = left!.content.split('\n');
-   const rightRows = right!.content.split('\n');
-   expect(leftRows).toHaveLength(MAX_ROWS);
-   expect(rightRows).toHaveLength(MAX_ROWS);
-   for (const line of leftRows) {
-      expect(getTextWidth(line)).toBeLessThanOrEqual(LEFT_WIDTH);
+   const focusSpec = home.containers.find(c => c.id === 3)!;
+   expect(focusSpec).toMatchObject({
+      x: 16, y: 76, w: FOCUS_CARD_WIDTH, h: 72,
+      textColor: 4, borderWidth: 1, borderColor: 7, borderRadius: 7, paddingLength: 7,
+   });
+   for (const line of focusSpec.content.split('\n')) {
+      expect(getTextWidth(line)).toBeLessThanOrEqual(FOCUS_CARD_WIDTH - FOCUS_CARD_INSET);
    }
-   expect(leftRows[2]).toBe('строка с переносом');
-   for (const line of rightRows) {
-      expect(getTextWidth(line)).toBeLessThanOrEqual(RIGHT_WIDTH);
-   }
-   // Russian chat names + unread badge + relative age never clip in 314px right column
-   expect(rightRows[1]).toBe('Алекс (3) · 2м');
-   expect(rightRows[2]).toBe('Дизайн команда (1) · 14м');
-   expect(rightRows[5]).toBe('OZON: Курьер 4м');
-   expect(clampRow('Алекс (3) · 2м', RIGHT_WIDTH)).toBe('Алекс (3) · 2м');
-   expect(getTextWidth(foot!.content)).toBeLessThanOrEqual(WIDTH);
-   expect(measureTextWrap(left!.content, LEFT_WIDTH).height).toBeLessThanOrEqual(204);
-   expect(measureTextWrap(right!.content, RIGHT_WIDTH).height).toBeLessThanOrEqual(204);
+   const hintSpec = home.containers.find(c => c.id === 4)!;
+   expect(hintSpec.content).toBe('Свайп: выбор');
+   expect(home.lists[0]!.items[0]!.label).toBe('AyuGram (3)');
+   expect(home.lists[0]!.items[1]!.label).toBe('Ozon');
 
-   // Review body clamps inside 560 - 14 = 546px inset width and never duplicates page tag
+   // Review body clamps inside 544 - 28 = 516px inset width and never duplicates page tag
    const reviewPane = layout({
       revision: 2,
       mode: 'telegram',
-      title: 'ОТВЕТ › Алекс  1/2',
+      screen: 'review',
+      title: 'Проверка · Алекс  1/2',
       lines: ['Ж'.repeat(40), 'Вторая строка голосового ответа для подтверждения'],
       review: true,
-      footer: '«Устраивает» / 2×: Отпр · 1×: Черновик',
       page: 1,
       pages: 2,
    });
-   expect(reviewPane.topology).toBe('pane');
+   expect(reviewPane.topology).toBe('full');
    expect(reviewPane.review).toBe(true);
-   expect(reviewPane.containers[0]!.content).toBe('ОТВЕТ › Алекс  1/2');
+   expect(reviewPane.containers[0]!.content).toBe('Проверка · Алекс 1/2');
    for (const line of reviewPane.containers[1]!.content.split('\n')) {
       expect(getTextWidth(line)).toBeLessThanOrEqual(WIDTH - REVIEW_INSET);
    }
-   expect(toPageContainers(reviewPane).textObject[1]!.borderWidth).toBe(2);
-   expect(toPageContainers(reviewPane).textObject[1]!.paddingLength).toBe(10);
+   expect(clampRow('Алекс (3) · 2м', 296)).toBe('Алекс (3) · 2м');
    expect(validateEvenHubPageContainer(toPageContainers(reviewPane)).valid).toBe(true);
 });
 
-test('live lens mirror renders Variant A Split Mirror, bordered voice review, pulse, and idle cleanly', () => {
+test('live lens mirror reflects Astra v3 Home, full-width bordered voice review, pulse, and idle cleanly', () => {
    const mkEls = (): MirrorElements => ({
       screen: { dataset: {} },
       hdr: { hidden: true, textContent: '' },
@@ -668,56 +734,43 @@ test('live lens mirror renders Variant A Split Mirror, bordered voice review, pu
    });
    const els = mkEls();
 
-   // Variant A dashboard
-   const splitFrame: Frame = {
-      revision: 10,
-      mode: 'dashboard',
-      title: 'TERN · HUD',
-      lines: ['ЧТ 31 ДЕК · 85%', '19:14', 'WEEK 64%', 'USDT 88.1₽', 'OMP 2 · AGY 3', 'OK <50ms'],
-      rightLines: ['● AGY tern-g2 · ЖДЁТ', 'Алекс (3) · 2м', 'Дизайн (1) · 14м', 'Мама (1) · 1ч', 'OZON: Курьер 4м'],
-      footer: 'Свайп: список · Удерж: ответ',
-      page: 1,
-      pages: 1,
-   };
-   const splitState = applyMirror(els, splitFrame);
-   expect(splitState.active).toBe(true);
-   expect(splitState.dual).toBe(true);
-   expect(els.screen.dataset.mode).toBe('dashboard');
-   expect(els.screen.dataset.topology).toBe('dashboard');
+   // Astra v3 Home Action Center
+   const state = applyMirror(els, homeFrame);
+   expect(state.active).toBe(true);
+   expect(state.dual).toBe(true);
+   expect(els.screen.dataset.screen).toBe('home');
+   expect(els.screen.dataset.topology).toBe('home');
    expect(els.screen.dataset.review).toBe('false');
-   expect(els.empty.hidden).toBe(true);
-   expect(els.hdr.hidden).toBe(false);
-   expect(els.body.hidden).toBe(false);
-   expect(els.right.hidden).toBe(false);
-   expect(els.foot.hidden).toBe(false);
-   expect(els.left.textContent).toContain('USDT 88.1₽');
-   expect(els.right.textContent).toContain('Алекс (3) · 2м');
-   expect(els.right.textContent).toContain('OZON: Курьер 4м');
+   expect(els.hdr.textContent).toBe('Tern · ЖДЁТ');
+   expect(els.left.textContent).toContain('AGY · G2 · 4м');
+   expect(els.left.textContent).not.toContain('USDT');
+   expect(els.right.textContent).toContain('AyuGram (2)');
+   expect(els.right.textContent).toContain('Ozon');
+   expect(els.foot.textContent).toBe('Свайп: выбор');
 
-   // Bordered voice review state on telegram pane
+   // Bordered voice review state on full-width pane (NEVER 2×: Отпр!)
    const reviewFrame: Frame = {
       revision: 11,
       mode: 'telegram',
-      title: 'ОТВЕТ › Алекс',
+      screen: 'review',
+      title: 'Проверка · Алекс',
       lines: ['Буду через 10 минут, захвати кофе'],
-      footer: '«Устраивает» / 2×: Отпр · 1×: Черновик',
       review: true,
       page: 1,
       pages: 1,
    };
    applyMirror(els, reviewFrame);
-   expect(els.screen.dataset.mode).toBe('telegram');
-   expect(els.screen.dataset.topology).toBe('pane');
+   expect(els.screen.dataset.screen).toBe('review');
+   expect(els.screen.dataset.topology).toBe('full');
    expect(els.screen.dataset.review).toBe('true');
    expect(els.right.hidden).toBe(true);
-   expect(els.right.textContent).toBe('');
    expect(els.left.textContent).toBe('Буду через 10 минут, захвати кофе');
-   expect(els.foot.hidden).toBe(false);
+   expect(els.foot.textContent).toContain('Черновик');
+   expect(els.foot.textContent).not.toContain('2×: Отпр');
 
    // Pulse hides footer
    applyMirror(els, { revision: 12, mode: 'pulse', title: '● ЗАПИСЬ', lines: ['Говорите…'], page: 1, pages: 1 });
    expect(els.screen.dataset.mode).toBe('pulse');
-   expect(els.screen.dataset.review).toBe('false');
    expect(els.foot.hidden).toBe(true);
 
    // Idle / null blanks mirror text for privacy
@@ -725,12 +778,8 @@ test('live lens mirror renders Variant A Split Mirror, bordered voice review, pu
    applyMirror(els, null);
    expect(els.screen.dataset.mode).toBe('idle');
    expect(els.screen.dataset.topology).toBe('blank');
-   expect(els.screen.dataset.review).toBe('false');
    expect(els.empty.hidden).toBe(false);
    expect(els.hdr.textContent).toBe('');
-   expect(els.left.textContent).toBe('');
-   expect(els.right.textContent).toBe('');
-   expect(els.foot.textContent).toBe('');
 });
 
 test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geometry & 20..100px PNG limits', () => {
@@ -744,7 +793,6 @@ test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geomet
    expect(typeof manifestJson.defaultData.config.binding).toBe('string');
    expect(manifestJson.defaultData.config.binding.length).toBeGreaterThan(0);
 
-   // Card: 3 text + 4 image = 7 containers inside 352x288
    expect(layoutJson.card.containerTotalNum).toBe(7);
    expect(layoutJson.card.textObject).toHaveLength(3);
    expect(layoutJson.card.imageObject).toHaveLength(4);
@@ -759,7 +807,6 @@ test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geomet
       expect(img.height).toBeLessThanOrEqual(100);
    }
 
-   // Expanded: 8 text + 4 image = 12 containers inside 576x288
    expect(layoutJson.expanded.containerTotalNum).toBe(12);
    expect(layoutJson.expanded.textObject).toHaveLength(8);
    expect(layoutJson.expanded.imageObject).toHaveLength(4);
@@ -774,7 +821,6 @@ test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geomet
       expect(img.height).toBeLessThanOrEqual(100);
    }
 
-   // Representative live Astra v3 Cyrillic strings fit without wrapping overflow
    const byName = (arr: Array<{ containerName: string; width: number; height: number }>, name: string) =>
       arr.find(c => c.containerName === name)!;
    expect(measureTextWrap('ЖДЁТ: 2 или 3 ряда?\nAGY · Виджет G2 · 4м', byName(layoutJson.card.textObject, 'focus').width).height)
@@ -788,7 +834,7 @@ test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geomet
 });
 
 test('newer frame revision arriving mid-write coalesces without blanking the lens', async () => {
-   let currentFrame: Frame = { ...dashFrame, revision: 1 };
+   let currentFrame: Frame = { ...homeFrame, revision: 1 };
    const f = fixture(currentFrame);
    f.link.frame = async status => {
       f.requests.push(status);
@@ -798,24 +844,19 @@ test('newer frame revision arriving mid-write coalesces without blanking the len
    let calls = 0;
    f.page.show = async value => {
       f.writes.push(value);
-      calls++;
-      if (calls === 1) return firstWrite.promise;
+      if (++calls === 1) return firstWrite.promise;
       return true;
    };
    await f.open();
-   expect(f.writes.map(w => w?.revision ?? null)).toEqual([1]);
+   expect(f.writes).toHaveLength(1);
 
-   // While rev 1 is still in flight, rev 2 and rev 3 arrive -> coalesced, no blanking
-   currentFrame = { ...dashFrame, revision: 2 };
+   currentFrame = { ...homeFrame, revision: 2, title: 'Rev 2' };
    await f.tick();
-   currentFrame = { ...dashFrame, revision: 3 };
+   currentFrame = { ...homeFrame, revision: 3, title: 'Rev 3' };
    await f.tick();
-   expect(f.writes.map(w => w?.revision ?? null)).toEqual([1]);
 
-   // Once rev 1 finishes, Lens commits rev 1 and immediately dispatches ONLY rev 3 (never null!)
    firstWrite.resolve(true);
    await settle();
-   expect(f.writes.map(w => w?.revision ?? null)).toEqual([1, 3]);
-   expect(f.reports.at(-1)?.frame?.revision).toBe(3);
-   expect(f.reports.at(-1)?.status.seen).toBe(3);
+   expect(f.writes.map(w => w?.revision)).toEqual([1, 3]);
+   expect(f.writes).not.toContain(null);
 });

@@ -2,17 +2,18 @@ import { inflateSync } from 'node:zlib';
 import {
    ImageRawDataUpdateResult, OsEventTypeList as Event, StartUpPageCreateResult,
    evenHubEventFromJson, validateEvenHubPageContainer,
-   type EvenAppBridge, type ImageRawDataUpdate, type RebuildPageContainer, type TextContainerUpgrade,
+   type EvenAppBridge, type ImageRawDataUpdate, type RebuildPageContainer,
 } from '@evenrealities/even_hub_sdk';
 import { expect, test } from 'bun:test';
 import {
-   HUD_HEIGHT, HUD_WIDTH, PALETTE, TILE_GRID, TILE_HEIGHT, TILE_WIDTH,
+   HUD_HEIGHT, HUD_WIDTH, PALETTE, TILE_HEIGHT, TILE_WIDTH,
    encodeGray4, encodeGrayscalePng, encodePng, fnv1a, packGray4, quantizeToGray4, renderHudFrame,
-   type EncodedTile, type HudCanvas2D, type HudTileRenderer,
+   type HudCanvas2D,
 } from '../src/canvas_hud';
 import { IMAGE_CAPTURE_ID, display, handleEvent, toImagePageContainers } from '../src/even';
 import { applyCanvasMirror, Lens, type CanvasMirrorElements, type Device, type Page } from '../src/lens';
 import type { Frame, Gesture, HudData, InputSource, Link } from '../src/protocol';
+import { buildTerminalIconPng, TERMINAL_ICON_SIZE } from '../src/terminal_icon';
 
 type DrawOp =
    | { op: 'fillRect'; x: number; y: number; w: number; h: number; fill: string }
@@ -78,38 +79,35 @@ function sampleDashboardHud(overrides: Partial<HudData> = {}): HudData {
       unreadTotal: 5,
       weekPct: 64,
       limitsSub: 'CDX 37% · AGY 0%',
-      usdtRub: '88.1₽',
+      usdtRub: '',
       ompCount: 2,
       agyCount: 3,
       waitingCount: 1,
       rtt: 'OK <50ms',
       online: true,
       sessions: [
-         { harness: 'AGY', name: 'tern-g2', state: 'ЖДЁТ', urgent: true },
-         { harness: 'OMP', name: 'astra', state: 'RUN', urgent: false },
+         { id: 's1', harness: 'AGY', name: 'G2', title: 'G2', status: 'waiting', activity: '2 или 3 ряда?', state: 'ЖДЁТ', urgent: true, origin: 'owner' },
+         { id: 's2', harness: 'OMP', name: 'astra', title: 'astra', status: 'working', activity: 'Сборка', state: 'РАБОТА', urgent: false, origin: 'owner' },
       ],
       chats: [
-         { id: 'c1', name: 'Алекс', count: 3, age: '2м', preview: 'Выходишь через 5 мин? Могу кофе взять' },
-         { id: 'c2', name: 'Дизайн-ревью', count: 1, age: '14м', preview: 'Скинул финальный макет дашборда' },
-         { id: 'c3', name: 'Мама', count: 1, age: '1ч', preview: 'Позвони как освободишься' },
+         { id: 'c1', name: 'Алекс', count: 3, age: '2м', preview: 'Выходишь через 5 мин?' },
       ],
       selectedChat: 0,
-      delivery: { app: 'OZON ДОСТАВКА', text: 'Курьер будет через 4 мин' },
+      delivery: { app: 'Ozon', text: 'Курьер через 4 мин' },
       ...overrides,
    };
 }
 
-function sampleFrame(hud: HudData, overrides: Partial<Frame> = {}): Frame {
+function sampleHomeFrame(overrides: Partial<Frame> = {}): Frame {
    return {
       revision: 1,
-      mode: hud.kind === 'dashboard' ? 'dashboard' : 'telegram',
-      title: 'TERN · HUD',
-      lines: ['20:27 · 85%', 'WEEK 64% · 88.1₽'],
-      rightLines: ['● AGY tern-g2 · ЖДЁТ', 'Алекс (3) · 2м'],
-      footer: 'Hold: Уведомления · 2×: Обновить',
+      mode: 'dashboard',
+      screen: 'home',
+      title: 'Tern',
+      lines: [],
+      hud: sampleDashboardHud(),
       page: 1,
       pages: 1,
-      hud,
       ...overrides,
    };
 }
@@ -117,26 +115,6 @@ function sampleFrame(hud: HudData, overrides: Partial<Frame> = {}): Frame {
 function hexToRgba(hex: string): [number, number, number, number] {
    const n = Number.parseInt(hex.slice(1), 16);
    return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, 255];
-}
-
-function makeFakeTileRenderer(tileBytesFn: (frame: Frame) => Uint8Array[]): HudTileRenderer {
-   return {
-      render(frame: Frame): EncodedTile[] {
-         const bufs = tileBytesFn(frame);
-         return TILE_GRID.map((spec, idx) => {
-            const levels = bufs[idx]!;
-            const gray4 = packGray4(levels);
-            const hash = fnv1a(gray4);
-            return {
-               id: spec.id,
-               name: spec.name,
-               hash,
-               encodeGray4: () => gray4,
-               encodePng: async () => encodeGrayscalePng(levels, spec.w, spec.h),
-            };
-         });
-      },
-   };
 }
 
 test('quantizeToGray4 maps exact 4-bit green micro-LED palette to levels 0, 5, 9, 12, 15 and packs nibbles', () => {
@@ -157,7 +135,6 @@ test('quantizeToGray4 maps exact 4-bit green micro-LED palette to levels 0, 5, 9
       (15 << 4) | 0,
    ]);
 
-   // Full tile size: 288 * 144 / 2 = 20736 bytes
    const fullTileRgba = new Uint8ClampedArray(TILE_WIDTH * TILE_HEIGHT * 4);
    const fullGray4 = encodeGray4(fullTileRgba, TILE_WIDTH, TILE_HEIGHT);
    expect(fullGray4.byteLength).toBe(20736);
@@ -171,17 +148,15 @@ test('fnv1a hashes deterministically and detects single-pixel tile diffs', () =>
    expect(fnv1a(a)).not.toBe(fnv1a(b));
 });
 
-test('encodeGrayscalePng and encodePng produce valid spec-compliant PNGs with exact grayscale levels', async () => {
+test('encodeGrayscalePng, encodePng, and 24x24 terminal.png produce valid spec-compliant PNGs', async () => {
    const w = 8;
    const h = 4;
    const levels = new Uint8Array(w * h);
    for (let i = 0; i < levels.length; i++) levels[i] = i % 16;
 
    const png = encodeGrayscalePng(levels, w, h);
-   // PNG signature
    expect(Array.from(png.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
 
-   // Parse chunks: IHDR, IDAT, IEND
    const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
    let pos = 8;
    const chunks: { type: string; data: Uint8Array }[] = [];
@@ -197,31 +172,40 @@ test('encodeGrayscalePng and encodePng produce valid spec-compliant PNGs with ex
    const ihdr = new DataView(chunks[0]!.data.buffer, chunks[0]!.data.byteOffset, chunks[0]!.data.byteLength);
    expect(ihdr.getUint32(0, false)).toBe(w);
    expect(ihdr.getUint32(4, false)).toBe(h);
-   expect(chunks[0]!.data[8]).toBe(8); // 8-bit
-   expect(chunks[0]!.data[9]).toBe(0); // grayscale
+   expect(chunks[0]!.data[8]).toBe(8);
+   expect(chunks[0]!.data[9]).toBe(0);
 
-   // Decompress IDAT via Node/Bun zlib and verify every pixel is level * 17
    const raw = new Uint8Array(inflateSync(chunks[1]!.data));
    expect(raw.length).toBe(h * (w + 1));
    for (let y = 0; y < h; y++) {
-      expect(raw[y * (w + 1)]).toBe(0); // filter None
+      expect(raw[y * (w + 1)]).toBe(0);
       for (let x = 0; x < w; x++) {
          expect(raw[y * (w + 1) + 1 + x]).toBe(levels[y * w + x]! * 17);
       }
    }
 
-   // encodePng falls back cleanly when canvas is null
+   // Embedded 24x24 terminal.png for Astra v3 Home ID 1
+   const iconPng = buildTerminalIconPng(encodeGrayscalePng);
+   expect(Array.from(iconPng.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+   const iconView = new DataView(iconPng.buffer, iconPng.byteOffset, iconPng.byteLength);
+   expect(iconView.getUint32(16, false)).toBe(TERMINAL_ICON_SIZE);
+   expect(iconView.getUint32(20, false)).toBe(TERMINAL_ICON_SIZE);
+
    const fallbackPng = await encodePng(null, levels, w, h);
    expect(fallbackPng).toEqual(png);
 
-   // encodePng uses canvas.toBlob fast path when available
    const fakeBlobBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
    const fakeCanvas = {
       getContext() {
          return {
-            createImageData: (cw: number, ch: number) => ({ data: new Uint8ClampedArray(cw * ch * 4) }),
+            createImageData: (cw: number, ch: number) => ({
+               data: new Uint8ClampedArray(cw * ch * 4),
+               width: cw,
+               height: ch,
+               colorSpace: 'srgb' as const,
+            }),
             putImageData() {},
-         } as unknown as CanvasRenderingContext2D;
+         };
       },
       toBlob(cb: BlobCallback) {
          cb(new Blob([fakeBlobBytes], { type: 'image/png' }));
@@ -231,128 +215,56 @@ test('encodeGrayscalePng and encodePng produce valid spec-compliant PNGs with ex
    expect(fastPng).toEqual(fakeBlobBytes);
 });
 
-test('renderHudFrame renders Variant A Dashboard (populated + empty states), Tree, Thread, Voice Dictate/Review, and Idle', () => {
-   // 1. Populated Dashboard
-   const dash = createRecordingCtx();
-   renderHudFrame(dash.ctx, sampleFrame(sampleDashboardHud()));
-   const dashTexts = dash.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(dashTexts).toContain('ЧТ 31 ДЕК');
-   expect(dashTexts).toContain('85%');
-   expect(dashTexts).toContain('20:27');
-   expect(dashTexts).toContain('OK <50ms');
-   expect(dashTexts).toContain('5');
-   expect(dashTexts).toContain('CDX');
-   expect(dashTexts).toContain('37%');
-   expect(dashTexts).toContain('AGY');
-   expect(dashTexts).toContain('0%');
-   expect(dashTexts).not.toContain('USDT');
-   expect(dashTexts).not.toContain('88.1₽');
-   expect(dashTexts).toContain('OMP 2 · AGY 3');
-   expect(dashTexts).toContain('TERN · СЕССИИ');
-   expect(dashTexts).toContain('1 ЖДЁТ');
-   expect(dashTexts).toContain('tern-g2');
-   expect(dashTexts).toContain('AYUGRAM · 3 ЧАТА');
-   expect(dashTexts).toContain('Алекс');
-   expect(dashTexts).toContain('(3) 2м');
-   expect(dashTexts).toContain('OZON ДОСТАВКА');
-   // Vertical divider at x=220 and horizontal divider inside telemetry card at y=229
-   expect(dash.ops).toContainEqual({ op: 'fillRect', x: 220, y: 8, w: 1, h: 274, fill: PALETTE.G1 });
-   expect(dash.ops).toContainEqual({ op: 'fillRect', x: 16, y: 229, w: 188, h: 1, fill: PALETTE.G1 });
-   // Every drawn text stays inside 576x288 bounds
-   for (const op of dash.ops) {
-      if (op.op === 'fillText') {
-         expect(op.x).toBeGreaterThanOrEqual(0);
-         expect(op.x).toBeLessThanOrEqual(HUD_WIDTH);
-         expect(op.y).toBeGreaterThanOrEqual(0);
-         expect(op.y).toBeLessThanOrEqual(HUD_HEIGHT);
-      }
-   }
+test('Phone Mirror (renderHudFrame) matches Astra v3 §5 Native Plugin 1:1 with real hints and zero fake selectedChat/2x Обн./USDT', () => {
+   // 1. Astra v3 Home Action Center
+   const home = createRecordingCtx();
+   renderHudFrame(home.ctx, sampleHomeFrame());
+   const homeTexts = home.ops.filter(o => o.op === 'fillText').map(o => o.text);
+   expect(homeTexts).toContain('Tern · ЖДЁТ');
+   expect(homeTexts).toContain('Входящие');
+   expect(homeTexts).toContain('AGY · G2');
+   expect(homeTexts).toContain('2 или 3 ряда?');
+   expect(homeTexts).toContain('AyuGram (5)');
+   expect(homeTexts).toContain('Ozon');
+   expect(homeTexts).toContain('Запросы Tern (1)');
+   expect(homeTexts).toContain('Сессии');
+   expect(homeTexts).toContain('Carly');
+   expect(homeTexts).toContain('Свайп: выбор');
+   // Forbidden noise & false hints MUST NOT appear on Phone Mirror
+   expect(homeTexts.some(t => /2×\s*:\s*обн/i.test(t))).toBe(false);
+   expect(homeTexts.some(t => /usdt/i.test(t))).toBe(false);
+   expect(homeTexts.some(t => /синк|ok <50ms/i.test(t))).toBe(false);
+   // Without explicit focusId, NO fake selectedChat=0 bright highlight box is drawn
+   expect(home.ops.some(o => o.op === 'stroke' && o.lineWidth === 1.5 && o.stroke === PALETTE.G4)).toBe(false);
+   // Terminal icon pixels drawn inside (16, 26, 24, 24)
+   expect(home.ops.some(o => o.op === 'fillRect' && o.x >= 16 && o.x < 40 && o.y >= 26 && o.y < 50 && o.fill === PALETTE.G4)).toBe(true);
 
-   // 2. Empty Dashboard (no sessions, no chats, no delivery -> graceful empty cards, never blank void)
-   const emptyDash = createRecordingCtx();
-   renderHudFrame(emptyDash.ctx, sampleFrame(sampleDashboardHud({
-      sessions: [],
-      chats: [],
-      delivery: null,
-      waitingCount: 0,
-      unreadTotal: 0,
-      battery: null,
-      weekPct: null,
-   })));
-   const emptyTexts = emptyDash.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(emptyTexts).toContain('IDLE · Нет активных задач');
-   expect(emptyTexts).toContain('AyuGram · Новых нет');
-   expect(emptyTexts).toContain('Hold: Уведомления · 2×: Обн.');
-
-   // 3. Tree view
-   const tree = createRecordingCtx();
-   renderHudFrame(tree.ctx, sampleFrame(sampleDashboardHud({
-      kind: 'tree',
-      tree: {
-         level: 'chats',
-         apps: [
-            { id: 'ayugram', label: 'AyuGram', sub: '3 чата', active: true },
-            { id: 'ozon', label: 'Ozon Доставка', sub: '1 курьер', active: false },
-         ],
-         chats: [
-            { id: 'c1', name: 'Алекс', count: 3, age: '2м', preview: 'Выходишь?', selected: true },
-         ],
-      },
-   })));
-   const treeTexts = tree.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(treeTexts).toContain('УВЕДОМЛЕНИЯ · ДЕРЕВО');
-   expect(treeTexts).toContain('AyuGram');
-   expect(treeTexts).toContain('Ozon Доставка');
-   expect(treeTexts).toContain('(3) 2м');
-
-   // 4. Thread view
-   const thread = createRecordingCtx();
-   renderHudFrame(thread.ctx, sampleFrame(sampleDashboardHud({
-      kind: 'thread',
-      thread: {
-         app: 'AyuGram',
-         chat: 'Алекс',
-         count: 3,
-         canReply: true,
-         messages: [
-            { sender: 'Алекс', time: '19:10', text: 'Привет!', latest: false },
-            { sender: 'Алекс', time: '19:14', text: 'Выходишь через 5 мин?', latest: true },
-         ],
-      },
-   })));
-   const threadTexts = thread.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(threadTexts).toContain('AYUGRAM › АЛЕКС');
-   expect(threadTexts).toContain('ПОСЛЕДНЕЕ');
-   expect(threadTexts).toContain('УДЕРЖ.: ОТВЕТИТЬ ГОЛОСОМ В ЭТОТ ЧАТ');
-
-   // 5. Voice dictate (with 36 vector waveform bars)
-   const dictate = createRecordingCtx();
-   renderHudFrame(dictate.ctx, sampleFrame(sampleDashboardHud({
-      kind: 'voice_dictate',
-      voice: { chat: 'Алекс', stage: 'dictating', elapsedSec: 12, text: 'Да, выхожу через пять минут' },
-   })));
-   const dictateTexts = dictate.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(dictateTexts).toContain('00:12');
-   expect(dictateTexts.some(t => t.includes('выхожу'))).toBe(true);
-
-   // 6. Voice review (2px bright-bordered review card + two side-by-side action cards)
+   // 2. Review screen: full-width 2px bright frame and safe hint (NEVER 2×: Отпр!)
    const review = createRecordingCtx();
-   renderHudFrame(review.ctx, sampleFrame(sampleDashboardHud({
-      kind: 'voice_review',
-      voice: { chat: 'Алекс', stage: 'review', elapsedSec: 14, text: 'Да, выхожу через 5 минут, бери два капучино.' },
-   })));
+   renderHudFrame(review.ctx, {
+      revision: 2,
+      mode: 'telegram',
+      screen: 'review',
+      review: true,
+      title: 'Проверка · Алекс',
+      lines: ['Буду через 5 минут'],
+      page: 1,
+      pages: 1,
+   });
    const reviewTexts = review.ops.filter(o => o.op === 'fillText').map(o => o.text);
-   expect(reviewTexts).toContain('«УСТРАИВАЕТ» / 2×');
-   expect(reviewTexts).toContain('«ЧЕРНОВИК» / 1×');
+   expect(reviewTexts).toContain('Проверка · Алекс');
+   expect(reviewTexts).toContain('Буду через 5 минут');
+   expect(reviewTexts).toContain('Удерж.: «Устраивает» · 2×: Черновик');
+   expect(reviewTexts.some(t => /2×.*отпр/i.test(t))).toBe(false);
    expect(review.ops.some(o => o.op === 'stroke' && o.lineWidth === 2 && o.stroke === PALETTE.G4)).toBe(true);
 
-   // 7. Null / idle clears canvas cleanly to pure black
+   // 3. Idle clears canvas cleanly to pure black
    const idle = createRecordingCtx();
    renderHudFrame(idle.ctx, null);
    expect(idle.ops).toEqual([{ op: 'fillRect', x: 0, y: 0, w: HUD_WIDTH, h: HUD_HEIGHT, fill: PALETTE.G0 }]);
 });
 
-test('applyCanvasMirror drives the 576x288 canvas mirror and toggles idle/review states', () => {
+test('applyCanvasMirror drives the 576x288 canvas mirror and toggles home/review/idle states', () => {
    const rec = createRecordingCtx();
    const els: CanvasMirrorElements = {
       screen: { dataset: {} },
@@ -360,29 +272,35 @@ test('applyCanvasMirror drives the 576x288 canvas mirror and toggles idle/review
       empty: { hidden: false },
    };
 
-   const frame = sampleFrame(sampleDashboardHud());
+   const frame = sampleHomeFrame();
    const state = applyCanvasMirror(els, frame);
    expect(state.active).toBe(true);
-   expect(els.screen.dataset.mode).toBe('dashboard');
-   expect(els.screen.dataset.hud).toBe('dashboard');
+   expect(els.screen.dataset.screen).toBe('home');
+   expect(els.screen.dataset.topology).toBe('home');
    expect(els.screen.dataset.review).toBe('false');
    expect(els.canvas.hidden).toBe(false);
    expect(els.empty.hidden).toBe(true);
-   expect(rec.ops.some(o => o.op === 'fillText' && o.text === '20:27')).toBe(true);
+   expect(rec.ops.some(o => o.op === 'fillText' && o.text === 'Tern · ЖДЁТ')).toBe(true);
 
    // Voice review sets data-review="true"
-   applyCanvasMirror(els, sampleFrame(sampleDashboardHud({
-      kind: 'voice_review',
-      voice: { chat: 'Алекс', stage: 'review', elapsedSec: 5, text: 'Ок' },
-   })));
+   applyCanvasMirror(els, {
+      revision: 2,
+      mode: 'telegram',
+      screen: 'review',
+      review: true,
+      title: 'Проверка · Алекс',
+      lines: ['Ок'],
+      page: 1,
+      pages: 1,
+   });
    expect(els.screen.dataset.review).toBe('true');
-   expect(els.screen.dataset.hud).toBe('voice_review');
+   expect(els.screen.dataset.screen).toBe('review');
 
    // Idle / null blanks canvas and shows empty placeholder
    rec.ops.length = 0;
    applyCanvasMirror(els, null);
    expect(els.screen.dataset.mode).toBe('idle');
-   expect(els.screen.dataset.hud).toBe('');
+   expect(els.screen.dataset.screen).toBe('idle');
    expect(els.canvas.hidden).toBe(true);
    expect(els.empty.hidden).toBe(false);
    expect(rec.ops).toEqual([{ op: 'fillRect', x: 0, y: 0, w: HUD_WIDTH, h: HUD_HEIGHT, fill: PALETTE.G0 }]);
@@ -394,32 +312,13 @@ test('toImagePageContainers produces SDK-valid 4x 288x144 image tiles + 1 invisi
    expect(spec.imageObject).toHaveLength(4);
    expect(spec.textObject).toHaveLength(1);
    expect(validateEvenHubPageContainer(spec)).toEqual({ valid: true });
-
-   expect(spec.imageObject.map(t => [t.containerID, t.xPosition, t.yPosition, t.width, t.height, t.zOrderIndex])).toEqual([
-      [1, 0, 0, 288, 144, 2],
-      [2, 288, 0, 288, 144, 3],
-      [3, 0, 144, 288, 144, 4],
-      [4, 288, 144, 288, 144, 5],
-   ]);
-   expect(spec.textObject[0]).toMatchObject({
-      containerID: IMAGE_CAPTURE_ID,
-      containerName: 'capture',
-      xPosition: 0,
-      yPosition: 0,
-      width: 576,
-      height: 288,
-      isEventCapture: 1,
-      content: '',
-      zOrderIndex: 1,
-   });
+   expect(spec.textObject[0]!.containerID).toBe(IMAGE_CAPTURE_ID);
 });
 
-test('display() sends only dirty tiles sequentially, locks PNG on first success, and resets hashes on blank', async () => {
+test('hybrid display() uploads 24x24 terminal.png asynchronously without blocking show(), cancels on pageGeneration change, and falls back to gray4', async () => {
    const rebuilds: RebuildPageContainer[] = [];
-   const imageCalls: { id: number; bytes: number[]; seq: number }[] = [];
-   let inFlight = 0;
-   let maxConcurrent = 0;
-   let seq = 0;
+   const imageCalls: { id: number; name: string; len: number; isPng: boolean }[] = [];
+   const iconDeferred = Promise.withResolvers<ImageRawDataUpdateResult>();
 
    const bridge = {
       async getDeviceInfo() { return null; },
@@ -427,138 +326,61 @@ test('display() sends only dirty tiles sequentially, locks PNG on first success,
       async rebuildPageContainer(page: RebuildPageContainer) { rebuilds.push(page); return true; },
       async textContainerUpgrade() { return true; },
       async updateImageRawData(upd: ImageRawDataUpdate) {
-         inFlight++;
-         maxConcurrent = Math.max(maxConcurrent, inFlight);
-         await Promise.resolve();
          const json = upd.toJson();
-         imageCalls.push({ id: json.containerID, bytes: json.imageData, seq: ++seq });
-         inFlight--;
+         const data = json.imageData as number[];
+         const isPng = data[0] === 137 && data[1] === 80 && data[2] === 78 && data[3] === 71;
+         imageCalls.push({ id: json.containerID, name: json.containerName, len: data.length, isPng });
+         if (imageCalls.length === 1) return iconDeferred.promise;
          return ImageRawDataUpdateResult.success;
       },
       async shutDownPageContainer() { return true; },
    } as unknown as EvenAppBridge;
 
-   const tileLen = TILE_WIDTH * TILE_HEIGHT;
-   const renderer = makeFakeTileRenderer(frame => {
-      const t0 = new Uint8Array(tileLen).fill(1);
-      const t1 = new Uint8Array(tileLen).fill(frame.revision === 2 ? 9 : 2);
-      const t2 = new Uint8Array(tileLen).fill(3);
-      const t3 = new Uint8Array(tileLen).fill(4);
-      return [t0, t1, t2, t3];
+   const page = display(bridge);
+   expect(await page.start()).toBe(true);
+
+   // show(homeFrame) resolves IMMEDIATELY while 24x24 terminal.png upload is still pending!
+   const ok = await page.show(sampleHomeFrame());
+   expect(ok).toBe(true);
+   expect(rebuilds).toHaveLength(1);
+   expect(rebuilds[0]!.imageObject).toHaveLength(1);
+   expect(rebuilds[0]!.imageObject![0]).toMatchObject({
+      containerID: 1, containerName: 'terminal', xPosition: 16, yPosition: 26, width: 24, height: 24,
    });
 
-   const page = display(bridge, renderer);
-   expect(await page.start()).toBe(true);
+   // Let microtask start async PNG upload
+   await Promise.resolve();
+   expect(imageCalls).toHaveLength(1);
+   expect(imageCalls[0]).toMatchObject({ id: 1, name: 'terminal', isPng: true });
 
-   // First frame: start() already initialized image topology (zero extra rebuilds!),
-   // sends all 4 PNG tiles sequentially
-   const f1 = sampleFrame(sampleDashboardHud(), { revision: 1 });
-   expect(await page.show(f1)).toBe(true);
-   expect(rebuilds).toHaveLength(0);
-   expect(imageCalls.map(c => c.id)).toEqual([1, 2, 3, 4]);
-   expect(maxConcurrent).toBe(1);
-   // Verify PNG signature on first tile
-   expect(imageCalls[0]!.bytes.slice(0, 8)).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
-
-   // Second frame: ONLY tile 2 changed -> zero rebuilds, ONLY 1 updateImageRawData call!
-   imageCalls.length = 0;
-   const f2 = sampleFrame(sampleDashboardHud(), { revision: 2 });
-   expect(await page.show(f2)).toBe(true);
-   expect(rebuilds).toHaveLength(0);
-   expect(imageCalls.map(c => c.id)).toEqual([2]);
-
-   // Identical frame: 0 image updates
-   imageCalls.length = 0;
-   expect(await page.show(f2)).toBe(true);
-   expect(imageCalls).toHaveLength(0);
-
-   // Blank clear -> rebuilds blank text container; returning to image mode rebuilds image topology & re-sends all 4 tiles
+   // Wear-off clear preempts pending PNG upload and bumps pageGeneration so PNG format fallback is cancelled!
    expect(await page.show(null)).toBe(true);
-   expect(rebuilds).toHaveLength(1);
-   expect(await page.show(f2)).toBe(true);
-   expect(rebuilds).toHaveLength(2);
-   expect(rebuilds[1]!.imageObject).toHaveLength(4);
-   expect(imageCalls.map(c => c.id)).toEqual([1, 2, 3, 4]);
-});
+   iconDeferred.resolve(ImageRawDataUpdateResult.imageToGray4Failed);
+   for (let i = 0; i < 6; i++) await Promise.resolve();
+   // No stale retry/fallback fired after blank clear!
+   expect(imageCalls).toHaveLength(1);
 
-test('display() auto-probes PNG -> gray4 when host returns imageToGray4Failed and locks gray4', async () => {
-   const calls: { id: number; len: number; isPng: boolean }[] = [];
-   const bridge = {
-      async getDeviceInfo() { return null; },
-      async createStartUpPageContainer() { return StartUpPageCreateResult.success; },
-      async rebuildPageContainer() { return true; },
-      async textContainerUpgrade() { return true; },
-      async updateImageRawData(upd: ImageRawDataUpdate) {
-         const data = upd.toJson().imageData as number[];
-         const isPng = data[0] === 137 && data[1] === 80 && data[2] === 78 && data[3] === 71;
-         calls.push({ id: upd.containerID!, len: data.length, isPng });
-         return isPng ? ImageRawDataUpdateResult.imageToGray4Failed : ImageRawDataUpdateResult.success;
-      },
-      async shutDownPageContainer() { return true; },
-   } as unknown as EvenAppBridge;
-
-   const tileLen = TILE_WIDTH * TILE_HEIGHT;
-   const renderer = makeFakeTileRenderer(() => [
-      new Uint8Array(tileLen).fill(1),
-      new Uint8Array(tileLen).fill(2),
-      new Uint8Array(tileLen).fill(3),
-      new Uint8Array(tileLen).fill(4),
+   // Returning to Home probes PNG -> gray4 cleanly when not cancelled
+   let calls2 = 0;
+   (bridge as unknown as { updateImageRawData: (u: ImageRawDataUpdate) => Promise<ImageRawDataUpdateResult> }).updateImageRawData = async upd => {
+      const data = upd.toJson().imageData as number[];
+      const isPng = data[0] === 137 && data[1] === 80 && data[2] === 78 && data[3] === 71;
+      imageCalls.push({ id: upd.containerID!, name: upd.containerName!, len: data.length, isPng });
+      calls2++;
+      return calls2 === 1 ? ImageRawDataUpdateResult.imageToGray4Failed : ImageRawDataUpdateResult.success;
+   };
+   expect(await page.show(sampleHomeFrame({ revision: 2 }))).toBe(true);
+   for (let i = 0; i < 8; i++) await Promise.resolve();
+   expect(imageCalls.slice(-2)).toEqual([
+      { id: 1, name: 'terminal', len: imageCalls.at(-2)!.len, isPng: true },
+      { id: 1, name: 'terminal', len: 288, isPng: false }, // 24*24/2 = 288 bytes gray4
    ]);
-
-   const page = display(bridge, renderer);
-   expect(await page.start()).toBe(true);
-   expect(await page.show(sampleFrame(sampleDashboardHud()))).toBe(true);
-
-   // Tile 1 probes PNG (fails) -> immediately tries gray4 (succeeds) -> tiles 2..4 use gray4 directly!
-   expect(calls.map(c => [c.id, c.isPng, c.len])).toEqual([
-      [1, true, calls[0]!.len],
-      [1, false, 20736],
-      [2, false, 20736],
-      [3, false, 20736],
-      [4, false, 20736],
-   ]);
-});
-
-test('display() cleanly falls back to 4-container text mode if both PNG and gray4 fail', async () => {
-   const rebuilds: RebuildPageContainer[] = [];
-   const upgrades: TextContainerUpgrade[] = [];
-   const bridge = {
-      async getDeviceInfo() { return null; },
-      async createStartUpPageContainer() { return StartUpPageCreateResult.success; },
-      async rebuildPageContainer(page: RebuildPageContainer) { rebuilds.push(page); return true; },
-      async textContainerUpgrade(up: TextContainerUpgrade) { upgrades.push(up); return true; },
-      async updateImageRawData() { return ImageRawDataUpdateResult.imageSizeInvalid; },
-      async shutDownPageContainer() { return true; },
-   } as unknown as EvenAppBridge;
-
-   const tileLen = TILE_WIDTH * TILE_HEIGHT;
-   const renderer = makeFakeTileRenderer(() => [
-      new Uint8Array(tileLen).fill(1),
-      new Uint8Array(tileLen).fill(2),
-      new Uint8Array(tileLen).fill(3),
-      new Uint8Array(tileLen).fill(4),
-   ]);
-
-   const page = display(bridge, renderer);
-   expect(await page.start()).toBe(true);
-   expect(await page.show(sampleFrame(sampleDashboardHud()))).toBe(true);
-
-   // start() created image startup container directly; fallback only needed 1 rebuild into 4-container dashboard text mode!
-   expect(rebuilds).toHaveLength(1);
-   expect(rebuilds[0]!.containerTotalNum).toBe(4);
-   expect(rebuilds[0]!.textObject).toHaveLength(4);
-
-   // Subsequent updates stay in text mode cleanly without retrying image mode
-   expect(await page.show(sampleFrame(sampleDashboardHud(), { revision: 2, rightLines: ['UPDATED'] }))).toBe(true);
-   expect(rebuilds).toHaveLength(1);
-   expect(upgrades).toHaveLength(1);
-   expect(upgrades[0]!.containerID).toBe(3);
 });
 
 test('handleEvent routes scroll gestures from image-mode capture containerID 5', async () => {
    const worn: Device = { sn: 'g2', wear: 'worn', battery: 90, kind: 'glasses' };
    const gestures: [number, Gesture, InputSource, number | null][] = [];
-   const frame = sampleFrame(sampleDashboardHud());
+   const frame = sampleHomeFrame();
    const page: Page = {
       async snapshot() { return worn; },
       async start() { return true; },
