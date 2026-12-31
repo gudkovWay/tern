@@ -224,7 +224,34 @@ struct Stamp {
 	layout: u64,
 	text:   u64,
 	rect:   gfx::Rect,
+	zoom:   u32,
+	main_w: u32,
 }
+
+/// Estimates a `.sf-note-badge`'s rendered width in unzoomed CSS px.
+/// Wide symbols and emoji (e.g. `↩`, `👍`) measure wider than ASCII glyphs at
+/// 11px `var(--sans)`, and `.sf-note-badge` adds `padding: 0 5px` plus safety
+/// margin so right-edge clamping never clips at high zoom (`ui_font_size: 21`).
+fn estimate_badge_css_width(label: &str) -> f32 {
+	let glyphs: f32 = label
+		.chars()
+		.map(|c| {
+			if c.is_ascii_whitespace() {
+				4.5
+			} else if c.is_ascii() {
+				7.5
+			} else {
+				13.5
+			}
+		})
+		.sum();
+	glyphs + 16.0
+}
+
+/// Height of `.sf-note-badge` in unzoomed CSS px (`surface.css`: `height: 18px`).
+const BADGE_CSS_HEIGHT: f32 = 18.0;
+/// Vertical gap (unzoomed CSS px) between stacked badges whose ranges overlap.
+const BADGE_STACK_GAP: f32 = 2.0;
 
 /// Sets `notes` in place of the view's (the same ones again change
 /// nothing); the next [`fit`] draws them. True when they changed: the view
@@ -266,6 +293,8 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 		cx.on(main, EventKind::PointerLeave, |st, _, _| hover(st, None));
 	}
 	let origin = cx.ui.rect(main).raw().origin();
+	let main_w = cx.ui.rect(main).raw().w;
+	let zoom = cx.ui.current_zoom(main).max(f32::EPSILON);
 	let surface = cx.surface.id();
 	// Each range's node element, where it is and how it was laid out.
 	let mut stamp = Vec::new();
@@ -276,15 +305,20 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 			stamp.push(el.map(|el| Stamp {
 				el,
 				layout: cx.ui.layout_revision(el),
-				text: cx.ui.text_revision(el),
-				rect: cx.ui.rect(el).raw() - origin,
+				text:   cx.ui.text_revision(el),
+				rect:   cx.ui.rect(el).raw() - origin,
+				zoom:   zoom.to_bits(),
+				main_w: main_w.to_bits(),
 			}));
 		}
 	}
 	if cx.st.chrome.notes.stamp.as_ref() == Some(&stamp) {
 		return false;
 	}
-	let main_w = cx.ui.rect(main).raw().w;
+	let gap = BADGE_GAP * zoom;
+	let badge_h = BADGE_CSS_HEIGHT * zoom;
+	let stack_gap = BADGE_STACK_GAP * zoom;
+	let mut placed_badges: Vec<gfx::Rect> = Vec::new();
 	let mut drawn = Vec::new();
 	let mut at = 0;
 	for note in &cx.st.chrome.notes.list {
@@ -307,15 +341,37 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 		}
 		let badge = note.badge.as_deref().and_then(|label| {
 			let (first, last) = (boxes.first()?, boxes.last()?);
-			// A flat chip of 11 px text: about 6.5 px a character, padded.
-			let width = label.chars().count() as f32 * 6.5 + 12.0;
-			let margin = node_right + BADGE_GAP;
-			Some(if margin + width <= main_w {
-				gfx::Vec2::new(margin, first.y)
+			let width = estimate_badge_css_width(label) * zoom;
+			let max_x = (main_w - width).max(0.0);
+			let margin = node_right + gap;
+			let (x, mut y) = if margin + width <= main_w {
+				(margin.clamp(0.0, max_x), first.y)
 			} else {
-				let x = (last.right() + BADGE_GAP).min((main_w - width).max(0.0));
-				gfx::Vec2::new(x, last.y)
-			})
+				((last.right() + gap).clamp(0.0, max_x), last.y)
+			};
+			// Stack colliding badges vertically so overlapping selections never
+			// paint on top of each other.
+			loop {
+				let Some(bump) = placed_badges
+					.iter()
+					.filter(|prev| {
+						x < prev.right()
+							&& x + width > prev.x
+							&& y < prev.bottom() + stack_gap
+							&& y + badge_h > prev.y
+					})
+					.map(|prev| prev.bottom() + stack_gap)
+					.reduce(f32::max)
+				else {
+					break;
+				};
+				if bump <= y {
+					break;
+				}
+				y = bump;
+			}
+			placed_badges.push(gfx::Rect::new(x, y, width, badge_h));
+			Some(gfx::Vec2::new(x, y))
 		});
 		drawn.push(Drawn { boxes, badge });
 	}

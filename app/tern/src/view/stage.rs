@@ -754,7 +754,12 @@ impl PaneView {
 			super::surface::sync(ui, grid, &mut self.surfaces, term, me, cx);
 		}
 		if pane.feedback.is_some() {
-			super::feedback::sync(ui, grid.dock(), pane);
+			let send_ready = pane
+				.term
+				.as_ref()
+				.and_then(|term| self.surfaces.live(term))
+				.is_some_and(|v| v.wants_phone_newline(ui));
+			super::feedback::sync(ui, grid.dock(), pane, send_ready, me.focused);
 		}
 		self.surfaces.sync_notes(ui, &pane.notes);
 		tern_surface::View::bind_grid(

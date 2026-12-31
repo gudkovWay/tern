@@ -1909,6 +1909,7 @@ impl Doc for Tern {
 		super::needs::place(self);
 		super::pip::fit(self);
 		tabbar::follow(self);
+		super::feedback::follow(self);
 		// The lead's width is current: the Files views see whether the band
 		// over the pane has room for them.
 		super::files::band::fit(self);

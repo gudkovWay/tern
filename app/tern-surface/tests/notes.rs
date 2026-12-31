@@ -248,3 +248,57 @@ fn clicks_and_hovers_reach_the_notes_owner() {
 		("review/q1".into(), NoteAct::Leave),
 	]);
 }
+
+/// Under zoomed UI scaling (`ui_font_size = 21` -> `zoom ≈ 1.615`), wide
+/// reply badges (`↩ 6`, `↩ 12`, `👍`) stay clamped inside `main`'s right edge
+/// instead of overflowing, and overlapping selections stack vertically without
+/// painting on top of one another.
+#[test]
+fn zoomed_badges_clamp_inside_main_and_overlapping_badges_stack_vertically() {
+	use stencil_ui::css::Property;
+
+	let mut pane = chat("Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda.");
+	let main = pane.app.ui.query_all(".sf-main").expect("main")[0];
+	// Simulate `ui_font_size: 21` (`21 / 13 ≈ 1.615`) on a narrow-enough pane
+	// that badges sit right against `main`'s right edge.
+	pane.app.ui.style(main).set(Property::Zoom, 21.0_f32 / 13.0);
+	pane.app.ui.set_viewport(420.0, 600.0, 1.0);
+	pane.sync();
+
+	let r1 = TextRange { node: "m".into(), from: 0, to: 16, of: Of::Source };
+	let r2 = TextRange { node: "m".into(), from: 6, to: 22, of: Of::Source };
+	let r3 = TextRange { node: "m".into(), from: 11, to: 28, of: Of::Source };
+	pane.view.set_notes(&mut pane.app.ui, vec![
+		note("n1", vec![r1], Some("↩ 6")),
+		note("n2", vec![r2], Some("↩ 12")),
+		note("n3", vec![r3], Some("👍")),
+	]);
+	pane.sync();
+
+	let main_rect = pane.app.ui.rect(main).raw();
+	let badges = pane.app.ui.query_all(".sf-note-badge").expect("badges");
+	assert_eq!(badges.len(), 3);
+	let rects: Vec<_> = badges
+		.iter()
+		.map(|&b| pane.app.ui.rect(b).raw())
+		.collect();
+	for r in &rects {
+		assert!(
+			r.x >= main_rect.x - 0.5 && r.right() <= main_rect.right() + 0.5,
+			"badge {r:?} escaped main {main_rect:?}"
+		);
+	}
+	// Overlapping selections must not stack at identical coordinates.
+	for i in 0..rects.len() {
+		for j in (i + 1)..rects.len() {
+			let a = rects[i];
+			let b = rects[j];
+			let overlaps_x = a.x < b.right() && a.right() > b.x;
+			let overlaps_y = a.y < b.bottom() && a.bottom() > b.y;
+			assert!(
+				!(overlaps_x && overlaps_y),
+				"badges {i} ({a:?}) and {j} ({b:?}) overlap"
+			);
+		}
+	}
+}

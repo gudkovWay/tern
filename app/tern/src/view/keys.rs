@@ -1149,6 +1149,13 @@ pub(crate) fn claims(doc: &Document, press: &KeyPress) -> bool {
 	}
 	let chord = mods.primary || mods.secondary;
 	let plain_escape = key == Key::Escape && mods == Modifiers::default();
+	if plain_escape
+		&& doc
+			.focused()
+			.is_some_and(|f| doc.node(f).input().preedit().is_some())
+	{
+		return false;
+	}
 	if doc.layer_owns_keys() {
 		return plain_escape;
 	}
@@ -1241,6 +1248,7 @@ pub fn closes_popover(app: &Tern, press: &KeyPress) -> bool {
 		&& press.mods == Modifiers::default()
 		&& (app.ui.layer_owns_back()
 			|| super::surface::popover_open(app)
+			|| super::feedback::has_open_overlay(app)
 			|| super::glimpse::canvas_focused(app))
 }
 
@@ -1534,6 +1542,12 @@ fn keydown_acts(app: &mut Tern, press: &KeyPress, mods: Modifiers, time: f64) ->
 	if matches!(key, Key::Escape)
 		&& press.mods == Modifiers::default()
 		&& super::phone_voice::cancel_in_flight_on_escape(app)
+	{
+		return true;
+	}
+	if matches!(key, Key::Escape)
+		&& press.mods == Modifiers::default()
+		&& super::feedback::handle_escape(app)
 	{
 		return true;
 	}

@@ -278,6 +278,7 @@ pub(super) struct Keys {
 	/// the explicit Send button submits.
 	phone_newline: bool,
 	review:        bool,
+	review_ctrl_q: bool,
 }
 
 impl Keys {
@@ -294,6 +295,7 @@ impl Keys {
 				sleeps: false,
 				phone_newline: false,
 				review: false,
+				review_ctrl_q: false,
 			};
 		};
 		// Paste follows typing ([`applies`]), below.
@@ -326,6 +328,8 @@ impl Keys {
 		}
 		let phone_newline =
 			super::phone::on(app) && view.is_some_and(|v| v.wants_phone_newline(&app.ui));
+		let review = super::feedback::pending(app, id);
+		let review_ctrl_q = review && is_omp_pane(app, id);
 		Self {
 			keyboard,
 			takes,
@@ -333,7 +337,8 @@ impl Keys {
 			inserts,
 			sleeps: inserts && sleeping(app, id),
 			phone_newline,
-			review: super::feedback::pending(app, id),
+			review,
+			review_ctrl_q,
 		}
 	}
 
@@ -348,6 +353,7 @@ impl Keys {
 			|| (self.sleeps && is_return(press))
 			|| (self.phone_newline && is_return(press))
 			|| (self.review && review_key(press))
+			|| (self.review_ctrl_q && review_ctrl_q_key(self.keyboard, press))
 	}
 
 	/// Whether typed text goes over its selection ([`insert`]).
@@ -403,6 +409,25 @@ fn review_key(press: &KeyPress) -> bool {
 	press.key == Key::Enter && !press.mods.shift && !press.mods.alt && !press.mods.secondary
 }
 
+fn is_omp_pane(app: &Tern, id: u64) -> bool {
+	app.session.pane(id).is_some_and(|pane| {
+		pane.term
+			.as_ref()
+			.is_some_and(|term| term.screen().surfaces().app() == Some("omp"))
+			|| pane.status_app() == Some("omp")
+	})
+}
+
+fn review_ctrl_q_key(keyboard: Keyboard, press: &KeyPress) -> bool {
+	let m = press.mods;
+	let ctrl = if keyboard.is_pc() {
+		m.primary && !m.secondary
+	} else {
+		m.secondary && !m.primary
+	};
+	ctrl && !m.alt && !m.shift && matches!(press.latin_key(), Key::Char('q' | 'Q'))
+}
+
 /// Runs `press` in the focused composer; false when it is not the
 /// composer's.
 pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
@@ -420,17 +445,28 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 			return send_phone_newline(app, id);
 		}
 	}
+	let keyboard = app.session.settings.keyboard();
 	if review_key(press)
 		&& let Some(id) = focused_grid(app)
 		&& super::feedback::pending(app, id)
 	{
+		if !press.mods.primary && super::feedback::close_preview(app, id) {
+			return true;
+		}
 		super::feedback::submit(app, id, press.mods.primary);
+		return true;
+	}
+	if review_ctrl_q_key(keyboard, press)
+		&& let Some(id) = focused_grid(app)
+		&& is_omp_pane(app, id)
+		&& super::feedback::pending(app, id)
+	{
+		super::feedback::submit_with(app, id, super::feedback::SubmitKey::CtrlQ);
 		return true;
 	}
 	if let Some(taken) = sleeping_return(app, press) {
 		return taken;
 	}
-	let keyboard = app.session.settings.keyboard();
 	match press_command(keyboard, press) {
 		Some(command) => run(app, command),
 		None => apple_paste(keyboard, press) && reads_pastes(app) && run(app, EditCommand::Paste),
@@ -441,14 +477,18 @@ pub fn key(app: &mut Tern, press: &KeyPress) -> bool {
 /// while the agent is busy (bypassing mobile `phone_newline` without invoking
 /// Stop/`session/cancel`, so AGY `/swarm` workers stay alive).
 pub fn send_submit_enter(app: &mut Tern, id: u64) -> bool {
-	composer_enter(app, id, Mods::EMPTY)
+	composer_key(app, id, TermKey::Enter, Mods::EMPTY)
 }
 
-pub(super) fn send_review_enter(app: &mut Tern, id: u64, ctrl: bool) -> bool {
-	composer_enter(app, id, if ctrl { Mods::CTRL } else { Mods::EMPTY })
+pub(super) fn send_review_key(app: &mut Tern, id: u64, key: super::feedback::SubmitKey) -> bool {
+	match key {
+		super::feedback::SubmitKey::Enter => composer_key(app, id, TermKey::Enter, Mods::EMPTY),
+		super::feedback::SubmitKey::CtrlEnter => composer_key(app, id, TermKey::Enter, Mods::CTRL),
+		super::feedback::SubmitKey::CtrlQ => composer_key(app, id, TermKey::Char('q'), Mods::CTRL),
+	}
 }
 
-fn composer_enter(app: &mut Tern, id: u64, mods: Mods) -> bool {
+fn composer_key(app: &mut Tern, id: u64, key: TermKey, mods: Mods) -> bool {
 	let Some(handle) = app.stage.grid_handle(id) else {
 		return false;
 	};
@@ -458,11 +498,11 @@ fn composer_enter(app: &mut Tern, id: u64, mods: Mods) -> bool {
 		let Some(term) = term else {
 			return;
 		};
-		grid.type_key(doc, term, TermKey::Enter, mods, None);
+		grid.type_key(doc, term, key, mods, None);
 		sent_ok = true;
 	});
 	if sent_ok {
-		sending(app, id, Sending::Key(TermKey::Enter, mods, None));
+		sending(app, id, Sending::Key(key, mods, None));
 		app.render();
 	}
 	sent_ok
@@ -1272,6 +1312,7 @@ mod tests {
 			sleeps:        false,
 			phone_newline: true,
 			review:        false,
+			review_ctrl_q: false,
 		};
 		assert!(
 			keys_phone.takes(&enter),

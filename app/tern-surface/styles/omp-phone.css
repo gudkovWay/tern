@@ -594,7 +594,8 @@
 		.sf-chat-reader .sf-attach,
 		.sf-chat-reader .sf-enhance,
 		.sf-chat-reader .sf-voice,
-		.sf-chat-reader .sf-busy-send {
+		.sf-chat-reader .sf-busy-send,
+		.sf-chat-reader .tn-review-preview-btn {
 			--sf-attach: var(--tp-ctl);
 			width: var(--sf-attach);
 			height: var(--sf-attach);
@@ -605,6 +606,7 @@
 			position: relative;
 			z-index: 4;
 			margin: -6px;
+			padding: 0;
 			background: none;
 			box-shadow: none;
 			color: var(--t1);
@@ -625,6 +627,28 @@
 				width: 18px;
 				height: 18px;
 			}
+		}
+		.sf-chat-reader .tn-review-preview-btn {
+			margin-left: auto;
+			margin-right: 4px;
+			font-size: 14px;
+			> * {
+				position: relative;
+			}
+			.tn-review-count {
+				display: none;
+			}
+			&.active {
+				color: var(--accent-ink);
+				&::before {
+					background: var(--accent-tint);
+					box-shadow: inset 0 0 0 1px var(--accent-border);
+				}
+			}
+		}
+		.sf-chat-reader .sf-row[data-role='omp.composer.bar']:has(.tn-review-preview-btn) .sf-enhance,
+		.sf-chat-reader .sf-row[data-role='omp.composer.bar']:has(.tn-review-preview-btn) .sf-voice {
+			margin-left: 0;
 		}
 		.sf-chat-reader .sf-busy-send {
 			margin-left: 4px;

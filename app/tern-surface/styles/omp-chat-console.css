@@ -1342,7 +1342,8 @@
 			[data-role='omp.composer.focus'],
 			[data-role='omp.composer.line'],
 			.sf-editor,
-			[data-role='omp.composer.chips']
+			[data-role='omp.composer.chips'],
+			.tn-review-slot
 		) {
 		box-sizing: border-box;
 		flex: none;
