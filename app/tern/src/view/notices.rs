@@ -290,6 +290,13 @@ pub fn sync(app: &mut Tern) {
 		let Some(pane) = pane_of(&notification.id) else {
 			continue;
 		};
+		if app
+			.session
+			.pane(pane)
+			.is_some_and(super::g2_dashboard::is_peer_agent_pane)
+		{
+			continue;
+		}
 		#[cfg(any(desktop, target_os = "android"))]
 		{
 			let m = super::g2::model(app);

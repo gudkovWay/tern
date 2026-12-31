@@ -177,8 +177,27 @@ enum AgentKind {
 	Other,
 }
 
+fn is_peer_agent_command(cmd: &str) -> bool {
+	cmd.contains("TERN_PEER_SESSION=1")
+		|| cmd.contains("--session-id=")
+		|| cmd.contains("--session-id ")
+		|| cmd.contains("OMP_TEST_PEER=")
+}
+
+pub(super) fn is_peer_agent_pane(pane: &Pane) -> bool {
+	pane.commands
+		.running
+		.as_ref()
+		.is_some_and(|r| is_peer_agent_command(&r.line))
+		|| pane
+			.agent
+			.command
+			.as_deref()
+			.is_some_and(is_peer_agent_command)
+}
+
 fn classify_agent_pane(pane: &Pane) -> Option<AgentKind> {
-	if pane.is_carly() {
+	if pane.is_carly() || is_peer_agent_pane(pane) {
 		return None;
 	}
 	let from_kind = |kind: &str| match kind {
@@ -460,6 +479,9 @@ fn collect_hud_with_limits(
 			let Some(pane) = app.session.pane(id) else {
 				continue;
 			};
+			if is_peer_agent_pane(pane) {
+				continue;
+			}
 			let kind = classify_agent_pane(pane);
 			match kind {
 				Some(AgentKind::Omp) => omp_count += 1,
@@ -1059,12 +1081,29 @@ fn extract_metric(text: &str, meter: Option<f32>) -> String {
 	String::new()
 }
 
+fn is_g2_unsupported_glyph(ch: char) -> bool {
+	let cp = ch as u32;
+	cp > 0xFFFF
+		|| (0x2600..=0x27BF).contains(&cp)
+		|| (0xFE00..=0xFE0F).contains(&cp)
+		|| matches!(cp, 0x200D | 0x20E3 | 0xFEFF)
+}
+
 fn collapse_spaces(text: &str) -> String {
-	text.split_whitespace().collect::<Vec<_>>().join(" ")
+	let filtered: String = text
+		.chars()
+		.map(|c| if is_g2_unsupported_glyph(c) { ' ' } else { c })
+		.collect();
+	filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn clamp(text: &str, max_chars: usize) -> String {
-	let mut chars = text.chars();
+	let cleaned: String = text
+		.chars()
+		.filter(|&c| !is_g2_unsupported_glyph(c))
+		.collect();
+	let trimmed = cleaned.trim();
+	let mut chars = trimmed.chars();
 	let mut out: String = chars.by_ref().take(max_chars).collect();
 	if chars.next().is_some() {
 		out.pop();
@@ -1383,5 +1422,45 @@ mod tests {
 			"right_lines={:?}",
 			dash.right_lines
 		);
+	}
+
+	#[test]
+	fn hides_tern_peer_agent_panes_and_strips_emoji_tofu() {
+		let now = 1_767_212_000_000u64;
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut session = Session::new(settings, std::env::temp_dir(), true);
+		session.set_wake(stencil_thread::Wake::Noop);
+
+		// Pane 1: tern-peer spawned OMP pane (--session-id=...) -> MUST be excluded.
+		let peer_omp_id = session.focus_id().expect("initial pane");
+		if let Some(pane) = session.pane_mut(peer_omp_id) {
+			pane.agent.command = Some(String::from(
+				"exec /usr/bin/env TERN_PEER_SESSION=1 omp --session-id=9c8ffe0e-02b5-497f-9fcc-b61f582ff5c4 --model=openai-codex/gpt-6.3-astra",
+			));
+			let term = pane.term.as_mut().expect("term");
+			term.screen_mut().feed(b"\x1b]7501;state=blocked:app=omp\x07");
+		}
+
+		// Pane 2: owner AGY pane -> MUST be counted and shown.
+		session.new_tab();
+		let owner_agy_id = session.focus_id().expect("second pane");
+		if let Some(pane) = session.pane_mut(owner_agy_id) {
+			pane.agent.command = Some(String::from("tern acp --typed=agy"));
+			pane.title = String::from("main-work");
+			let term = pane.term.as_mut().expect("term");
+			term.screen_mut().feed(b"\x1b]7501;state=working:app=agy\x07");
+		}
+
+		let app = Tern::new(session);
+		let dash = collect_hud_with_limits(&app, LimitsSnapshot::default(), 0, &[], Some(95), true, now);
+		assert_eq!(dash.hud.omp_count, 0, "peer OMP must be hidden");
+		assert_eq!(dash.hud.agy_count, 1, "owner AGY must be counted");
+		assert_eq!(dash.hud.waiting_count, 0, "peer blocked state must not trigger waiting");
+		assert_eq!(dash.hud.sessions.len(), 1);
+		assert_eq!(dash.hud.sessions[0].harness, "AGY");
+
+		// Emoji / tofu stripping check
+		assert_eq!(clamp("💋 Привет 🚀", 20), "Привет");
+		assert_eq!(collapse_spaces("💋"), "");
 	}
 }

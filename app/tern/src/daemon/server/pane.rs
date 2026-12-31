@@ -229,6 +229,56 @@ impl Pane {
 		matches!(self.sleep, Sleep::Waking(_))
 	}
 
+	/// Whether this pane was spawned by another agent (e.g. `tern-peer` / `omp-agy-peer`),
+	/// so it should be excluded from owner push notifications and G2 agent dashboards.
+	pub(super) fn is_peer_agent(&self, pane_id: u64) -> bool {
+		fn has_peer_marker(text: &str) -> bool {
+			text.contains("TERN_PEER_SESSION=1")
+				|| text.contains("OMP_TEST_PEER=")
+				|| text.contains("--session-id=")
+				|| text.contains("--session-id ")
+		}
+		if self.args.iter().any(|a| has_peer_marker(a)) {
+			return true;
+		}
+		if self
+			.running
+			.as_ref()
+			.is_some_and(|(cmd, _)| has_peer_marker(cmd))
+		{
+			return true;
+		}
+		#[cfg(target_os = "linux")]
+		if let Some(pid) = self.term.child_pid()
+			&& let Ok(env) = std::fs::read(format!("/proc/{pid}/environ"))
+		{
+			let env_str = String::from_utf8_lossy(&env);
+			if env_str.contains("TERN_PEER_SESSION=1") || env_str.contains("OMP_TEST_PEER=") {
+				return true;
+			}
+		}
+		if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+			let peer_dir = Path::new(&runtime_dir).join("omp-agy-peer");
+			if let Ok(entries) = std::fs::read_dir(peer_dir) {
+				let needle_block = format!("\"block\":{pane_id}");
+				let needle_block_sp = format!("\"block\": {pane_id}");
+				let needle_ref = format!("\"ref\":\"{pane_id}-");
+				for entry in entries.flatten() {
+					let path = entry.path();
+					if path.is_file()
+						&& let Ok(raw) = std::fs::read_to_string(&path)
+						&& (raw.contains(&needle_block)
+							|| raw.contains(&needle_block_sp)
+							|| raw.contains(&needle_ref))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		false
+	}
+
 	/// Detects the coding agent running in this pane (`"agy"`, `"omp"`, etc.),
 	/// even when `agents.auto_acp: true` runs `tern-acpchat` inside a login shell.
 	pub(super) fn detect_agent_kind(&self) -> Option<String> {

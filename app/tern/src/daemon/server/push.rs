@@ -400,7 +400,11 @@ impl Daemon {
 		}
 		let mut turned = false;
 		let mut panes = (0, 0_u64, 0_u64);
-		for (&id, pane) in self.panes.iter().filter(|(_, p)| p.shadow.is_none()) {
+		for (&id, pane) in self
+			.panes
+			.iter()
+			.filter(|(id, p)| p.shadow.is_none() && !p.is_peer_agent(**id))
+		{
 			turned |= pane.attention.turned();
 			panes = (
 				panes.0 + 1,
@@ -436,7 +440,7 @@ impl Daemon {
 		let facts: Vec<Fact> = self
 			.panes
 			.iter_mut()
-			.filter(|(_, p)| p.shadow.is_none())
+			.filter(|(id, p)| p.shadow.is_none() && !p.is_peer_agent(**id))
 			.map(|(&pane, p)| Fact {
 				pane,
 				label: p.label(),
