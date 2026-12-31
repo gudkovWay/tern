@@ -290,11 +290,16 @@ pub fn sync(app: &mut Tern) {
 		let Some(pane) = pane_of(&notification.id) else {
 			continue;
 		};
-		if app
-			.session
-			.pane(pane)
-			.is_some_and(super::g2_dashboard::is_peer_agent_pane)
-		{
+		if app.session.pane(pane).is_some_and(|p| {
+			let has_marker = |s: &str| {
+				s.contains("TERN_PEER_SESSION=1")
+					|| s.contains("OMP_TEST_PEER=")
+					|| s.contains("--session-id=")
+					|| s.contains("--session-id ")
+			};
+			p.commands.running.as_ref().is_some_and(|r| has_marker(&r.line))
+				|| p.agent.command.as_deref().is_some_and(has_marker)
+		}) {
 			continue;
 		}
 		#[cfg(any(desktop, target_os = "android"))]
