@@ -215,37 +215,18 @@ impl Default for Request {
 
 impl Request {
 	pub(in crate::view::g2) fn spoken(text: &str) -> Option<Self> {
+		let seconds = tern_carly::prompt::g2_replay_seconds(text)?;
 		let normalized = text.to_lowercase();
 		let words: Vec<_> = normalized
 			.split(|c: char| !c.is_alphanumeric())
 			.filter(|s| !s.is_empty())
 			.collect();
-		let words = match words.as_slice() {
-			["карли" | "carly", rest @ ..] => rest,
-			other => other,
-		};
-		let ["сохрани" | "запомни" | "save", rest @ ..] = words else {
-			return None;
-		};
-		let mut request = Self::default();
-		match rest {
-			["последние" | "последних" | "last", count, unit, ..]
-				if unit.starts_with("секунд") || unit.starts_with("second") =>
-			{
-				request.seconds = match *count {
-					"десять" => 10,
-					"пятнадцать" => 15,
-					"двадцать" => 20,
-					"тридцать" => 30,
-					other => other.parse().ok()?,
-				};
-				if !(1..=30).contains(&request.seconds) {
-					return None;
-				}
-			},
-			["повтор" | "реплей" | "replay" | "эпизод", ..] => {},
-			_ => return None,
-		}
+		let rest = &words[if matches!(words[0], "карли" | "carly") {
+			2
+		} else {
+			1
+		}..];
+		let mut request = Self { seconds, ..Self::default() };
 		request.demo = rest
 			.iter()
 			.any(|w| w.starts_with("демонстрац") || matches!(*w, "демо" | "друзей" | "demo"));

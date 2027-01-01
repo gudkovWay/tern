@@ -463,6 +463,15 @@ impl Agent {
 					self.events.push(Event::Voice(event));
 				},
 				News::Ask { id, text } => {
+					if self.voice_remote && prompt::g2_replay_seconds(&text).is_some() {
+						// Voice::Heard(final) was already sent to the phone. Do not
+						// create a second task or claim the device saved a clip.
+						let _ = call.control.send(crate::gemini::Control::Answer(
+							id,
+							"Команда передана телефону. Статус сохранения смотри в G2 Replay.".into(),
+						));
+						continue;
+					}
 					let live = Some((call.generation, id));
 					let text = prompt::request(&self.live_context(), &text);
 					self.queue.push_back(Job::Prompt(Message { text, images: Vec::new(), live }, Origin::Voice));

@@ -388,6 +388,37 @@ pub fn system(host: &Host, workspace: &Workspace, memory: &str) -> String {
 	])
 }
 
+/// Recognize the phone-owned replay command before a remote voice turn is
+/// also queued as a new task for the host agent. Only consume its prefix.
+pub fn g2_replay_seconds(text: &str) -> Option<u8> {
+	let mut words = text.split(|c: char| !c.is_alphanumeric())
+		.filter(|s| !s.is_empty()).map(str::to_lowercase);
+	let mut verb = words.next()?;
+	if matches!(verb.as_str(), "карли" | "carly") {
+		verb = words.next()?;
+	}
+	if !matches!(verb.as_str(), "сохрани" | "запомни" | "save") {
+		return None;
+	}
+	match words.next()?.as_str() {
+		"повтор" | "реплей" | "replay" | "эпизод" => Some(30),
+		"последние" | "последних" | "последнюю" | "last" => {
+			let seconds = match words.next()?.as_str() {
+				"десять" => 10,
+				"пятнадцать" => 15,
+				"двадцать" => 20,
+				"тридцать" => 30,
+				count => count.parse().ok()?,
+			};
+			let unit = words.next()?;
+			((1..=30).contains(&seconds)
+				&& matches!(unit.as_str(), "секунд" | "секунду" | "секунды" | "second" | "seconds"))
+				.then_some(seconds)
+		},
+		_ => None,
+	}
+}
+
 /// The user's `text` behind the `context` the host gathered (none: the
 /// text alone).
 pub fn request(context: &str, text: &str) -> String {
@@ -591,6 +622,15 @@ mod tests {
 	use std::path::PathBuf;
 
 	use super::*;
+
+	#[test]
+	fn g2_replay_commands_are_local_but_other_voice_requests_still_reach_the_agent() {
+		assert_eq!(g2_replay_seconds("Карли, сохрани последние 30 секунд. Передай Астре."), Some(30));
+		assert_eq!(g2_replay_seconds("Сохрани последние пятнадцать секунд для друзей"), Some(15));
+		assert_eq!(g2_replay_seconds("Поправь G2 Replay"), None);
+		assert_eq!(g2_replay_seconds("Сохрани последние 31 секунду"), None);
+		assert_eq!(g2_replay_seconds("Не сохрани повтор"), None);
+	}
 
 	#[test]
 	fn fill_replaces_known_keys_once_and_keeps_the_rest() {
