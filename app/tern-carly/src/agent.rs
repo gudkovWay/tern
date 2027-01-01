@@ -816,7 +816,8 @@ impl Agent {
 			self.save_day(Day { day: Some(today), turns: 0 });
 		}
 		let state = &self.config.state;
-		fs::create_dir_all(state.join("sessions"))
+		let sessions = state.join(if self.config.model == crate::HELIUM_LOW { "agy-sessions" } else { "sessions" });
+		fs::create_dir_all(&sessions)
 			.map_err(|e| stencil_i18n::tr!("error.prepare", error = e.to_string()))?;
 		let system =
 			prompt::system(&self.config.host, &self.workspace, &self.workspace.bootstrap(today));
@@ -846,7 +847,7 @@ impl Agent {
 			String::from("--system-prompt"),
 			system_file.display().to_string(),
 			String::from("--session-dir"),
-			state.join("sessions").display().to_string(),
+			sessions.display().to_string(),
 		]);
 		if resume {
 			args.push(String::from("--continue"));
@@ -1473,9 +1474,14 @@ impl Agent {
 			.map_or_else(|| name.to_owned(), Cow::into_owned)
 	}
 
+	fn day_file(&self) -> PathBuf {
+		let model = self.child.as_ref().map_or(&self.config.model, |c| &c.model);
+		self.config.state.join(if model == crate::HELIUM_LOW { "agy-day.json" } else { "day.json" })
+	}
+
 	/// The conversation's day.
 	fn load_day(&self) -> Day {
-		fs::read(self.config.state.join("day.json"))
+		fs::read(self.day_file())
 			.ok()
 			.and_then(|bytes| serde_json::from_slice(&bytes).ok())
 			.unwrap_or_default()
@@ -1483,7 +1489,7 @@ impl Agent {
 
 	/// Records the conversation's day.
 	fn save_day(&self, day: Day) {
-		let file = self.config.state.join("day.json");
+		let file = self.day_file();
 		let saved = fs::create_dir_all(&self.config.state)
 			.and_then(|()| serde_json::to_vec(&day).map_err(std::io::Error::other))
 			.and_then(|json| fs::write(&file, json));

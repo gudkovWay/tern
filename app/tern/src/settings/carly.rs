@@ -5,8 +5,8 @@
 use serde::{Deserialize, Serialize};
 use stencil_settings::settings;
 
-/// The model Carly uses by default: omp's fast role.
-pub const DEFAULT_MODEL: &str = "@smol";
+/// A dedicated Antigravity chat, independent of the terminal's default model.
+pub const DEFAULT_MODEL: &str = tern_carly::HELIUM_LOW;
 
 /// The heartbeat's default interval (minutes).
 pub const DEFAULT_HEARTBEAT_MINUTES: u32 = 30;

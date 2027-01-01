@@ -149,6 +149,12 @@ async fn run(
 		.await
 		.map_err(|e| stencil_i18n::tr!("error.start", error = e.to_string()))??;
 	let mut command = tokio::process::Command::from(command);
+	// Only this RPC worker uses the terminal's native ACP profile. No
+	// account exports, shared --continue, visible panes or global role changes.
+	command.env_remove("TERN_CARLY_AGY");
+	if args.windows(2).any(|pair| pair[0] == "--model" && pair[1] == crate::HELIUM_LOW) {
+		command.env("TERN_CARLY_AGY", "1");
+	}
 	command
 		.args(args)
 		.current_dir(cwd)

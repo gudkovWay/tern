@@ -36,6 +36,10 @@
 
 mod i18n;
 
+/// Carly's private ACP conversation uses the login shell's `agy acp`, not
+/// an OAuth export into an isolated OMP profile.
+pub const HELIUM_LOW: &str = "antigravity-cli/gemini-helium:low";
+
 #[cfg(native)]
 pub mod agent;
 pub mod event;
