@@ -581,7 +581,8 @@ fn projection_never_leaks_pin_or_unabridged_speech_and_rejects_deleted_commands(
 	assert!(page.ring && page.paired && page.review);
 	assert!(!Action::Start.from_desktop(&page) && !Action::Pair.from_desktop(&page));
 	assert!(!Action::OpenTelegramSettings.from_desktop(&page));
-	assert!(!Action::CopyBridgeUrl.from_desktop(&page));
+	assert!(!Action::OpenEven.from_desktop(&page));
+	assert!(!Action::Recovery.from_desktop(&page));
 	assert!(!Action::Command("запусти процесс".into()).from_desktop(&page));
 	assert!(!Action::Command("история".into()).from_desktop(&page));
 	assert!(!Action::Command("закладка".into()).from_desktop(&page));

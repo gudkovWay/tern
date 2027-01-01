@@ -269,14 +269,8 @@ fn master_note(m: &Model) -> String {
 	if m.ring {
 		parts.push(String::from("R1"));
 	}
-	if m.telegram_enabled {
-		parts.push(String::from("Уведомления работают"));
-	}
-	if cfg!(target_os = "android") && stencil_platform::android_bridge::has_widget_relay_config() {
-		parts.push(String::from("Синхронизация активна"));
-	}
-	if parts.is_empty() || !m.paired {
-		parts.push(String::from("127.0.0.1:47621 готов"));
+	if parts.is_empty() {
+		parts.push(String::from("Откройте Tern в Even Realities"));
 	}
 	parts.join(" · ")
 }
@@ -286,6 +280,8 @@ pub(super) struct AndroidHealth {
 	pub autostart_denied: bool,
 	pub dnd_missing:      bool,
 	pub battery_missing:  bool,
+	pub relay_configured: bool,
+	pub relay_success_ms: u64,
 }
 
 impl AndroidHealth {
@@ -316,7 +312,26 @@ pub(super) fn parse_android_health(raw: &str) -> AndroidHealth {
 		.get("batteryWhitelisted")
 		.and_then(serde_json::Value::as_bool)
 		== Some(false);
-	AndroidHealth { autostart_denied, dnd_missing, battery_missing }
+	AndroidHealth {
+		autostart_denied, dnd_missing, battery_missing,
+		relay_configured: v["relayConfigured"].as_bool().unwrap_or(false),
+		relay_success_ms: v["relaySuccessMs"].as_u64().unwrap_or(0),
+	}
+}
+
+fn relay_label(health: &AndroidHealth, now: u64) -> String {
+	if !health.relay_configured {
+		return "Не настроен".into();
+	}
+	if health.relay_success_ms == 0 || health.relay_success_ms > now {
+		return "Нет подтверждения".into();
+	}
+	let age = (now - health.relay_success_ms) / 1000;
+	match age {
+		0..=59 => format!("{age} с назад"),
+		60..=179 => format!("{} мин назад", age / 60),
+		_ => "Данные устарели".into(),
+	}
 }
 
 fn current_android_health() -> AndroidHealth {
@@ -378,6 +393,30 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 			}
 
 			if m.lens {
+				<div class="ps-group">
+					<div class="ps-row">
+						<span class="ps-lbl">"Плагин Tern"</span>
+						<span class="ps-val">{m.plugin_version.as_deref().unwrap_or("Нет связи")}</span>
+					</div>
+					<div class="ps-row">
+						<span class="ps-lbl">"Отправка на Dashboard"</span>
+						<span class="ps-val">{relay_label(&health, super::g2::now_ms())}</span>
+					</div>
+					<div class="ps-row">
+						<span class="ps-lbl">"Связь с ПК"</span>
+						<span class="ps-val">{if m.online { "Подключено" } else { "Нет связи" }}</span>
+					</div>
+					<button type="button" class="ps-row tp-press" on:click={Click::Act(Action::OpenEven)}>
+						<span class="ps-lbl">"Обновления в Even Realities"</span>
+						<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+					</button>
+					if m.paired {
+						<button type="button" class="ps-row tp-press" on:click={Click::Act(Action::Recovery)}>
+							<span class="ps-lbl">{if m.recovery { "Скрыть восстановление" } else { "Восстановить подключение" }}</span>
+						</button>
+					}
+				</div>
+				if !m.paired || m.recovery || has_pin {
 				<div class="ps-section">"Сопряжение"</div>
 				<div class="ps-group">
 					if has_pin {
@@ -397,10 +436,6 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 						<i:link/>
 						<span class="ps-lbl">{if m.pin.is_empty() { "Получить код" } else { "Новый код" }}</span>
 					</button>
-					<button type="button" class="ps-row tp-press" on:click={Click::Act(Action::CopyBridgeUrl)}>
-						<i:copy/>
-						<span class="ps-lbl">"Копировать http://127.0.0.1:47621"</span>
-					</button>
 					if m.paired {
 						<button type="button" class="ps-row bad tp-press g2-unpair" on:click={Click::Act(Action::Unpair)}>
 							<i:x/>
@@ -408,7 +443,8 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 						</button>
 					}
 				</div>
-				<p class="ps-note">"Для первого запуска отсканируйте QR в Even Hub и введите 6 цифр."</p>
+				<p class="ps-note">"Откройте Tern в Even Realities и введите код. Для обычного обновления код не нужен."</p>
+				}
 
 				<div class="ps-section">"Уведомления"</div>
 				<div class="ps-group">
@@ -429,6 +465,15 @@ pub(super) fn settings(doc: &mut Document, parent: NodeId, m: &Model) -> NodeId 
 #[cfg(test)]
 mod health_tests {
 	use super::{AndroidHealth, parse_android_health};
+
+	#[test]
+	fn relay_configuration_is_not_a_delivery_receipt() {
+		let mut health = parse_android_health(r#"{"relayConfigured":true}"#);
+		assert_eq!(super::relay_label(&health, 12000), "Нет подтверждения");
+		health.relay_success_ms = 10000;
+		assert_eq!(super::relay_label(&health, 12000), "2 с назад");
+		assert_eq!(super::relay_label(&health, 200000), "Данные устарели");
+	}
 
 	#[test]
 	fn parses_hyperos_autostart_dnd_and_battery_health_json() {

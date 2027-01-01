@@ -15,6 +15,9 @@
     android:versionName="@VERSION@">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+    <queries>
+        <package android:name="com.even.sg" />
+    </queries>
     <!-- The in-app scanner reads pairing codes; phones without a camera
          still install it. Declaring it has the system refuse the camera
          app's captures (Take Photo) until it is held, so that asks for it

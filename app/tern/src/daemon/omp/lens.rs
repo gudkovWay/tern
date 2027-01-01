@@ -43,6 +43,10 @@ pub struct Model {
 	pub(crate) footer:           String,
 	#[serde(skip)]
 	pub(crate) pin:              String,
+	#[serde(skip)]
+	pub(crate) plugin_version: Option<String>,
+	#[serde(skip)]
+	pub(crate) recovery: bool,
 	pub(crate) telegram_enabled: bool,
 	pub(crate) telegram_unread:  usize,
 }
@@ -104,8 +108,9 @@ pub enum Action {
 	Unpair,
 	/// Open Android Notification Listener settings for AyuGram/Telegram.
 	OpenTelegramSettings,
-	/// Copy the loopback Even Hub bridge address to clipboard.
-	CopyBridgeUrl,
+	/// Open the installed Even app, never a prototype URL.
+	OpenEven,
+	Recovery,
 	/// Confirm the currently reviewed choice.
 	Confirm,
 	/// Return to the waiting queue list.
@@ -131,7 +136,8 @@ impl Action {
 			| Self::Pair
 			| Self::Unpair
 			| Self::OpenTelegramSettings
-			| Self::CopyBridgeUrl
+			| Self::OpenEven
+			| Self::Recovery
 			| Self::Command(_) => false,
 		}
 	}

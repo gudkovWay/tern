@@ -133,6 +133,18 @@ fn attention_opens_call_with_header_gear_and_single_master_settings_page() {
 	assert_eq!(app.ui.query_all(".g2-settings [role='switch']").unwrap().len(), 1);
 	assert!(app.ui.query_all(".g2-settings .g2-unpair").unwrap().is_empty());
 
+	let connected = Model {
+		lens: true,
+		paired: true,
+		plugin_version: Some("0.1.6".into()),
+		..Model::default()
+	};
+	panel::settings(&mut app.ui, page, &connected);
+	let text = app.ui.text_content(page);
+	assert!(text.contains("0.1.6") && text.contains("Even Realities"));
+	assert!(!text.contains("127.0.0.1") && !text.contains("QR") && !text.contains("Получить код"));
+	assert!(app.ui.query_all(".g2-settings .g2-unpair").unwrap().is_empty());
+
 	// Enable lens with PIN + paired + Telegram access -> 6-slot PIN, Unpair, AyuGram row.
 	let m = Model {
 		lens: true,

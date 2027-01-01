@@ -115,15 +115,21 @@ pub fn telegram_active(on: bool) {
 }
 
 /// Only explicit taps on the unlocked Android setup page call this.
-pub fn copy_even(value: &str) -> bool {
+pub fn open_even() -> bool {
 	with_activity(|env, activity| {
-		let value = env.new_string(value)?;
-		env.call_method(activity, jni_str!("copyEvenSetting"), jni_sig!("(Ljava/lang/String;)Z"), &[
-			JValue::Object(&value),
-		])?
-		.z()
+		env.call_method(activity, jni_str!("openEven"), jni_sig!("()Z"), &[])?.z()
 	})
 	.unwrap_or(false)
+}
+
+/// Only the manifest version, never the bearer, frame or pairing code.
+pub fn report_release(version: &str) {
+	let _ = with_activity(|env, activity| {
+		let version = env.new_string(version)?;
+		env.call_method(activity, jni_str!("reportEvenRelease"), jni_sig!("(Ljava/lang/String;)V"), &[
+			JValue::Object(&version),
+		])?.v()
+	});
 }
 
 fn snapshot<T: serde::de::DeserializeOwned>(dictation: bool) -> Result<Option<T>, String> {

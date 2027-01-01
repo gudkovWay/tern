@@ -125,7 +125,7 @@ fn desktop_levels_only(_app: &Tern, _d: &Driver) -> bool {
 	false
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
 	stencil_time::clock::now().as_millisecond().max(0) as u64
 }
 

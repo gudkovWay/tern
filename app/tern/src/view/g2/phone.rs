@@ -63,6 +63,8 @@ struct PendingCloudDraft {
 #[derive(Default)]
 pub(super) struct Phone {
 	bridge:            Option<Bridge>,
+	recovery:          bool,
+	last_release_ack:  Option<Instant>,
 	fault:             Option<String>,
 	last:              Option<Instant>,
 	last_full:         Option<Instant>,
@@ -134,6 +136,7 @@ impl Phone {
 
 	pub(super) fn enable_lens(&mut self, enabled: bool) {
 		self.fault = None;
+		self.recovery = false;
 		if enabled {
 			self.last_tg_poll = None;
 			if android_bridge::has_widget_relay_config() {
@@ -274,6 +277,15 @@ impl Phone {
 		if let Some(bridge) = &self.bridge {
 			let status = bridge.status();
 			m.paired = status.paired;
+			m.plugin_version = status.plugin_version;
+			m.recovery = self.recovery;
+			if status.ready && status.seen != 0
+				&& let Some(version) = m.plugin_version.as_deref()
+				&& self.last_release_ack.is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+			{
+				audio::report_release(version);
+				self.last_release_ack = Some(now_inst);
+			}
 			m.battery = status.battery;
 			m.ring = status.ring;
 			if !status.pin.is_empty() {
@@ -933,13 +945,11 @@ impl Driver {
 					self.notice = "Не удалось открыть настройки уведомлений".into();
 				}
 			},
-			Action::CopyBridgeUrl => {
-				self.notice = if audio::copy_even("http://127.0.0.1:47621") {
-					"Адрес 127.0.0.1:47621 скопирован"
-				} else {
-					"Не удалось скопировать адрес"
+			Action::Recovery => self.phone.recovery = !self.phone.recovery,
+			Action::OpenEven => {
+				if !audio::open_even() {
+					self.notice = "Откройте Even Realities → Tern".into();
 				}
-				.into();
 			},
 			_ => {},
 		}

@@ -996,19 +996,24 @@ public final class StencilActivity extends NativeActivity {
         }
     }
 
-    public boolean copyEvenSetting(String value) {
-        if (activeInstance != this || !resumed || !callWindowFocused || appLocked
-                || isFinishing() || isDestroyed() || isDeviceLockedOrAsleep()) return false;
+    public boolean openEven() {
+        if (!canOpenSettingsScreen()) return false;
         try {
-            ClipData clip = ClipData.newPlainText("Even AI", value);
-            android.os.PersistableBundle extras = new android.os.PersistableBundle();
-            extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
-            clip.getDescription().setExtras(extras);
-            getSystemService(android.content.ClipboardManager.class).setPrimaryClip(clip);
+            Intent launch = getPackageManager().getLaunchIntentForPackage("com.even.sg");
+            if (launch == null) return false;
+            startActivity(launch);
             return true;
         } catch (RuntimeException unavailable) {
             return false;
         }
+    }
+
+    public void reportEvenRelease(String version) {
+        long last = TelegramNoticeService.relaySuccessMs();
+        long age = System.currentTimeMillis() - last;
+        String relay = !TelegramNoticeService.hasWidgetRelayConfig(this) ? "missing"
+                : last > 0 && age >= 0 && age < 180000 ? "ok" : "waiting";
+        android.util.Log.i("TernRelease", "g2=" + version + " protocol=1 ready relay=" + relay);
     }
 
     public String carlyCallStart() {
@@ -1183,6 +1188,7 @@ public final class StencilActivity extends NativeActivity {
                 + ",\"autostartStatus\":" + CarlyCallAudio.quoteJson(autostartStatus)
                 + ",\"autostartAllowed\":" + "allowed".equals(autostartStatus)
                 + ",\"relayConfigured\":" + relayConfigured
+                + ",\"relaySuccessMs\":" + TelegramNoticeService.relaySuccessMs()
                 + ",\"callActive\":" + callActive
                 + ",\"headsetConnected\":" + headsetConnected
                 + ",\"privateAudioReady\":" + privateAudioReady
