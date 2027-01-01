@@ -13,7 +13,6 @@
     },
     "app/tern-g2": {
       "name": "@stencil-hq/tern-g2",
-      "version": "0.1.0",
       "dependencies": {
         "@evenrealities/even_hub_sdk": "0.0.16",
         "@evenrealities/pretext": "0.1.4",
