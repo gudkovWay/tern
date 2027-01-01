@@ -253,6 +253,7 @@ pub struct Pane {
 	pub notes:                PaneNotes,
 	/// Window-local review draft for a specific live chat surface.
 	pub(crate) feedback:      Option<Box<crate::view::feedback::Review>>,
+	pub(crate) reply_anchors: Option<Box<crate::view::feedback::anchors::Anchors>>,
 }
 
 /// The notes plugins set on a pane's text (`cx.session:annotate`), which
@@ -1195,6 +1196,7 @@ impl Pane {
 			cold_search: None,
 			notes: PaneNotes::default(),
 			feedback: None,
+			reply_anchors: None,
 		}
 	}
 

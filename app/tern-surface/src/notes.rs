@@ -390,6 +390,14 @@ fn drawn_el(ui: &Document, st: &State, id: &str) -> Option<NodeId> {
 		.filter(|&el| ui.contains(el) && ui.is_attached(el))
 }
 
+impl Notes {
+	pub(crate) fn offset(&self, owner: &str, id: &str) -> Option<(f32, f32)> {
+		let index = self.list.iter().position(|n| n.owner == owner && n.id == id)?;
+		let line = self.drawn.get(index)?.boxes.first()?;
+		Some((line.y, line.h))
+	}
+}
+
 /// The viewport boxes of the lines `range` takes in drawn node `m`; empty
 /// when none of it is laid out.
 fn boxes_of(ui: &Document, m: &Mounted, range: &TextRange) -> Vec<gfx::Rect> {

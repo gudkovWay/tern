@@ -7,6 +7,8 @@ use tern_surface::notes::{Note, TextRange};
 use super::{Tern, composer, defer};
 use crate::session::Pane;
 
+pub(crate) mod anchors;
+
 pub(super) const OWNER: &str = "tern:chat-feedback";
 const ROW: &str = "[data-role='omp.composer.chips'],[data-composer-part='attachments']";
 const BAR: &str = "[data-role='omp.composer.bar']";
@@ -1538,9 +1540,9 @@ pub(super) fn submit_with(app: &mut Tern, id: u64, key: SubmitKey) -> bool {
 		"len": draft_len16,
 		"cursor": draft_len16 + inserted_len16
 	});
+	let anchors = pane.reply_anchors.get_or_insert_with(Default::default);
+	anchors.sent(r.key, plan.preview, r.items.drain(..));
 	term.respond(|s| s.surface_event(&event));
-
-	r.items.clear();
 	r.mode = Mode::Main;
 	r.expanded_quote = false;
 	r.dirty = true;
@@ -1640,6 +1642,110 @@ mod tests {
 			app.ui.dispatch_pending();
 		}
 		draw(app);
+	}
+
+	fn echo_prompt(app: &mut Tern, id: u64, prompt: &str, filler: &str) {
+		let frame = serde_json::json!({"sf":"review","s":2,"ops":[
+			["add","other","main",null,{"id":"other","k":"col","p":{"role":"omp.assistant"},"c":[
+				{"id":"long","k":"md","p":{"text":filler}}
+			]}],
+			["add","user","main",null,{"id":"user","k":"card","p":{"role":"omp.user"},"c":[
+				{"id":"body","k":"md","p":{"text":prompt}}
+			]}]
+		]});
+		app.session
+			.pane_mut(id)
+			.unwrap()
+			.term
+			.as_mut()
+			.unwrap()
+			.screen_mut()
+			.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		draw(app);
+	}
+
+	#[test]
+	fn sent_quote_jumps_to_exact_selection_and_back_across_a_long_reply() {
+		let (mut app, id, source) = chat();
+		add(&mut app, id, source, false);
+		draw(&mut app);
+		let prompt =
+			compose_submission("Draft", app.session.pane(id).unwrap().feedback.as_ref().unwrap())
+				.preview;
+		assert!(submit(&mut app, id, false));
+		echo_prompt(&mut app, id, &prompt, &"Use SQLite.\n\n".repeat(90));
+		let badge = |app: &mut Tern, label: &str| {
+			let el = app
+				.ui
+				.query_all(".sf-note-badge")
+				.unwrap()
+				.into_iter()
+				.find(|&el| {
+					app.ui
+						.attr(el, "aria-label")
+						.and_then(|v| v.text())
+						.is_some_and(|s| s.starts_with(label))
+				})
+				.unwrap_or_else(|| panic!("missing {label}"));
+			let pt = app.ui.rect_now(el).raw().center();
+			assert!((0.0..780.0).contains(&pt.y), "{label} at {pt:?}");
+			let hit = app.ui.hit_test(pt.x, pt.y);
+			assert_eq!(
+				hit.and_then(|n| app.ui.closest(n, ".sf-note-badge")),
+				Some(el),
+				"{label} at {pt:?}, hit {:?}",
+				hit.map(|n| app
+					.ui
+					.inclusive_ancestors(n)
+					.map(|el| &app.ui.node(el).classes)
+					.collect::<Vec<_>>())
+			);
+			pt
+		};
+		let pt = badge(&mut app, "↩");
+		click_at(&mut app, pt.x, pt.y, 1);
+		let pane = app.session.pane(id).unwrap();
+		assert_eq!(
+			pane
+				.notes
+				.list
+				.iter()
+				.find(|n| n.id == "back")
+				.expect("click delivered")
+				.ranges[0]
+				.node,
+			"a"
+		);
+		let back = badge(&mut app, "К ответу");
+		click_at(&mut app, back.x, back.y, 1);
+		badge(&mut app, "↩");
+		assert!(
+			!app
+				.session
+				.pane(id)
+				.unwrap()
+				.notes
+				.list
+				.iter()
+				.any(|n| n.id == "back")
+		);
+	}
+
+	#[test]
+	fn restored_quotes_link_only_unique_earlier_replies() {
+		let (mut app, id, _) = chat();
+		echo_prompt(
+			&mut app,
+			id,
+			"К фрагменту:\n> Use SQLite.\n\nДа\n\nЦитата:\n> Проверить **главный** модуль\n\nК \
+			 фрагменту:\n> missing\n\n> Other text.",
+			"Use SQLite.",
+		);
+		let notes = &app.session.pane(id).unwrap().notes.list;
+		assert_eq!(notes.len(), 1);
+		let range = &notes[0].ranges[0];
+		assert_eq!(range.node, "body");
+		assert_eq!(range.to - range.from, "> Проверить **главный** модуль".len());
 	}
 
 	fn send_key(app: &mut Tern, key: Key, mods: Modifiers) {

@@ -754,6 +754,11 @@ impl View {
 		crate::notes::selection(ui, &self.st.borrow(), surface)
 	}
 
+	/// First measured line of a host note, relative to main, after fitting.
+	pub fn note_offset(&self, owner: &str, id: &str) -> Option<(f32, f32)> {
+		self.st.borrow().chrome.notes.offset(owner, id)
+	}
+
 	/// Draws `notes` over this view's text in place of those set before
 	/// ([`crate::notes`]); the same ones again change nothing. The next
 	/// [`View::fit`] measures and draws them.

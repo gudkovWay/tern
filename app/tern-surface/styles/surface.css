@@ -299,6 +299,7 @@
 	   `.muted` is the quiet variant, `.on` the one under the pointer */
 	.sf-region.sf-main > .sf-notes {
 		position: absolute;
+		z-index: 1;
 		top: 0;
 		left: 0;
 		width: 0;

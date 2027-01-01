@@ -761,6 +761,7 @@ impl PaneView {
 				.is_some_and(|v| v.wants_phone_newline(ui));
 			super::feedback::sync(ui, grid.dock(), pane, send_ready, me.focused);
 		}
+		super::feedback::anchors::sync(pane);
 		self.surfaces.sync_notes(ui, &pane.notes);
 		tern_surface::View::bind_grid(
 			ui,
@@ -5133,6 +5134,9 @@ pub fn tick(app: &mut Tern) -> bool {
 				};
 				if let Some(style) = style {
 					view.sync_grid(doc, grid, pane, &me, &shown, style);
+				}
+				if active {
+					super::feedback::anchors::follow(doc, grid, pane, &mut view.surfaces);
 				}
 				if active && let Some(term) = pane.term.as_mut() {
 					more |= super::surface::tick(doc, grid, &mut view.surfaces, term, &me, &shown);
