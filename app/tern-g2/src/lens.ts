@@ -244,6 +244,9 @@ function sanitizeHint(hint: string | undefined, fallback: string): string {
 }
 
 function buildHomeListItems(frame: Frame): FrameListItem[] {
+   // Installed protocol 1: the phone owns the order, labels and targets.
+   // An empty list must not resurrect synthetic actions from legacy HUD data.
+   if (frame.protocol === 1 && !frame.listItems?.length) return [];
    if (frame.listItems && frame.listItems.length > 0) {
       return frame.listItems.map(item => ({
          ...item,
@@ -285,6 +288,7 @@ function buildHomeListItems(frame: Frame): FrameListItem[] {
 }
 
 function buildAyugramListItems(frame: Frame): FrameListItem[] {
+   if (frame.protocol === 1 && !frame.listItems?.length) return [];
    if (frame.listItems && frame.listItems.length > 0) {
       return frame.listItems.map(item => ({
          ...item,
@@ -311,6 +315,7 @@ function buildAyugramListItems(frame: Frame): FrameListItem[] {
 }
 
 function buildQueueOrSessionListItems(frame: Frame, screen: 'queue' | 'sessions' | 'question'): FrameListItem[] {
+   if (frame.protocol === 1 && !frame.listItems?.length) return [];
    if (frame.listItems && frame.listItems.length > 0) {
       return frame.listItems.map(item => ({
          ...item,
@@ -474,15 +479,15 @@ export function layout(frame: Frame | null): PageLayout {
    if (screen === 'home' || screen === 'ayugram') {
       const focus = resolveFocusCard(frame);
       const listItems = screen === 'home' ? buildHomeListItems(frame) : buildAyugramListItems(frame);
-      // If AyuGram has 0 live chats, render a clean full-width empty state instead of an empty ListContainer.
-      if (screen === 'ayugram' && listItems.length === 0) {
+      // Never send an empty native list or invent actions the phone did not offer.
+      if (listItems.length === 0) {
          return {
             topology: 'full',
-            screen: 'ayugram',
+            screen,
             review: false,
             containers: [
-               makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, 'AyuGram'),
-               makeTextContainer(2, 'body', 16, 80, WIDTH, 112, 4, true, 'Новых сообщений нет'),
+               makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, frame.sectionTitle ?? (screen === 'home' ? 'Tern' : 'AyuGram')),
+               makeTextContainer(2, 'body', 16, 80, WIDTH, 112, 4, true, screen === 'home' ? focus.header : 'Новых сообщений нет'),
                makeTextContainer(3, 'foot', 16, 232, WIDTH, 28, 2, false, '2×: Назад'),
             ],
             lists: [],
@@ -508,7 +513,7 @@ export function layout(frame: Frame | null): PageLayout {
          ),
          FOCUS_CARD_WIDTH,
       );
-      const rightHdr = clampRow(screen === 'ayugram' ? 'AyuGram' : 'Входящие', HOME_LIST_WIDTH);
+      const rightHdr = clampRow(frame.sectionTitle ?? (screen === 'ayugram' ? 'AyuGram' : 'Входящие'), HOME_LIST_WIDTH);
 
       return {
          topology: screen,

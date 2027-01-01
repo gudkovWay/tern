@@ -1,4 +1,5 @@
 import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
+import manifest from '../app.json';
 import { display, observe } from './even';
 import { applyCanvasMirror, Lens } from './lens';
 import { companion, HttpError, pair, TOKEN, WIDGET, type Frame, type Status, type Wear } from './protocol';
@@ -130,6 +131,7 @@ async function start() {
    exposeWindowTrace(trace, window as unknown as Record<string, unknown>);
 
    const bridge = await waitForEvenAppBridge();
+   const preview = location.origin === 'http://127.0.0.1:47621';
 
    function report(status: Status, fresh: boolean, frame: Frame | null) {
       lastStatus = status;
@@ -181,7 +183,7 @@ async function start() {
       lastFresh = false;
       lastFrame = null;
       renderLive();
-      lens.connect(companion(token));
+      lens.connect(companion(token, preview ? undefined : manifest.version));
    }
 
    unpairBtn.onclick = async () => {
@@ -205,7 +207,7 @@ async function start() {
       code.disabled = true;
       setPairStatus('pairing');
       try {
-         connect(await pair(bridge, pin));
+         connect(await pair(bridge, pin, preview ? undefined : 1));
       } catch (error) {
          setPairStatus(error instanceof HttpError && error.status === 401 ? 'denied' : 'unavailable', 'error');
       } finally {

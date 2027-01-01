@@ -420,6 +420,10 @@ pub(crate) enum G2AudioEvent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Frame {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub protocol: Option<u8>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub section_title: Option<&'static str>,
 	pub revision:          u64,
 	pub interaction_epoch: u64,
 	pub mode:              String,
@@ -502,6 +506,7 @@ impl Default for WidgetSummary {
 }
 
 pub(super) struct Status {
+	pub plugin_version: Option<String>,
 	pub paired:  bool,
 	pub pin:     String,
 	pub ready:   bool,
@@ -539,6 +544,7 @@ impl Drop for ActivePttAudio {
 
 #[derive(Default)]
 struct Lens {
+	plugin_version: Option<String>,
 	/// Last `/frame` poll timestamp (client / device liveness).
 	last_poll:         Option<Instant>,
 	wear:              Option<String>,
@@ -595,6 +601,7 @@ impl Lens {
 			self.battery = None;
 			self.ring = false;
 			self.last_poll = None;
+			self.plugin_version = None;
 			self.data_expired = false;
 			self.clear_private_frame(false);
 			return false;
@@ -785,6 +792,9 @@ impl Widget {
 #[derive(Default)]
 struct State {
 	credentials: Option<Credentials>,
+	// Protocol 1 commits a replacement only after the SDK stored both keys
+	// and authenticated a frame. Losing the pairing reply must not unpair.
+	pending: Option<(Credentials, Instant)>,
 	pin:         Option<Pin>,
 	lens:        Lens,
 	widget:      Widget,
@@ -792,6 +802,15 @@ struct State {
 }
 
 impl State {
+	fn activate(&mut self, credentials: Credentials) {
+		self.lens.zero_ptt();
+		self.lens = Lens::default();
+		self.widget = Widget::default();
+		self.ledger = RequestLedger::default();
+		self.credentials = Some(credentials);
+		self.pending = None;
+	}
+
 	fn expire_pin(&mut self) {
 		if self
 			.pin
@@ -849,7 +868,7 @@ fn ledger_reply(
 }
 
 impl Shared {
-	fn redeem(&self, store: &Secrets, code: &str, accepted: Instant) -> Result<Reply, u16> {
+	fn redeem(&self, store: &Secrets, code: &str, accepted: Instant, confirm: bool) -> Result<Reply, u16> {
 		{
 			let mut state = self.state.lock();
 			state.expire_pin();
@@ -870,8 +889,12 @@ impl Shared {
 		let widget = hex::encode(&random::<32>().map_err(|_| 503u16)?);
 		let credentials =
 			Credentials { lens: hash(&token), widget: hash(&widget), recipient: None };
-		save(store, credentials)?;
-		self.state.lock().credentials = Some(credentials);
+		if confirm {
+			self.state.lock().pending = Some((credentials, Instant::now()));
+		} else {
+			save(store, credentials)?;
+			self.state.lock().activate(credentials);
+		}
 		Ok(Reply::json(&json!({"token":token, "widget":widget})))
 	}
 
@@ -939,17 +962,38 @@ impl Shared {
 		// The socket is writable. Commit each small response with one nonblocking
 		// write before a newer poll, revocation or UI update can supersede it.
 		let mut state = self.state.lock();
+		if matches!(&action, Action::Frame { plugin_version: Some(_), .. })
+			&& let (Some((next, issued)), Some(got)) = (state.pending, bearer.as_ref())
+			&& ct_eq(&next.lens, got)
+		{
+			drop(state);
+			let store = self.store.lock();
+			state = self.state.lock();
+			if !state.pending.is_some_and(|(c, t)| {
+				t == issued && accepted >= t && t.elapsed() < PIN_LIFE && ct_eq(&c.lens, got)
+			}) {
+				Reply::empty(401).send(stream, origin);
+				return;
+			}
+			drop(state);
+			if let Err(status) = save(&store, next) {
+				Reply::empty(status).send(stream, origin);
+				return;
+			}
+			state = self.state.lock();
+			state.activate(next);
+		}
 		let creds = state.credentials;
 		let reply = match action {
 			Action::Preflight => Reply::empty(204),
 			// Serialize credential changes through the final write without
 			// holding the UI's status/present mutex over key store I/O.
-			Action::Pair { code } => {
+			Action::Pair { code, confirm } => {
 				let active = state.pin.is_some();
 				drop(state);
 				let store = self.store.lock();
 				self
-					.redeem(&store, &code, accepted)
+					.redeem(&store, &code, accepted, confirm)
 					.unwrap_or_else(Reply::empty)
 					.send(stream, origin);
 				drop(store);
@@ -986,7 +1030,7 @@ impl Shared {
 				(Some(c), Some(got)) => ct_eq(&c.lens, got),
 				_ => false,
 			} => Reply::empty(401),
-			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open } => {
+			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open, plugin_version } => {
 				if launch_source.is_some() || os_overlay_open.is_some() {
 					tracing::trace!(?launch_source, ?os_overlay_open, "g2 frame poll metadata");
 				}
@@ -1002,6 +1046,8 @@ impl Shared {
 					let wear_changed = lens.wear.as_deref() != Some(wear.as_str());
 
 					lens.last_poll = Some(accepted);
+					let version_changed = lens.plugin_version != plugin_version;
+					lens.plugin_version = plugin_version;
 					lens.ready = ready && wear == "worn";
 					lens.wear = Some(wear);
 					lens.battery = battery;
@@ -1020,6 +1066,7 @@ impl Shared {
 						0
 					};
 					let state_changed = wear_changed
+						|| version_changed
 						|| lens.ready != prev_ready
 						|| lens.battery != prev_battery
 						|| lens.ring != prev_ring
@@ -1046,6 +1093,7 @@ impl Shared {
 							None
 						};
 						let mut idle = json!({
+							"protocol": 1,
 							"revision": 0,
 							"interactionEpoch": 0,
 							"mode": "idle",
@@ -1334,14 +1382,9 @@ impl Bridge {
 
 	pub(super) fn pair(&self) -> Result<String, String> {
 		let code = pin()?;
-		let store = self.shared.store.lock();
-		store.delete(ACCOUNT).map_err(|_| STORE_ERROR)?;
+		let _store = self.shared.store.lock();
 		let mut state = self.shared.state.lock();
-		state.lens.zero_ptt();
-		state.lens = Lens::default();
-		state.widget = Widget::default();
-		state.ledger = RequestLedger::default();
-		state.credentials = None;
+		state.pending = None;
 		state.pin = Some(Pin { code: code.clone(), issued: Instant::now(), attempts: 5 });
 		Ok(code)
 	}
@@ -1372,6 +1415,7 @@ impl Bridge {
 		state.expire_pin();
 		let _ = state.lens.expire();
 		Status {
+			plugin_version: state.lens.plugin_version.clone(),
 			paired:  state.credentials.is_some(),
 			pin:     state
 				.pin

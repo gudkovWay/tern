@@ -366,6 +366,35 @@ fn strict_loopback_json_and_preflight() {
 }
 
 #[test]
+fn replacement_is_pending_until_the_installed_plugin_confirms_storage() {
+	let store = memory();
+	let s = server(store.clone());
+	let (old, _) = s.pair();
+	let original = store.get(ACCOUNT).unwrap().unwrap();
+	let code = s.bridge.pair().unwrap();
+	assert!(s.bridge.status().paired);
+	s.poll(&old, 0);
+	let next = s.post("/pair", json!({"code":code,"protocol":1}), "", "", 200);
+	let token = next["token"].as_str().unwrap();
+	s.poll(&old, 0);
+	let mut body = json!({"wear":"worn","ready":true,"seen":0,"ring":false,
+		"pluginVersion":"0.1.6","protocol":2});
+	s.post("/frame", body.clone(), token, "", 426);
+	assert_eq!(store.get(ACCOUNT).unwrap().unwrap(), original);
+	body["protocol"] = json!(1);
+	s.post("/frame", body.clone(), token, "", 200);
+	assert_eq!(s.bridge.status().plugin_version.as_deref(), Some("0.1.6"));
+	s.post("/frame", body.clone(), &old, "", 401);
+	drop(s);
+	let s = server(store);
+	s.post("/frame", body.clone(), token, "", 200);
+	let pin = s.bridge.pair().unwrap();
+	let pending = s.post("/pair", json!({"code":pin,"protocol":1}), "", "", 200);
+	s.bridge.unpair().unwrap();
+	s.post("/frame", body, pending["token"].as_str().unwrap(), "", 401);
+}
+
+#[test]
 fn five_attempts_expiration_rotation_and_revocation() {
 	let store = memory();
 	let s = server(store.clone());

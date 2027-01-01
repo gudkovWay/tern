@@ -743,6 +743,8 @@ impl Phone {
 						|| prev.right_lines != m.right_lines
 						|| prev.footer != m.footer
 						|| prev.list_items != list_items
+						|| prev.focus_card.as_ref() != Some(&focus_card)
+						|| prev.sessions != sessions_snapshot
 						|| prev.hud != hud_data))
 		});
 		let page_changed = self.queue_rev != snapshot.revision
@@ -789,6 +791,12 @@ impl Phone {
 				});
 			if needs_present {
 				let frame = Frame {
+					protocol: Some(1),
+					section_title: match screen_name.as_str() {
+						"home" if show => Some("Входящие"),
+						"ayugram" if show => Some("AyuGram"),
+						_ => None,
+					},
 					revision:          self.revision,
 					interaction_epoch: self.interaction_epoch,
 					mode:              frame_mode.into(),

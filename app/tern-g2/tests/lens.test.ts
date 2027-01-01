@@ -39,6 +39,16 @@ const homeFrame: Frame = {
    pages: 1,
 };
 
+test('phone can change the inbox title and actions without a new plugin', () => {
+   const page = layout({ ...homeFrame, protocol: 1, sectionTitle: 'Выбор',
+      listItems: [{ id: 'q', targetId: 'queue', label: 'Согласовать' }] });
+   expect(page.containers.some(c => c.content === 'Выбор')).toBe(true);
+   expect(page.lists[0]?.items[0]?.targetId).toBe('queue');
+   expect(page.lists[0]?.items[0]?.label).toBe('Согласовать');
+   const empty = layout({ ...homeFrame, protocol: 1, listItems: [] });
+   expect(empty.lists).toHaveLength(0);
+});
+
 // Only drain local promises; no host, radios, timers or network.
 async function settle() {
    for (let i = 0; i < 12; i++) await Promise.resolve();

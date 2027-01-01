@@ -174,6 +174,8 @@ export type Status = {
 };
 
 export type Frame = {
+   protocol?: 1;
+   sectionTitle?: string;
    revision: number;
    interactionEpoch?: number;
    mode: Mode;
@@ -298,18 +300,19 @@ export type StorageBridge = Pick<EvenAppBridge, 'getLocalStorage' | 'setLocalSto
 export const TOKEN = 'ternToken';
 export const WIDGET = 'ternWidget';
 
-export async function pair(store: StorageBridge, code: string) {
+export async function pair(store: StorageBridge, code: string, protocol?: 1) {
    if (!/^\d{6}$/.test(code)) throw new Error('code');
-   const data = await post('/pair', { code });
+   const data = await post('/pair', { code, protocol });
    if (!data || typeof data !== 'object' || !('token' in data) || !('widget' in data) ||
       typeof data.token !== 'string' || typeof data.widget !== 'string' ||
       !data.token.trim() || !data.widget.trim() || data.token === data.widget) throw new Error('pair');
+   const previous = await store.getLocalStorage(WIDGET);
    if (!(await store.setLocalStorage(WIDGET, data.widget))) throw new Error('storage');
    try {
       if (!(await store.setLocalStorage(TOKEN, data.token))) throw new Error('storage');
    } catch (error) {
       // Never leave the independently polled widget bound after a partial pairing.
-      await store.setLocalStorage(WIDGET, '');
+      await store.setLocalStorage(WIDGET, previous || '');
       throw error;
    }
    return data.token;
@@ -564,6 +567,14 @@ export function parseFrame(raw: unknown): Frame {
       page: data.page,
       pages: data.pages,
    };
+   if (data.protocol !== undefined) {
+      if (data.protocol !== 1) throw new Error('incompatible Tern protocol');
+      frame.protocol = 1;
+   }
+   if (data.sectionTitle !== undefined) {
+      if (typeof data.sectionTitle !== 'string' || data.sectionTitle.length > 128) throw new Error('frame');
+      frame.sectionTitle = data.sectionTitle;
+   }
    if (data.interactionEpoch !== undefined && data.interactionEpoch !== null) {
       if (!isNonNegInt(data.interactionEpoch)) throw new Error('frame');
       frame.interactionEpoch = data.interactionEpoch;
@@ -655,10 +666,11 @@ export type Link = {
    trace?(entries: readonly TraceEntry[]): Promise<void>;
 };
 
-export function companion(token: string): Link {
+export function companion(token: string, pluginVersion?: string): Link {
    return {
       async frame(status: Status) {
-         return parseFrame(await post('/frame', status, token));
+         const body = pluginVersion ? { ...status, protocol: 1, pluginVersion } : status;
+         return parseFrame(await post('/frame', body, token));
       },
       async gesture(
          revision: number,

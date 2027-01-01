@@ -42,8 +42,10 @@ pub(super) enum Action {
 	Preflight,
 	Pair {
 		code: String,
+		confirm: bool,
 	},
 	Frame {
+		plugin_version: Option<String>,
 		wear:            String,
 		ready:           bool,
 		seen:            u64,
@@ -100,16 +102,21 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 	}
 	Ok(match path {
 		"/pair" => {
-			let code = decode!(code: String);
+			let (code, protocol) = decode!(code: String, protocol: Option<u8>);
+			if protocol.is_some_and(|v| v != 1) {
+				return Err(426);
+			}
 			if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
 				return Err(400);
 			}
-			Action::Pair { code }
+			Action::Pair { code, confirm: protocol.is_some() }
 		},
 		"/frame" => {
 			#[derive(Deserialize)]
 			#[serde(deny_unknown_fields, rename_all = "camelCase")]
 			struct FrameBody {
+				protocol: Option<u8>,
+				plugin_version: Option<String>,
 				wear:            String,
 				ready:           bool,
 				seen:            u64,
@@ -120,8 +127,21 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 				#[serde(default)]
 				os_overlay_open: Option<bool>,
 			}
-			let FrameBody { wear, ready, seen, battery, ring, launch_source, os_overlay_open } =
-				serde_json::from_slice(body).map_err(|_| 400u16)?;
+			let FrameBody {
+				wear, ready, seen, battery, ring, launch_source, os_overlay_open, protocol, plugin_version,
+			} = serde_json::from_slice(body).map_err(|_| 400u16)?;
+			// Accept the previous installed Beta during an in-place rollout.
+			if protocol.is_some_and(|v| v != 1) {
+				return Err(426);
+			}
+			if protocol.is_some() != plugin_version.is_some()
+				|| plugin_version.as_ref().is_some_and(|v| {
+					v.len() > 32 || v.split('.').count() != 3
+						|| v.split('.').any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+				})
+			{
+				return Err(400);
+			}
 			if !matches!(
 				wear.as_str(),
 				"worn" | "off" | "case" | "charging" | "unknown" | "disconnected" | "background"
@@ -130,7 +150,7 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 			{
 				return Err(400);
 			}
-			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open }
+			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open, plugin_version }
 		},
 		"/gesture" => {
 			#[derive(Deserialize)]

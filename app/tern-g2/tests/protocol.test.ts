@@ -18,6 +18,31 @@ function storage() {
 
 afterEach(() => { mock.restore(); });
 
+test('installed plugin announces its release and rejects unsupported frame protocols', async () => {
+   const frame: Frame = { protocol: 1, sectionTitle: 'Задачи', revision: 1, mode: 'dashboard', title: '', lines: [], page: 0, pages: 1 };
+   const status: Status = { wear: 'worn', ready: true, seen: 0, battery: null, ring: false };
+   const request = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(frame));
+   expect(await companion('token', '0.1.6').frame(status)).toEqual(frame);
+   expect(request.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ ...status, protocol: 1, pluginVersion: '0.1.6' }));
+   expect(() => parseFrame({ ...frame, protocol: 2 })).toThrow('incompatible');
+});
+
+test('SDK write failure preserves a working pair', async () => {
+   const { bridge, values } = storage();
+   values.set(WIDGET, 'current-widget');
+   values.set(TOKEN, 'current-token');
+   bridge.setLocalStorage = async (key, value) => {
+      if (key === TOKEN) return false;
+      values.set(key, value);
+      return true;
+   };
+   const request = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ token: 'a', widget: 'b' }));
+   await expect(pair(bridge, '012345', 1)).rejects.toThrow('storage');
+   expect(request.mock.calls[0]?.[1]?.body).toBe('{"code":"012345","protocol":1}');
+   expect(values.get(WIDGET)).toBe('current-widget');
+   expect(values.get(TOKEN)).toBe('current-token');
+});
+
 test('app.json declares both network and g2-microphone permissions cleanly', () => {
    const manifest = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8')) as {
       package_id: string;
