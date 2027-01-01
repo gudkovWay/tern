@@ -1276,7 +1276,13 @@ impl Daemon {
 			},
 			OmpRequest::Prompt(request) => self.question_request(from, id, request),
 			OmpRequest::Lens(message) => {
-				if json.len() <= crate::daemon::omp::lens::MAX_PAGE {
+				use crate::daemon::omp::lens::{MAX_PAGE, MAX_REPLAY, Message};
+				let limit = if matches!(&message, Message::Replay { .. }) {
+					2 * MAX_REPLAY + 256
+				} else {
+					MAX_PAGE
+				};
+				if json.len() <= limit {
 					self.lens_request(from, id, message);
 				}
 			},

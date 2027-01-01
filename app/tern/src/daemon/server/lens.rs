@@ -44,6 +44,29 @@ impl Daemon {
 				client.sessions.page = Some((id, page.clone()));
 				self.lens_broadcast(&user, page);
 			},
+			Message::Replay { ticket, json, .. }
+				if client.conn.kind == ClientKind::Remote
+					&& client.sessions.page.as_ref().is_some_and(|(holder, _)| *holder == id)
+					&& json.len() <= crate::daemon::omp::lens::MAX_REPLAY =>
+			{
+				// Only one local consumer; the history directory is shared by
+				// the user's windows. Never cache the clip on the broker.
+				if let Some((viewer, watch)) = self.clients.values().find_map(|c| {
+					(c.conn.kind == ClientKind::Window && !c.key.closed
+						&& c.conn.identity.acting().user == user)
+						.then_some((c, c.sessions.lens_watch?))
+				}) {
+					send_omp(&viewer.conn.tx, watch, &OmpReply::Lens(Message::Replay { from, ticket, json }));
+				}
+			},
+			Message::Stored { to, ticket, ok } if local && client.sessions.lens_watch == Some(id) => {
+				if let Some(source) = self.clients.get(&to)
+					&& source.conn.identity.acting().user == user
+					&& let Some((holder, _)) = source.sessions.page.as_ref()
+				{
+					send_omp(&source.conn.tx, *holder, &OmpReply::Lens(Message::Stored { to, ticket, ok }));
+				}
+			},
 			Message::Control { to, revision, action }
 				if local && client.sessions.lens_watch == Some(id) =>
 			{

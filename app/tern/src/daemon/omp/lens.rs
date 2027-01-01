@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(hosts)]
 pub(crate) const MAX_PAGE: usize = 24 * 1024;
 
+/// Explicit snapshots only. Live pages keep their original, much smaller limit.
+pub(crate) const MAX_REPLAY: usize = 512 * 1024;
+
 /// Display values, not an agent transcript or credentials. Also used by
 /// the native phone sheet: the one-time pairing code stays on that phone.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -166,6 +169,24 @@ pub enum Message {
 		revision: u64,
 		/// A fixed native action.
 		action:   Action,
+	},
+	/// A saved clip for manual review. Never a remote prompt or a control.
+	Replay {
+		/// Authenticated source, assigned by the daemon.
+		from: u64,
+		/// Correlates exactly one save with a local storage receipt.
+		ticket: u64,
+		/// Bounded snapshot, not executable player code.
+		json: String,
+	},
+	/// A local viewer persisted the clip, not an agent delivery receipt.
+	Stored {
+		/// Publisher connection.
+		to: u64,
+		/// The replay request being answered.
+		ticket: u64,
+		/// Whether the snapshot is available locally.
+		ok: bool,
 	},
 	/// The publisher vanished. Zero resets the local client's entire link.
 	Gone(u64),

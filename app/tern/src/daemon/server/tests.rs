@@ -720,6 +720,18 @@ fn lens_only_routes_the_current_page_to_a_local_window_and_never_replays_a_contr
 	let shown = Message::Page { from: 2, revision: 4, model: Box::new(model.projection()) };
 	assert_eq!(read(&pc), [shown.clone()]);
 	assert!(read(&other).is_empty() && read(&remote).is_empty());
+	let clip = |from| Message::Replay { from, ticket: 8, json: "x".repeat(32 * 1024) };
+	send(&mut daemon, 3, clip(2));
+	send(&mut daemon, 1, clip(2));
+	assert!(read(&pc).is_empty(), "neither a non-publisher nor a viewer can send a clip");
+	send(&mut daemon, 2, clip(4));
+	assert_eq!(read(&pc), [clip(2)]);
+	assert!(read(&other).is_empty() && read(&remote).is_empty());
+	let stored = Message::Stored { to: 2, ticket: 8, ok: true };
+	send(&mut daemon, 4, stored.clone());
+	assert!(read(&phone).is_empty());
+	send(&mut daemon, 1, stored.clone());
+	assert_eq!(read(&phone), [stored]);
 	let command = |revision, action| Message::Control { to: 2, revision, action };
 	for (from, rev, action) in [
 		(1, 3, Action::End),
