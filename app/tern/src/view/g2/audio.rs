@@ -357,4 +357,92 @@ mod tests {
 		// Oversized packets must be rejected before touching the decoder.
 		assert!(codec.decode_into(&[0u8; MAX_OPUS_BYTES + 1], &mut Vec::new()).is_err());
 	}
+
+	/// No sound devices. Feed a synthetic greeting through the same encoder
+	/// as Android capture and decode the actual Live response on the phone path.
+	#[cfg(desktop)]
+	#[test]
+	#[ignore = "requires a synthetic TERN_CARLY_TEST_PCM (mono 48 kHz s16le) and Gemini Live quota"]
+	fn live_phone_codec_round_trip() {
+		use std::{sync::Arc, time::{Duration, Instant}};
+		use tern_carly::{
+			Event, Voice, gemini::Phone, prompt::Host, remote::{Open, Reply, Request},
+			worker::{Hosted, Worker},
+		};
+		let pcm = std::fs::read(std::env::var_os("TERN_CARLY_TEST_PCM").unwrap()).unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path();
+		let hosted = Hosted {
+			launcher: Arc::new(|| Err("No executor in audio test".into())),
+			workspace: path.join("workspace"), state: path.join("state"),
+			schedule: path.join("schedule"), runs: path.join("runs"), lease: path.join("lease"),
+			idle: tern_carly::IDLE,
+		};
+		let open = Open {
+			take: false, seen: None, model: tern_carly::HELIUM_LOW.into(),
+			host: Host { name: "Tern".into(), guide: String::new() }, tools: vec![], heartbeat: None,
+		};
+		let worker = Worker::spawn(hosted, open, stencil_thread::Wake::Noop).unwrap();
+		let (mic, input) = flume::bounded(24);
+		let (play, frames) = flume::bounded(64);
+		worker.gemini(Phone::new(input, move |p| { let _ = play.try_send(p); }));
+		let mut codec = OpusCodec::new().unwrap();
+		let mut ready = false;
+		let mut heard = false;
+		let mut said = false;
+		let mut samples = Vec::new();
+		let mut sent = 0;
+		let deadline = Instant::now() + Duration::from_secs(40);
+		loop {
+			for reply in worker.take() {
+				let Reply::Events { events, .. } = reply else { continue };
+				for event in events {
+					match event {
+						Event::Voice(Voice::Phase(p)) if p == "listening" => ready = true,
+						Event::Voice(Voice::Heard(s, _)) => heard |= !s.trim().is_empty(),
+						Event::Voice(Voice::Said(s, _)) => said |= !s.trim().is_empty(),
+						Event::Voice(Voice::Ended(why)) => panic!("unexpected end: {why:?}"),
+						_ => {},
+					}
+				}
+			}
+			if ready && sent < 320 {
+				let bytes = if sent < 200 { &pcm[sent * FRAME_BYTES..(sent + 1) * FRAME_BYTES] } else { &[0; FRAME_BYTES][..] };
+				let packets = codec.encode_pcm(bytes);
+				assert_eq!(packets.len(), 1);
+				mic.try_send(packets.into_iter().next().unwrap()).unwrap();
+				sent += 1;
+			}
+			while let Ok(p) = frames.try_recv() {
+				assert_eq!(codec.decode_into(&p, &mut samples), Ok(FRAME_SAMPLES));
+			}
+			if heard && said && samples.len() >= FRAME_BYTES * 40 { break; }
+			assert!(Instant::now() < deadline, "ready={ready} sent={sent} heard={heard} said={said} bytes={}", samples.len());
+			std::thread::sleep(Duration::from_millis(20));
+		}
+		assert!(samples.chunks_exact(2).any(|s| i16::from_le_bytes([s[0],s[1]]).unsigned_abs() > 200));
+		worker.send(Request::VoiceStop);
+	}
+
+	#[test]
+	fn opus_accepts_variable_packet_lengths_without_padding_or_stale_pcm() {
+		let mut codec = OpusCodec::new().unwrap();
+		let mut pcm = Vec::new();
+		// CELT silence, one 10 ms frame or N identical 20 ms frames (code 3 CBR).
+		for ms in [10, 20, 40, 60, 120, 10] {
+			let mut packet = if ms == 10 { vec![0xf0, 0xff, 0xfe] } else { vec![0xfb, ms / 20] };
+			for _ in 0..ms / 20 {
+				packet.extend_from_slice(&[0xff, 0xfe]);
+			}
+			let before = pcm.len();
+			let samples = 48 * usize::from(ms);
+			assert_eq!(codec.decode_into(&packet, &mut pcm), Ok(samples));
+			assert_eq!(pcm.len() - before, samples * 2);
+		}
+		let before = pcm.len();
+		for bad in [&[][..], &[0xfb], &[0xfb, 0], &[0xfb, 7, 0]] {
+			assert!(codec.decode_into(bad, &mut pcm).is_err());
+			assert_eq!(pcm.len(), before);
+		}
+	}
 }

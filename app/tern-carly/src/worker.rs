@@ -57,6 +57,10 @@ pub struct Hosted {
 
 /// What the worker's thread hears.
 enum Msg {
+	#[cfg(desktop)]
+	Gemini(crate::gemini::Phone),
+	#[cfg(desktop)]
+	Interrupt,
 	/// A window's request.
 	Request(Request),
 	/// Take (`true`) or release the lease.
@@ -171,6 +175,18 @@ impl Worker {
 		let _ = self.tx.send(Msg::Request(request));
 	}
 
+	/// Attach an authenticated phone's media pipes (never accepted over RPC).
+	#[cfg(desktop)]
+	pub fn gemini(&self, phone: crate::gemini::Phone) {
+		let _ = self.tx.send(Msg::Gemini(phone));
+	}
+
+	/// Discard the current audio reply without terminating an accepted task.
+	#[cfg(desktop)]
+	pub fn interrupt(&self) {
+		let _ = self.tx.send(Msg::Interrupt);
+	}
+
 	/// The replies queued since the last call, oldest first.
 	pub fn take(&self) -> Vec<Reply> {
 		self.outbox.lock().replies.drain(..).collect()
@@ -244,6 +260,10 @@ impl Runner {
 			match message {
 				Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
 				Ok(Msg::Request(request)) => self.request(request),
+				#[cfg(desktop)]
+				Ok(Msg::Gemini(phone)) => self.agent.start_gemini(Some(phone)),
+				#[cfg(desktop)]
+				Ok(Msg::Interrupt) => self.agent.interrupt_gemini(),
 				Ok(Msg::Lease(held)) => {
 					self.leased = held;
 					if held {

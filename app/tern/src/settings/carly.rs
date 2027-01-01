@@ -27,7 +27,7 @@ pub struct CarlySettings {
 	/// while `HEARTBEAT.md` holds a task; its interval remains a setting, not a
 	/// custom task spec.
 	pub heartbeat:     u32 = DEFAULT_HEARTBEAT_MINUTES,
-	/// The realtime voice (`sol`, `maple`, …); empty: omp's `live.voice`.
+	/// Empty selects Gemini Live Podcaster 1; `omp` restores `live.voice`.
 	pub voice:         String,
 	/// Opening Carly (⌘ twice, the palette) turns her microphone on, as a
 	/// click on it does (default off).
@@ -42,6 +42,15 @@ impl CarlySettings {
 		match self.model.trim() {
 			"" => DEFAULT_MODEL,
 			model => model,
+		}
+	}
+
+	/// Select Gemini only for Carly. `omp` explicitly restores OMP's default voice.
+	pub fn call_voice(&self) -> &str {
+		match self.voice.trim() {
+			"" => "ru-ru-podcaster-1",
+			"omp" => "",
+			name => name,
 		}
 	}
 

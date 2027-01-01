@@ -2290,7 +2290,7 @@ fn toggle_voice(app: &mut Tern) {
 		}
 		#[cfg(desktop)]
 		{
-			let voice = app.session.settings.carly.voice.clone();
+			let voice = app.session.settings.carly.call_voice().to_owned();
 			if let Some(agent) = app.carly.brain.as_mut().and_then(Brain::local) {
 				if app.carly.voice.on {
 					agent.voice_stop();

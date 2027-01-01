@@ -43,6 +43,8 @@ pub const HELIUM_LOW: &str = "antigravity-cli/gemini-helium:low";
 #[cfg(native)]
 pub mod agent;
 pub mod event;
+#[cfg(desktop)]
+pub mod gemini;
 pub mod heartbeat;
 pub mod history;
 #[cfg(native)]

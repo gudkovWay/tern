@@ -104,7 +104,7 @@ fn voice(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.carly.voice"),
 		&stencil_i18n::tr!("prefs.carly.the_realtime_voice_the_microphone_talks_to"),
-		&stencil_i18n::tr!("prefs.carly.omp_s_voice"),
+		"ru-ru-podcaster-1",
 		|s| s.carly.voice.clone(),
 		|s, v| v.trim().clone_into(&mut s.carly.voice),
 	);

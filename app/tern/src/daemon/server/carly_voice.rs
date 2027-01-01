@@ -181,7 +181,12 @@ pub(super) struct BridgeEntry {
 	phase:             HandshakePhase,
 	started_at:        Instant,
 	watchdog:          Option<JoinHandle<()>>,
-	peer:              Arc<HeadlessVoicePeer>,
+	media:             BridgeMedia,
+}
+
+enum BridgeMedia {
+	WebRtc(Arc<HeadlessVoicePeer>),
+	Gemini { mic: flume::Sender<Vec<u8>>, muted: bool },
 }
 
 impl Drop for BridgeEntry {
@@ -213,10 +218,10 @@ impl BridgeEntry {
 
 	fn teardown(&mut self) {
 		self.cancel_watchdog();
-		let peer = Arc::clone(&self.peer);
-		stencil_os::io(Qos::Interactive).spawn(async move {
-			peer.close().await;
-		});
+		if let BridgeMedia::WebRtc(peer) = &self.media {
+			let peer = Arc::clone(peer);
+			stencil_os::io(Qos::Interactive).spawn(async move { peer.close().await });
+		}
 	}
 }
 
@@ -270,6 +275,9 @@ impl DownstreamSink {
 			return;
 		}
 		let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+		if seq == 0 || seq.is_power_of_two() {
+			tracing::info!(session_id = self.session_id, seq, bytes = opus.len(), "Carly downstream Opus");
+		}
 		send_omp(
 			&self.tx,
 			self.session_id,
@@ -834,8 +842,10 @@ impl Daemon {
 				{
 					crate::settings::Settings::load_from(config)
 						.carly
-						.voice
+						.call_voice()
 						.clone_into(&mut voice);
+				} else if voice == "omp" {
+					voice.clear();
 				}
 				// Tear down any prior or stale live call on this Carly before starting
 				// a fresh peer so stale sessions never block subsequent calls.
@@ -850,6 +860,22 @@ impl Daemon {
 				);
 				self.carly_voices.next_id += 1;
 				let bridge_id = self.carly_voices.next_id;
+				if voice == tern_carly::gemini::PODCASTER {
+					let (mic, rx) = flume::bounded(MAX_UPSTREAM_QUEUED);
+					let downstream = DownstreamSink {
+						tx: tx.clone(), session_id: id, seq: AtomicU32::new(0),
+						epoch: Instant::now(), mute_until_ms: AtomicU64::new(0),
+					};
+					let entry = BridgeEntry {
+						id: bridge_id, holder: (from, id), tx, voice, phase: HandshakePhase::Open,
+						started_at: Instant::now(), watchdog: None, media: BridgeMedia::Gemini { mic, muted: false },
+					};
+					entry.send_event(VoiceBridgeEvent::Phase("connecting".into()));
+					tracing::info!(bridge_id, session_id = id, "Carly Gemini Live phone bridge");
+					self.carly_voices.active.insert(key.clone(), entry);
+					self.agents.carlys[&key].worker.gemini(tern_carly::gemini::Phone::new(rx, move |opus| downstream.send_opus(opus)));
+					return;
+				}
 				let notes_open = Arc::clone(&self.notes);
 				let open_key = key.clone();
 				let notes_fail = Arc::clone(&self.notes);
@@ -879,7 +905,7 @@ impl Daemon {
 					phase: HandshakePhase::CreatingOffer,
 					started_at: Instant::now(),
 					watchdog: None,
-					peer: Arc::clone(&peer),
+					media: BridgeMedia::WebRtc(Arc::clone(&peer)),
 				};
 				tracing::info!(
 					bridge_id,
@@ -905,10 +931,13 @@ impl Daemon {
 				if let Some(entry) = self
 					.carly_voices
 					.active
-					.get(&key)
+					.get_mut(&key)
 					.filter(|entry| entry.holder == (from, id))
 				{
-					entry.peer.set_muted(muted);
+					match &mut entry.media {
+						BridgeMedia::WebRtc(peer) => peer.set_muted(muted),
+						BridgeMedia::Gemini { muted: gate, .. } => *gate = muted,
+					}
 					if let Some(hosted) = self.agents.carlys.get(&key) {
 						hosted
 							.worker
@@ -923,7 +952,12 @@ impl Daemon {
 					.get(&key)
 					.filter(|entry| entry.holder == (from, id))
 				{
-					entry.peer.interrupt();
+					match &entry.media {
+						BridgeMedia::WebRtc(peer) => peer.interrupt(),
+						BridgeMedia::Gemini { .. } => if let Some(hosted) = self.agents.carlys.get(&key) {
+							hosted.worker.interrupt();
+						},
+					}
 				}
 			},
 			VoiceRequest::Stop => {
@@ -949,7 +983,14 @@ impl Daemon {
 					.get(&key)
 					.filter(|entry| entry.holder == (from, id))
 				{
-					entry.peer.push_upstream_opus(Bytes::from(opus));
+					match &entry.media {
+						BridgeMedia::WebRtc(peer) => peer.push_upstream_opus(Bytes::from(opus)),
+						BridgeMedia::Gemini { mic, muted } => {
+							if !muted && !opus.is_empty() && opus.len() <= MAX_ENCODED_OPUS_BYTES {
+								let _ = mic.try_send(opus);
+							}
+						},
+					}
 				}
 			},
 		}
@@ -1100,7 +1141,8 @@ impl Daemon {
 			PEER_CONNECT_TIMEOUT,
 			Arc::clone(&self.notes),
 		);
-		let peer = Arc::clone(&entry.peer);
+		let BridgeMedia::WebRtc(peer) = &entry.media else { return };
+		let peer = Arc::clone(peer);
 		let id = entry.id;
 		let key = key.clone();
 		let notes = Arc::clone(&self.notes);

@@ -90,11 +90,13 @@ pub struct Config {
 struct Message {
 	text:   String,
 	images: Vec<Image>,
+	/// Call generation and tool id; results must never cross redials.
+	live: Option<(u64, String)>,
 }
 
 impl From<String> for Message {
 	fn from(text: String) -> Self {
-		Self { text, images: Vec::new() }
+		Self { text, images: Vec::new(), live: None }
 	}
 }
 
@@ -206,6 +208,8 @@ pub struct Agent {
 	/// Voice choice to restore across an orderly child replacement.
 	voice_name:   String,
 	voice_resume: Option<String>,
+	#[cfg(desktop)]
+	gemini: Option<crate::gemini::Call>,
 	/// The dictation capture under way (its id, also its start's request
 	/// id), until omp ends it.
 	dictation:    Option<String>,
@@ -235,6 +239,8 @@ impl Agent {
 			voice_remote: false,
 			voice_name: String::new(),
 			voice_resume: None,
+			#[cfg(desktop)]
+			gemini: None,
 			dictation: None,
 			refresh: false,
 			calls: Vec::new(),
@@ -317,7 +323,7 @@ impl Agent {
 			.collect();
 		self
 			.queue
-			.push_back(Job::Prompt(Message { text, images }, Origin::User));
+			.push_back(Job::Prompt(Message { text, images, live: None }, Origin::User));
 		self.pump();
 	}
 
@@ -411,8 +417,85 @@ impl Agent {
 		}
 	}
 
+	#[cfg(desktop)]
+	fn live_context(&self) -> String {
+		let device = if self.voice_remote {
+			"Микрофон и вывод — телефон Android, текст на Even G2. ПК только посредник. Проверяй текущий вывод через delegations list."
+		} else {
+			"Микрофон и вывод — компьютер."
+		};
+		let executor = if self.config.model == crate::HELIUM_LOW {
+			"Gemini Helium Low, отдельный чат agy acp, квота Antigravity"
+		} else { self.config.model.as_str() };
+		format!("Ты Карли. Голос: Gemini Live 1, Podcaster 1, ru-RU, проект Google AI Studio. Исполнитель: {executor}. Астра — отдельный агент OMP. {device}")
+	}
+
+	#[cfg(desktop)]
+	pub(crate) fn start_gemini(&mut self, phone: Option<crate::gemini::Phone>) {
+		if self.voice { return; }
+		self.voice = true;
+		self.voice_remote = phone.is_some();
+		self.voice_quit = false;
+		self.voice_name = crate::gemini::PODCASTER.into();
+		self.next += 1;
+		self.events.push(Event::Voice(Voice::Phase("connecting".into())));
+		self.gemini = Some(crate::gemini::Call::start(self.next, self.live_context(), phone, Wake::Later(self.wake.clone())));
+	}
+
+	#[cfg(desktop)]
+	pub(crate) fn interrupt_gemini(&self) {
+		if let Some(call) = &self.gemini { let _ = call.control.send(crate::gemini::Control::Interrupt); }
+	}
+
+	#[cfg(desktop)]
+	fn poll_gemini(&mut self) {
+		use crate::gemini::News;
+		if !self.voice { self.gemini = None; }
+		while let Some(call) = &self.gemini {
+			let Ok(news) = call.news.try_recv() else { break };
+			match news {
+				News::Voice(event) => {
+					if matches!(event, Voice::Ended(_)) {
+						self.gemini = None;
+						self.voice = false;
+						self.voice_remote = false;
+					}
+					self.events.push(Event::Voice(event));
+				},
+				News::Ask { id, text } => {
+					let live = Some((call.generation, id));
+					let text = prompt::request(&self.live_context(), &text);
+					self.queue.push_back(Job::Prompt(Message { text, images: Vec::new(), live }, Origin::Voice));
+					self.pump();
+				},
+			}
+		}
+	}
+
+	fn finish_prompt(&mut self, message: Message, origin: Origin, turn: Option<Turn>, error: Option<String>) {
+		#[cfg(desktop)]
+		if let Some((generation, id)) = message.live
+			&& let Some(call) = &self.gemini
+			&& call.generation == generation
+		{
+			let result = turn.as_ref().and_then(|t| t.texts.last()).map(|(_, t)| t.trim()).unwrap_or_default();
+			let answer = if error.is_some() || result.is_empty() {
+				"Нет подтверждённого результата. Не утверждай, что задача выполнена."
+			} else { result };
+			let _ = call.control.send(crate::gemini::Control::Answer(id, answer.chars().take(4096).collect()));
+		}
+		#[cfg(not(desktop))]
+		drop(message);
+		self.settle(origin, turn, error);
+	}
+
 	/// Starts the realtime voice (`voice` names it; empty: omp's setting).
 	pub fn voice_start(&mut self, voice: &str) {
+		#[cfg(desktop)]
+		if voice == crate::gemini::PODCASTER {
+			self.start_gemini(None);
+			return;
+		}
 		if self.voice {
 			return;
 		}
@@ -463,6 +546,11 @@ impl Agent {
 	/// Mute the actual live microphone. The phase from omp, rather than
 	/// the click, is authoritative for the window's microphone indicator.
 	pub fn voice_mute(&mut self, muted: bool) {
+		#[cfg(desktop)]
+		if let Some(call) = &self.gemini {
+			call.mute(muted);
+			return;
+		}
 		if self.voice
 			&& !self.voice_quit
 			&& let Some(child) = &self.child
@@ -476,6 +564,16 @@ impl Agent {
 	/// Stops the realtime voice.
 	pub fn voice_stop(&mut self) {
 		self.voice_resume = None;
+		#[cfg(desktop)]
+		if self.gemini.take().is_some() {
+			self.voice = false;
+			// The daemon already ended its phone bridge. A second Ended could
+			// close a different call if the phone redials before the next poll.
+			let remote = std::mem::take(&mut self.voice_remote);
+			self.events.push(Event::Voice(if remote { Voice::Phase(String::new()) } else { Voice::Ended(None) }));
+			self.pump();
+			return;
+		}
 		if !self.voice {
 			return;
 		}
@@ -537,6 +635,8 @@ impl Agent {
 	/// Applies child frames, enforces task deadlines, fails work omp stopped
 	/// answering or did not stop, and stops an idle child.
 	pub fn poll(&mut self, now: Instant) -> Vec<Event> {
+		#[cfg(desktop)]
+		self.poll_gemini();
 		if self
 			.child
 			.as_ref()
@@ -579,6 +679,8 @@ impl Agent {
 			}
 		}
 		self.pump();
+		#[cfg(desktop)]
+		if !self.voice { self.gemini = None; }
 		if self.idle() && now.duration_since(self.active) >= self.config.idle {
 			tracing::debug!("stopping carly's idle omp");
 			self.child = None;
@@ -614,6 +716,8 @@ impl Agent {
 
 	/// Stops the child (the window closes).
 	pub fn stop(&mut self) {
+		#[cfg(desktop)]
+		{ self.gemini = None; }
 		self.child = None;
 		self.queue.clear();
 		self.calls.clear();
@@ -660,6 +764,8 @@ impl Agent {
 			{
 				return;
 			}
+			#[cfg(desktop)]
+			if self.gemini.is_some() { return; }
 			if self.voice {
 				self.voice_resume = Some(self.voice_name.clone());
 				let id = self.id();
@@ -1087,10 +1193,10 @@ impl Agent {
 				},
 				// Refused, or handled by omp without the agent (no
 				// `prompt_result` follows `agentInvoked: false`).
-				Job::Prompt(_, origin) if !ok || local => {
+				Job::Prompt(message, origin) if !ok || local => {
 					child.deadline = None;
 					let turn = child.turn.take();
-					self.settle(origin, turn, (!ok).then(error));
+					self.finish_prompt(message, origin, turn, (!ok).then(error));
 				},
 				// Accepted: it settles on its `prompt_result`.
 				job @ Job::Prompt(..) => child.job = Some((id.to_owned(), job)),
@@ -1117,7 +1223,7 @@ impl Agent {
 		if child.job.as_ref().is_none_or(|(job, _)| job != id) {
 			return;
 		}
-		let Some((_, Job::Prompt(_, origin))) = child.job.take() else {
+		let Some((_, Job::Prompt(message, origin))) = child.job.take() else {
 			return;
 		};
 		child.deadline = None;
@@ -1132,7 +1238,7 @@ impl Agent {
 			Some("aborted") => Some(String::from(stencil_i18n::tr!("status.stopped"))),
 			_ => None,
 		};
-		self.settle(origin, turn, error);
+		self.finish_prompt(message, origin, turn, error);
 	}
 
 	/// Tells the window how a turn of `origin` ended.
@@ -1209,7 +1315,11 @@ impl Agent {
 		else {
 			return;
 		};
-		let text = visible_text(message);
+		let text = if turn.origin == Some(Origin::Voice) && message["stopReason"] == "toolUse" {
+			String::new()
+		} else {
+			visible_text(message)
+		};
 		let id = str_of(frame, "messageId");
 		*turn.message(&id) = text;
 		turn.error = (message.get("stopReason").and_then(Value::as_str) == Some("error"))
@@ -1922,6 +2032,81 @@ done
 		let notes = fs::read_to_string(fake.carly.workspace().daily(Zoned::now().date())).unwrap();
 		assert!(notes.contains(" likes tea\n"), "{notes}");
 		assert!(fake.log().contains("Saved to memory/"));
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn helium_carly_has_private_history_and_phone_identity() {
+		let mut fake = Fake::new();
+		fake.carly.set_model(crate::HELIUM_LOW);
+		fake.carly.ask("use-tool", Vec::new(), "");
+		fake.until(|_, events| events.iter().any(|e| matches!(e, Event::Call(_))));
+		let log = fake.log();
+		assert!(log.contains("--model antigravity-cli/gemini-helium:low"), "{log}");
+		assert!(log.contains("/agy-sessions"), "{log}");
+		fake.carly.answer("h-read_block", Answer::ok("Read block 3"));
+		fake.settled();
+		assert_eq!(fake.carly.load_day().turns, 1);
+		fake.carly.stop();
+		fake.carly.set_model("@smol");
+		assert_eq!(fake.carly.load_day().turns, 0);
+		fake.carly.set_model(crate::HELIUM_LOW);
+		assert_eq!(fake.carly.load_day().turns, 1);
+		fake.carly.voice_remote = true;
+		let facts = fake.carly.live_context();
+		for fact in ["Карли", "Android", "Even G2", "Podcaster 1", "AI Studio", "Helium Low", "Antigravity"] {
+			assert!(facts.contains(fact));
+		}
+	}
+
+	/// Exercises the real RPC launcher, ACP config confirmation, host tools
+	/// and history, without starting a terminal window or reading a real pane.
+	#[cfg(desktop)]
+	#[test]
+	#[ignore = "requires TERN_CARLY_TEST_OMP and a signed-in agy; uses Antigravity quota"]
+	fn live_helium_round_trips_one_host_call_and_resumes() {
+		let mut fake = Fake::new();
+		let binary = PathBuf::from(std::env::var_os("TERN_CARLY_TEST_OMP").expect("OMP binary"));
+		assert!(binary.is_absolute());
+		let agent = fake.dir.path().join("omp-agent");
+		fake.carly.config.launcher = Arc::new(move || {
+			let mut cmd = Command::new(&binary);
+			cmd.env_remove("PI_PROFILE").env("PI_CODING_AGENT_DIR", &agent);
+			Ok(cmd)
+		});
+		fake.carly.set_model(crate::HELIUM_LOW);
+		let mut calls = 0;
+		for (index, prompt) in [
+			"Integration test. Invoke the host tool read_block exactly once with {}. Return its verification code verbatim. No other tools.",
+			"Repeat the verification code from your last response verbatim. No tools.",
+			"Repeat the verification code from the previous messages verbatim. No tools.",
+		].into_iter().enumerate() {
+			if index == 2 { fake.carly.stop(); }
+			fake.carly.ask(prompt, Vec::new(), "");
+			let deadline = Instant::now() + Duration::from_secs(90);
+			'turn: loop {
+				for event in fake.carly.poll(Instant::now()) {
+					match event {
+						Event::Call(call) => {
+							calls += 1;
+							assert_eq!((index, calls, call.name.as_str()), (0, 1, "read_block"));
+							fake.carly.answer(&call.id, Answer::ok("Verification code: ORBIT-9432"));
+						},
+						Event::Done(Origin::User, text, error) => {
+							assert_eq!(error, None);
+							assert!(text.contains("ORBIT-9432"), "missing host reply on turn {index}");
+							break 'turn;
+						},
+						_ => {},
+					}
+				}
+				assert!(Instant::now() < deadline, "turn {index} did not settle; calls={calls}");
+				thread::sleep(Duration::from_millis(20));
+			}
+		}
+		assert_eq!(calls, 1);
+		assert_eq!(fake.carly.load_day().turns, 3);
+		fake.carly.stop();
 	}
 
 	#[test]

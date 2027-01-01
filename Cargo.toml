@@ -256,6 +256,7 @@ futures-core = "0.3.34"
 # stencil-net's relay link: the `Sink` side of its WebSocket (already in the
 # tree through tokio-websockets).
 futures-sink = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # stencil-image: first-frame GIF decoding.
 gif = "0.14.2"
 # stencil-vcs: in-process git reads, diffs and patch application. No
@@ -512,6 +513,7 @@ objc2-web-kit = "0.3.2"
 onig = { version = "6.5.3", default-features = false }
 # stencil-screen: pure-Rust Opus for a shared screen's sound (hosts encode,
 # viewers decode on every target, the browser's included).
+opus = "0.4.0"
 opus-rs = "0.1.42"
 # Tern remoting: `ecdsa-sha2-nistp256/384/521` SSH keys (and security keys'
 # `sk-ecdsa-sha2-nistp256`): key files sign, hosts verify.

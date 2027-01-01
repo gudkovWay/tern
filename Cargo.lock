@@ -10027,9 +10027,17 @@ dependencies = [
 name = "tern-carly"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "flume",
+ "futures-util",
+ "http",
  "jiff",
+ "libc",
+ "omp-voice",
+ "opus",
  "parking_lot",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "stencil-cfg",
@@ -10042,6 +10050,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-websockets",
  "tracing",
  "xutf",
 ]

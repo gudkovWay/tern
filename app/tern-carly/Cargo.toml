@@ -29,6 +29,18 @@ stencil-os.workspace = true
 stencil-thread.workspace = true
 tokio.workspace = true
 
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+base64.workspace = true
+futures-util.workspace = true
+http.workspace = true
+libc.workspace = true
+omp-voice.workspace = true
+opus.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+tokio-rustls.workspace = true
+tokio-websockets.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
