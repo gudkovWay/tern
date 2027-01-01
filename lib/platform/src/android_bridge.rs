@@ -209,6 +209,9 @@ pub fn push_widget_relay_now() {
 	}
 }
 
+#[cfg(target_os = "android")]
+pub use crate::android::device_bridge::{open_g2_replay, poll_g2_replay};
+
 /// Returns the structured Android / HyperOS health-check JSON snapshot.
 #[must_use]
 pub fn android_health_json() -> String {

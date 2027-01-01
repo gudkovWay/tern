@@ -1404,6 +1404,24 @@ pub fn push_widget_relay_now() {
 	});
 }
 
+/// Opens the bundled offline G2 replay document in the current activity.
+pub fn open_g2_replay(html: &str) -> bool {
+	with_activity(|env, activity| {
+		let html = env.new_string(html)?;
+		env.call_method(activity, jni_str!("openG2Replay"), jni_sig!("(Ljava/lang/String;)Z"), &[JValue::Object(&html)])?.z()
+	}).unwrap_or(false)
+}
+
+/// Passes a receipt to the viewer and consumes at most one explicit user edit.
+pub fn poll_g2_replay(status: &str) -> String {
+	with_activity(|env, activity| {
+		let status = env.new_string(status)?;
+		let value = env.call_method(activity, jni_str!("pollG2Replay"),
+			jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Object(&status)])?.l()?;
+		Ok(env.cast_local::<JString>(value)?.to_string())
+	}).unwrap_or_else(|_| String::from("closed"))
+}
+
 /// Returns the structured Android / HyperOS health-check JSON snapshot.
 #[must_use]
 pub fn android_health_json() -> String {

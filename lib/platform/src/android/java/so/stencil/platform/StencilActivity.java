@@ -270,6 +270,17 @@ public final class StencilActivity extends NativeActivity {
     private static final String SECURITY_PREFS = "stencil_security";
     private static final String KEY_APP_LOCK_ENABLED = "app_lock_enabled";
     private static volatile boolean appLocked;
+    private final G2Replay g2Replay = new G2Replay(this);
+
+    public boolean openG2Replay(String html) {
+        if (appLocked || isFinishing() || isDestroyed()) return false;
+        g2Replay.open(html);
+        return true;
+    }
+
+    public String pollG2Replay(String status) {
+        return g2Replay.poll(status);
+    }
     private volatile boolean appLockEnabled = true;
     private boolean autoPromptPending;
     private boolean promptInFlight;
@@ -791,6 +802,7 @@ public final class StencilActivity extends NativeActivity {
         boolean wasLocked = appLocked;
         appLocked = true;
         webPages.setActive(false);
+        g2Replay.dismiss();
         if (armAutoPrompt) {
             autoPromptPending = true;
         }
@@ -1683,6 +1695,10 @@ public final class StencilActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == G2Replay.PICK) {
+            g2Replay.picked(result, data);
+            return;
+        }
         if (request == SHARE) {
             finishShare();
             return;
@@ -2759,6 +2775,7 @@ public final class StencilActivity extends NativeActivity {
         if (isFinishing()) {
             TelegramNoticeService.setActive(false);
         }
+        g2Replay.dismiss();
         webPages.destroy();
         if (activeInstance == this) {
             activeInstance = null;
