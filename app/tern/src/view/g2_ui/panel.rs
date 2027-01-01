@@ -25,6 +25,11 @@ fn desktop_wear_note(m: &Model) -> String {
 
 /// Streamlined single-view desktop popover (384px, no tab bar, no desktop switches).
 pub(super) fn desktop(doc: &mut Document, root: NodeId, m: &Model) {
+	#[cfg(desktop)]
+	let delivery = doc.state::<Option<super::g2::replay::desktop::Delivery>>(root)
+		.cloned().flatten().map(|d| (d.label.clone(), Click::Deliver(d)));
+	#[cfg(not(desktop))]
+	let delivery: Option<(String, Click)> = None;
 	let pill = hw_pill_text(m);
 	ui!(retain doc, root =>
 		<div class="g2-content">
@@ -45,6 +50,10 @@ pub(super) fn desktop(doc: &mut Document, root: NodeId, m: &Model) {
 				{|doc, parent| controls(doc, parent, m, false)}
 			} else if !m.wearing {
 				<p class="g2-idle-copy">{desktop_wear_note(m)}</p>
+			}
+			<button type="button" class="g2-key g2-history" on:click={Click::History}>"G2 Replay · История"</button>
+			if let Some((label, action)) = &delivery {
+				<button type="button" class="g2-key" on:click={action.clone()}>{label}</button>
 			}
 		</div>
 	);
@@ -95,6 +104,10 @@ fn bar_scale(level: u8, slot: usize) -> Transform {
 pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -> NodeId {
 	let state = status(m);
 	let pill = phone.then(|| hw_pill_text(m)).flatten();
+	#[cfg(target_os = "android")]
+	let capture = Some(Click::SaveReplay);
+	#[cfg(not(target_os = "android"))]
+	let capture: Option<Click> = None;
 	let phase_label = if !state.is_empty() {
 		state
 	} else if !m.live {
@@ -157,6 +170,14 @@ pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -
 				}
 			</div>
 
+			if phone {
+				<div class="g2-controls g2-replay">
+					if let Some(action) = capture.as_ref().filter(|_| m.lens) {
+						<button type="button" class="g2-key" on:click={action.clone()}>"Сохранить 30 с"</button>
+					}
+					<button type="button" class="g2-key g2-history" on:click={Click::History}>"G2 Replay"</button>
+				</div>
+			}
 			if !m.live {
 				<p class="g2-idle-copy">
 					{if m.online || !phone {

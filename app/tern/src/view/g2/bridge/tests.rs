@@ -434,6 +434,27 @@ fn five_attempts_expiration_rotation_and_revocation() {
 }
 
 #[test]
+fn replay_only_captures_acknowledged_pages_and_revocation_erases_the_buffer() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	let frame = Frame { revision: 8, mode: "dashboard".into(), screen: "home".into(), ..Frame::default() };
+	s.bridge.candidate(&frame, &super::super::Model::default());
+	s.present(8, None);
+	s.poll(&token, 0);
+	assert!(s.bridge.capture(Capture::default()).is_none());
+	s.poll(&token, 8);
+	s.gesture(&token, 8, 200);
+	let clip = s.bridge.capture(Capture::default()).unwrap().encode().unwrap();
+	let value: Value = serde_json::from_str(&clip).unwrap();
+	assert_eq!(value["frames"][0]["rev"], 8);
+	assert_eq!(value["events"][0]["kind"], "select");
+	assert!(!clip.contains(&token));
+	s.bridge.unpair().unwrap();
+	assert!(s.bridge.capture(Capture::default()).is_none());
+}
+
+#[test]
 fn frame_exposes_battery_ring_columns_and_gestures_carry_source_and_index() {
 	let s = server(memory());
 	let (token, widget) = s.pair();

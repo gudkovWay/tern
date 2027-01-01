@@ -167,6 +167,7 @@
 		.g2-hero-meta { align-items: center; }
 	}
 	.g2-controls { flex: 1; min-width: 0; }
+	.g2-controls.g2-replay { flex: none; width: 100%; }
 	.g2-controls .g2-key { min-height: 50px; }
 	.g2-settings {
 		display: flex;

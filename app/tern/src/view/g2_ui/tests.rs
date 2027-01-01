@@ -55,6 +55,8 @@ fn desktop_bar_is_hidden_when_idle_and_shows_streamlined_popover_when_glasses_co
 	assert!(text.contains("CLAUDE   72% 5h"));
 	assert!(text.contains("RUN 2 · TAB 4"));
 	assert!(text.contains("Tap: Обновить"));
+	assert!(text.contains("G2 Replay · История"));
+	assert!(!text.contains("Отправить эпизод"), "no live chat is selected");
 
 	tap(&mut app, ".g2-close");
 	assert!(app.g2_ui.popup.is_none());
@@ -230,6 +232,19 @@ fn taps_follow_displayed_page_without_ascii_cursor_leak_or_auto_confirm() {
 	m.lines = vec!["Скопированный текст".into(), " 2 · На ПК".into()];
 	panel::call(&mut doc, parent, &m, true);
 	assert!(doc.query_all(".g2-pick").unwrap().is_empty());
+}
+
+#[test]
+fn replay_history_remains_reachable_offline_without_live_controls() {
+	let mut app = application();
+	app.g2.received = Some((123, g2::replay::Target::Desktop));
+	sync(&mut app);
+	tap(&mut app, "#widgetbar .g2-badge");
+	assert_eq!(app.ui.query_all(".g2-pop .g2-history").unwrap().len(), 1);
+	let mut doc = Document::new();
+	let parent = doc.body();
+	panel::call(&mut doc, parent, &Model::default(), true);
+	assert_eq!(doc.query_all(".g2-history").unwrap().len(), 1);
 }
 
 #[test]

@@ -23,6 +23,7 @@ use stencil_thread::Wake;
 use tokio::sync::oneshot;
 
 use self::http::{Action, AudioPhase, Reply, Request};
+use super::replay::{Clip, Event, record::{Recorder, Request as Capture}};
 
 const ACCOUNT: &str = "tern-g2-v1";
 const STORE_ERROR: &str = "G2 credential storage unavailable";
@@ -44,7 +45,6 @@ const SENT_RING_CAP: usize = 6;
 const MAX_PTT_AUDIO_BYTES: usize = 960_000;
 /// Minimum 0.2 seconds of 16 kHz mono PCM16LE (`0.2 * 16_000 * 2`).
 const MIN_PTT_AUDIO_BYTES: usize = 6_400;
-const TRACE_RING_CAP: usize = 128;
 
 type Hash = [u8; 32];
 
@@ -563,7 +563,7 @@ struct Lens {
 	gestures:          VecDeque<GestureInput>,
 	ptt_active:        Option<ActivePttAudio>,
 	audio_events:      VecDeque<G2AudioEvent>,
-	traces:            VecDeque<serde_json::Value>,
+	recorder:          Recorder,
 }
 
 impl Lens {
@@ -582,6 +582,7 @@ impl Lens {
 		self.frame = None;
 		self.sent_recent.clear();
 		self.seen = 0;
+		self.recorder = Recorder::default();
 		if preserve_holds {
 			self.gestures
 				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some());
@@ -1066,6 +1067,9 @@ impl Shared {
 					} else {
 						0
 					};
+					if lens.seen != 0 {
+						lens.recorder.seen(lens.seen, accepted);
+					}
 					let state_changed = wear_changed
 						|| version_changed
 						|| lens.ready != prev_ready
@@ -1139,6 +1143,14 @@ impl Shared {
 						.frame
 						.as_ref()
 						.map_or(0, |(_, f)| f.revision);
+					state.lens.recorder.event(Event {
+						kind: gesture.clone(),
+						source: source.clone(),
+						rev: revision,
+						index: list_index.or(index).or_else(|| menu_item_id.map(usize::from)),
+						status: "received".into(),
+						..Event::default()
+					}, accepted);
 					let invalid_menu = gesture == "menu"
 						&& menu_item_id.is_some_and(|id| id == 0 || id > 7);
 					if invalid_menu {
@@ -1315,12 +1327,9 @@ impl Shared {
 				}
 			},
 			Action::Trace { payload } => {
-				let lens = &mut state.lens;
-				if lens.traces.len() >= TRACE_RING_CAP {
-					lens.traces.pop_front();
+				if state.lens.ready {
+					state.lens.recorder.trace(&payload, accepted);
 				}
-				lens.traces.push_back(payload);
-				tracing::debug!(count = lens.traces.len(), "g2 plugin trace recorded");
 				Reply::json(&json!({"ok": true}))
 			},
 		};
@@ -1429,6 +1438,34 @@ impl Bridge {
 			battery: state.lens.battery,
 			ring:    state.lens.ring,
 		}
+	}
+
+	pub(super) fn candidate(&self, frame: &Frame, page: &super::Model) {
+		let mut state = self.shared.state.lock();
+		if state.lens.ready {
+			state.lens.recorder.offer(frame, page);
+		}
+	}
+
+	#[cfg(target_os = "android")]
+	pub(super) fn voice_marker(&self, saving: bool) {
+		let mut state = self.shared.state.lock();
+		let rev = state.lens.seen;
+		if rev != 0 {
+			state.lens.recorder.event(Event {
+				kind: if saving { "save" } else { "voice" }.into(),
+				source: "Carly".into(),
+				rev,
+				..Event::default()
+			}, Instant::now());
+		}
+	}
+
+	pub(super) fn capture(&self, request: Capture) -> Option<Clip> {
+		let mut state = self.shared.state.lock();
+		state.lens.expire();
+		let lens = &state.lens;
+		lens.recorder.clip(Instant::now(), lens.plugin_version.as_deref().unwrap_or("—"), request)
 	}
 
 	pub(super) fn present(

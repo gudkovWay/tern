@@ -33,6 +33,8 @@ use crate::{
 	view::{g2_audio as audio, g2_dashboard, phone_voice},
 };
 
+use super::replay::{self, Clip, Target, record::Request as Capture};
+
 struct Call {
 	host:              (HostId, u64),
 	claiming:          Option<Instant>,
@@ -66,6 +68,10 @@ struct PendingCloudDraft {
 
 #[derive(Default)]
 pub(super) struct Phone {
+	pub(super) viewer_open: bool,
+	transfer: Option<(u64, Instant)>,
+	last_capture: Option<(String, Instant)>,
+	viewer_status: String,
 	bridge:            Option<Bridge>,
 	recovery:          bool,
 	last_release_ack:  Option<Instant>,
@@ -132,7 +138,7 @@ impl Phone {
 	}
 
 	pub(super) fn due(&self, app: &Tern, live: bool) -> bool {
-		(live || self.bridge.is_some() || self.last_draft.is_some() || phone_voice::active(app))
+		(live || self.viewer_open || self.bridge.is_some() || self.last_draft.is_some() || phone_voice::active(app))
 			&& self.last.is_none_or(|when| {
 				when.elapsed() >= Duration::from_millis(if live { 20 } else { 450 })
 			})
@@ -178,6 +184,9 @@ impl Phone {
 	}
 
 	pub(super) fn disconnect(&mut self) {
+		if self.transfer.take().is_some() {
+			self.viewer_status = "Связь с ПК потеряна · получение не подтверждено".into();
+		}
 		self.previous = None;
 		self.last_sent = None;
 	}
@@ -835,6 +844,7 @@ impl Phone {
 					audio_policy:      Some(audio_policy),
 					recovery_hint:     None,
 				};
+				bridge.candidate(&frame, &page);
 				bridge.present(frame.clone(), m.waiting, alert, self.widget_summary.clone());
 				self.last_bridge = Some((
 					frame,
@@ -850,6 +860,7 @@ impl Phone {
 				if !bridge.touch()
 					&& let Some((frame, waiting, prev_alert, widget)) = &self.last_bridge
 				{
+					bridge.candidate(frame, &page);
 					bridge.present(frame.clone(), *waiting, prev_alert.as_deref(), widget.clone());
 				}
 				self.last_bridge_at = Some(now_inst);
@@ -1048,15 +1059,78 @@ impl Driver {
 			.is_none_or(|t| t.elapsed() >= FULL_CALL_SYNC)
 	}
 
+	fn save_clip(&mut self, clip: Clip) -> Result<String, String> {
+		if stencil_platform::android::device_bridge::is_app_locked() {
+			return Err("Разблокируй Tern для сохранения эпизода".into());
+		}
+		let json = replay::save(&clip)?;
+		if clip.target == Target::Phone {
+			return Ok("Сохранено на телефоне · G2 Replay".into());
+		}
+		let Some(link) = self.link.as_ref().filter(|_| self.phone.previous.is_some()) else {
+			return Err("Сохранено на телефоне · нет связи с ПК".into());
+		};
+		if self.phone.transfer.is_some() {
+			return Err("Сохранено на телефоне · дождись ответа ПК".into());
+		}
+		self.phone.transfer = Some((clip.saved, Instant::now()));
+		link.lens(Message::Replay { from: 0, ticket: clip.saved, json });
+		Ok("Сохранено · жду подтверждения ПК".into())
+	}
+
+	pub(super) fn capture_replay(&mut self, request: Capture) -> String {
+		let Some(clip) = self.phone.bridge.as_ref().and_then(|bridge| bridge.capture(request)) else {
+			return "Нет подтверждённых кадров G2".into();
+		};
+		self.save_clip(clip).unwrap_or_else(|e| e)
+	}
+
+	fn spoken_replay(&mut self, text: &str) -> bool {
+		let request = Capture::spoken(text);
+		if let Some(bridge) = &self.phone.bridge {
+			bridge.voice_marker(request.is_some());
+		}
+		let Some(request) = request else { return false };
+		if self.phone.last_capture.as_ref().is_some_and(|(prev, at)| prev == text && at.elapsed() < Duration::from_secs(4)) {
+			return true;
+		}
+		self.phone.last_capture = Some((text.into(), Instant::now()));
+		self.notice = self.capture_replay(request);
+		self.reply.clone_from(&self.notice);
+		true
+	}
+
+	fn poll_replay(&mut self) {
+		if self.phone.transfer.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(10)) {
+			self.phone.transfer = None;
+			self.phone.viewer_status = "Нет подтверждения ПК · эпизод сохранён на телефоне".into();
+			self.notice.clone_from(&self.phone.viewer_status);
+		}
+		if !self.phone.viewer_open { return; }
+		let msg = android_bridge::poll_g2_replay(&self.phone.viewer_status);
+		self.phone.viewer_status.clear();
+		match msg.as_str() {
+			"" => {},
+			"closed" => self.phone.viewer_open = false,
+			_ => self.phone.viewer_status = replay::edit(&msg).and_then(|clip| self.save_clip(clip)).unwrap_or_else(|e| e),
+		}
+	}
+
 	pub(super) fn advance_phone(&mut self, app: &mut Tern) {
 		self.phone.configure(app);
 		if self.started.is_some() {
 			self.pump_voice(app);
 		}
 		self.drain_ayugram_draft_replies();
+		self.poll_replay();
 		while let Some(message) = self.link.as_ref().and_then(OmpSession::take_lens) {
 			match message {
 				Message::Gone(0) => self.phone.disconnect(),
+				Message::Stored { ticket, ok, .. } if self.phone.transfer.is_some_and(|(id, _)| id == ticket) => {
+					self.phone.transfer = None;
+					self.notice = if ok { "На ПК · открой чат и подтверди отправку в G2" } else { "ПК не сохранил эпизод" }.into();
+					self.phone.viewer_status.clone_from(&self.notice);
+				},
 				Message::Control { revision, action, .. }
 					if revision == self.phone.revision
 						&& self
@@ -1313,6 +1387,7 @@ impl Driver {
 					let text = raw.trim();
 					if !text.is_empty() {
 						self.transcript = text.to_owned();
+						if self.spoken_replay(text) { return; }
 						match carly::call_ask(app, text.to_owned(), "g2-ptt", None) {
 							Ok(id) => {
 								self.turn = Some(id);
@@ -1407,11 +1482,9 @@ impl Driver {
 	}
 
 	fn drain_voice_events(&mut self) -> bool {
-		let Some(link) = &self.link else {
-			return false;
-		};
 		let mut any = false;
-		while let Some(event) = link.take_voice_event() {
+		while let Some(link) = &self.link {
+			let Some(event) = link.take_voice_event() else { break };
 			any = true;
 			match event {
 				VoiceBridgeEvent::Phase(phase) => {
@@ -1424,10 +1497,11 @@ impl Driver {
 						call.phase_received = true;
 					}
 				},
-				VoiceBridgeEvent::Heard(text, _is_final) => {
+				VoiceBridgeEvent::Heard(text, is_final) => {
 					let clean = text.trim();
 					if !clean.is_empty() {
 						self.transcript = clean.to_owned();
+						if is_final { self.spoken_replay(clean); }
 						self.phone.hud.call_scroll = 0;
 					}
 				},

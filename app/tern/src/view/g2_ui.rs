@@ -41,6 +41,11 @@ pub(super) struct Ui {
 
 #[derive(Clone)]
 enum Click {
+	History,
+	#[cfg(target_os = "android")]
+	SaveReplay,
+	#[cfg(desktop)]
+	Deliver(g2::replay::desktop::Delivery),
 	Call,
 	Settings,
 	Close,
@@ -58,6 +63,14 @@ fn bind(doc: &mut Document, root: NodeId) {
 			.copied()
 			.unwrap_or_default();
 		super::defer(doc, move |app| match click {
+			Click::History => g2::replay::open(app),
+			#[cfg(target_os = "android")]
+			Click::SaveReplay => g2::save_replay(app),
+			#[cfg(desktop)]
+			Click::Deliver(target) => {
+				g2::replay::desktop::send(app, target);
+				sync(app);
+			},
 			Click::Call if phone::on(app) => open_phone(app),
 			Click::Settings if phone::on(app) => settings_phone(app),
 			Click::Call | Click::Settings => popup(app),
@@ -94,6 +107,10 @@ pub(super) fn mount(app: &mut Tern) {
 	doc.attach_component_sheets(bar, "tn-g2-bar", &[SHEET]);
 	bind(doc, bar);
 	app.g2_ui.bar = Some(bar);
+	#[cfg(desktop)]
+	if !app.session.ephemeral() {
+		app.g2.received = g2::replay::desktop::latest();
+	}
 	sync(app);
 }
 
@@ -180,6 +197,10 @@ fn popup(app: &mut Tern) {
 		close_popup(app);
 		return;
 	}
+	#[cfg(desktop)]
+	if !app.session.ephemeral() {
+		app.g2.received = g2::replay::desktop::latest();
+	}
 	let side = if widgets::at_top(app) {
 		Side::Below
 	} else {
@@ -205,8 +226,14 @@ fn popup(app: &mut Tern) {
 	}
 }
 
-fn bar_visible(m: &Model) -> bool {
-	m.live || (m.online && hw_pill_text(m).is_some())
+fn has_history(app: &Tern) -> bool {
+	#[cfg(desktop)]
+	return app.g2.received.is_some();
+	#[cfg(not(desktop))]
+	{
+		let _ = app;
+		false
+	}
 }
 
 fn clock(seconds: u64) -> String {
@@ -258,8 +285,9 @@ pub(super) fn sync(app: &mut Tern) {
 	}
 	if let Some(bar) = app.g2_ui.bar.filter(|_| !phone) {
 		let m = g2::model(app);
-		let pill = hw_pill_text(m);
-		let show_bar = m.live || (m.online && pill.is_some());
+		let pill = hw_pill_text(m).filter(|_| m.online || m.live)
+			.or_else(|| has_history(app).then(|| String::from("G2 Replay")));
+		let show_bar = m.live || pill.is_some();
 		let open = app.g2_ui.popup.is_some();
 		let stamp = BarStamp {
 			show: show_bar,
@@ -326,13 +354,19 @@ pub(super) fn sync(app: &mut Tern) {
 		);
 	}
 	if let Some(pop) = app.g2_ui.popup {
-		let visible = bar_visible(g2::model(app));
+		let m = g2::model(app);
+		let visible = m.live || (m.online && hw_pill_text(m).is_some()) || has_history(app);
 		if phone || !visible || widgets::hidden(app) != Some(false) || widgets::editing(app) {
 			close_popup(app);
 			return;
 		}
 		let m = g2::model(app).clone();
 		let held = app.ui.focused_within(pop.root).is_some();
+		#[cfg(desktop)]
+		{
+			let target = g2::replay::desktop::delivery(app);
+			app.ui.set_state(pop.root, target);
+		}
 		panel::desktop(&mut app.ui, pop.root, &m);
 		if held && app.ui.focused().is_none() {
 			app.ui.focus(pop.root);

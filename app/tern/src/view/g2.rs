@@ -7,6 +7,7 @@ pub(super) mod audio;
 #[cfg(any(test, target_os = "android"))]
 pub(super) mod bridge;
 mod display;
+pub(super) mod replay;
 #[cfg(target_os = "android")]
 mod phone;
 #[cfg(test)]
@@ -33,6 +34,8 @@ use crate::{
 #[derive(Default)]
 pub(super) struct State {
 	pub(super) model: Model,
+	#[cfg(desktop)]
+	pub(super) received: Option<(u64, replay::Target)>,
 	driver:           Option<Box<Driver>>,
 }
 
@@ -175,6 +178,14 @@ pub(super) struct Selection {
 	owner:    u64,
 	revision: u64,
 	started:  Option<Instant>,
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn save_replay(app: &mut Tern) {
+	if let Some(driver) = &mut app.g2.driver {
+		let status = driver.capture_replay(replay::record::Request::default());
+		stencil_kit::toast(&mut app.ui, "G2 Replay", &status);
+	}
 }
 
 pub(super) fn act(app: &mut Tern, seen: Selection, action: Action) {
@@ -346,6 +357,13 @@ impl Driver {
 	fn advance_desktop(&mut self, app: &mut Tern) {
 		while let Some(msg) = self.link.as_ref().and_then(OmpSession::take_lens) {
 			match msg {
+				Message::Replay { from, ticket, json } => {
+					let ok = !app.session.ephemeral() && replay::desktop::receive(app, ticket, &json);
+					if let Some(link) = &self.link {
+						link.lens(Message::Stored { to: from, ticket, ok });
+					}
+					if ok { g2_ui::sync(app); }
+				},
 				Message::Page { from, revision, model } => {
 					// Don't let an idle second phone steal the current controls.
 					if self
