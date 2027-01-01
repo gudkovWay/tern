@@ -521,7 +521,8 @@ pub(super) fn find_results(app: &mut Tern) {
 
 fn session_news(app: &mut Tern) {
 	app.session.set_window_shown(!app.ui.occluded());
-	let polled = app.session.poll();
+	let mirror = super::notices::phone_mirror(app);
+	let polled = app.session.poll_with_agent_mirror(mirror);
 	if polled != Polled::Nothing {
 		super::workplane::heard(app);
 	}

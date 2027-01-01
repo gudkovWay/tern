@@ -1121,7 +1121,11 @@ fn column(app: &mut Tern) {
 /// Renders and app frames call it, and the window as its focus changes.
 pub(super) fn sync_sight(app: &mut Tern) {
 	let now = in_sight(app);
-	if app.inbox.sight.map(|(pane, _)| pane) == now {
+	// A mirrored alert can arrive after the focused pane's original dwell.
+	let reread = matches!(app.inbox.sight, Some((_, None)))
+		&& super::notices::phone_mirror(app)
+		&& now.is_some_and(|id| app.session.pane(id).is_some_and(|p| p.signals.alert.is_some()));
+	if !reread && app.inbox.sight.map(|(pane, _)| pane) == now {
 		return;
 	}
 	let Some(owner) = badge_button(app) else {

@@ -41,6 +41,12 @@ impl Session {
 	/// Parses queued output of every pane, handles what the programs asked
 	/// for and notices exits; says what changed.
 	pub fn poll(&mut self) -> Polled {
+		self.poll_with_agent_mirror(false)
+	}
+
+	/// A phone mirroring Android notifications needs agent events even from
+	/// the pane on screen. Bells, command toasts and keyboard focus are local.
+	pub(crate) fn poll_with_agent_mirror(&mut self, mirror: bool) -> Polled {
 		let _span = tracing::trace_span!("session_poll", panes = self.panes.len()).entered();
 		#[cfg(native)]
 		let daemon_changed =
@@ -98,6 +104,7 @@ impl Session {
 			screens |= term.pump();
 			let events = term.events();
 			let seen = focus == Some(pane.id);
+			let agent_seen = seen && !mirror;
 			#[cfg(native)]
 			let local = hosts::on_this_machine(hosts::host_of(pane.id));
 			// A streamed surface frame (not the command's first surface) is
@@ -265,7 +272,7 @@ impl Session {
 							continue;
 						};
 						let (text, sub) = attention::notice_text(n);
-						if let Some(alert) = state.alert().filter(|_| !seen) {
+						if let Some(alert) = state.alert().filter(|_| !agent_seen) {
 							let detail = attention::notice_line(&text, &sub);
 							alerts.push(AlertChange::New(pane.id, alert, Some(detail)));
 						}
@@ -285,7 +292,7 @@ impl Session {
 							(Some(state), (!text.is_empty()).then_some(text))
 						});
 						if !entered {
-							if let Some(alert) = AttentionState::of(state).alert().filter(|_| !seen) {
+							if let Some(alert) = AttentionState::of(state).alert().filter(|_| !agent_seen) {
 								alerts.push(AlertChange::Refresh(pane.id, alert, msg.unwrap_or_default()));
 							}
 							continue;
@@ -326,7 +333,7 @@ impl Session {
 							turn_ends.push((pane.id, end));
 						}
 						let alert = AttentionState::of(state).alert();
-						if let Some(alert) = alert.filter(|_| !seen) {
+						if let Some(alert) = alert.filter(|_| !agent_seen) {
 							alerts.push(AlertChange::New(pane.id, alert, msg));
 						}
 					},

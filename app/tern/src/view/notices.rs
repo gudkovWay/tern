@@ -19,8 +19,9 @@
 //!
 //! **On a phone** (iOS, Android) the one window's focus does not say the app
 //! left the screen, so "Tern is active" is the app's last phase
-//! ([`AppPhase`], [`phase`]) instead: nothing posts while it is
-//! [`AppPhase::Active`]. Coming back to it removes the delivered
+//! ([`AppPhase`], [`phase`]) instead. An exception is the phone's G2
+//! relay: Even mirrors the system notification, not Tern's foreground
+//! banner, whether or not the plugin is open. Coming back removes delivered
 //! notifications of the panes now in sight, as the inbox clears their
 //! entries. A phone asks for permission to notify ahead, once, when the
 //! first remote host is connected with Needs attention or Turn finished on
@@ -364,6 +365,12 @@ impl Reaction for Notices {
 	}
 }
 
+/// Even reads Android's notification shade independently of the HUD, the
+/// wear sensor, and the plugin's pairing/foreground state.
+pub(super) fn phone_mirror(app: &Tern) -> bool {
+	app.notices.phase.is_some() && app.session.settings.carly.g2_lens
+}
+
 /// Posts a notification for each inbox entry recorded since the last sync
 /// that [`posts_here`] lets through, oldest first (so a pane's newest
 /// stays).
@@ -382,11 +389,12 @@ pub fn sync(app: &mut Tern) {
 	};
 	#[cfg(not(any(desktop, target_os = "android")))]
 	let g2_relay_active = false;
-	let active = active_for_delivery(
-		app.notices.phase,
-		super::windows::any_focused(app),
-		g2_relay_active,
-	);
+	let active = !phone_mirror(app)
+		&& active_for_delivery(
+			app.notices.phase,
+			super::windows::any_focused(app),
+			g2_relay_active,
+		);
 	// With nothing new, `due` only forgets the panes whose entries are gone,
 	// and what the hosts push does not matter.
 	#[cfg(native)]
@@ -1042,6 +1050,34 @@ mod tests {
 		assert!(active_for_delivery(None, true, false));
 		assert!(active_for_delivery(Some(AppPhase::Active), true, true));
 		assert!(!active_for_delivery(Some(AppPhase::Background), true, true));
+	}
+
+	#[test]
+	fn phone_agent_mirror_posts_once_in_front_without_a_running_plugin() {
+		let mut s = session(agents(true, true));
+		let pane = s.focus_id().unwrap();
+		s.settings.carly.g2_lens = true;
+		let mut app = Tern::new(s);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		mount(&mut app);
+		assert!(!phone_mirror(&app), "desktop focus policy stays separate");
+		phase(&mut app, AppPhase::Active);
+		assert!(phone_mirror(&app));
+		for alert in [Alert::Waiting, Alert::Failed, Alert::Finished] {
+			app.session.record(pane, alert, String::from("Owner turn"));
+			sync(&mut app);
+			assert_eq!(app.notices.shown, [pane]);
+			assert_eq!(app.notices.posted[&pane].0, alert);
+			phase(&mut app, AppPhase::Background);
+			sync(&mut app);
+			assert_eq!(app.notices.shown, [pane]);
+			phase(&mut app, AppPhase::Active);
+			assert!(app.notices.shown.is_empty());
+		}
+		app.session.settings.agents.notify_turn_finished = false;
+		app.session.record(pane, Alert::Finished, String::from("Muted turn"));
+		sync(&mut app);
+		assert!(app.notices.shown.is_empty());
 	}
 
 	#[test]

@@ -563,6 +563,32 @@ fn what_a_program_says_it_does_marks_it_out_of_sight_in_place_of_its_notices() {
 }
 
 #[test]
+fn agent_mirror_keeps_focused_status_changes_but_not_bells_or_replays() {
+	let mut s = session();
+	let pane = s.focus_id().unwrap();
+	let feed = stencil_term::Inbox::new();
+	s.pane_mut(pane).unwrap().term =
+		Some(Terminal::remote(stencil_term::Screen::new(80, 24), Played, &feed));
+	s.set_window_focused(true);
+	feed.push(b"\x07\x1b]7501;state=working:app=omp\x07");
+	s.poll_with_agent_mirror(true);
+	assert!(s.inbox.is_empty());
+	feed.push(b"\x1b]7501;state=blocked:kind=question:app=omp:msg=V2hpY2g/\x07");
+	s.poll_with_agent_mirror(true);
+	assert_eq!(s.inbox.entries()[0].alert, Alert::Waiting);
+	let after = s.inbox.next();
+	feed.push(b"\x1b]7501;state=blocked:kind=question:app=omp:msg=V2hpY2g/\x07");
+	s.poll_with_agent_mirror(true);
+	assert_eq!(s.inbox.next(), after);
+	feed.push(b"\x1b]7501;state=working:app=omp\x07\x1b]7501;state=done:app=omp\x07");
+	s.poll_with_agent_mirror(true);
+	assert_eq!(s.inbox.entries()[0].alert, Alert::Finished);
+	assert_eq!(s.inbox.next(), after + 1);
+	s.seen();
+	assert!(s.inbox.is_empty());
+}
+
+#[test]
 fn program_status_refreshes_attention_and_progress_without_repeating_completion() {
 	let mut s = session();
 	let id = s.focus_id().expect("a pane");
