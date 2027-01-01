@@ -52,6 +52,7 @@ pub(super) fn desktop(doc: &mut Document, root: NodeId, m: &Model) {
 				<p class="g2-idle-copy">{desktop_wear_note(m)}</p>
 			}
 			<button type="button" class="g2-key g2-history" on:click={Click::History}>"G2 Replay · История"</button>
+			<button type="button" class="g2-key voice-history" on:click={Click::VoiceReplay}>"Carly Voice Replay"</button>
 			if let Some((label, action)) = &delivery {
 				<button type="button" class="g2-key" on:click={action.clone()}>{label}</button>
 			}
@@ -171,11 +172,14 @@ pub(super) fn call(doc: &mut Document, parent: NodeId, m: &Model, phone: bool) -
 			</div>
 
 			if phone {
-				<div class="g2-controls g2-replay">
-					if let Some(action) = capture.as_ref().filter(|_| m.lens) {
+				if let Some(action) = capture.as_ref().filter(|_| m.lens) {
+					<div class="g2-controls g2-replay">
 						<button type="button" class="g2-key" on:click={action.clone()}>"Сохранить 30 с"</button>
-					}
+					</div>
+				}
+				<div class="g2-controls g2-replay">
 					<button type="button" class="g2-key g2-history" on:click={Click::History}>"G2 Replay"</button>
+					<button type="button" class="g2-key voice-history" on:click={Click::VoiceReplay}>"Voice Replay"</button>
 				</div>
 			}
 			if !m.live {

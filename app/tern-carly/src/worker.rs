@@ -85,7 +85,7 @@ struct Outbox {
 impl Outbox {
 	/// Queues `events` and `state`, into the newest reply when that one is
 	/// [`Reply::Events`] too.
-	fn queue(&mut self, events: Vec<Event>, state: State) {
+	fn queue(&mut self, events: Vec<Event>, state: State, replays: Vec<crate::replay::Replay>) {
 		for event in &events {
 			match event {
 				Event::Call(call) => self.calls.push(call.clone()),
@@ -95,7 +95,8 @@ impl Outbox {
 			}
 		}
 		self.state = state;
-		if let Some(Reply::Events { events: queued, state: last, .. }) = self.replies.back_mut() {
+		if let Some(Reply::Events { events: queued, state: last, replays: archive, .. }) = self.replies.back_mut() {
+			archive.extend(replays);
 			for event in events {
 				coalesce(queued, event);
 			}
@@ -103,7 +104,7 @@ impl Outbox {
 		} else {
 			self
 				.replies
-				.push_back(Reply::Events { seq: 0, events, state });
+				.push_back(Reply::Events { seq: 0, events, state, replays });
 		}
 	}
 }
@@ -155,6 +156,7 @@ impl Worker {
 				schedule,
 				applied: 0,
 				lease_path: hosted.lease,
+				replay_dir: hosted.runs.with_file_name("voice-replay"),
 				lease: None,
 				leased: false,
 				recheck: Instant::now(),
@@ -228,6 +230,7 @@ struct Runner {
 	applied:    u64,
 	/// The lease file.
 	lease_path: PathBuf,
+	replay_dir: PathBuf,
 	/// The lease, while held.
 	lease:      Option<Lease>,
 	/// The owner wants the lease held.
@@ -328,8 +331,17 @@ impl Runner {
 	/// Polls the agent, checks the lease and schedule when due, and queues
 	/// what gathered once [`FLUSH`] passed or the state changed.
 	fn tick(&mut self, now: Instant) {
+		let mut replays = Vec::new();
 		for event in self.agent.poll(now) {
-			coalesce(&mut self.pending, event);
+			if let Event::Voice(crate::Voice::Replay(call)) = event {
+				// Save on the worker, never block the daemon's media loop on disk.
+				if let Err(e) = call.save(&self.replay_dir) {
+					tracing::warn!(error = %e, "cannot store Carly Voice Replay");
+				}
+				replays.push(*call);
+			} else {
+				coalesce(&mut self.pending, event);
+			}
 		}
 		if self.leased && now >= self.recheck {
 			self.recheck = now + RECHECK;
@@ -363,10 +375,10 @@ impl Runner {
 				)
 			)
 		});
-		if changed || immediate || self.flush_at.is_some_and(|at| now >= at) {
+		if changed || immediate || !replays.is_empty() || self.flush_at.is_some_and(|at| now >= at) {
 			self.flush_at = None;
 			let events = mem::take(&mut self.pending);
-			self.outbox.lock().queue(events, state);
+			self.outbox.lock().queue(events, state, replays);
 			self.wake.wake();
 		}
 	}

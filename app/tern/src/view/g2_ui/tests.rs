@@ -241,10 +241,13 @@ fn replay_history_remains_reachable_offline_without_live_controls() {
 	sync(&mut app);
 	tap(&mut app, "#widgetbar .g2-badge");
 	assert_eq!(app.ui.query_all(".g2-pop .g2-history").unwrap().len(), 1);
+	assert_eq!(app.ui.query_all(".g2-pop .voice-history").unwrap().len(), 1);
 	let mut doc = Document::new();
 	let parent = doc.body();
 	panel::call(&mut doc, parent, &Model::default(), true);
 	assert_eq!(doc.query_all(".g2-history").unwrap().len(), 1);
+	assert_eq!(doc.query_all(".voice-history").unwrap().len(), 1);
+	assert!(doc.query_all(".g2-start").unwrap().is_empty());
 }
 
 #[test]

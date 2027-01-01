@@ -139,7 +139,7 @@ fn files(dir: &Path) -> io::Result<Vec<u64>> {
 	Ok(ids)
 }
 
-fn write_private(path: &Path, data: &str) -> io::Result<()> {
+pub(in crate::view) fn write_private(path: &Path, data: &str) -> io::Result<()> {
 	let mut opts = fs::OpenOptions::new();
 	#[cfg(unix)]
 	{

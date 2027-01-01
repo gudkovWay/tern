@@ -126,6 +126,9 @@ pub enum Reply {
 		seq:    u64,
 		/// The events, in order.
 		events: Vec<Event>,
+		/// Additive field so clients predating Replay still decode the other events.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		replays: Vec<crate::replay::Replay>,
 		/// Her state after them.
 		state:  State,
 	},
@@ -209,6 +212,7 @@ mod tests {
 			Reply::Taken,
 			Reply::Events {
 				seq: 9,
+				replays: Vec::new(),
 				events: vec![Event::Started(Origin::User), Event::Reply(String::from("Hi"))],
 				state,
 			},

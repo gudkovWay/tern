@@ -548,9 +548,13 @@ impl HostBrain {
 				self.state.lease = false;
 				self.notice = Some(Notice::Elsewhere);
 			},
-			Reply::Events { seq, events, state } => {
+			Reply::Events { seq, events, state, replays } => {
 				self.seen = Some(seq);
 				self.events.extend(events);
+				#[cfg(target_os = "android")]
+				self.events.extend(replays.into_iter().map(|r| Event::Voice(tern_carly::Voice::Replay(Box::new(r)))));
+				#[cfg(not(target_os = "android"))]
+				drop(replays);
 				self.state = state;
 			},
 			Reply::Schedule { snapshot, applied } => {

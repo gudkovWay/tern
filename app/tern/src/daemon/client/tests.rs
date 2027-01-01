@@ -803,7 +803,7 @@ fn a_reattach_opens_the_hosted_carly_again_after_what_was_seen() {
 
 	let reply =
 		|reply| Reply::Omp { id: 1, json: serde_json::to_string(&OmpReply::Agent(reply)).unwrap() };
-	let events = |seq| CarlyReply::Events { seq, events: Vec::new(), state: State::default() };
+	let events = |seq| CarlyReply::Events { seq, events: Vec::new(), replays: Vec::new(), state: State::default() };
 	let sent = Arc::new(Mutex::new(Vec::new()));
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	let client = Client::from_shared(Arc::clone(&shared));

@@ -58,6 +58,8 @@ pub mod canvas;
 pub mod dictate;
 #[cfg(native)]
 pub mod lua;
+#[cfg(any(desktop, target_os = "android"))]
+pub(in crate::view) mod replay;
 pub mod tasks;
 pub mod tools;
 #[cfg(desktop)]
@@ -2029,6 +2031,12 @@ fn apply_voice(app: &mut Tern, voice: Voice) {
 			}
 		},
 		Voice::Answer(_) => {},
+		Voice::Replay(call) => {
+			#[cfg(any(desktop, target_os = "android"))]
+			replay::save(app, &call);
+			#[cfg(not(any(desktop, target_os = "android")))]
+			drop(call);
+		},
 		Voice::Ended(error) => {
 			app.carly.voice = VoiceView::default();
 			show_level(app, 0.0);

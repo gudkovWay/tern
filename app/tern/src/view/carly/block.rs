@@ -145,6 +145,7 @@ struct TurnProps {
 #[derive(Clone)]
 enum BlockAction {
 	UseHere,
+	VoiceReplay,
 	ToggleVoice,
 	Submit,
 	Stop,
@@ -357,6 +358,12 @@ impl RetainedComponent for CarlyBlockPane {
 						<div class="cb-sub">{stencil_i18n::tr!("files_carly.carly_block.your_assistant_in_tern")}</div>
 					</div>
 				</div>
+				if cfg!(any(desktop, target_os = "android")) {
+					<button class="cb-replay" type="button" title="Carly Voice Replay"
+						aria-label="Carly Voice Replay" on:click={BlockAction::VoiceReplay}>
+						<i:history aria-hidden="true"/>
+					</button>
+				}
 				<div class="cb-bar">
 					<div class="cb-field">
 						<div class="cb-editor">
@@ -461,6 +468,10 @@ fn mount(ui: &mut Document, body: NodeId, id: u64) -> CarlyView {
 		let action = action.clone();
 		crate::view::defer(doc, move |app| match action {
 			BlockAction::UseHere => super::use_here(app),
+			BlockAction::VoiceReplay => {
+				#[cfg(any(desktop, target_os = "android"))]
+				super::replay::open(app);
+			},
 			BlockAction::ToggleVoice => super::toggle_voice(app),
 			BlockAction::Submit => submit(app, id),
 			BlockAction::Stop => super::stop(app),

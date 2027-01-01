@@ -121,7 +121,7 @@ pub(super) fn carly_catch_up(hosted: &mut Hosted, tx: &Outbox, seen: Option<u64>
 		if !calls.is_empty() {
 			let events = calls.into_iter().map(Event::Call).collect();
 			let state = hosted.worker.state();
-			carly_deliver(hosted, tx, CarlyReply::Events { seq: 0, events, state });
+			carly_deliver(hosted, tx, CarlyReply::Events { seq: 0, events, replays: Vec::new(), state });
 		}
 		return;
 	};

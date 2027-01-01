@@ -51,6 +51,7 @@ pub mod history;
 pub mod memory;
 pub mod prompt;
 pub mod remote;
+pub mod replay;
 #[cfg(native)]
 pub mod rpc;
 pub mod schedule;

@@ -42,6 +42,7 @@ pub(super) struct Ui {
 #[derive(Clone)]
 enum Click {
 	History,
+	VoiceReplay,
 	#[cfg(target_os = "android")]
 	SaveReplay,
 	#[cfg(desktop)]
@@ -64,6 +65,7 @@ fn bind(doc: &mut Document, root: NodeId) {
 			.unwrap_or_default();
 		super::defer(doc, move |app| match click {
 			Click::History => g2::replay::open(app),
+			Click::VoiceReplay => super::carly::replay::open(app),
 			#[cfg(target_os = "android")]
 			Click::SaveReplay => g2::save_replay(app),
 			#[cfg(desktop)]

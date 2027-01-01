@@ -89,6 +89,23 @@
 		}
 	}
 
+	.cb-replay {
+		position: absolute;
+		z-index: 3;
+		top: 6px;
+		right: 8px;
+		display: flex;
+		justify-content: center;
+		align-items: center;
+		width: 48px;
+		height: 48px;
+		border-radius: 50%;
+		color: var(--t2);
+		.ico { width: 19px; height: 19px; }
+		&:hover, &:focus-visible { color: var(--t1); background: var(--l2); }
+		&:active { background: var(--l3); }
+	}
+
 	.cb-avatar {
 		position: relative;
 		z-index: 1;
@@ -1057,7 +1074,7 @@
 	--cb-measure: 86%;
 	--cb-top: 14px;
 
-	.cb-who {
+	.cb-who, .cb-replay {
 		display: none;
 	}
 }

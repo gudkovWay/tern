@@ -144,6 +144,8 @@ pub enum Voice {
 	Said(String, bool),
 	/// SDP answer returned by omp's `live_connect` for a caller-owned WebRTC peer.
 	Answer(String),
+	/// Completed, text-only diagnostic for the local archive; not an audio bridge message.
+	Replay(Box<crate::replay::Replay>),
 	/// The voice stopped, with why when it failed.
 	Ended(Option<String>),
 }
