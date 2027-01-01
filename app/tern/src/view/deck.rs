@@ -76,7 +76,7 @@ pub enum Mark {
 	/// command, an exit.
 	Failed,
 	/// It works: its program says so (OSC 7501, or `OSC 9;4` progress
-	/// standing in), or runs a command that reports neither
+	/// standing in), or runs a non-chat command that reports neither
 	/// ([`Pane::busy`]).
 	Working,
 	/// Its program says it finished a piece of work, or something finished
@@ -113,7 +113,14 @@ impl Mark {
 			Some(State::Blocked) => Some(Self::Waiting),
 			Some(State::Error) if current => Some(Self::Failed),
 			Some(State::Done) if current => Some(Self::Done),
-			_ => p.busy().then_some(Self::Working),
+			Some(State::Working) if !p.hibernated => Some(Self::Working),
+			// A chat owns the terminal between turns too. Only fall back to
+			// command lifetime for non-chat programs without a status report.
+			None if !current && !p.hibernated && !p.commands.reports => {
+				let running = p.commands.running.as_ref()?;
+				(!p.shows_chat() && !Program::launches_chat(&running.line)).then_some(Self::Working)
+			},
+			_ => None,
 		}
 	}
 
@@ -664,6 +671,34 @@ mod tests {
 
 	use super::*;
 	use crate::{session::tests::Played, settings::Settings};
+
+	#[test]
+	fn a_running_chat_marks_turns_not_process_lifetime() {
+		let mut s = Session::new(Settings::default(), PathBuf::from("/tmp"), true);
+		let id = s.focus_id().expect("a pane");
+		let pane = s.pane_mut(id).expect("the pane");
+		let mark = |pane: &mut Pane, line: &str, output: &[u8]| {
+			pane.commands.running = Some(crate::session::Running {
+				line:    line.into(),
+				started: stencil_time::clock::instant(),
+			});
+			let mut screen = stencil_term::Screen::new(80, 24);
+			screen.feed(output);
+			let inbox = stencil_term::Inbox::new();
+			pane.term = Some(stencil_term::Terminal::remote(screen, Played, &inbox));
+			(Mark::of(pane), Mark::for_composer(pane))
+		};
+		let working = (Some(Mark::Working), Some(Mark::Working));
+		assert_eq!(mark(pane, "omp", b""), (None, None));
+		assert!(pane.busy(), "the chat still owns the terminal");
+		assert_eq!(mark(pane, "omp -c", b"\x1b]7501;state=working\x07"), working);
+		assert_eq!(mark(pane, "omp", b"\x1b]7501;state=idle\x07"), (None, None));
+		assert_eq!(mark(pane, "omp", b"\x1b]7501;state=clear\x07"), (None, None));
+		assert_eq!(mark(pane, "omp commit", b""), working);
+		assert_eq!(mark(pane, "sleep 100", b""), working);
+		pane.term = Some(crate::view::surface::omp_chat(serde_json::json!({}), Played));
+		assert_eq!(Mark::of(pane), None, "a chat launched under another name");
+	}
 
 	/// A finish or a failure its program reports marks the focused pane,
 	/// which no alert does, while the program says so; one left from before
