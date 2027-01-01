@@ -1048,7 +1048,8 @@ impl Shared {
 					lens.last_poll = Some(accepted);
 					let version_changed = lens.plugin_version != plugin_version;
 					lens.plugin_version = plugin_version;
-					lens.ready = ready && wear == "worn";
+					// Protocol 1: both report a connected G2. Even controls display sleep.
+					lens.ready = ready && matches!(wear.as_str(), "worn" | "off");
 					lens.wear = Some(wear);
 					lens.battery = battery;
 					lens.ring = ring;

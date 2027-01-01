@@ -299,9 +299,9 @@ impl Phone {
 			} else {
 				match status.wear.as_str() {
 					"worn" if status.ready => "Надеты",
-					"worn" => "Подключение…",
+					"off" if status.ready => "Подключены",
+					"worn" | "off" => "Подключение…",
 					"case" => "В футляре",
-					"off" => "Сняты",
 					"charging" => "На зарядке",
 					"background" => "Пауза",
 					_ => "Нет связи",

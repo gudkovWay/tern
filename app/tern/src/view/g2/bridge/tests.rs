@@ -526,10 +526,24 @@ fn frame_exposes_battery_ring_columns_and_gestures_carry_source_and_index() {
 	assert_eq!(s.poll(&token, 3)["revision"], 4);
 	s.gesture(&token, 4, 200);
 
+	let connected = s.post(
+		"/frame",
+		json!({"wear":"off","ready":true,"seen":4,"battery":100,"ring":false}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(connected["mode"], "dashboard");
+	assert_eq!(connected["revision"], 4);
+	let status = s.bridge.status();
+	assert!(status.ready);
+	assert_eq!(status.seen, 4);
+	assert_eq!(status.wear, "off");
+
 	for wear in ["off", "case", "charging", "disconnected", "unknown", "background", "worn"] {
 		let data = s.post(
 			"/frame",
-			json!({"wear":wear,"ready":wear != "worn","seen":4,"battery":null,"ring":false}),
+			json!({"wear":wear,"ready":!matches!(wear, "worn" | "off"),"seen":4,"battery":null,"ring":false}),
 			&token,
 			"",
 			200,
