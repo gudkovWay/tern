@@ -1015,6 +1015,8 @@ pub struct AgentTurn {
 	/// Carly prompted the agent's turn, queued or under way. A user prompt or
 	/// the program leaving work clears it ([`Pane::carly_working`]).
 	pub carly_turn:         bool,
+	/// Session owning a pending Carly submission. Never replay into a replacement chat.
+	pub carly_session:      Option<shell_events::SessionHandle>,
 	/// A chat agent started in it ([`Pane::starting_chat`]) and its composer
 	/// has not taken a submission since: a Return typed meanwhile waits
 	/// (`view::composer::holds`).
@@ -1142,6 +1144,7 @@ impl Pane {
 				origin: None,
 				error: None,
 				carly_turn: false,
+				carly_session: None,
 				launching: false,
 				listed_omp_session: None,
 			},

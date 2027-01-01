@@ -1413,10 +1413,84 @@ pub struct CreateDelegationResult {
 	pub reused_delegation:    bool,
 	/// True when a new agent pane had to be spawned (only if no live match existed).
 	pub spawned:              bool,
-	/// True when `prompt` was delivered to the target agent pane.
+	/// Accepted by the pane, either staged or submitted. Not a delivery receipt.
 	pub dispatched_prompt:    bool,
+	/// Still waiting for a writable composer on the target.
+	pub queued:               bool,
 	/// Optional status note (e.g. when prompt delivery was skipped or deferred).
 	pub note:                 Option<String>,
+}
+
+/// Stored in the owning window only. Pane IDs include their host; a changed
+/// session in the same pane must not inherit an outstanding question.
+pub(super) struct VoiceTarget {
+	pane: u64,
+	tab: u64,
+	session: Option<String>,
+}
+
+pub(crate) fn bind_voice_target(app: &mut Tern, pane: u64) {
+	if let Some(at) = app.session.tab_of(pane) {
+		app.carly.voice_target = Some(VoiceTarget {
+			pane,
+			tab: app.session.tabs[at].id,
+			session: app.session.pane(pane).and_then(pane_session_id),
+		});
+	}
+}
+
+pub(super) fn observe_voice_target(app: &mut Tern) {
+	if let Some(target) = &mut app.carly.voice_target && target.session.is_none() {
+		target.session = app.session.pane(target.pane).and_then(pane_session_id);
+	}
+}
+
+pub(crate) fn check_voice_target(app: &mut Tern, pane: u64) -> Result<(), String> {
+	observe_voice_target(app);
+	let Some(target) = &app.carly.voice_target else {
+		if app.session.pane(pane).is_some_and(crate::session::Pane::is_agent)
+			&& app.session.panes.iter().filter(|p| p.is_agent() && !crate::plugins::ops::agents::exited(p)).nth(1).is_some()
+		{
+			return Err("Открыто несколько агентов. Уточни адресата через delegations.".into());
+		}
+		return Ok(());
+	};
+	if target.pane != pane {
+		return Err(format!("Use Carly's new pane {} or clarify the target; do not send elsewhere", target.pane));
+	}
+	let actual = app.session.pane(pane).ok_or("Целевая вкладка закрыта. Уточни адресата.")?;
+	if app.session.tab_of(pane).is_none_or(|at| app.session.tabs[at].id != target.tab)
+		|| crate::plugins::ops::agents::exited(actual)
+		|| target.session.as_ref().is_some_and(|id| pane_session_id(actual).as_ref() != Some(id))
+	{
+		return Err("Сессия изменилась. Уточни адресата.".into());
+	}
+	Ok(())
+}
+
+#[cfg(native)]
+pub(crate) fn check_voice_input(app: &mut Tern, pane: u64, text: &str) -> Result<(), String> {
+	if app.session.pane(pane).is_some_and(crate::session::Pane::is_agent) {
+		return Err("Send an agent prompt through cx.agents:ask, not raw terminal input".into());
+	}
+	if matches!(crate::program::Program::of_line(text.trim()), crate::program::Program::Omp | crate::program::Program::Antigravity) {
+		check_voice_target(app, pane)?;
+		bind_voice_target(app, pane);
+	}
+	Ok(())
+}
+
+pub(super) fn voice_context(app: &Tern) -> Json {
+	let Some(target) = &app.carly.voice_target else { return Json::Null };
+	let current = app.session.pane(target.pane);
+	json!({
+		"pane": lua_id(target.pane), "tab": lua_id(target.tab),
+		"available": current.is_some_and(|p| !crate::plugins::ops::agents::exited(p)
+			&& target.session.as_ref().is_none_or(|id| pane_session_id(p).as_ref() == Some(id))),
+		"agent": current.is_some_and(crate::session::Pane::is_agent),
+		"session_confirmed": target.session.is_some(),
+		"queued": current.is_some_and(|p| p.agent.prompt.is_some()),
+	})
 }
 
 /// Resolves an existing live agent pane matching `target_pane`,
@@ -1432,9 +1506,14 @@ pub fn find_matching_agent_pane(
 		pane.is_agent() && !crate::plugins::ops::agents::exited(pane)
 	};
 
-	if let Some(id) = target_pane
-		&& session.pane(id).is_some_and(is_live_agent)
-	{
+	if let Some(id) = target_pane {
+		let pane = session.pane(id).filter(|p| is_live_agent(p))?;
+		if let Some(sid) = target_session_id.filter(|sid| !sid.is_empty())
+			&& sid.parse::<u64>().ok() != Some(id)
+			&& pane_session_id(pane).is_none_or(|handle| handle != sid)
+		{
+			return None;
+		}
 		return Some(id);
 	}
 
@@ -1444,18 +1523,10 @@ pub fn find_matching_agent_pane(
 		{
 			return Some(id);
 		}
-		for pane in &session.panes {
-			if !is_live_agent(pane) {
-				continue;
-			}
-			if let Some(handle) = pane_session_id(pane)
-				&& (handle.eq_ignore_ascii_case(sid)
-					|| handle.ends_with(sid)
-					|| sid.ends_with(&handle))
-			{
-				return Some(pane.id);
-			}
-		}
+		let mut matches = session.panes.iter().filter(|p| is_live_agent(p))
+			.filter(|p| pane_session_id(p).as_deref() == Some(sid));
+		let id = matches.next()?.id;
+		return matches.next().is_none().then_some(id);
 	}
 
 	let label = target_label.trim().to_lowercase();
@@ -1468,67 +1539,31 @@ pub fn find_matching_agent_pane(
 		return Some(id);
 	}
 
-	let wants_omp = label.contains("астр") || label.contains("astra") || label.contains("omp");
-	let wants_agy = label.contains("неон")
-		|| label.contains("neon")
-		|| label.contains("agy")
-		|| label.contains("antigravity");
+	let (wants_omp, wants_agy) = aliases(&label);
 
-	// First pass: direct title/label/directory/command substring match.
-	for pane in &session.panes {
-		if !is_live_agent(pane) {
-			continue;
-		}
-		let pane_label = pane.label().to_lowercase();
-		let cmd = pane
-			.agent
-			.command
-			.as_deref()
-			.unwrap_or_default()
-			.to_lowercase();
-		let dir = pane.dir.path.to_string_lossy().to_lowercase();
-		if pane_label.contains(&label) || cmd.contains(&label) || dir.contains(&label) {
-			return Some(pane.id);
-		}
-	}
+	let mut matches = session.panes.iter().filter(|p| is_live_agent(p))
+		.filter(|p| matches_label(p, &label, wants_omp, wants_agy));
+	let id = matches.next()?.id;
+	matches.next().is_none().then_some(id)
+}
 
-	// Second pass: canonical Astra (OMP) / Neon (AGY) alias match.
-	if wants_omp || wants_agy {
-		for pane in &session.panes {
-			if !is_live_agent(pane) {
-				continue;
-			}
-			let cmd = pane
-				.agent
-				.command
-				.as_deref()
-				.unwrap_or_default()
-				.to_lowercase();
-			let running = pane
-				.commands
-				.running
-				.as_ref()
-				.map(|r| r.line.to_lowercase())
-				.unwrap_or_default();
-			let is_omp = cmd.contains("omp")
-				|| running.contains("omp")
-				|| matches!(
-					pane.session_handle(),
-					Some(crate::session::shell_events::SessionHandle::Omp(_))
-				);
-			let is_agy = cmd.contains("agy")
-				|| running.contains("agy")
-				|| matches!(
-					pane.session_handle(),
-					Some(crate::session::shell_events::SessionHandle::Acp(raw))
-						if raw.to_lowercase().contains("agy")
-				);
-			if (wants_omp && is_omp) || (wants_agy && is_agy) {
-				return Some(pane.id);
-			}
-		}
+fn aliases(label: &str) -> (bool, bool) {
+	(label.contains("астр") || label.contains("astra") || label == "omp",
+	 label.contains("неон") || label.contains("neon") || label == "agy" || label.contains("antigravity"))
+}
+
+fn matches_label(pane: &crate::session::Pane, label: &str, omp: bool, agy: bool) -> bool {
+	use crate::{program::Program, session::shell_events::SessionHandle};
+	let command = pane.agent.command.as_deref().unwrap_or_default();
+	let running = pane.commands.running.as_ref().map_or("", |r| r.line.as_str());
+	if omp || agy {
+		let kind = Program::of_line(if running.is_empty() { command } else { running });
+		return (omp && (kind == Program::Omp || matches!(pane.session_handle(), Some(SessionHandle::Omp(_)))))
+			|| (agy && (kind == Program::Antigravity || matches!(pane.session_handle(), Some(SessionHandle::Acp(s)) if s.starts_with("agy:"))));
 	}
-	None
+	pane.label().to_lowercase().contains(label)
+		|| command.to_lowercase().contains(label)
+		|| pane.dir.path.to_string_lossy().to_lowercase().contains(label)
 }
 
 fn pane_session_id(pane: &crate::session::Pane) -> Option<String> {
@@ -1554,12 +1589,52 @@ pub fn create_delegation(
 		return Err(String::from("goal: required"));
 	}
 
+	let voice = req.origin == "call";
+	let mut requested = req.target_pane;
+	if req.origin == "call" && let Some(target) = &app.carly.voice_target {
+		let id = requested.unwrap_or(target.pane);
+		check_voice_target(app, id)?;
+		requested = Some(id);
+	}
 	let matched_pane = find_matching_agent_pane(
 		&app.session,
-		req.target_pane,
+		requested,
 		req.target_session_id.as_deref(),
 		&target_label,
 	);
+	let label = target_label.to_lowercase();
+	let (omp, agy) = aliases(&label);
+	if voice && (omp || agy) && matched_pane.and_then(|id| app.session.pane(id))
+		.is_some_and(|p| !matches_label(p, &label, omp, agy))
+	{
+		return Err("В выбранной панели другой агент. Уточни адресата.".into());
+	}
+	if matched_pane.is_none() && (requested.is_some() || req.target_session_id.is_some()
+		|| (voice && req.prompt.is_some() && !req.spawn_if_missing)
+		|| (req.spawn_if_missing && app.session.panes.iter().any(|p|
+			p.is_agent() && !crate::plugins::ops::agents::exited(p) && matches_label(p, &label, omp, agy))))
+	{
+		return Err("Цель недоступна или неоднозначна. Уточни сессию, не создавай дубликат.".into());
+	}
+	// Repeated tool deliveries must not submit before checking the persisted task.
+	let turn = app.carly.brain.as_ref().map_or_default(Brain::turn);
+	if let Some(previous) = current(app).delegations().iter().find(|task| {
+		!task.state.is_terminal() && task.target_pane == matched_pane
+			&& task.target_label.eq_ignore_ascii_case(&target_label)
+			&& task.goal.eq_ignore_ascii_case(&goal)
+			&& (!voice || app.carly.voice_handoff == Some((turn, task.id)))
+	})
+	{
+		return Ok(CreateDelegationResult {
+			delegation: previous.clone(),
+			reused_existing_pane: matched_pane.is_some(),
+			reused_delegation: true,
+			spawned: false,
+			dispatched_prompt: false,
+			queued: matched_pane.and_then(|id| app.session.pane(id)).is_some_and(|p| p.agent.prompt.is_some()),
+			note: Some("Поручение уже принято".into()),
+		});
+	}
 	let mut target_pane = matched_pane;
 	let reused_existing_pane = matched_pane.is_some();
 	let mut spawned = false;
@@ -1576,7 +1651,13 @@ pub fn create_delegation(
 	if let Some(pane_id) = target_pane {
 		if let Some(prompt_text) = &prompt {
 			match crate::plugins::ops::agents::ask(app, pane_id, prompt_text, true) {
-				Ok(()) => dispatched_prompt = true,
+				Ok(()) => {
+					dispatched_prompt = true;
+					if voice {
+						bind_voice_target(app, pane_id);
+					}
+				},
+				Err(why) if voice => return Err(why),
 				Err(why) => {
 					note = Some(format!(
 						"Reused live pane {pane_id} without spawning duplicate; prompt not queued: {why}"
@@ -1619,55 +1700,44 @@ pub fn create_delegation(
 		},
 	};
 
-	// Avoid creating duplicate active delegations for the exact same target & goal.
-	let existing = current(app)
-		.find_active_delegation(target_pane, target_session_id.as_deref(), &target_label)
-		.filter(|item| item.goal.eq_ignore_ascii_case(&goal))
-		.cloned();
-	let (mut delegation, reused_delegation) = if let Some(mut prev) = existing {
-		prev.target_pane = target_pane.or(prev.target_pane);
-		if prev.target_session_id.is_none() {
-			prev.target_session_id = target_session_id;
-		}
-		if !req.done_criteria.trim().is_empty() {
-			prev.done_criteria = req.done_criteria.trim().to_owned();
-		}
-		prev.last_checked_at = Some(now);
-		(prev, true)
-	} else {
-		(
-			DelegationTask {
-				id: DelegationId::NEW,
-				target_session_id,
-				target_pane,
-				target_label,
-				goal,
-				done_criteria: req.done_criteria.trim().to_owned(),
-				created_at: now,
-				last_checked_at: Some(now),
-				state: DelegationState::Working,
-				last_notified_state: None,
-				verified: false,
-				summary: String::new(),
-				source_context,
-			},
-			false,
-		)
+	let mut delegation = DelegationTask {
+		id: DelegationId::NEW,
+		target_session_id,
+		target_pane,
+		target_label,
+		goal,
+		done_criteria: req.done_criteria.trim().to_owned(),
+		created_at: now,
+		last_checked_at: Some(now),
+		state: DelegationState::Working,
+		last_notified_state: None,
+		verified: false,
+		summary: String::new(),
+		source_context,
 	};
-
 	let id = store(app)
 		.upsert_delegation(delegation.clone())
 		.map_err(|why| why.to_string())?;
 	delegation.id = id;
+	if voice {
+		app.carly.voice_handoff = Some((turn, id));
+		if spawned && let Some(pane) = target_pane { bind_voice_target(app, pane); }
+	}
 	flush(app);
 	super::schedule(app);
 
+	let queued = dispatched_prompt && target_pane.and_then(|id| app.session.pane(id))
+		.is_some_and(|p| p.agent.prompt.is_some());
+	if queued {
+		note = Some("Queued, not delivered yet. Wait on this pane; never resubmit.".into());
+	}
 	Ok(CreateDelegationResult {
 		delegation,
 		reused_existing_pane,
-		reused_delegation,
+		reused_delegation: false,
 		spawned,
 		dispatched_prompt,
+		queued,
 		note,
 	})
 }
@@ -1766,9 +1836,7 @@ fn poll_delegation(app: &mut Tern, id: DelegationId) {
 		None => {
 			// If a previously attached pane disappeared before verification completed,
 			// surface Failed rather than silently hanging or faking Done.
-			if task.target_pane.is_some()
-				&& app.session.pane(task.target_pane.unwrap()).is_none()
-			{
+			if task.target_pane.is_some() {
 				Some((
 					DelegationState::Failed,
 					String::from("Целевая сессия закрылась до завершения проверки"),
@@ -1810,6 +1878,12 @@ fn observe_agent_pane(
 
 	if let Some(err) = &pane.error {
 		return Some((DelegationState::Failed, format!("Ошибка сессии: {err}"), false));
+	}
+	if let Some(err) = &pane.agent.error {
+		return Some((DelegationState::Failed, err.clone(), false));
+	}
+	if pane.agent.prompt.is_some() || pane.agent.pending {
+		return None;
 	}
 	if let Some(code) = pane.exited
 		&& code != 0
@@ -2142,6 +2216,33 @@ mod tests {
 		fire(&mut app, id, json!({"ev":"resume"}));
 		assert!(!store(&app).tasks().iter().any(|task| task.id == id));
 		assert!(!cancel(&mut app, TaskId(0)));
+	}
+
+	#[test]
+	fn voice_binds_the_created_astra_not_the_first_or_focused_one() {
+		let mut app = app();
+		app.session.new_agent(std::env::temp_dir(), "omp".into(), None);
+		let old = app.session.new_agent(std::env::temp_dir(), "omp".into(), None);
+		let new = app.session.new_agent(std::env::temp_dir(), "omp".into(), None);
+		assert!(check_voice_target(&mut app, old).is_err());
+		bind_voice_target(&mut app, new);
+		app.session.focus(old);
+		assert!(check_voice_target(&mut app, old).is_err());
+		assert_eq!(find_matching_agent_pane(&app.session, None, None, "Астра"), None);
+		let req = CreateDelegation {
+			origin: "call".into(), goal: "Какие лимиты?".into(), target_label: "Астра".into(),
+			prompt: Some("Какие лимиты?".into()), ..Default::default()
+		};
+		let first = create_delegation(&mut app, req.clone()).unwrap();
+		assert_eq!(first.delegation.target_pane, Some(new));
+		assert!(first.dispatched_prompt);
+		assert!(first.queued);
+		let repeat = create_delegation(&mut app, req.clone()).unwrap();
+		assert!(repeat.reused_delegation && !repeat.dispatched_prompt);
+		assert!(!app.session.pane(old).unwrap().agent.pending);
+		app.session.close_pane(new);
+		assert!(create_delegation(&mut app, req).is_err());
+		assert_eq!(find_matching_agent_pane(&app.session, Some(new), None, "Астра"), None);
 	}
 
 	#[test]

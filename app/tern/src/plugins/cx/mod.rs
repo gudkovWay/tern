@@ -359,6 +359,10 @@ impl UserData for Cx<'_> {
 		});
 		methods.add_method("run", |_, cx, (pane, text): (i64, String)| {
 			let mut app = borrow(&cx.app)?;
+			if cx.caller.voice() && text.ends_with('\r') {
+				crate::view::carly::tasks::check_voice_input(&mut app, app_id(pane), &text)
+					.map_err(mlua::Error::runtime)?;
+			}
 			let pane = app.session.pane_mut(app_id(pane)).ok_or_else(|| {
 				mlua::Error::runtime(
 					stencil_i18n::tr!("cli.plugins_cx_mod.no_program_runs_in_that_pane").into_owned(),

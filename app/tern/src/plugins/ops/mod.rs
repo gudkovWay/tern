@@ -80,6 +80,11 @@ impl Caller {
 		}
 	}
 
+	/// Only an interactive spoken turn may bind the next voice handoff.
+	pub const fn voice(&self) -> bool {
+		matches!(self, Self::Carly { origin: tern_carly::Origin::Voice, .. })
+	}
+
 	/// Who the Carly tasks it schedules say made them.
 	pub fn by(&self) -> tern_carly::By {
 		match self {

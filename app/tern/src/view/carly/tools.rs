@@ -302,7 +302,19 @@ fn build_registry() -> Vec<Builtin> {
 			},
 		},
 		Builtin {
-			run:  |app, call| send_input(app, &call.args),
+			run:  |app, call| {
+				#[cfg(native)]
+				if call.origin == tern_carly::Origin::Voice {
+					let id = match resolve(app, arg(call, "block").trim()) {
+						Ok(id) => id,
+						Err(answer) => return answer.into(),
+					};
+					if let Err(why) = super::tasks::check_voice_input(app, id, arg(call, "text")) {
+						return Answer::err(why).into();
+					}
+				}
+				send_input(app, &call.args)
+			},
 			tool: Tool {
 				name:        "send_input".into(),
 				label:       "Type".into(),
@@ -343,7 +355,15 @@ fn build_registry() -> Vec<Builtin> {
 			},
 		},
 		Builtin {
-			run:  |app, call| delegations(app, &call.args).into(),
+			run:  |app, call| {
+				if call.origin == tern_carly::Origin::Voice && call.args["operation"] == "create" {
+					let mut args = call.args.clone();
+					args["origin"] = json!("call");
+					delegations(app, &args).into()
+				} else {
+					delegations(app, &call.args).into()
+				}
+			},
 			tool: Tool {
 				name:        "delegations".into(),
 				label:       "Durable delegations".into(),
@@ -367,6 +387,7 @@ fn build_registry() -> Vec<Builtin> {
 						"target_label": { "type": "string", "description": "create: target agent name or alias (e.g. `Astra`, `AGY · G2`, `omp`)." },
 						"target_session_id": { "type": "string", "description": "create: optional ACP/OMP session id or handle." },
 						"target_pane": { "type": "integer", "minimum": 1, "description": "create: optional explicit target block id." },
+						"explicit_switch": { "type": "boolean", "description": "Only if the user explicitly requested a different agent and specified which one." },
 						"goal": { "type": "string", "description": "create: concise goal of the delegated task." },
 						"done_criteria": { "type": "string", "description": "create: verification condition that must pass before `done` is allowed." },
 						"prompt": { "type": "string", "description": "create: optional prompt to send to the matched live agent pane." },
@@ -825,6 +846,8 @@ impl From<Answer> for Outcome {
 
 /// Runs `call` in the window.
 pub fn run(app: &mut Tern, call: &Call) -> Outcome {
+	let tabs = app.session.tabs.len();
+	let previous = app.session.focus_id();
 	let outcome = BUILTINS
 		.iter()
 		.find(|builtin| builtin.tool.name == call.name)
@@ -832,6 +855,13 @@ pub fn run(app: &mut Tern, call: &Call) -> Outcome {
 			|| Answer::err(format!("Tern has no tool `{}`", call.name)).into(),
 			|builtin| (builtin.run)(app, call),
 		);
+	if call.origin == tern_carly::Origin::Voice
+		&& app.session.tabs.len() > tabs
+		&& let Some(pane) = app.session.focus_id()
+		&& Some(pane) != previous
+	{
+		super::tasks::bind_voice_target(app, pane);
+	}
 	app.render();
 	outcome
 }
@@ -1569,7 +1599,18 @@ fn delegations(app: &mut Tern, args: &Value) -> Answer {
 				.get("active_only")
 				.and_then(Value::as_bool)
 				.unwrap_or(false);
-			json_answer(json!({ "delegations": super::tasks::list_delegations(app, active_only) }))
+			#[cfg(target_os = "android")]
+			let output = if super::super::g2_audio::status().playback_allowed() {
+				"Android: private route or explicit speaker override; playback permitted"
+			} else {
+				"Android: text only, no confirmed private output"
+			};
+			#[cfg(not(target_os = "android"))]
+			let output = "window on computer, not a phone audio status";
+			json_answer(json!({
+				"delegations": super::tasks::list_delegations(app, active_only),
+				"voice_target": super::tasks::voice_context(app), "output": output
+			}))
 		},
 		"create" => {
 			let req = super::tasks::CreateDelegation {
@@ -1588,13 +1629,24 @@ fn delegations(app: &mut Tern, args: &Value) -> Answer {
 				source_pane:       args.get("source_pane").and_then(Value::as_u64),
 				origin:            str_opt("origin").unwrap_or_else(|| String::from("chat")),
 			};
+			let mut req = req;
+			if req.origin == "call" {
+				req.target_pane = req.target_pane.map(|id| ops::app_id(id.cast_signed()));
+				if args.get("explicit_switch").and_then(Value::as_bool) == Some(true) {
+					let Some(pane) = req.target_pane.filter(|id| app.session.pane(*id).is_some_and(crate::session::Pane::is_agent)) else {
+						return Answer::err("Explicit switch needs a live agent pane");
+					};
+					super::tasks::bind_voice_target(app, pane);
+				}
+			}
 			match super::tasks::create_delegation(app, req) {
 				Ok(res) => json_answer(json!({
 					"delegation": res.delegation,
 					"reused_existing_pane": res.reused_existing_pane,
 					"reused_delegation": res.reused_delegation,
 					"spawned": res.spawned,
-					"dispatched_prompt": res.dispatched_prompt,
+					"dispatched_prompt": res.dispatched_prompt && !res.queued,
+					"queued": res.queued,
 					"note": res.note,
 				})),
 				Err(why) => Answer::err(why),

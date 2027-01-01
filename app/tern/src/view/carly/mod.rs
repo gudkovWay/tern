@@ -130,6 +130,10 @@ pub struct Carly {
 	restore: Option<NodeId>,
 	/// The block the user was on when she opened.
 	target: Option<u64>,
+	/// A voice-created tab/agent belongs to the conversation, not the focus.
+	voice_target: Option<tasks::VoiceTarget>,
+	/// Retries of a tool within a turn are not new user requests.
+	voice_handoff: Option<(u64, tern_carly::DelegationId)>,
 	/// The source pane from the latest delegation alert, so opening Carly from
 	/// its notification jumps back to the originating pane.
 	last_alert_pane: Option<u64>,
@@ -1666,6 +1670,8 @@ pub fn new_conversation(app: &mut Tern) {
 		brain.new_conversation();
 	}
 	app.carly.turns.clear();
+	app.carly.voice_target = None;
+	app.carly.voice_handoff = None;
 	// A new conversation has nothing before it: history omp may still send
 	// for the old one is dropped.
 	app.carly.past = Past::Loaded;
@@ -1691,6 +1697,7 @@ pub fn poll(app: &mut Tern) {
 
 /// Applies agent traffic and due tasks without checking cross-domain waits.
 pub(super) fn poll_news(app: &mut Tern) {
+	tasks::observe_voice_target(app);
 	let now = Instant::now();
 	let Tern { carly, session, .. } = app;
 	let hosted = carly.brain.as_mut().and_then(Brain::host_mut);
@@ -1802,6 +1809,14 @@ fn apply(app: &mut Tern, event: Event) {
 				settle_task(app, id, &text, error);
 				finish_arrangement(app, origin);
 				return;
+			}
+			if origin == Origin::Voice && !app.carly.voice.on && app.carly.voice.phase.is_empty() {
+				let result = error.as_deref().unwrap_or(&text).trim();
+				if !result.is_empty() {
+					notify_task(app, result);
+					#[cfg(target_os = "android")]
+					super::g2::late_reply(app, result);
+				}
 			}
 			let asked = matches!(origin, Origin::User | Origin::Action);
 			if let Some(at) = settling(app, asked) {
@@ -1971,7 +1986,13 @@ fn run_call(app: &mut Tern, call: &Call) {
 /// Applies the voice's news.
 fn apply_voice(app: &mut Tern, voice: Voice) {
 	match voice {
-		Voice::Phase(phase) => app.carly.voice.phase = phase,
+		Voice::Phase(phase) => {
+			if phase == "connecting" {
+				app.carly.voice_target = None;
+				app.carly.voice_handoff = None;
+			}
+			app.carly.voice.phase = phase;
+		},
 		Voice::Levels(input, output) => {
 			// Speech's RMS sits around 0.01–0.2: a square root spreads it over
 			// the orb's range.

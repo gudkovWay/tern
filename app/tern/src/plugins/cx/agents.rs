@@ -294,6 +294,9 @@ impl UserData for AgentsCx<'_> {
 		methods.add_method("ask", |_, cx, (spec, text): (Value, String)| {
 			let mut app = borrow(&cx.app)?;
 			let id = resolve(&app, spec)?;
+			if cx.caller.voice() {
+				crate::view::carly::tasks::check_voice_target(&mut app, id).map_err(mlua::Error::runtime)?;
+			}
 			ops::ask(&mut app, id, &text, cx.caller.is_carly()).map_err(mlua::Error::runtime)
 		});
 		methods.add_method("interrupt", |_, cx, spec: Value| {
@@ -342,6 +345,9 @@ fn start_method<'a, M: UserDataMethods<AgentsCx<'a>>>(methods: &mut M) {
 		);
 		let id = ops::start(&mut app, cwd, command, prompt, placement, cx.caller.is_carly())
 			.map_err(mlua::Error::runtime)?;
+		if cx.caller.voice() {
+			crate::view::carly::tasks::bind_voice_target(&mut app, id);
+		}
 		Ok(lua_id(id))
 	});
 }

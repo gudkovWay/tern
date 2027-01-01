@@ -293,7 +293,7 @@ pub fn stage_into_existing_pane(
 				.into_owned(),
 		);
 	}
-	let delivery = ready_for(pane, prompt.as_deref(), !attachments.is_empty(), draft_only)?
+	let delivery = ready_for(pane, prompt.as_deref(), !attachments.is_empty(), draft_only, false)?
 		.ok_or_else(|| String::from("Поле ввода пока недоступно"))?;
 	if let Some(origin) = origin {
 		pane.agent.origin = Some(origin);
@@ -409,8 +409,8 @@ fn draft_event(surface: &Surface, node: &Node, features: stencil_term::surface::
 }
 
 /// Whether the program can accept this prompt (and optional attachments).
-fn ready(pane: &Pane, prompt: &str) -> Result<Option<Delivery>, String> {
-	ready_for(pane, Some(prompt), false, false)
+fn ready(pane: &Pane, prompt: &str, carly: bool) -> Result<Option<Delivery>, String> {
+	ready_for(pane, Some(prompt), false, false, carly)
 }
 
 /// Whether `pane` is ready for staged attachments and/or `prompt` under
@@ -420,7 +420,16 @@ fn ready_for(
 	prompt: Option<&str>,
 	has_attachments: bool,
 	draft_only: bool,
+	carly: bool,
 ) -> Result<Option<Delivery>, String> {
+	if carly {
+		if pane.agent.carly_session.as_ref().is_some_and(|expected| pane.session_handle() != Some(expected)) {
+			return Err("Carly: session changed before delivery".into());
+		}
+		if pane.working() {
+			return Ok(None);
+		}
+	}
 	if pane.hibernated || pane.waking || pane.handing_over() {
 		return Ok(None);
 	}
@@ -455,6 +464,7 @@ fn ready_for(
 		let need_sendable = !draft_only && features.send;
 		let target_ready = |node: &Node| {
 			matches!(node.kind(), Kind::Editor | Kind::Input)
+				&& (!carly || node.props().get("text").and_then(Json::as_str).is_none_or(str::is_empty))
 				&& node.props().get("readonly").and_then(Json::as_bool) != Some(true)
 				&& node.props().get("disabled").and_then(Json::as_bool) != Some(true)
 				&& (!need_sendable
@@ -529,7 +539,7 @@ pub fn poll(session: &mut Session) -> bool {
 		}
 		let draft_only = pane.agent.draft_only;
 		let has_attachments = !pane.agent.attachments.is_empty();
-		match ready_for(pane, pane.agent.prompt.as_deref(), has_attachments, draft_only) {
+		match ready_for(pane, pane.agent.prompt.as_deref(), has_attachments, draft_only, pane.agent.carly_turn) {
 			Ok(Some(delivery)) => {
 				let prompt = pane.agent.prompt.take();
 				let attachments = std::mem::take(&mut pane.agent.attachments);
@@ -559,6 +569,10 @@ pub fn poll(session: &mut Session) -> bool {
 /// A blank prompt, an agent gone, exited or failing, or one with a prompt
 /// pending.
 pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
+	submit_prompt(app, id, prompt, false)
+}
+
+fn submit_prompt(app: &mut Tern, id: u64, prompt: &str, carly: bool) -> Result<(), String> {
 	if prompt.trim().is_empty() {
 		return Err(
 			stencil_i18n::tr!("cli.plugins_ops_agents.agent_prompt_must_not_be_blank").into_owned(),
@@ -584,11 +598,15 @@ pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
 				.into_owned(),
 		);
 	}
-	if let Some(delivery) = ready(pane, prompt)? {
+	pane.agent.carly_session = None;
+	if let Some(delivery) = ready(pane, prompt, carly)? {
 		type_prompt(pane, prompt, delivery);
 	} else {
 		pane.agent.prompt = Some(prompt.to_owned());
 		pane.agent.pending = true;
+		if carly {
+			pane.agent.carly_session = pane.session_handle().cloned();
+		}
 		app.session.wake_pane(id);
 	}
 	Ok(())
@@ -601,7 +619,7 @@ pub fn submit(app: &mut Tern, id: u64, prompt: &str) -> Result<(), String> {
 ///
 /// As [`submit`].
 pub fn ask(app: &mut Tern, id: u64, prompt: &str, carly: bool) -> Result<(), String> {
-	submit(app, id, prompt)?;
+	submit_prompt(app, id, prompt, carly)?;
 	if carly && let Some(pane) = app.session.pane_mut(id) {
 		pane.agent.carly_turn = true;
 	}

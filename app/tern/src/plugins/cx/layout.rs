@@ -31,6 +31,9 @@ pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 			app.session.switch_host(host);
 		}
 		let pane = app.session.new_tab_with(launch);
+		if cx.caller.voice() && let Some(id) = pane {
+			crate::view::carly::tasks::bind_voice_target(&mut app, id);
+		}
 		if !reveal {
 			shown.restore(&mut app.session);
 		}

@@ -196,6 +196,18 @@ pub(super) fn sync_voice(app: &mut Tern, live: bool) {
 }
 
 #[cfg(target_os = "android")]
+pub(super) fn late_reply(app: &mut Tern, result: &str) {
+	if app.session.settings.carly.g2_lens
+		&& let Some(driver) = &mut app.g2.driver
+		&& driver.started.is_none()
+	{
+		driver.reading = Some(Reading::new(result));
+		driver.reply = result.to_owned();
+		driver.notice = "Carly · ответ после звонка".into();
+	}
+}
+
+#[cfg(target_os = "android")]
 pub(super) fn draft_ready(app: &mut Tern, capture: u64) {
 	if let Some((id, target, _)) = super::phone_voice::lens_status(app)
 		&& id == capture
