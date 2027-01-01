@@ -422,6 +422,18 @@ mod tests {
 		}
 		assert!(samples.chunks_exact(2).any(|s| i16::from_le_bytes([s[0],s[1]]).unsigned_abs() > 200));
 		worker.send(Request::VoiceStop);
+		let call = 'archive: loop {
+			for reply in worker.take() {
+				if let Reply::Events { mut replays, .. } = reply && let Some(call) = replays.pop() {
+					break 'archive call;
+				}
+			}
+			assert!(Instant::now() < deadline, "no call archive on hangup");
+			std::thread::sleep(Duration::from_millis(20));
+		};
+		assert!(call.phone);
+		assert!(call.events.len() >= 3);
+		assert_eq!(tern_carly::replay::Replay::recent(&path.join("voice-replay")).unwrap(), [call]);
 	}
 
 	#[test]
