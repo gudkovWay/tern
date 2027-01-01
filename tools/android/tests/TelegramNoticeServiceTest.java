@@ -273,7 +273,27 @@ public final class TelegramNoticeServiceTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static void migratePairedRelay() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("tern-relay-");
+        java.io.File primary = dir.resolve("g2-widget-relay.json").toFile();
+        java.io.File legacy = dir.resolve("legacy.json").toFile();
+        try {
+            java.nio.file.Files.write(legacy.toPath(),
+                    "{\"url\":\"https://relay.example/push\",\"token\":\"test\"}".getBytes("UTF-8"));
+            require(TelegramNoticeService.migrateRelayConfig(dir.toFile(), primary, legacy) != null,
+                    "import paired relay");
+            require(primary.exists() && !legacy.exists(), "consume external handoff");
+            require("test".equals(TelegramNoticeService.migrateRelayConfig(dir.toFile(), primary, legacy).token),
+                    "preserve private relay across restart");
+        } finally {
+            primary.delete();
+            legacy.delete();
+            java.nio.file.Files.delete(dir);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        migratePairedRelay();
         deliveryFilterRussianAndEnglish();
         messagingStyleAndJsonSchema();
         mirrorLifecycleAndRemovalSync();

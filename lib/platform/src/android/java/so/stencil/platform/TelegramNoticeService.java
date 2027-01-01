@@ -62,7 +62,7 @@ public final class TelegramNoticeService extends NotificationListenerService {
     static final int MAX_PREVIEW_CHARS = 160;
     static final String APP_AYUGRAM = "ayugram";
     static final String APP_OZON = "ozon";
-    static final String APP_YANDEX = "yandex_go";
+    static final String APP_YANDEX = "yandex";
     static final int MAX_WIDGET_PAYLOAD_BYTES = 28 * 1024;
     static final long[] RELAY_RETRY_DELAYS_MS = {1000L, 4000L, 12000L};
     static final int RELAY_PUSH_OK = 0;
@@ -1028,6 +1028,8 @@ public final class TelegramNoticeService extends NotificationListenerService {
             for (Notice n : NOTICES) {
                 int msgCount = Math.max(1, n.messages.size());
                 String normApp = normalizeAppId(n.app);
+                // The deployed Widget relay uses yandex_go, the app and G2 HUD use yandex.
+                if (APP_YANDEX.equals(normApp)) normApp = "yandex_go";
                 StringBuilder item = new StringBuilder();
                 if (countIncluded > 0) item.append(',');
                 item.append("{\"app\":").append(CarlyCallAudio.quoteJson(normApp))
@@ -1166,7 +1168,26 @@ public final class TelegramNoticeService extends NotificationListenerService {
         File privateFile = privateDir != null ? new File(privateDir, RELAY_CONFIG_NAME) : null;
         File extDir = context.getExternalFilesDir(null);
         File legacyFile = extDir != null ? new File(extDir, RELAY_CONFIG_NAME) : null;
-        return loadRelayConfigFromFiles(privateFile, legacyFile);
+        return migrateRelayConfig(privateDir, privateFile, legacyFile);
+    }
+
+    // Consume the existing paired-host handoff once, keeping subsequent reads private.
+    static synchronized RelayConfig migrateRelayConfig(File dir, File primary, File legacy) {
+        RelayConfig current = readRelayConfigFile(primary);
+        if (current != null) return current;
+        RelayConfig incoming = readRelayConfigFile(legacy);
+        if (incoming == null || !saveWidgetRelayConfigToDir(dir, incoming.url, incoming.token)) {
+            return null;
+        }
+        legacy.delete();
+        if (active && lastAppContext != null) {
+            scheduleWidgetRelayPushImmediate(lastAppContext);
+        }
+        return incoming;
+    }
+
+    static long relaySuccessMs() {
+        return active && !relayDirty ? lastRelaySuccessMs : 0L;
     }
 
     /**
@@ -1187,7 +1208,8 @@ public final class TelegramNoticeService extends NotificationListenerService {
     }
 
     /** Removes provisioned relay config from app-private storage (and any legacy copy). */
-    static boolean clearWidgetRelayConfig(Context context) {
+    static synchronized boolean clearWidgetRelayConfig(Context context) {
+        lastRelaySuccessMs = 0;
         if (context == null) return false;
         boolean ok = true;
         File privateDir = context.getFilesDir();
@@ -1227,6 +1249,7 @@ public final class TelegramNoticeService extends NotificationListenerService {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(cfg.url).openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(4000);
