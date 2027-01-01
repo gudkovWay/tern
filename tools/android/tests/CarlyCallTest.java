@@ -207,9 +207,11 @@ public final class CarlyCallTest {
         now[0] += 1500L; // dropped within 2 s window
         cooldown.onDeviceChanged(false, 1);
         require(cooldown.isInCooldown(42), "BT device in 3 s cooldown after rapid drop");
+        require(cooldown.retryDelayMs(42) == 3000, "retry scheduled even without another device event");
         require(!cooldown.isInCooldown(99), "other device not affected by cooldown");
         now[0] += 2999L;
         require(cooldown.isInCooldown(42), "cooldown active at 2999 ms");
+        require(cooldown.retryDelayMs(42) == 1, "new callback must not restart the cooldown");
         now[0] += 1L;
         require(!cooldown.isInCooldown(42), "cooldown expires after 3000 ms");
 

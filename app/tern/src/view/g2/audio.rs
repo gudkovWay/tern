@@ -11,6 +11,8 @@ pub const CHANNELS: usize = 1;
 pub const FRAME_SAMPLES: usize = 960;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
 const MAX_OPUS_BYTES: usize = 1_275;
+// RFC 6716: one RTP payload may contain several frames, up to 120 ms.
+const MAX_DECODED_SAMPLES: usize = FRAME_SAMPLES * 6;
 /// Keep at most 120 ms of unencoded PCM if capture bursts ahead.
 const MAX_PENDING_BYTES: usize = FRAME_BYTES * 6;
 
@@ -188,7 +190,7 @@ pub struct OpusCodec {
 	decoder: OpusDecoder,
 	pending: Vec<u8>,
 	pcm_in:  [f32; FRAME_SAMPLES],
-	pcm_out: [f32; FRAME_SAMPLES],
+	pcm_out: Box<[f32]>,
 	packet:  [u8; MAX_OPUS_BYTES],
 }
 
@@ -204,7 +206,7 @@ impl OpusCodec {
 			decoder,
 			pending: Vec::with_capacity(FRAME_BYTES * 2),
 			pcm_in: [0.0; FRAME_SAMPLES],
-			pcm_out: [0.0; FRAME_SAMPLES],
+			pcm_out: vec![0.0; MAX_DECODED_SAMPLES].into_boxed_slice(),
 			packet: [0u8; MAX_OPUS_BYTES],
 		})
 	}
@@ -251,24 +253,21 @@ impl OpusCodec {
 		out
 	}
 
-	/// Decodes one 20 ms raw Opus packet into 1920 bytes of mono 48 kHz PCM16LE.
-	pub fn decode_opus(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-		if packet.is_empty() || packet.len() > MAX_OPUS_BYTES {
-			return None;
+	/// Append only decoded samples, not the capacity of the receive buffer.
+	pub fn decode_into(&mut self, packet: &[u8], pcm: &mut Vec<u8>) -> Result<usize, &'static str> {
+		if packet.len() < 2 || packet.len() > MAX_OPUS_BYTES {
+			return Err("invalid Opus payload size");
 		}
-		let samples = self
-			.decoder
-			.decode(packet, FRAME_SAMPLES, &mut self.pcm_out)
-			.ok()?;
+		let samples = self.decoder.decode(packet, MAX_DECODED_SAMPLES, &mut self.pcm_out)?;
 		if samples == 0 || samples > self.pcm_out.len() {
-			return None;
+			return Err("invalid Opus duration");
 		}
-		let mut pcm = Vec::with_capacity(samples * 2);
+		pcm.reserve(samples * 2);
 		for &sample in &self.pcm_out[..samples] {
 			let clamped = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
 			pcm.extend_from_slice(&clamped.to_le_bytes());
 		}
-		Some(pcm)
+		Ok(samples)
 	}
 }
 
@@ -346,7 +345,8 @@ mod tests {
 		let packets = codec.encode_pcm(&pcm[1000..]);
 		assert_eq!(packets.len(), 2);
 		for packet in &packets {
-			let decoded = codec.decode_opus(packet).expect("decodes opus");
+			let mut decoded = Vec::new();
+			assert_eq!(codec.decode_into(packet, &mut decoded).unwrap(), FRAME_SAMPLES);
 			assert_eq!(decoded.len(), FRAME_BYTES);
 			let energy: f64 = decoded
 				.chunks_exact(2)
@@ -355,6 +355,6 @@ mod tests {
 			assert!(energy > 0.0);
 		}
 		// Oversized packets must be rejected before touching the decoder.
-		assert!(codec.decode_opus(&[0u8; MAX_OPUS_BYTES + 1]).is_none());
+		assert!(codec.decode_into(&[0u8; MAX_OPUS_BYTES + 1], &mut Vec::new()).is_err());
 	}
 }

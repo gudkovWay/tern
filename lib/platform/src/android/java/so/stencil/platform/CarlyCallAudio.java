@@ -337,12 +337,17 @@ final class CarlyCallAudio {
             }
         }
 
-        synchronized boolean isInCooldown(int deviceId) {
+        synchronized long retryDelayMs(int deviceId) {
             Long until = cooldownUntil.get(deviceId);
-            if (until == null) return false;
-            if (clock.nowMs() < until) return true;
+            if (until == null) return 0L;
+            long remaining = until - clock.nowMs();
+            if (remaining > 0L) return remaining;
             cooldownUntil.remove(deviceId);
-            return false;
+            return 0L;
+        }
+
+        boolean isInCooldown(int deviceId) {
+            return retryDelayMs(deviceId) > 0L;
         }
 
         synchronized void clear() {
@@ -397,6 +402,9 @@ final class CarlyCallAudio {
     private final PlaybackBuffer playback =
             new PlaybackBuffer(MAX_PLAYBACK_FRAMES, SystemClock::elapsedRealtime);
     private final RouteCooldown routeCooldown = new RouteCooldown(SystemClock::elapsedRealtime);
+    private final Runnable retryRoute = this::updateRoute;
+    private int pendingDevice = -1;
+    private long pendingUntil;
     private final Object trackLock = new Object();
 
     private AudioFocusRequest focus;
@@ -548,6 +556,7 @@ final class CarlyCallAudio {
                 if (closed) return;
                 boolean nowHeadset = device != null && personal(device.getType());
                 routeCooldown.onDeviceChanged(nowHeadset, device != null ? device.getId() : -1);
+                pendingDevice = -1;
                 setHeadset(nowHeadset);
                 if (!nowHeadset) {
                     // Check if another headset is available; if not, stay cleanly on earpiece/speaker.
@@ -620,13 +629,14 @@ final class CarlyCallAudio {
         if (Build.VERSION.SDK_INT >= 31 && manager != null) {
             try {
                 AudioDeviceInfo comm = manager.getCommunicationDevice();
-                if (comm != null && !personal(comm.getType())) {
-                    return false;
-                }
+                if (comm == null || !personal(comm.getType())) return false;
             } catch (RuntimeException ignored) {
+                return false;
             }
         }
-        if (t != null) {
+        // A stopped track can still report the previous output. Validate the
+        // communication device before play(), the actual track before each write.
+        if (t != null && t.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
             try {
                 if (Build.VERSION.SDK_INT >= 36) {
                     List<AudioDeviceInfo> routed = t.getRoutedDevices();
@@ -640,10 +650,9 @@ final class CarlyCallAudio {
                     }
                 }
                 AudioDeviceInfo single = t.getRoutedDevice();
-                if (single != null) {
-                    return personal(single.getType());
-                }
+                return single != null && personal(single.getType());
             } catch (RuntimeException | NoSuchMethodError ignored) {
+                return false;
             }
         }
         return headset;
@@ -659,14 +668,18 @@ final class CarlyCallAudio {
     }
 
     private void updateRouteApi31() {
+        main.removeCallbacks(retryRoute);
         try {
             AudioDeviceInfo current = manager.getCommunicationDevice();
             List<AudioDeviceInfo> available = manager.getAvailableCommunicationDevices();
             AudioDeviceInfo preferred = null;
             int bestPriority = 0;
+            long retryIn = Long.MAX_VALUE;
             for (AudioDeviceInfo device : available) {
                 if (!device.isSink() || !personal(device.getType())) continue;
-                if (isBluetooth(device.getType()) && routeCooldown.isInCooldown(device.getId())) {
+                long delay = routeCooldown.retryDelayMs(device.getId());
+                if (delay > 0L) {
+                    retryIn = Math.min(retryIn, delay);
                     continue;
                 }
                 if (current != null && device.getId() == current.getId()) {
@@ -680,19 +693,30 @@ final class CarlyCallAudio {
                 }
             }
             if (preferred != null) {
-                if (current == null || current.getId() != preferred.getId()) {
-                    if (manager.setCommunicationDevice(preferred)) {
-                        routeCooldown.noteSet(preferred.getId(), preferred.getType());
-                        pinnedPersonal = true;
-                        setHeadset(true);
-                        return;
-                    }
-                } else {
-                    pinnedPersonal = true;
+                if (current != null && current.getId() == preferred.getId()) {
+                    pendingDevice = -1;
                     setHeadset(true);
                     return;
                 }
+                setHeadset(false);
+                long now = SystemClock.elapsedRealtime();
+                if (pendingDevice == preferred.getId() && now < pendingUntil) {
+                    main.postDelayed(retryRoute, Math.min(500L, pendingUntil - now));
+                    return;
+                }
+                if (pendingDevice != preferred.getId() && manager.setCommunicationDevice(preferred)) {
+                    routeCooldown.noteSet(preferred.getId(), preferred.getType());
+                    pinnedPersonal = true;
+                    pendingDevice = preferred.getId();
+                    pendingUntil = now + 30_000L;
+                    // Acceptance is asynchronous. Only the callback or a read-back grants playback.
+                    main.postDelayed(retryRoute, 250L);
+                    return;
+                }
+            } else if (retryIn != Long.MAX_VALUE) {
+                main.postDelayed(retryRoute, retryIn);
             }
+            pendingDevice = -1;
             if (pinnedPersonal) {
                 pinnedPersonal = false;
                 manager.clearCommunicationDevice();
@@ -871,6 +895,8 @@ final class CarlyCallAudio {
         }
         boolean speakingNotified = false;
         boolean trackPlaying = false;
+        long writtenBytes = 0;
+        long playStarts = 0;
         try {
             while (!closed) {
                 if (playback.consumeFlush()) {
@@ -936,6 +962,7 @@ final class CarlyCallAudio {
                         if (headset && !speakerOverride) {
                             headset = false;
                             headsetDropped = true;
+                            main.postDelayed(retryRoute, 500L);
                         }
                         if (speakingNotified) {
                             speakingNotified = false;
@@ -947,7 +974,14 @@ final class CarlyCallAudio {
                     if (!trackPlaying) {
                         localTrack.play();
                         trackPlaying = true;
-                        // Re-verify actual AudioFlinger routed devices immediately after play().
+                        playStarts++;
+                        // Some devices publish the route a few callbacks after play().
+                        // Do not submit any PCM until AudioFlinger confirms a private sink.
+                        for (int retry = 0; retry < 20 && !closed && headset
+                                && item.generation == playback.generation()
+                                && !verifyTrackRoutePrivate(localTrack); retry++) {
+                            Thread.sleep(5L);
+                        }
                         if (!verifyTrackRoutePrivate(localTrack)) {
                             pauseAndFlushTrack(localTrack);
                             trackPlaying = false;
@@ -955,6 +989,7 @@ final class CarlyCallAudio {
                             if (headset && !speakerOverride) {
                                 headset = false;
                                 headsetDropped = true;
+                                main.postDelayed(retryRoute, 500L);
                             }
                             speakingNotified = false;
                             StencilActivity.wakeCarlyCall();
@@ -972,6 +1007,7 @@ final class CarlyCallAudio {
                             if (headset && !speakerOverride) {
                                 headset = false;
                                 headsetDropped = true;
+                                main.postDelayed(retryRoute, 500L);
                             }
                             speakingNotified = false;
                             StencilActivity.wakeCarlyCall();
@@ -1000,6 +1036,7 @@ final class CarlyCallAudio {
                         }
                         stallWaits = 0;
                         offset += wrote;
+                        writtenBytes += wrote;
                     }
                 } catch (IllegalStateException ignored) {
                     // Concurrent reroute or close can interrupt an in-flight write.
@@ -1011,6 +1048,10 @@ final class CarlyCallAudio {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
+            try {
+                android.util.Log.i("CarlyAudio", "starts=" + playStarts + " bytes=" + writtenBytes
+                        + " playbackHead=" + (localTrack == null ? -1 : localTrack.getPlaybackHeadPosition()));
+            } catch (RuntimeException ignored) {}
             synchronized (trackLock) {
                 if (track == localTrack) track = null;
             }
@@ -1047,6 +1088,7 @@ final class CarlyCallAudio {
 
     void close() {
         closed = true;
+        main.removeCallbacks(retryRoute);
         playback.close();
         Thread t = playbackThread;
         playbackThread = null;

@@ -43,6 +43,10 @@ struct Call {
 	playback_flushed:  bool,
 	private_audio_was: bool,
 	codec:             OpusCodec,
+	playback:          Vec<u8>,
+	received:          u64,
+	blocked:           u64,
+	decode_errors:     u64,
 	phase:             String,
 }
 
@@ -978,6 +982,7 @@ impl Driver {
 		let mut voice_started = false;
 		let mut voice_started_at = None;
 		if held && let Some(link) = &self.link {
+			tracing::info!(epoch = status.epoch, session_id = link.prompt_ticket(), "Carly phone call");
 			link.voice_start(&app.session.settings.carly.voice);
 			voice_started = true;
 			voice_started_at = Some(Instant::now());
@@ -994,6 +999,10 @@ impl Driver {
 			playback_flushed: !private_ok,
 			private_audio_was: private_ok,
 			codec,
+			playback: Vec::new(),
+			received: 0,
+			blocked: 0,
+			decode_errors: 0,
 			phase: String::from("connecting"),
 		});
 		self.phone.audio = status;
@@ -1406,6 +1415,10 @@ impl Driver {
 			any = true;
 			match event {
 				VoiceBridgeEvent::Phase(phase) => {
+					if phase == "interrupted" {
+						audio::flush();
+						while link.take_voice_opus().is_some() {}
+					}
 					if let Some(call) = &mut self.phone.call {
 						call.phase = phase;
 						call.phase_received = true;
@@ -1459,7 +1472,12 @@ impl Driver {
 		//    speaker override) is active! On drop, immediately flush and drain.
 		let allow_playback = self.phone.audio.playback_allowed();
 		if !allow_playback {
-			while link.take_voice_opus().is_some() {}
+			while link.take_voice_opus().is_some() {
+				call.blocked += 1;
+				if call.blocked.is_power_of_two() {
+					tracing::info!(epoch = call.epoch, blocked = call.blocked, "Carly audio: no private route");
+				}
+			}
 			if !call.playback_flushed {
 				audio::flush();
 				call.playback_flushed = true;
@@ -1468,14 +1486,26 @@ impl Driver {
 		}
 		call.playback_flushed = false;
 
-		let mut batch = Vec::new();
+		let batch = &mut call.playback;
 		while let Some(packet) = link.take_voice_opus() {
-			if let Some(pcm) = call.codec.decode_opus(&packet) {
-				batch.extend_from_slice(&pcm);
+			call.received += 1;
+			match call.codec.decode_into(&packet, batch) {
+				Ok(samples) if call.received.is_power_of_two() => {
+					tracing::info!(epoch = call.epoch, packets = call.received, samples, "Carly audio decoded");
+				},
+				Ok(_) => {},
+				Err(reason) => {
+					call.decode_errors += 1;
+					if call.decode_errors.is_power_of_two() {
+						tracing::warn!(epoch = call.epoch, errors = call.decode_errors, reason, "Carly Opus rejected");
+					}
+				},
 			}
 		}
 		if !batch.is_empty() {
-			audio::write_playback(&batch);
+			audio::write_playback(batch);
+			batch.fill(0);
+			batch.clear();
 		}
 	}
 
@@ -1536,6 +1566,7 @@ impl Driver {
 		};
 
 		if !call.voice_started {
+			tracing::info!(epoch = call.epoch, session_id = link.prompt_ticket(), "Carly phone call");
 			link.voice_start(&app.session.settings.carly.voice);
 			call.voice_started = true;
 			call.voice_started_at = Some(Instant::now());
