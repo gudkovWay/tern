@@ -9,7 +9,7 @@ import {
    encodeGrayscalePng, HUD_HEIGHT, HUD_WIDTH, packGray4, TILE_GRID,
 } from './canvas_hud';
 import {
-   ACTIVE_POLL_MS, layout, resolveScreen, type Device, type DeviceKind, type Lens, type LensAction,
+   layout, resolveScreen, type Device, type DeviceKind, type Lens, type LensAction,
    type Page, type PageLayout, type Topology,
 } from './lens';
 import type { Frame, InputSource, Wear } from './protocol';
@@ -651,15 +651,10 @@ export function observe(
    ));
 
    const offStatus = bridge.onDeviceStatusChanged(status => {
-      const dev = device(status);
-      const wasIdle = lens.pollIntervalMs() > ACTIVE_POLL_MS;
-      lens.changed(dev);
-      if (dev.wear === 'worn' && wasIdle && !appBackground && !hidden) {
-         lens.tick();
-         schedule(true);
-      } else {
-         schedule();
-      }
+      // A callback is already a new sample. Re-reading getDeviceInfo here
+      // could replace it with the cached pre-wake status before BLE startup.
+      lens.changed(device(status));
+      schedule();
    });
 
    const onVisibility = () => {

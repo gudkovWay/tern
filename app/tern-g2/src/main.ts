@@ -41,7 +41,7 @@ const messages = {
 
 const wearLabels: Record<Wear, readonly [string, string]> = {
    worn: ['Надеты', 'Worn'],
-   off: ['Сняты', 'Not worn'],
+   off: ['Нет сигнала ношения', 'Wear not detected'],
    case: ['В футляре', 'In case'],
    charging: ['Заряжаются', 'Charging'],
    unknown: ['Неизвестно', 'Unknown'],
@@ -55,6 +55,7 @@ let pairMsg: keyof typeof messages = 'waiting';
 let pairKind = '';
 let lastStatus: Status = { wear: 'unknown', ready: false, seen: 0, battery: null, ring: false };
 let lastFresh = false;
+let lastConnected = false;
 let lastFrame: Frame | null = null;
 
 function t(pairText: readonly [string, string]): string {
@@ -78,7 +79,7 @@ function renderMirror(frame: Frame | null) {
 
 function renderLive() {
    if (!paired) return;
-   const live = lastStatus.ready && lastFresh;
+   const live = lastStatus.ready && lastFresh && lastStatus.seen > 0 && lastFrame?.mode !== 'idle';
    const stateKind = live ? 'live' : lastStatus.ready ? 'warn' : '';
    liveDot.dataset.kind = stateKind;
    liveStatus.dataset.kind = stateKind;
@@ -90,10 +91,10 @@ function renderLive() {
 
    const wearText = t(wearLabels[lastStatus.wear]);
    hwGlasses.textContent = lastStatus.battery !== null ? `${wearText} · ${lastStatus.battery}%` : wearText;
-   hwLink.textContent = lastFresh
+   hwLink.textContent = lastConnected
       ? (english ? 'Connected' : 'Подключено')
       : (english ? 'Open Tern on phone' : 'Откройте Tern');
-   hwLink.dataset.kind = lastFresh ? 'live' : 'warn';
+   hwLink.dataset.kind = lastConnected ? 'live' : 'warn';
    ringPill.hidden = !lastStatus.ring;
    renderMirror(lastFrame);
 }
@@ -133,7 +134,8 @@ async function start() {
    const bridge = await waitForEvenAppBridge();
    const preview = location.origin === 'http://127.0.0.1:47621';
 
-   function report(status: Status, fresh: boolean, frame: Frame | null) {
+   function report(status: Status, fresh: boolean, frame: Frame | null, connected: boolean) {
+      lastConnected = connected;
       lastStatus = status;
       lastFresh = fresh;
       lastFrame = frame;
@@ -181,6 +183,7 @@ async function start() {
       pairCard.hidden = true;
       liveView.hidden = false;
       lastFresh = false;
+      lastConnected = false;
       lastFrame = null;
       renderLive();
       lens.connect(companion(token, preview ? undefined : manifest.version));

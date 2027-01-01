@@ -60,7 +60,7 @@ function fixture(initialFrame: Frame = homeFrame) {
    const requests: Status[] = [];
    const gestures: [number, Gesture, InputSource, number | null, GestureMeta | undefined][] = [];
    const events: string[] = [];
-   const reports: { status: Status; fresh: boolean; frame: Frame | null }[] = [];
+   const reports: { status: Status; fresh: boolean; frame: Frame | null; connected: boolean }[] = [];
    const page: Page = {
       async snapshot() { return worn; },
       async start() { events.push('start'); return true; },
@@ -77,7 +77,7 @@ function fixture(initialFrame: Frame = homeFrame) {
    const lens = new Lens(
       page,
       () => events.push('expired'),
-      (status, fresh, frame) => reports.push({ status, fresh, frame }),
+      (status, fresh, frame, connected) => reports.push({ status, fresh, frame, connected }),
       () => time,
    );
    async function tick() {
@@ -154,6 +154,70 @@ test('no content or gestures until startup is acknowledged; transient startup fa
    expect(f.events).toEqual(['refused', 'started']);
    expect(f.writes).toEqual([homeFrame]);
    expect(f.lens.stateFlags().mounted).toBe(true);
+});
+
+test('connected G2 with SDK-default false mounts only a blank page and reports the phone independently', async () => {
+   const f = fixture();
+   const starts: (Frame | null | undefined)[] = [];
+   f.page.start = async frame => { starts.push(frame); return true; };
+   const status = new DeviceStatus({ sn: 'g2', connectType: DeviceConnectType.Connected, batteryLevel: 100 });
+   f.page.snapshot = async () => ({ ...worn, wear: wear(status) });
+   await f.open();
+   expect(starts).toEqual([null]);
+   expect(f.reports.at(-1)).toMatchObject({ connected: true, fresh: false, frame: null, status: { ready: false, seen: 0 } });
+   await f.lens.input('select', 'glasses_r');
+   expect(f.gestures).toEqual([]);
+   expect(f.writes).toEqual([]);
+   f.link.frame = async () => { throw new Error('offline'); };
+   await f.tick();
+   expect(f.reports.at(-1)?.connected).toBe(false);
+});
+
+test('a wear event during initial identity lookup wins only for the same connected G2', async () => {
+   for (const [sn, initialWear, active] of [
+      ['g2', 'off', true], ['ring', 'off', false], ['g2', 'case', false], ['g2', 'charging', false],
+   ] as const) {
+      const f = fixture();
+      const initial = Promise.withResolvers<Device>();
+      f.page.snapshot = () => initial.promise;
+      f.lens.connect(f.link);
+      f.lens.changed({ ...worn, sn });
+      expect(f.events).toEqual([]);
+      initial.resolve({ ...worn, wear: initialWear });
+      await settle();
+      expect(f.writes).toEqual(active ? [homeFrame] : []);
+      if (initialWear !== 'off') expect(f.events).toEqual([]);
+   }
+});
+
+test('a wake callback does not immediately read an old snapshot; removal clears and disables input', async () => {
+   const f = fixture();
+   let snapshots = 0;
+   f.page.snapshot = async () => { snapshots++; return { ...worn, wear: 'off' }; };
+   let change!: (status: DeviceStatus) => void;
+   const stop = observe({
+      onEvenHubEvent() { return () => {}; },
+      onDeviceStatusChanged(cb) { change = cb; return () => {}; },
+   }, f.lens, new EventTarget(), new EventTarget());
+   try {
+      await f.open();
+      const before = snapshots;
+      const notify = (isWearing: boolean) => change(new DeviceStatus({
+         sn: 'g2', connectType: DeviceConnectType.Connected, batteryLevel: 100, isWearing,
+      }));
+      notify(true);
+      await settle();
+      expect(snapshots).toBe(before);
+      expect(f.writes).toEqual([homeFrame]);
+      notify(false);
+      await settle();
+      expect(f.writes).toEqual([homeFrame, null]);
+      await f.lens.input('select', 'glasses_r');
+      expect(f.gestures).toEqual([]);
+      expect(f.reports.at(-1)?.status.ready).toBe(false);
+   } finally {
+      stop();
+   }
 });
 
 test('R1 ring DeviceStatus before initial getDeviceInfo() never cancels snapshot or corrupts G2 wear', async () => {

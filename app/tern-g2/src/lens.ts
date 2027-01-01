@@ -807,6 +807,8 @@ export class Lens {
    private glassesSn = '';
    private ringSn = '';
    private sample = 0;
+   private firstEvent: Device | null = null;
+   private bridgeAckAt = -Infinity;
    private wear: Wear = 'unknown';
    private battery: number | null = null;
    private ring = false;
@@ -847,7 +849,7 @@ export class Lens {
    constructor(
       private page: Page,
       private expired: () => void,
-      private report: (status: Status, fresh: boolean, frame: Frame | null) => void,
+      private report: (status: Status, fresh: boolean, frame: Frame | null, connected: boolean) => void,
       private now = Date.now,
       options: LensOptions = {},
    ) {
@@ -976,6 +978,7 @@ export class Lens {
 
    connect(link: Link) {
       this.link = link;
+      this.bridgeAckAt = -Infinity;
       this.highest = -1;
       this.pendingFrame = null;
       this.syncPollInterval();
@@ -984,6 +987,9 @@ export class Lens {
 
    disconnect() {
       this.cancelActiveHold('disconnect');
+      this.sample++;
+      this.firstEvent = null;
+      this.bridgeAckAt = -Infinity;
       this.link = null;
       this.highest = -1;
       this.pendingFrame = null;
@@ -1016,7 +1022,10 @@ export class Lens {
 
    private update() {
       this.syncPollInterval();
-      this.report(this.status(), this.now() - this.confirmedAt < FRESH, this.shown);
+      const now = this.now();
+      const connected = this.link !== null && !this.appBackground &&
+         now - this.bridgeAckAt < this.pollIntervalMs() + FRESH;
+      this.report(this.status(), now - this.confirmedAt < FRESH, this.shown, connected);
    }
 
    private clearHoldWatchdog() {
@@ -1115,6 +1124,8 @@ export class Lens {
       }
       this.sample++;
       this.wear = active ? 'unknown' : 'background';
+      this.firstEvent = null;
+      this.bridgeAckAt = -Infinity;
       if (active) this.sampledAt = -Infinity;
       this.recordLifecycle(active ? 'app_foreground' : 'app_background');
       this.invalidate();
@@ -1140,20 +1151,29 @@ export class Lens {
          }
          return;
       }
-      // Never overwrite G2 wear or cancel an in-flight getDeviceInfo() until glassesSn is known and matches.
-      if (this.appBackground || !this.glassesSn || !device.sn || device.sn !== this.glassesSn) return;
+      if (this.appBackground || !this.link || !device.sn) return;
+      // A push can arrive while the first identity lookup is in flight.
+      // Do not trust it until the G2 model and serial have been verified.
+      if (!this.glassesSn) {
+         this.firstEvent = device;
+         return;
+      }
+      if (device.sn !== this.glassesSn) return;
+      const waking = this.wear !== 'worn' && device.wear === 'worn';
       this.sample++; // A verified G2 callback wins over every older getDeviceInfo.
       this.battery = device.wear === 'disconnected' ? null : (device.battery ?? this.battery);
       this.observe(device.wear);
+      if (waking && this.pageMounted) void this.poll();
    }
 
    private ensureStarted() {
-      if (this.wear !== 'worn' || this.pageMounted || this.starting || !this.link || this.appBackground || !this.bridgeReady) {
+      if (this.pageMounted || this.starting || !this.link || this.appBackground || !this.bridgeReady) {
          return;
       }
       this.starting = true;
-      const startFrame = this.pendingFrame ?? this.shown;
-      void this.page.start(startFrame).catch(() => false).then(ok => {
+      // Mount the empty SDK container even if the first connected G2
+      // snapshot says off. Private content still requires a fresh worn ACK.
+      void this.page.start(null).catch(() => false).then(ok => {
          this.starting = false;
          this.pageMounted = ok;
          this.recordLifecycle('page_start', ok ? 'mounted' : 'failed');
@@ -1190,6 +1210,7 @@ export class Lens {
       this.checkFreshness();
       const id = ++this.sample;
       const before = this.now();
+      this.firstEvent = null;
       void this.page.snapshot().catch(() => null).then(device => {
          if (id !== this.sample || this.now() - before >= FRESH) return;
          // M0.1: DeviceModel.Ring1 snapshots MUST NEVER wipe glasses serial, battery, or wear!
@@ -1201,8 +1222,13 @@ export class Lens {
          }
          if (this.glassesSn && this.glassesSn !== device?.sn) this.invalidate();
          this.glassesSn = device?.sn ?? '';
-         this.battery = !device || device.wear === 'disconnected' ? null : device.battery;
-         this.observe(device?.wear ?? 'unknown');
+         const pushed = this.firstEvent;
+         this.firstEvent = null;
+         const sample = device?.kind === 'glasses' && pushed?.sn === device.sn &&
+            (device.wear === 'off' || device.wear === 'worn') ? pushed : device;
+         this.battery = !sample || sample.wear === 'disconnected' ? null : sample.battery;
+         this.observe(sample?.wear ?? 'unknown');
+         if (sample?.wear === 'off' && device?.kind === 'glasses') this.ensureStarted();
       });
       void this.poll();
       this.flushTrace();
@@ -1235,14 +1261,20 @@ export class Lens {
       try {
          frame = await link.frame(status);
       } catch (error) {
+         if (id !== this.request || epoch !== this.epoch || link !== this.link) return;
+         this.bridgeAckAt = -Infinity;
          this.denied(link, error);
+         this.update();
          return;
       }
       const ackMs = Math.max(0, this.now() - before);
       this.checkFreshness();
+      if (id !== this.request || epoch !== this.epoch || link !== this.link || ackMs >= FRESH) return;
+      const firstAck = this.now() - this.bridgeAckAt >= this.pollIntervalMs() + FRESH;
+      this.bridgeAckAt = this.now();
+      if (firstAck) this.update();
       const isRecoveryFrame = frame.revision === 0 && Boolean(frame.recoveryHint);
-      if (id !== this.request || epoch !== this.epoch || !status.ready || !this.status().ready ||
-         this.now() - before >= FRESH || (!isRecoveryFrame && frame.revision < this.highest)) {
+      if (!status.ready || !this.status().ready || (!isRecoveryFrame && frame.revision < this.highest)) {
          return;
       }
       if (!isRecoveryFrame) {
