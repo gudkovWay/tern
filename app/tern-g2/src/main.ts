@@ -41,7 +41,7 @@ const messages = {
 
 const wearLabels: Record<Wear, readonly [string, string]> = {
    worn: ['Надеты', 'Worn'],
-   off: ['Нет сигнала ношения', 'Wear not detected'],
+   off: ['Подключены', 'Connected'],
    case: ['В футляре', 'In case'],
    charging: ['Заряжаются', 'Charging'],
    unknown: ['Неизвестно', 'Unknown'],

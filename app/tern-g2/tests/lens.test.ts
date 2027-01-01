@@ -108,8 +108,9 @@ test('wear() accepts undefined isInCase/isCharging and extracts battery level', 
    const off = { sn: 'g2', connectType: DeviceConnectType.Connected, isWearing: false } as DeviceStatus;
    expect(wear(off)).toBe('off');
 
-   const unknown = { sn: 'g2', connectType: DeviceConnectType.Connected } as DeviceStatus;
-   expect(wear(unknown)).toBe('unknown');
+   const noSensor = { sn: 'g2', connectType: DeviceConnectType.Connected } as DeviceStatus;
+   expect(wear(noSensor)).toBe('off');
+   expect(wear({ sn: 'g2', isWearing: true } as DeviceStatus)).toBe('unknown');
 
    const disconnected = new DeviceStatus({ sn: 'g2', connectType: DeviceConnectType.Disconnected, batteryLevel: 50 });
    expect(wear(disconnected)).toBe('disconnected');
@@ -156,7 +157,7 @@ test('no content or gestures until startup is acknowledged; transient startup fa
    expect(f.lens.stateFlags().mounted).toBe(true);
 });
 
-test('connected G2 with SDK-default false mounts only a blank page and reports the phone independently', async () => {
+test('connected G2 projects and acknowledges content with SDK-default false; phone link tracked separately', async () => {
    const f = fixture();
    const starts: (Frame | null | undefined)[] = [];
    f.page.start = async frame => { starts.push(frame); return true; };
@@ -164,18 +165,20 @@ test('connected G2 with SDK-default false mounts only a blank page and reports t
    f.page.snapshot = async () => ({ ...worn, wear: wear(status) });
    await f.open();
    expect(starts).toEqual([null]);
-   expect(f.reports.at(-1)).toMatchObject({ connected: true, fresh: false, frame: null, status: { ready: false, seen: 0 } });
+   expect(f.reports.at(-1)).toMatchObject({ connected: true, fresh: true, frame: homeFrame, status: { wear: 'off', ready: true, seen: 1 } });
+   expect(f.requests.at(-1)).toMatchObject({ wear: 'off', ready: true, seen: 1 });
+   expect(f.writes).toEqual([homeFrame]);
+   expect(f.lens.stateFlags().worn).toBe(false);
    await f.lens.input('select', 'glasses_r');
-   expect(f.gestures).toEqual([]);
-   expect(f.writes).toEqual([]);
+   expect(f.gestures).toHaveLength(1);
    f.link.frame = async () => { throw new Error('offline'); };
    await f.tick();
    expect(f.reports.at(-1)?.connected).toBe(false);
 });
 
 test('a wear event during initial identity lookup wins only for the same connected G2', async () => {
-   for (const [sn, initialWear, active] of [
-      ['g2', 'off', true], ['ring', 'off', false], ['g2', 'case', false], ['g2', 'charging', false],
+   for (const [sn, initialWear, expected] of [
+      ['g2', 'off', 'worn'], ['ring', 'off', 'off'], ['g2', 'case', 'case'], ['g2', 'charging', 'charging'],
    ] as const) {
       const f = fixture();
       const initial = Promise.withResolvers<Device>();
@@ -185,12 +188,13 @@ test('a wear event during initial identity lookup wins only for the same connect
       expect(f.events).toEqual([]);
       initial.resolve({ ...worn, wear: initialWear });
       await settle();
-      expect(f.writes).toEqual(active ? [homeFrame] : []);
+      expect(f.reports.at(-1)?.status.wear).toBe(expected);
+      expect(f.writes).toEqual(initialWear === 'off' ? [homeFrame] : []);
       if (initialWear !== 'off') expect(f.events).toEqual([]);
    }
 });
 
-test('a wake callback does not immediately read an old snapshot; removal clears and disables input', async () => {
+test('wear callbacks do not re-read a stale snapshot or blank an active Even page', async () => {
    const f = fixture();
    let snapshots = 0;
    f.page.snapshot = async () => { snapshots++; return { ...worn, wear: 'off' }; };
@@ -211,9 +215,15 @@ test('a wake callback does not immediately read an old snapshot; removal clears 
       expect(f.writes).toEqual([homeFrame]);
       notify(false);
       await settle();
+      expect(f.writes).toEqual([homeFrame]);
+      await f.lens.input('select', 'glasses_r');
+      expect(f.gestures).toHaveLength(1);
+      expect(f.reports.at(-1)?.status).toMatchObject({ wear: 'off', ready: true, seen: 1 });
+      f.lens.changed({ ...worn, wear: 'case' });
+      await settle();
       expect(f.writes).toEqual([homeFrame, null]);
       await f.lens.input('select', 'glasses_r');
-      expect(f.gestures).toEqual([]);
+      expect(f.gestures).toHaveLength(1);
       expect(f.reports.at(-1)?.status.ready).toBe(false);
    } finally {
       stop();
@@ -243,7 +253,7 @@ test('case never starts the display; a G2 callback defeats a late worn snapshot 
    const old = Promise.withResolvers<Device>();
    f.page.snapshot = () => old.promise;
    await f.tick();
-   f.lens.changed({ ...worn, wear: 'off' });
+   f.lens.changed({ ...worn, wear: 'charging' });
    f.lens.changed({ sn: 'ring', wear: 'worn', battery: 95 });
    old.resolve(worn);
    await settle();
@@ -543,7 +553,11 @@ test('adaptive idle backoff polls at 1000ms when worn/active, backs off to 5000m
       expect(f.lens.pollIntervalMs()).toBe(ACTIVE_POLL_MS);
       expect(activeEntry()?.ms).toBe(ACTIVE_POLL_MS);
 
-      for (const idleWear of ['off', 'case', 'charging', 'disconnected', 'unknown'] as const) {
+      f.page.snapshot = async () => ({ ...worn, wear: 'off' });
+      await f.tick();
+      expect(f.lens.pollIntervalMs()).toBe(ACTIVE_POLL_MS);
+      expect(activeEntry()?.ms).toBe(ACTIVE_POLL_MS);
+      for (const idleWear of ['case', 'charging', 'disconnected', 'unknown'] as const) {
          f.page.snapshot = async () => ({ ...worn, wear: idleWear });
          await f.tick();
          expect(f.lens.pollIntervalMs()).toBe(IDLE_POLL_MS);

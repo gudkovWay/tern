@@ -23,8 +23,9 @@ export function wear(status: DeviceStatus): Wear {
    if (status.connectType !== DeviceConnectType.Connected) return 'unknown';
    if (status.isInCase === true) return 'case';
    if (status.isCharging === true) return 'charging';
-   if (status.isWearing === false) return 'off';
-   return status.isWearing === true ? 'worn' : 'unknown';
+   // Protocol 1: "off" is a connected device without positive wear telemetry.
+   // Even controls display sleep; "unknown" is reserved for an unverified link.
+   return status.isWearing === true ? 'worn' : 'off';
 }
 
 export function battery(status: DeviceStatus): number | null {

@@ -94,6 +94,10 @@ export const CALL_MENU_ITEMS: readonly MenuItemSpec[] = [
    { id: 7, name: 'Завершить звонок' },
 ];
 
+function canProject(wear: Wear): boolean {
+   return wear === 'worn' || wear === 'off';
+}
+
 const FRESH = 3000;
 const HOLD_WATCHDOG_MS = 35_000;
 export const ACTIVE_POLL_MS = 1000;
@@ -958,7 +962,7 @@ export class Lens {
    }
 
    pollIntervalMs(): number {
-      if (this.wear === 'worn' || this.shown !== null || this.clearing) return ACTIVE_POLL_MS;
+      if (canProject(this.wear) || this.shown !== null || this.clearing) return ACTIVE_POLL_MS;
       if (this.link !== null && this.sampledAt === -Infinity) return ACTIVE_POLL_MS;
       return IDLE_POLL_MS;
    }
@@ -1006,7 +1010,7 @@ export class Lens {
    }
 
    private status(): Status {
-      const ready = this.bridgeReady && this.pageMounted && this.wear === 'worn' &&
+      const ready = this.bridgeReady && this.pageMounted && canProject(this.wear) &&
          !this.appBackground && !this.clearing && this.now() - this.sampledAt < FRESH;
       const base: Status = {
          wear: this.appBackground ? 'background' : this.wear,
@@ -1159,7 +1163,7 @@ export class Lens {
          return;
       }
       if (device.sn !== this.glassesSn) return;
-      const waking = this.wear !== 'worn' && device.wear === 'worn';
+      const waking = !canProject(this.wear) && canProject(device.wear);
       this.sample++; // A verified G2 callback wins over every older getDeviceInfo.
       this.battery = device.wear === 'disconnected' ? null : (device.battery ?? this.battery);
       this.observe(device.wear);
@@ -1171,8 +1175,7 @@ export class Lens {
          return;
       }
       this.starting = true;
-      // Mount the empty SDK container even if the first connected G2
-      // snapshot says off. Private content still requires a fresh worn ACK.
+      // Register the container before accepting any frame from the phone.
       void this.page.start(null).catch(() => false).then(ok => {
          this.starting = false;
          this.pageMounted = ok;
@@ -1185,21 +1188,18 @@ export class Lens {
    }
 
    private observe(wear: Wear) {
-      const lost = this.wear === 'worn' && (wear !== 'worn' || this.now() - this.sampledAt >= FRESH);
+      const lost = canProject(this.wear) && (!canProject(wear) || this.now() - this.sampledAt >= FRESH);
+      const removed = this.wear === 'worn' && wear !== 'worn';
       this.wear = wear;
       this.sampledAt = this.now();
-      if (lost) {
-         this.cancelActiveHold('wear_lost');
-         this.invalidate();
-      }
-      if (wear === 'worn') {
-         this.ensureStarted();
-      }
+      if (lost || removed) this.cancelActiveHold('wear_lost');
+      if (lost) this.invalidate();
+      if (canProject(wear)) this.ensureStarted();
       this.update();
    }
 
    private checkFreshness() {
-      if (this.wear === 'worn' && this.now() - this.sampledAt >= FRESH) this.observe('unknown');
+      if (canProject(this.wear) && this.now() - this.sampledAt >= FRESH) this.observe('unknown');
       else if (this.confirmedAt !== -Infinity && this.now() - this.confirmedAt >= FRESH) this.invalidate();
    }
 
@@ -1225,10 +1225,9 @@ export class Lens {
          const pushed = this.firstEvent;
          this.firstEvent = null;
          const sample = device?.kind === 'glasses' && pushed?.sn === device.sn &&
-            (device.wear === 'off' || device.wear === 'worn') ? pushed : device;
+            canProject(device.wear) ? pushed : device;
          this.battery = !sample || sample.wear === 'disconnected' ? null : sample.battery;
          this.observe(sample?.wear ?? 'unknown');
-         if (sample?.wear === 'off' && device?.kind === 'glasses') this.ensureStarted();
       });
       void this.poll();
       this.flushTrace();
