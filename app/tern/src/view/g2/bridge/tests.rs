@@ -1026,3 +1026,97 @@ fn audio_ptt_route_buffers_16khz_pcm_and_serializes_against_carly_call() {
 	);
 	post_audio("h3", "16000", "chunk", &chunk, 409);
 }
+
+#[test]
+fn ephemeral_loopback_cors_allows_installed_plugins_and_rejects_spoofed_origins() {
+	let s = server(memory());
+	let host = s.addr;
+
+	for allowed in [
+		"null",
+		"http://127.0.0.1",
+		"http://localhost",
+		"https://appassets.androidplatform.net",
+		"http://127.0.0.1:25341",
+		"http://localhost:5173",
+		"http://127.0.0.1:1",
+		"http://localhost:65535",
+	] {
+		let ok = s.raw(
+			&format!(
+				"OPTIONS /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+				 {allowed}\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+			),
+			204,
+		);
+		assert!(
+			ok.contains(&format!("Access-Control-Allow-Origin: {allowed}\r\n")),
+			"missing ACAO for {allowed}: {ok}"
+		);
+		assert!(ok.contains("Access-Control-Allow-Private-Network: true\r\n"));
+	}
+
+	for origin in ["http://127.0.0.1:25341", "http://localhost:5173"] {
+		let code = s.bridge.pair().unwrap();
+		let body = format!(r#"{{"code":"{code}"}}"#);
+		let reply = s.raw(
+			&format!(
+				"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: \
+				 application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			),
+			200,
+		);
+		assert!(reply.contains(&format!("Access-Control-Allow-Origin: {origin}\r\n")));
+		let (_, payload) = reply.split_once("\r\n\r\n").unwrap();
+		let json: Value = serde_json::from_str(payload).unwrap();
+		assert_eq!(json["token"].as_str().unwrap().len(), 64);
+		assert_eq!(json["widget"].as_str().unwrap().len(), 64);
+		let _ = s.wake.recv_timeout(Duration::from_secs(1));
+	}
+
+	for rejected in [
+		"https://evil.com",
+		"http://127.0.0.1.evil.com:25341",
+		"http://localhost.evil.com:5173",
+		"http://127.0.0.1:0",
+		"http://127.0.0.1:080",
+		"http://127.0.0.1:99999",
+		"http://127.0.0.1:65536",
+		"http://127.0.0.1:25341/foo",
+		"http://127.0.0.1:+25341",
+		"http://127.0.0.1:-1",
+		"http://127.0.0.1:",
+		"http://127.0.0.1@evil.com:25341",
+		"http://127.0.0.1:25341@evil.com",
+		"http://127.0.0.1:25341?x=1",
+		"http://127.0.0.1:25341#frag",
+		"https://127.0.0.1:25341",
+	] {
+		let bad_preflight = s.raw(
+			&format!(
+				"OPTIONS /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: \
+				 {rejected}\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+			),
+			403,
+		);
+		assert!(
+			!bad_preflight.contains("Access-Control-Allow-Origin"),
+			"unexpected ACAO on preflight for {rejected}"
+		);
+		assert!(!bad_preflight.contains("Access-Control-Allow-Private-Network"));
+
+		let bad_post = s.raw(
+			&format!(
+				"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {rejected}\r\nContent-Type: \
+				 application/json\r\nContent-Length: 17\r\n\r\n{{\"code\":\"123456\"}}"
+			),
+			403,
+		);
+		assert!(
+			!bad_post.contains("Access-Control-Allow-Origin"),
+			"unexpected ACAO on POST for {rejected}"
+		);
+		assert!(!bad_post.contains("Access-Control-Allow-Private-Network"));
+	}
+}

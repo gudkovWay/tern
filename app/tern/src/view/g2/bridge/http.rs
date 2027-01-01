@@ -226,14 +226,27 @@ struct Head<'a> {
 	audio_meta:  Option<(String, u32, AudioPhase)>,
 }
 
+fn is_valid_loopback_port(port: &str) -> bool {
+	!port.is_empty()
+		&& !port.starts_with('0')
+		&& port.bytes().all(|b| b.is_ascii_digit())
+		&& port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
 fn allowed_origin(origin: &str) -> bool {
-	matches!(
+	if matches!(
 		origin,
 		"null"
-			| "http://127.0.0.1:47621"
+			| "http://127.0.0.1"
 			| "http://localhost"
 			| "https://appassets.androidplatform.net"
-	)
+	) {
+		return true;
+	}
+	origin
+		.strip_prefix("http://127.0.0.1:")
+		.or_else(|| origin.strip_prefix("http://localhost:"))
+		.is_some_and(is_valid_loopback_port)
 }
 
 fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
