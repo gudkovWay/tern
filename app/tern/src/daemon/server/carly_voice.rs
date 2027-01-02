@@ -174,7 +174,7 @@ impl Drop for Bridges {
 }
 
 pub(super) struct BridgeEntry {
-	id:                u64,
+	pub(super) id:     u64,
 	pub(super) holder: (u64, u64),
 	tx:                Outbox,
 	voice:             String,
@@ -873,7 +873,7 @@ impl Daemon {
 					entry.send_event(VoiceBridgeEvent::Phase("connecting".into()));
 					tracing::info!(bridge_id, session_id = id, "Carly Gemini Live phone bridge");
 					self.carly_voices.active.insert(key.clone(), entry);
-					self.agents.carlys[&key].worker.gemini(tern_carly::gemini::Phone::new(rx, move |opus| downstream.send_opus(opus)));
+					self.agents.carlys[&key].worker.gemini(bridge_id, tern_carly::gemini::Phone::new(rx, move |opus| downstream.send_opus(opus)));
 					return;
 				}
 				let notes_open = Arc::clone(&self.notes);
@@ -1028,9 +1028,7 @@ impl Daemon {
 							.get(&key)
 							.filter(|hosted| hosted.holder.0 == holder_client)
 						{
-							hosted
-								.worker
-								.send(tern_carly::remote::Request::VoiceConnect { sdp_offer, voice });
+							hosted.worker.connect_voice(id, sdp_offer, voice);
 						} else if let Some(mut entry) = self.carly_voices.active.remove(&key) {
 							entry.teardown();
 							entry.send_event(VoiceBridgeEvent::Ended(Some(String::from(

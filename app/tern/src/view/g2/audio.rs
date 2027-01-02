@@ -385,7 +385,7 @@ mod tests {
 		let worker = Worker::spawn(hosted, open, stencil_thread::Wake::Noop).unwrap();
 		let (mic, input) = flume::bounded(24);
 		let (play, frames) = flume::bounded(64);
-		worker.gemini(Phone::new(input, move |p| { let _ = play.try_send(p); }));
+		worker.gemini(1, Phone::new(input, move |p| { let _ = play.try_send(p); }));
 		let mut codec = OpusCodec::new().unwrap();
 		let mut ready = false;
 		let mut heard = false;

@@ -58,7 +58,9 @@ pub struct Hosted {
 /// What the worker's thread hears.
 enum Msg {
 	#[cfg(desktop)]
-	Gemini(crate::gemini::Phone),
+	Gemini(u64, crate::gemini::Phone),
+	#[cfg(desktop)]
+	Connect(u64, String, String),
 	#[cfg(desktop)]
 	Interrupt,
 	/// A window's request.
@@ -75,7 +77,7 @@ enum Msg {
 #[derive(Default)]
 struct Outbox {
 	/// Replies not taken yet, oldest first.
-	replies: VecDeque<Reply>,
+	replies: VecDeque<(u64, Reply)>,
 	/// Host calls not answered nor cancelled.
 	calls:   Vec<Call>,
 	/// The agent's state as last queued.
@@ -85,7 +87,7 @@ struct Outbox {
 impl Outbox {
 	/// Queues `events` and `state`, into the newest reply when that one is
 	/// [`Reply::Events`] too.
-	fn queue(&mut self, events: Vec<Event>, state: State, replays: Vec<crate::replay::Replay>) {
+	fn queue(&mut self, generation: u64, events: Vec<Event>, state: State, replays: Vec<crate::replay::Replay>) {
 		for event in &events {
 			match event {
 				Event::Call(call) => self.calls.push(call.clone()),
@@ -95,7 +97,9 @@ impl Outbox {
 			}
 		}
 		self.state = state;
-		if let Some(Reply::Events { events: queued, state: last, replays: archive, .. }) = self.replies.back_mut() {
+		if let Some((previous, Reply::Events { events: queued, state: last, replays: archive, .. })) = self.replies.back_mut()
+			&& *previous == generation
+		{
 			archive.extend(replays);
 			for event in events {
 				coalesce(queued, event);
@@ -104,7 +108,7 @@ impl Outbox {
 		} else {
 			self
 				.replies
-				.push_back(Reply::Events { seq: 0, events, state, replays });
+				.push_back((generation, Reply::Events { seq: 0, events, state, replays }));
 		}
 	}
 }
@@ -161,6 +165,7 @@ impl Worker {
 				leased: false,
 				recheck: Instant::now(),
 				pending: Vec::new(),
+				voice_generation: 0,
 				flush_at: None,
 				outbox: thread_outbox,
 				wake,
@@ -179,8 +184,14 @@ impl Worker {
 
 	/// Attach an authenticated phone's media pipes (never accepted over RPC).
 	#[cfg(desktop)]
-	pub fn gemini(&self, phone: crate::gemini::Phone) {
-		let _ = self.tx.send(Msg::Gemini(phone));
+	pub fn gemini(&self, generation: u64, phone: crate::gemini::Phone) {
+		let _ = self.tx.send(Msg::Gemini(generation, phone));
+	}
+
+	/// Associates the asynchronous SDP answer with the requesting bridge.
+	#[cfg(desktop)]
+	pub fn connect_voice(&self, generation: u64, offer: String, voice: String) {
+		let _ = self.tx.send(Msg::Connect(generation, offer, voice));
 	}
 
 	/// Discard the current audio reply without terminating an accepted task.
@@ -191,7 +202,21 @@ impl Worker {
 
 	/// The replies queued since the last call, oldest first.
 	pub fn take(&self) -> Vec<Reply> {
-		self.outbox.lock().replies.drain(..).collect()
+		self.outbox.lock().replies.drain(..).map(|(_, reply)| reply).collect()
+	}
+
+	/// A bridge that replaces another never inherits its queued SDP, transcript
+	/// or Ended. Preserve ordinary Carly events and the independent replay log.
+	#[cfg(desktop)]
+	pub fn take_for_bridge(&self, active: Option<u64>) -> Vec<Reply> {
+		self.outbox.lock().replies.drain(..).map(|(generation, mut reply)| {
+			if generation != active.unwrap_or(0)
+				&& let Reply::Events { events, .. } = &mut reply
+			{
+				events.retain(|event| !matches!(event, Event::Voice(_)));
+			}
+			reply
+		}).collect()
 	}
 
 	/// The host calls she waits on that no window answered yet.
@@ -239,6 +264,7 @@ struct Runner {
 	recheck:    Instant,
 	/// Events not queued yet.
 	pending:    Vec<Event>,
+	voice_generation: u64,
 	/// When `pending` is queued.
 	flush_at:   Option<Instant>,
 	/// The owner's queue.
@@ -264,7 +290,13 @@ impl Runner {
 				Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
 				Ok(Msg::Request(request)) => self.request(request),
 				#[cfg(desktop)]
-				Ok(Msg::Gemini(phone)) => self.agent.start_gemini(Some(phone)),
+				Ok(Msg::Gemini(id, phone)) => {
+					if self.begin_bridge(id) { self.agent.start_gemini(Some(phone)); }
+				},
+				#[cfg(desktop)]
+				Ok(Msg::Connect(id, offer, voice)) => {
+					if self.begin_bridge(id) { self.agent.voice_connect(&offer, &voice); }
+				},
 				#[cfg(desktop)]
 				Ok(Msg::Interrupt) => self.agent.interrupt_gemini(),
 				Ok(Msg::Lease(held)) => {
@@ -279,6 +311,29 @@ impl Runner {
 			}
 			self.tick(Instant::now());
 		}
+	}
+
+	/// Never relabel a previous call while its worker still awaits live_end.
+	#[cfg(desktop)]
+	fn begin_bridge(&mut self, id: u64) -> bool {
+		let mut out = self.outbox.lock();
+		let state = out.state;
+		if self.agent.voice() {
+			out.queue(id, vec![Event::Voice(crate::Voice::Ended(Some(
+				"Previous voice session is still closing".into(),
+			)))], state, Vec::new());
+			drop(out);
+			self.wake.wake();
+			return false;
+		}
+		if !self.pending.is_empty() {
+			out.queue(self.voice_generation, mem::take(&mut self.pending), state, Vec::new());
+			self.flush_at = None;
+			drop(out);
+			self.wake.wake();
+		}
+		self.voice_generation = id;
+		true
 	}
 
 	/// Applies a window's request.
@@ -378,7 +433,7 @@ impl Runner {
 		if changed || immediate || !replays.is_empty() || self.flush_at.is_some_and(|at| now >= at) {
 			self.flush_at = None;
 			let events = mem::take(&mut self.pending);
-			self.outbox.lock().queue(events, state, replays);
+			self.outbox.lock().queue(self.voice_generation, events, state, replays);
 			self.wake.wake();
 		}
 	}
@@ -390,7 +445,7 @@ impl Runner {
 			.outbox
 			.lock()
 			.replies
-			.push_back(Reply::Schedule { snapshot, applied: self.applied });
+			.push_back((0, Reply::Schedule { snapshot, applied: self.applied }));
 		self.wake.wake();
 	}
 }
@@ -585,6 +640,20 @@ mod tests {
 		assert_eq!(shown.tasks().len(), 2);
 		let stored = fs::read_to_string(dir.path().join("schedule.json")).unwrap();
 		assert_eq!(stored.matches("\"Tea\"").count(), 1, "{stored}");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn delayed_voice_callbacks_never_reach_a_replacement_bridge() {
+		use crate::event::Voice;
+		let dir = tempfile::tempdir().unwrap();
+		let (worker, _) = worker(&dir);
+		let mut out = worker.outbox.lock();
+		let state = out.state;
+		out.queue(11, vec![Event::Voice(Voice::Answer("old".into())), Event::Voice(Voice::Ended(None))], state, vec![]);
+		out.queue(12, vec![Event::Voice(Voice::Phase("new".into()))], state, vec![]);
+		drop(out);
+		assert_eq!(events(&worker.take_for_bridge(Some(12))), [Event::Voice(Voice::Phase("new".into()))]);
 	}
 
 	#[test]

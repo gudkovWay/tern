@@ -373,7 +373,11 @@ impl Daemon {
 			&& let Some(client) = self.clients.get(&hosted.holder.0)
 		{
 			let tx = client.conn.tx.clone();
-			for mut reply in hosted.worker.take() {
+			#[cfg(desktop)]
+			let replies = hosted.worker.take_for_bridge(self.carly_voices.active.get(key).map(|entry| entry.id));
+			#[cfg(not(desktop))]
+			let replies = hosted.worker.take();
+			for mut reply in replies {
 				#[cfg(desktop)]
 				let mut deliver = true;
 				#[cfg(desktop)]
