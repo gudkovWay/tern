@@ -914,6 +914,10 @@ test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geomet
       arr.find(c => c.containerName === name)!;
    expect(measureTextWrap('ЖДЁТ: 2 или 3 ряда?\nAGY · Виджет G2 · 4м', byName(layoutJson.card.textObject, 'focus').width).height)
       .toBeLessThanOrEqual(56);
+   expect(measureTextWrap('Learn: 3 к повтору\nГрадиентный спуск', byName(layoutJson.card.textObject, 'focus').width).height)
+      .toBeLessThanOrEqual(56);
+   expect(Object.keys(manifestJson.data.responseMap)).toHaveLength(14);
+   expect(manifestJson.data.responseMap.focus).toBe('$.focus');
    expect(measureTextWrap('Аня (2) · 10:16\nТы уже дома?', byName(layoutJson.card.textObject, 'notice').width).height)
       .toBeLessThanOrEqual(56);
    expect(measureTextWrap('CDX 37%\nAGY 4%', byName(layoutJson.card.textObject, 'quota').width).height)

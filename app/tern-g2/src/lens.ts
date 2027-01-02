@@ -164,12 +164,12 @@ export function resolveMenuItems(frame: Frame | null): MenuItemSpec[] {
       const seen = new Set<number>();
       const valid: MenuItemSpec[] = [];
       for (const item of frame.menuItems) {
-         if (!Number.isSafeInteger(item.id) || item.id < 1 || seen.has(item.id)) continue;
+         if (!Number.isSafeInteger(item.id) || item.id < 1 || item.id > 7 || seen.has(item.id)) continue;
          const name = stripTofu(item.name);
          if (!name || new TextEncoder().encode(name).length > 32) continue;
          seen.add(item.id);
          valid.push({ id: item.id, name });
-         if (valid.length >= 10) break;
+         if (valid.length >= 7) break;
       }
       if (valid.length > 0) return valid;
    }
@@ -179,6 +179,7 @@ export function resolveMenuItems(frame: Frame | null): MenuItemSpec[] {
 export function resolveScreen(frame: Frame | null): PluginScreen {
    if (!frame || frame.mode === 'idle' || frame.screen === 'idle') return 'idle';
    if (frame.screen) return frame.screen;
+   if (frame.mode === 'learn' || frame.hud?.kind === 'learn') return 'learn';
    if (frame.review === true || frame.hud?.kind === 'voice_review') return 'review';
    if (frame.hud?.kind === 'voice_dictate') return 'dictation';
    if (frame.hud?.kind === 'thread') return 'thread';
@@ -350,6 +351,17 @@ function buildQueueOrSessionListItems(frame: Frame, screen: 'queue' | 'sessions'
       }));
 }
 
+function buildLearnListItems(frame: Frame): FrameListItem[] {
+   // Never auto-fabricate listItems from frame.lines on screen === 'learn'.
+   if (!frame.listItems || frame.listItems.length === 0) return [];
+   return frame.listItems
+      .map(item => ({
+         ...item,
+         label: clampRow(item.label, WIDTH - 24),
+      }))
+      .filter(item => item.label.length > 0);
+}
+
 function defaultFooter(screen: PluginScreen, frame: Frame): string {
    switch (screen) {
       case 'review': return 'Удерж.: «Устраивает» · 2×: Черновик';
@@ -360,6 +372,9 @@ function defaultFooter(screen: PluginScreen, frame: Frame): string {
       case 'delivery': return 'Только чтение · 2×: Назад';
       case 'call': return '1×: Перебить · 2×: Домой · Меню: Отбой';
       case 'question': return '1×: Ответить · 2×: Назад';
+      case 'learn':
+         if (frame.listItems && frame.listItems.length > 0) return '1×: Оценить · 2×: Назад';
+         return frame.review ? '1×: Оценить · 2×: Назад' : '1×: Ответ · 2×: Назад';
       case 'sessions':
       case 'queue': return '1×: Открыть · 2×: Назад';
       default: return 'Свайп: выбор';
@@ -397,6 +412,7 @@ function buildFullTitle(screen: PluginScreen, frame: Frame): string {
       return stripTofu(frame.hud.delivery.app) || 'Доставка';
    }
    if (screen === 'call') return 'Carly';
+   if (screen === 'learn') return 'Учёба';
    return raw || 'Tern';
 }
 
@@ -557,6 +573,43 @@ export function layout(frame: Frame | null): PageLayout {
          }],
          menuItems,
       };
+   }
+
+   // First-class Learn screen:
+   // - Non-empty listItems => Grade / Multiple-Choice state (topology: 'question', prompt <= 2 lines + native ListContainer)
+   // - Empty / omitted listItems => falls through to Card / Reveal state (topology: 'full', review: Boolean(frame.review)),
+   //   NEVER auto-fabricating listItems from frame.lines.
+   if (screen === 'learn') {
+      const choices = buildLearnListItems(frame);
+      if (choices.length > 0) {
+         const header = formatHeader(buildFullTitle('learn', frame), frame.page, frame.pages, WIDTH);
+         const promptText = formatLines(frame.lines, 2, WIDTH);
+         const footer = clampRow(sanitizeHint(frame.footer, defaultFooter('learn', frame)), WIDTH);
+         return {
+            topology: 'question',
+            screen: 'learn',
+            review: false,
+            images: [],
+            containers: [
+               makeTextContainer(1, 'hdr', 16, 24, WIDTH, 28, 3, false, header),
+               makeTextContainer(2, 'prompt', 16, 60, WIDTH, 60, 4, false, promptText),
+               makeTextContainer(4, 'foot', 16, 232, WIDTH, 28, 2, false, footer),
+            ],
+            lists: [{
+               id: 3,
+               name: 'options',
+               x: 16,
+               y: 128,
+               w: WIDTH,
+               h: 96,
+               capture: true,
+               selectBorder: true,
+               itemWidth: WIDTH - 8,
+               items: choices,
+            }],
+            menuItems,
+         };
+      }
    }
 
    // Native ListContainer screens: Question (prompt + options list), Queue (Запросы Tern), Sessions (Сессии).

@@ -157,7 +157,11 @@ function drawTextContainer(ctx: HudCanvas2D, c: ContainerSpec) {
    const isHeader = c.name === 'brand' || c.name === 'hdr' || c.name === 'inbox_hdr';
    const isHint = c.name === 'hint' || c.name === 'foot';
    const fontSize = isHeader ? 18 : isHint ? 14 : 16;
-   const lineHeight = isHeader ? 24 : isHint ? 20 : 24;
+   const lineHeight = isHeader
+      ? 24
+      : isHint
+         ? 20
+         : (c.name === 'body' && pad > 0 && lines.length >= 4 ? 22 : 24);
    ctx.font = fontSpec(fontSize, isHeader ? 700 : 600);
    ctx.fillStyle = textColorToPalette(c.textColor);
    ctx.textAlign = 'left';
@@ -176,7 +180,11 @@ function drawListContainer(ctx: HudCanvas2D, list: ListContainerSpec, focusId?: 
    if (visible.length === 0) return;
 
    const rowH = Math.min(34, Math.floor(list.h / Math.max(1, visible.length)));
-   const gap = 4;
+   const compact = rowH <= 26;
+   const gap = compact ? 2 : 4;
+   const boxH = Math.max(12, rowH - gap);
+   const fontSize = rowH <= 20 ? 12 : compact ? 13 : 15;
+   const textOffsetY = compact ? Math.max(2, Math.floor((boxH - fontSize) / 2)) : 6;
    // Reflect real focusId if provided; never fabricate a fake selectedChat=0 highlight when focus is unknown!
    const focusedIdx = focusId
       ? visible.findIndex(item => item.id === focusId || item.targetId === focusId)
@@ -186,15 +194,15 @@ function drawListContainer(ctx: HudCanvas2D, list: ListContainerSpec, focusId?: 
       const rowY = list.y + idx * rowH;
       const isFocused = focusedIdx === idx;
       if (list.selectBorder && isFocused) {
-         drawCard(ctx, list.x, rowY, list.w, rowH - gap, 6, PALETTE.G4, PALETTE.G_CARD, 1.5);
+         drawCard(ctx, list.x, rowY, list.w, boxH, compact ? 4 : 6, PALETTE.G4, PALETTE.G_CARD, 1.5);
       } else {
-         drawCard(ctx, list.x, rowY, list.w, rowH - gap, 6, PALETTE.G1, PALETTE.G0, 1);
+         drawCard(ctx, list.x, rowY, list.w, boxH, compact ? 4 : 6, PALETTE.G1, PALETTE.G0, 1);
       }
-      ctx.font = fontSpec(15, isFocused ? 700 : 600);
+      ctx.font = fontSpec(fontSize, isFocused ? 700 : 600);
       ctx.fillStyle = isFocused ? PALETTE.G4 : PALETTE.G3;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillText(item.label, list.x + 10, rowY + 6);
+      ctx.fillText(item.label, list.x + 10, rowY + textOffsetY);
    });
 }
 

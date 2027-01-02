@@ -67,12 +67,14 @@ test('SDK write failure preserves a working pair', async () => {
    expect(values.get(TOKEN)).toBe('current-token');
 });
 
-test('app.json declares both network and g2-microphone permissions cleanly', () => {
+test('app.json declares version 0.1.10, package_id, and both network and g2-microphone permissions cleanly', () => {
    const manifest = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8')) as {
       package_id: string;
+      version: string;
       permissions: Array<{ name: string; desc: string; whitelist?: string[] }>;
    };
    expect(manifest.package_id).toBe('so.stencil.tern.g2');
+   expect(manifest.version).toBe('0.1.10');
    const names = manifest.permissions.map(p => p.name);
    expect(names).toContain('network');
    expect(names).toContain('g2-microphone');
@@ -275,10 +277,17 @@ test('frame validation rejects legacy or malformed payloads and tolerates null o
    }));
    await expect(link.frame(status)).rejects.toThrow('frame');
 
-   // Invalid menuItem id=0 fails closed
+   // Invalid menuItem id=0 and id>7 fail closed (SDK valid range is 1..=7)
    expect(() => parseFrame({
       revision: 2, mode: 'dashboard', title: 'Ok', lines: [], page: 1, pages: 1,
       menuItems: [{ id: 0, name: 'Bad' }],
+   })).toThrow('frame');
+   expect(() => parseFrame({
+      revision: 2, mode: 'dashboard', title: 'Ok', lines: [], page: 1, pages: 1,
+      menuItems: [{ id: 8, name: 'TooHigh' }],
+   })).toThrow('frame');
+   expect(() => parseFrame({
+      revision: 2, mode: 'dashboard', screen: 'unknown_screen', title: 'Ok', lines: [], page: 1, pages: 1,
    })).toThrow('frame');
 
    request.mockResolvedValueOnce(Response.json({

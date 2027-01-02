@@ -2,7 +2,7 @@ import type { EvenAppBridge, LaunchSource } from '@evenrealities/even_hub_sdk';
 import type { TraceEntry } from './trace';
 
 export type Wear = 'worn' | 'off' | 'case' | 'charging' | 'unknown' | 'disconnected' | 'background';
-export type Mode = 'dashboard' | 'queue' | 'call' | 'telegram' | 'pulse' | 'idle';
+export type Mode = 'dashboard' | 'queue' | 'call' | 'telegram' | 'pulse' | 'idle' | 'learn';
 export type Gesture = 'up' | 'down' | 'select' | 'back' | 'exit' | 'hold_start' | 'hold_end' | 'menu';
 export type InputSource = 'glasses_r' | 'glasses_l' | 'ring' | 'unknown';
 export type GestureResultStatus = 'received' | 'executing' | 'applied' | 'stale' | 'rejected' | 'unknown';
@@ -20,7 +20,8 @@ export type PluginScreen =
    | 'delivery'
    | 'call'
    | 'pulse'
-   | 'idle';
+   | 'idle'
+   | 'learn';
 
 export type HudKind =
    | 'dashboard'
@@ -29,7 +30,8 @@ export type HudKind =
    | 'voice_dictate'
    | 'voice_review'
    | 'call'
-   | 'queue';
+   | 'queue'
+   | 'learn';
 
 export type SessionStatus = 'waiting' | 'blocked' | 'working';
 export type SessionOrigin = 'owner' | 'agent_spawned' | 'unknown';
@@ -217,13 +219,13 @@ export type GestureResponse = {
    receipt?: FrameReceipt;
 };
 
-const MODES: readonly Mode[] = ['dashboard', 'queue', 'call', 'telegram', 'pulse', 'idle'];
+const MODES: readonly Mode[] = ['dashboard', 'queue', 'call', 'telegram', 'pulse', 'idle', 'learn'];
 const SCREENS: readonly PluginScreen[] = [
    'home', 'queue', 'sessions', 'question', 'ayugram',
-   'thread', 'dictation', 'review', 'delivery', 'call', 'pulse', 'idle',
+   'thread', 'dictation', 'review', 'delivery', 'call', 'pulse', 'idle', 'learn',
 ];
 const HUD_KINDS: readonly HudKind[] = [
-   'dashboard', 'tree', 'thread', 'voice_dictate', 'voice_review', 'call', 'queue',
+   'dashboard', 'tree', 'thread', 'voice_dictate', 'voice_review', 'call', 'queue', 'learn',
 ];
 const SESSION_STATUSES: readonly SessionStatus[] = ['waiting', 'blocked', 'working'];
 const SESSION_ORIGINS: readonly SessionOrigin[] = ['owner', 'agent_spawned', 'unknown'];
@@ -465,7 +467,7 @@ function parseHudVoice(raw: unknown): HudVoice {
 }
 
 function parseMenuItem(raw: unknown): MenuItemSpec {
-   if (!isRecord(raw) || !isNonNegInt(raw.id) || raw.id < 1 || typeof raw.name !== 'string' || !raw.name) {
+   if (!isRecord(raw) || !isNonNegInt(raw.id) || raw.id < 1 || raw.id > 7 || typeof raw.name !== 'string' || !raw.name) {
       throw new Error('frame');
    }
    return { id: raw.id, name: raw.name };

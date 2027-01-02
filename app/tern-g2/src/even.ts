@@ -146,7 +146,7 @@ function isImageFormatError(result: ImageRawDataUpdateResult): boolean {
 function listSignature(spec: PageLayout): string {
    if (spec.lists.length === 0) return '';
    return spec.lists
-      .map(l => `${l.id}:${l.items.map(i => `${i.id}=${i.label}`).join('|')}`)
+      .map(l => `${l.id}:${l.items.map(i => `${i.id}:${i.targetId ?? ''}=${i.label}`).join('|')}`)
       .join(';');
 }
 
