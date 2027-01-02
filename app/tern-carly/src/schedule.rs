@@ -310,29 +310,43 @@ pub enum By {
 	Heartbeat,
 }
 
+/// Where a persisted scheduled task executes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionScope {
+	/// Executes inside an interactive GUI window holding the window's lease.
+	#[default]
+	Window,
+	/// Executes headlessly inside `tern daemon` even when no GUI windows exist.
+	Daemon,
+}
+
 /// A persisted task specification, scoped to its creating window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
 	/// The store-local id, or `TaskId::NEW` when inserting.
-	pub id:     TaskId,
+	pub id:              TaskId,
 	/// A short label, at most sixty characters.
-	pub title:  String,
+	pub title:           String,
 	/// The persisted trigger.
-	pub when:   When,
+	pub when:            When,
 	/// Persistable Luau check source, not a closure.
-	pub check:  Option<String>,
+	pub check:           Option<String>,
 	/// The self-contained escalation prompt.
-	pub prompt: Option<String>,
+	pub prompt:          Option<String>,
 	/// The owner window's anchor pane.
-	pub pane:   Option<u64>,
+	pub pane:            Option<u64>,
 	/// Whether the task completes after its first escalation.
-	pub once:   bool,
+	pub once:            bool,
 	/// The owning window key; heartbeat uses the empty key.
-	pub window: String,
+	pub window:          String,
 	/// The task's creator; it does not confer permissions.
-	pub by:     By,
+	pub by:              By,
 	/// Whether polling and event checks are disabled.
-	pub paused: bool,
+	pub paused:          bool,
+	/// Whether this task runs in a GUI window or headlessly in `tern daemon`.
+	#[serde(default)]
+	pub execution_scope: ExecutionScope,
 }
 
 /// The result of one check or escalated run.
@@ -622,16 +636,17 @@ impl Task {
 
 fn heartbeat() -> Task {
 	Task {
-		id:     TaskId(0),
-		title:  stencil_i18n::tr!("schedule.heartbeat_title").into_owned(),
-		when:   When::Heartbeat,
-		check:  None,
-		prompt: None,
-		pane:   None,
-		once:   false,
-		window: String::new(),
-		by:     By::Heartbeat,
-		paused: false,
+		id:              TaskId(0),
+		title:           stencil_i18n::tr!("schedule.heartbeat_title").into_owned(),
+		when:            When::Heartbeat,
+		check:           None,
+		prompt:          None,
+		pane:            None,
+		once:            false,
+		window:          String::new(),
+		by:              By::Heartbeat,
+		paused:          false,
+		execution_scope: ExecutionScope::Window,
 	}
 }
 
@@ -1095,6 +1110,75 @@ impl Schedule {
 	/// The current task definitions, including built-in heartbeat zero.
 	pub fn tasks(&self) -> &[Task] {
 		&self.defs.tasks
+	}
+
+	/// Tasks scoped to headless `tern daemon` execution.
+	pub fn daemon_tasks(&self) -> Vec<&Task> {
+		self
+			.defs
+			.tasks
+			.iter()
+			.filter(|task| task.execution_scope == ExecutionScope::Daemon)
+			.collect()
+	}
+
+	/// Returns due `ExecutionScope::Daemon` tasks across all windows and marks
+	/// expired watches or overdue one-shots as missed.
+	pub fn due_daemon(&mut self, now: Timestamp) -> Vec<TaskId> {
+		self.initialize(now);
+		let mut missed = Vec::new();
+		let mut due = Vec::new();
+		for task in &self.defs.tasks {
+			if task.paused || task.execution_scope != ExecutionScope::Daemon {
+				continue;
+			}
+			let state = &self.runtime[&task.id];
+			let next = match task.when {
+				When::On { expires, .. } => {
+					if expires <= now {
+						missed.push(task.id);
+					}
+					continue;
+				},
+				When::Once(at) if now.duration_since(at) > SignedDuration::from_secs(12 * 3600) => {
+					missed.push(task.id);
+					continue;
+				},
+				When::Every { every, .. } if state.last.is_some_and(|last| last > now) => {
+					now.checked_add(every).ok()
+				},
+				When::Daily { .. } if state.last.is_some_and(|last| last > now) => task
+					.when
+					.next(state.last, &now.to_zoned(stencil_time::clock::zone())),
+				When::Heartbeat if self.heartbeat.is_none() => None,
+				When::Heartbeat if state.last.is_some_and(|last| last > now) => {
+					self.heartbeat.and_then(|every| now.checked_add(every).ok())
+				},
+				_ => state.next,
+			};
+			if let Some(next) = next {
+				let next = state.deferred.map_or(next, |until| next.max(until));
+				if next <= now {
+					due.push(task.id);
+				}
+			}
+		}
+		for id in missed {
+			if let Err(error) = self.record(id, Run {
+				at:      now,
+				outcome: Outcome::Missed,
+				text:    Some(stencil_i18n::tr!("schedule.missed").into()),
+			}) {
+				tracing::warn!(%error, "recording missed daemon Carly task");
+			}
+		}
+		due.sort_unstable_by_key(|id| {
+			let state = &self.runtime[id];
+			state
+				.next
+				.map(|next| state.deferred.map_or(next, |until| next.max(until)))
+		});
+		due
 	}
 
 	/// Every persisted durable delegation, sorted by id.
@@ -1646,16 +1730,17 @@ mod tests {
 
 	fn task(when: When) -> Task {
 		Task {
-			id: TaskId::NEW,
-			title: "Test".into(),
+			id:              TaskId::NEW,
+			title:           "Test".into(),
 			when,
-			check: None,
-			prompt: Some("Tell me".into()),
-			pane: None,
-			once: false,
-			window: "window".into(),
-			by: By::User,
-			paused: false,
+			check:           None,
+			prompt:          Some("Tell me".into()),
+			pane:            None,
+			once:            false,
+			window:          "window".into(),
+			by:              By::User,
+			paused:          false,
+			execution_scope: ExecutionScope::Window,
 		}
 	}
 
@@ -2301,5 +2386,37 @@ mod tests {
 		let still = store.delegation(id).unwrap();
 		assert_eq!(still.state, DelegationState::Working);
 		assert_eq!(still.last_notified_state, None);
+	}
+
+	#[test]
+	fn execution_scope_defaults_to_window_and_daemon_tasks_fire_headlessly() {
+		// Legacy JSON without `execution_scope` must deserialize as `Window`.
+		let legacy = serde_json::json!({
+			"id": 7,
+			"title": "Legacy",
+			"when": { "Once": "2026-10-03T10:00:00Z" },
+			"check": null,
+			"prompt": "Check",
+			"pane": null,
+			"once": true,
+			"window": "main",
+			"by": "User",
+			"paused": false
+		});
+		let decoded: Task = serde_json::from_value(legacy).unwrap();
+		assert_eq!(decoded.execution_scope, ExecutionScope::Window);
+
+		let mut store = memory();
+		let t0 = now().timestamp();
+		let mut daemon_task = task(When::Once(t0));
+		daemon_task.execution_scope = ExecutionScope::Daemon;
+		daemon_task.window = String::new();
+		let daemon_id = store.upsert(daemon_task).unwrap();
+		let window_id = store.upsert(task(When::Once(t0))).unwrap();
+
+		assert_eq!(store.daemon_tasks().len(), 1);
+		assert_eq!(store.daemon_tasks()[0].id, daemon_id);
+		assert_eq!(store.due_daemon(t0), vec![daemon_id]);
+		assert_eq!(store.due("window", t0), vec![window_id]);
 	}
 }

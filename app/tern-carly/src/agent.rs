@@ -445,6 +445,18 @@ impl Agent {
 
 	#[cfg(desktop)]
 	pub(crate) fn start_gemini(&mut self, phone: Option<crate::gemini::Phone>) {
+		self.start_gemini_with_purpose(phone, crate::coordinator::VoicePurpose::Interactive);
+	}
+
+	/// Starts an in-process Gemini Live voice session with an explicit
+	/// [`crate::coordinator::VoicePurpose`] (`Interactive` or proactive
+	/// `ProposalBriefing`).
+	#[cfg(desktop)]
+	pub fn start_gemini_with_purpose(
+		&mut self,
+		phone: Option<crate::gemini::Phone>,
+		purpose: crate::coordinator::VoicePurpose,
+	) {
 		if self.voice { return; }
 		self.voice = true;
 		self.voice_remote = phone.is_some();
@@ -452,7 +464,14 @@ impl Agent {
 		self.voice_name = crate::gemini::PODCASTER.into();
 		self.next += 1;
 		self.events.push(Event::Voice(Voice::Phase("connecting".into())));
-		self.gemini = Some(crate::gemini::Call::start(self.next, self.live_context(), phone, Wake::Later(self.wake.clone()), &self.config.model));
+		self.gemini = Some(crate::gemini::Call::start_with_purpose(
+			self.next,
+			self.live_context(),
+			purpose,
+			phone,
+			Wake::Later(self.wake.clone()),
+			&self.config.model,
+		));
 	}
 
 	#[cfg(desktop)]

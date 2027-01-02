@@ -58,7 +58,7 @@ pub struct Hosted {
 /// What the worker's thread hears.
 enum Msg {
 	#[cfg(desktop)]
-	Gemini(u64, crate::gemini::Phone),
+	Gemini(u64, crate::gemini::Phone, crate::coordinator::VoicePurpose),
 	#[cfg(desktop)]
 	Connect(u64, String, String),
 	#[cfg(desktop)]
@@ -185,7 +185,20 @@ impl Worker {
 	/// Attach an authenticated phone's media pipes (never accepted over RPC).
 	#[cfg(desktop)]
 	pub fn gemini(&self, generation: u64, phone: crate::gemini::Phone) {
-		let _ = self.tx.send(Msg::Gemini(generation, phone));
+		self.gemini_with_purpose(generation, phone, crate::coordinator::VoicePurpose::Interactive);
+	}
+
+	/// Attach an authenticated phone's media pipes for an explicit
+	/// [`crate::coordinator::VoicePurpose`] (interactive or proactive proposal
+	/// briefing).
+	#[cfg(desktop)]
+	pub fn gemini_with_purpose(
+		&self,
+		generation: u64,
+		phone: crate::gemini::Phone,
+		purpose: crate::coordinator::VoicePurpose,
+	) {
+		let _ = self.tx.send(Msg::Gemini(generation, phone, purpose));
 	}
 
 	/// Associates the asynchronous SDP answer with the requesting bridge.
@@ -290,8 +303,10 @@ impl Runner {
 				Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
 				Ok(Msg::Request(request)) => self.request(request),
 				#[cfg(desktop)]
-				Ok(Msg::Gemini(id, phone)) => {
-					if self.begin_bridge(id) { self.agent.start_gemini(Some(phone)); }
+				Ok(Msg::Gemini(id, phone, purpose)) => {
+					if self.begin_bridge(id) {
+						self.agent.start_gemini_with_purpose(Some(phone), purpose);
+					}
 				},
 				#[cfg(desktop)]
 				Ok(Msg::Connect(id, offer, voice)) => {
@@ -602,20 +617,21 @@ mod tests {
 		let mut mirror = Schedule::mirror();
 		mirror
 			.upsert(Task {
-				id:     TaskId::NEW,
-				title:  String::from("Tea"),
-				when:   When::Once(
+				id:              TaskId::NEW,
+				title:           String::from("Tea"),
+				when:            When::Once(
 					Timestamp::now()
 						.checked_add(SignedDuration::from_hours(1))
 						.unwrap(),
 				),
-				check:  None,
-				prompt: Some(String::from("Make tea")),
-				pane:   None,
-				once:   true,
-				window: String::new(),
-				by:     By::User,
-				paused: false,
+				check:           None,
+				prompt:          Some(String::from("Make tea")),
+				pane:            None,
+				once:            true,
+				window:          String::new(),
+				by:              By::User,
+				paused:          false,
+				execution_scope: crate::schedule::ExecutionScope::Window,
 			})
 			.unwrap();
 		let ops = mirror.take_journal();

@@ -42,6 +42,9 @@ pub const HELIUM_LOW: &str = "antigravity-cli/gemini-helium:low";
 
 #[cfg(native)]
 pub mod agent;
+#[cfg(native)]
+pub mod autopilot;
+pub mod coordinator;
 pub mod event;
 #[cfg(desktop)]
 pub mod gemini;
@@ -49,6 +52,7 @@ pub mod heartbeat;
 pub mod history;
 #[cfg(native)]
 pub mod memory;
+pub mod policy;
 pub mod prompt;
 pub mod remote;
 pub mod replay;
@@ -56,18 +60,39 @@ pub mod replay;
 pub mod rpc;
 pub mod schedule;
 #[cfg(native)]
+pub mod supervisor;
+#[cfg(native)]
 pub mod worker;
 
 #[cfg(native)]
 pub use agent::{Agent, Config, IDLE};
+pub use coordinator::{
+	AuditEntry, CanonicalAction, CoordinatorError, DecisionOutcome, Evidence, ExecutionTarget,
+	HeliumBudget, HostId, KillSwitch, Monitor, MonitorKind, Proposal, ProposalDecision,
+	ProposalOption, ProposalSeverity, ProposalStatus, Run as SwarmRun, RunOutcome, ShaCheck,
+	ShaLock, SwarmBoard, SwarmSnapshot, Task as SwarmTask, TaskState, VoiceBriefing, VoicePurpose,
+	build_voice_briefing, build_voice_briefing_parts,
+};
 pub use event::{
 	Answer, Attachment, Call, Dictation, Event, Image, Origin, Tool, ToolState, Voice,
 };
 pub use history::{Exchange, Step};
+pub use policy::{
+	ActionGate, Classification, ClassificationReason, ControlPlaneReason, QuotaPolicy,
+	QuotaSaverState, QuotaSnapshot, QuotaStatus, ScopeTier, WorkRepoClassifier, WorkRepoEntry,
+	control_plane_hit, evaluate_mutation_gate, is_control_plane_path, normalize_git_remote,
+	parse_dashboard_quota_json,
+};
 pub use prompt::{Asked, ContextTarget, Mention, MentionKind, Request};
 #[cfg(native)]
 pub use rpc::Launcher;
 pub use schedule::{
 	By, Days, DelegationContext, DelegationId, DelegationNotification, DelegationState,
-	DelegationTask, Outcome, Run, Schedule, ScheduleError, Task, TaskId, When,
+	DelegationTask, ExecutionScope, Outcome, Run, Schedule, ScheduleError, Task, TaskId, When,
+};
+#[cfg(native)]
+pub use supervisor::{
+	MockSupervisorBackend, OmpSupervisorBackend, OmpSupervisorConfig, SupervisorBackend,
+	SupervisorDecision, SupervisorError, SupervisorRequest, canonicalize_decision_for_request,
+	guarded_triage, parse_supervisor_decision, validate_decision_for_request,
 };
