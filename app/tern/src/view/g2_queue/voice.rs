@@ -64,22 +64,29 @@ impl Queue {
 	/// Delivers the currently reviewed option if and only if [`Snapshot::review`]
 	/// is active and the bound prompt is still live.
 	pub fn confirm(&mut self, app: &mut Tern, now_ms: u64) -> Effect {
+		self.confirm_command(app, now_ms, None).0
+	}
+
+	/// Bind before refresh: a fast host can already have answered the ticket.
+	pub fn confirm_command(&mut self, app: &mut Tern, now_ms: u64, command: Option<&str>) -> (Effect, bool) {
 		self.refresh(app, now_ms);
 		if !self.valid(app, &self.position) {
 			if self.position.question.is_some() && self.position.question == self.last_post {
-				return say(self.result());
+				return (say(self.result()), false);
 			}
-			return say(STALE);
+			return (say(STALE), false);
 		}
+		if self.has_pending_post() { return (say(PENDING), false); }
 		let effect = if self.current().review
 			&& let Some(id) = self.position.question
 		{
-			self.deliver(app, id, self.position.cursor, now_ms)
+			self.deliver(app, id, self.position.cursor, now_ms, command)
 		} else {
 			say("Сначала выбери вариант.")
 		};
+		let submitted = self.has_pending_post();
 		self.refresh(app, now_ms);
-		effect
+		(effect, submitted)
 	}
 
 	/// Steps back to the previous queue position (or resets to list).
@@ -166,7 +173,7 @@ impl Queue {
 		let Some(choice) = wait.choices.get(cursor) else {
 			return say("Нет такого варианта.");
 		};
-		let mode = Mode::Review { lines: Rc::new(lines(&choice.label, usize::MAX)), page: 0 };
+		let mode = Mode::Review { lines: Arc::new(lines(&choice.label, usize::MAX)), page: 0 };
 		self.go(Position {
 			mode,
 			question: Some(wait.serial),

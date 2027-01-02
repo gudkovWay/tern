@@ -28,7 +28,7 @@ impl stencil_term::Link for Sent {
 	fn clear(&mut self) {}
 }
 
-struct Program {
+pub(in crate::view) struct Program {
 	pane: u64,
 	feed: Inbox,
 	sent: Sent,
@@ -37,7 +37,7 @@ struct Program {
 const WAITING: &[u8] = b"\x1b]7501;state=blocked:kind=question:app=omp:msg=V2hpY2ggb25lPw==\x07";
 const WORKING: &[u8] = b"\x1b]7501;state=working:app=omp\x07";
 
-fn fixture(names: &[&str]) -> (Tern, Vec<Program>) {
+pub(in crate::view) fn fixture(names: &[&str]) -> (Tern, Vec<Program>) {
 	programs(Session::new(Settings::default(), std::env::temp_dir(), true), names)
 }
 
@@ -69,17 +69,22 @@ impl Program {
 		app.session.poll();
 	}
 
-	fn question(&self, app: &mut Tern, text: &str, options: [&str; 2]) {
+	pub(in crate::view) fn question<const N: usize>(&self, app: &mut Tern, text: &str, options: [&str; N]) {
+		let choices = options.iter().enumerate().map(|(index, label)| {
+			let id = match index {
+				0 => "choice.red".to_owned(),
+				1 => "choice.blue".to_owned(),
+				_ => format!("choice.{index}"),
+			};
+			json!({"id":id, "k":"item", "p":{"role":"omp.ask.option", "spans":[{"t":label}]}})
+		}).collect::<Vec<_>>();
 		let hello = json!({"q":"hello", "v":[1], "app":"omp", "features":[]});
 		let open = json!({"id":"s1", "mode":"inline", "role":"omp.session"});
 		let frame = json!({"sf":"s1", "s":1, "ops":[["add", "layer", "s1", null,
 			{"id":"layer", "k":"col", "c":[
 				{"id":"ask", "k":"overlay", "p":{"role":"omp.overlay.ask"}, "c":[
 					{"id":"ask.q", "k":"md", "p":{"role":"omp.ask.question", "md":text}},
-					{"id":"ask.opts", "k":"list", "p":{"role":"omp.ask.options"}, "c":[
-						{"id":"choice.red", "k":"item", "p":{"role":"omp.ask.option", "spans":[{"t":options[0]}]}},
-						{"id":"choice.blue", "k":"item", "p":{"role":"omp.ask.option", "spans":[{"t":options[1]}]}}
-					]},
+					{"id":"ask.opts", "k":"list", "p":{"role":"omp.ask.options"}, "c":choices},
 					{"id":"ask.actions", "k":"row", "p":{"role":"omp.actions"}, "c":[
 						{"id":"ask.actions.submit", "k":"row", "p":{"role":"omp.btn"}}
 					]}
@@ -93,7 +98,7 @@ impl Program {
 		self.sent.0.lock().clear();
 	}
 
-	fn output(&self) -> String {
+	pub(in crate::view) fn output(&self) -> String {
 		String::from_utf8_lossy(&self.sent.0.lock()).into_owned()
 	}
 }
@@ -245,7 +250,9 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 		reply(key.watch, Reply::Bound(key));
 		q.open_index(&mut app, 0, 1);
 		q.select_option(&mut app, 0, 1);
-		assert_eq!(q.confirm(&mut app, 2), say(PENDING));
+		assert_eq!(q.confirm_command(&mut app, 2, Some("answer-1")), (say(PENDING), true));
+		assert_eq!(q.post.as_ref().unwrap().command.as_deref(), Some("answer-1"));
+		assert_eq!(q.confirm_command(&mut app, 2, Some("other")), (say(PENDING), false));
 		let messages = requests();
 		let (ticket, prompt::Request::Answer { key: observed, answer, .. }) = &messages[1] else {
 			panic!("answer")
@@ -257,6 +264,7 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 		if lost {
 			q.refresh(&mut app, 6000);
 			assert!(q.take_receipt().unwrap().contains(NO_RECEIPT));
+			assert_eq!(q.take_command_result(), Some(("answer-1".into(), None)));
 			reply(*ticket, Reply::Accepted);
 			q.refresh(&mut app, 6001);
 			assert!(q.take_receipt().is_none());
@@ -272,6 +280,8 @@ fn only_the_submitted_ticket_can_acknowledge_and_an_explicit_lookup_never_repeat
 		q.refresh(&mut app, if lost { 6003 } else { 4 });
 		assert!(q.take_receipt().unwrap().contains(ACCEPTED));
 		assert!(q.take_receipt().is_none());
+		assert_eq!(q.take_command_result(), (!lost).then(|| ("answer-1".into(), Some(true))));
+		assert_eq!(requests().iter().filter(|(_, req)| matches!(req, prompt::Request::Answer { .. })).count(), 1);
 		assert_eq!(q.snapshot().lines, [ACCEPTED]);
 		assert_eq!(q.snapshot().waiting, 0);
 		assert!(!app.needs.model.answer(
@@ -501,6 +511,30 @@ fn review_pages_keep_the_exact_choice_and_utf8_text() {
 	assert!(q.current().review && programs[0].output().is_empty());
 	q.confirm(&mut app, 2);
 	assert!(programs[0].output().contains("choice.blue"));
+}
+
+#[test]
+fn lens_rows_bind_absolute_page_positions_and_question_identity() {
+	let (mut app, programs) = fixture(&["One", "Two", "Three", "Four", "Five"]);
+	for (i, program) in programs.iter().enumerate() {
+		program.question(&mut app, &format!("Question {i}"), ["A", "B"]);
+	}
+	let mut q = Queue::default();
+	q.list(&mut app, 0);
+	for _ in 0..4 { q.step(&mut app, true, 0); }
+	let (pos, target) = q.current().row(0).unwrap();
+	assert_eq!(pos, 4);
+	assert_eq!(target, format!("question:{}", q.shown[4].serial));
+	q.open_index(&mut app, pos, 0);
+	let question = q.current().question.unwrap();
+	assert_eq!(question, q.shown[4].serial);
+	let mut page = q.current().clone();
+	page.page = 2;
+	page.rows = vec![4, 5];
+	assert_eq!(page.row(1), Some((5, format!("option:{question}:5"))));
+	assert!(page.row(2).is_none());
+	page.review = true;
+	assert!(page.row(0).is_none());
 }
 
 #[test]

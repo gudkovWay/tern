@@ -3,12 +3,12 @@
 
 mod source;
 #[cfg(all(test, native))]
-mod tests;
+pub(super) mod tests;
 mod voice;
 
 use std::{
 	collections::{HashMap, VecDeque},
-	rc::Rc,
+	sync::Arc,
 };
 
 use source::{OptionRow, Target, Version};
@@ -48,9 +48,26 @@ pub struct Snapshot {
 	pub choices:   usize,
 	/// Zero-based highlighted option, never a confirmation.
 	pub selected:  Option<usize>,
+	/// Identities for the visible slice, never inferred from abbreviated labels.
+	pub rows:      Vec<u64>,
+	pub question:  Option<u64>,
 	pub revision:  u64,
 	pub alert:     Option<String>,
 	pub sensitive: bool,
+}
+
+impl Snapshot {
+	pub fn row(&self, local: usize) -> Option<(usize, String)> {
+		if self.review { return None; }
+		let absolute = self.page.checked_sub(1)?.checked_mul(LINES)?.checked_add(local)?;
+		let id = *self.rows.get(local)?;
+		let target = if self.list {
+			format!("question:{id}")
+		} else {
+			format!("option:{}:{id}", self.question?)
+		};
+		Some((absolute, target))
+	}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,7 +119,7 @@ enum Mode {
 	List,
 	Question,
 	Review {
-		lines: Rc<Vec<String>>,
+		lines: Arc<Vec<String>>,
 		page:  usize,
 	},
 }
@@ -119,6 +136,7 @@ struct Position {
 /// A one-shot answer or an explicit read-only lookup. Dropping the
 /// session on expiry also drops all late replies to that ticket.
 struct Post {
+	command: Option<String>,
 	pane:    u64,
 	key:     prompt::Key,
 	ticket:  u64,
@@ -169,6 +187,7 @@ pub struct Queue {
 	last_post:  Option<u64>,
 	post:       Option<Post>,
 	receipts:   VecDeque<String>,
+	command_results: VecDeque<(String, Option<bool>)>,
 	// A reconnect gives the same ask a fresh watch, not a fresh right
 	// to answer. Only a different server question can clear this latch.
 	sent:       HashMap<u64, prompt::Key>,
@@ -183,7 +202,11 @@ impl Queue {
 		self.receipts.pop_front()
 	}
 
-	#[cfg(desktop)]
+	#[cfg(any(test, target_os = "android"))]
+	pub fn take_command_result(&mut self) -> Option<(String, Option<bool>)> {
+		self.command_results.pop_front()
+	}
+
 	pub fn has_pending_post(&self) -> bool {
 		self.post.as_ref().is_some_and(|p| p.pending.is_some())
 	}
@@ -257,6 +280,14 @@ impl Queue {
 		if let Some(post) = &mut self.post
 			&& let Some(result) = post.poll(app, now_ms)
 		{
+			if let Some(id) = post.command.take() {
+				let outcome = match result {
+					ACCEPTED => Some(true),
+					STALE => Some(false),
+					_ => None,
+				};
+				self.command_results.push_back((id, outcome));
+			}
 			let record = format!("A{} · {result}", self.labels[&post.pane]);
 			self.receipts.push_back(record);
 		}
@@ -443,12 +474,14 @@ impl Queue {
 								},
 								None => format!("{mark}A{} · недоступно", row.label),
 							};
+							out.rows.push(row.serial);
 							out.lines.push(short(&line));
 						}
 					}
 				},
 				Mode::Question | Mode::Review { .. } => {
 					if let Some(wait) = self.selected() {
+						out.question = Some(wait.serial);
 						out.title = short(&wait.title);
 						out.choices = wait.choices.len();
 						out.selected = (pos.cursor < out.choices).then_some(pos.cursor);
@@ -472,6 +505,7 @@ impl Queue {
 								.take(LINES)
 							{
 								let mark = if pos.cursor == i { "›" } else { " " };
+								out.rows.push(i as u64);
 								out.lines.push(short(&format!(
 									"{mark}{} · {}",
 									i + 1,
@@ -520,7 +554,7 @@ impl Queue {
 		self.position = Position::default();
 	}
 
-	fn deliver(&mut self, app: &mut Tern, id: u64, index: usize, now: u64) -> Effect {
+	fn deliver(&mut self, app: &mut Tern, id: u64, index: usize, now: u64, command: Option<&str>) -> Effect {
 		if self.post.as_ref().is_some_and(|p| p.pending.is_some()) {
 			return say(PENDING);
 		}
@@ -560,6 +594,7 @@ impl Queue {
 		if let Some((key, session)) = app.needs.model.submit(&app.session, pane_id, choice.answer) {
 			self.sent.insert(pane_id, key);
 			self.post = Some(Post {
+				command: command.map(str::to_owned),
 				pane: pane_id,
 				key,
 				ticket: session.prompt_ticket(),
