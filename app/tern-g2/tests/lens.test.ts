@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import {
-   DeviceConnectType, DeviceModel, DeviceStatus, evenHubEventFromJson, EventSourceType,
+   AudioInputSource, DeviceConnectType, DeviceModel, DeviceStatus, evenHubEventFromJson, EventSourceType,
    OsEventTypeList as Event, StartUpPageCreateResult, validateEvenHubPageContainer,
    type CreateStartUpPageContainer, type EvenAppBridge, type RebuildPageContainer, type TextContainerUpgrade,
 } from '@evenrealities/even_hub_sdk';
@@ -12,7 +12,8 @@ import {
    Lens, layout, mirrorState, REVIEW_INSET, stripTofu, WIDTH,
    type Device, type MirrorElements, type Page,
 } from '../src/lens';
-import { HttpError, type Frame, type Gesture, type GestureMeta, type InputSource, type Link, type Status } from '../src/protocol';
+import { HttpError, type AudioChunkPhase, type Frame, type Gesture, type GestureMeta, type InputSource, type Link, type Status } from '../src/protocol';
+import { G2PttController } from '../src/ptt';
 
 const worn: Device = { sn: 'g2', wear: 'worn', battery: 84, kind: 'glasses' };
 const homeFrame: Frame = {
@@ -1023,4 +1024,395 @@ test('newer frame revision arriving mid-write coalesces without blanking the len
    await settle();
    expect(f.writes.map(w => w?.revision)).toEqual([1, 3]);
    expect(f.writes).not.toContain(null);
+});
+
+test('invalidate (wear lost or FRESH expiry) followed by bridge restart with new session and lower revision renders cleanly while same-session lower revision stays dropped', async () => {
+   const s1 = '1'.repeat(32);
+   const s2 = '2'.repeat(32);
+   const s3 = '3'.repeat(32);
+   let currentFrame: Frame = { ...homeFrame, commands: { session: s1, version: 2 }, revision: 5 };
+   const f = fixture(currentFrame);
+   f.link.frame = async status => {
+      f.requests.push(status);
+      return currentFrame;
+   };
+   await f.open();
+   expect(f.writes.map(w => w?.revision)).toEqual([5]);
+
+   // 1. Invalidate via wear lost (case) -> shown becomes null while lastSession stays s1 and highest stays 5.
+   f.lens.changed({ ...worn, wear: 'case' });
+   await settle();
+   expect(f.writes.at(-1)).toBeNull();
+
+   // Restore wear; same-session out-of-order lower revision (3 < 5) must still be dropped.
+   currentFrame = { ...homeFrame, commands: { session: s1, version: 2 }, revision: 3 };
+   f.lens.changed(worn);
+   await settle();
+   await f.tick();
+   expect(f.writes.at(-1)).toBeNull();
+
+   // Bridge restarts with new session s2 and lower revision 1 -> must reset highest and render cleanly!
+   currentFrame = { ...homeFrame, commands: { session: s2, version: 2 }, revision: 1 };
+   await f.tick();
+   expect(f.writes.at(-1)?.commands?.session).toBe(s2);
+   expect(f.writes.at(-1)?.revision).toBe(1);
+
+   // Within s2, advance to rev 3 and confirm lower same-session rev 2 is still dropped.
+   currentFrame = { ...homeFrame, commands: { session: s2, version: 2 }, revision: 3 };
+   await f.tick();
+   expect(f.writes.at(-1)?.revision).toBe(3);
+   currentFrame = { ...homeFrame, commands: { session: s2, version: 2 }, revision: 2 };
+   await f.tick();
+   expect(f.writes.at(-1)?.revision).toBe(3);
+
+   // 2. Invalidate via FRESH expiry (3 ticks of companion failure) then bridge restart with s3 rev 1.
+   f.link.frame = async () => { throw new Error('offline'); };
+   await f.tick();
+   await f.tick();
+   await f.tick();
+   expect(f.writes.at(-1)).toBeNull();
+
+   currentFrame = { ...homeFrame, commands: { session: s3, version: 2 }, revision: 1 };
+   f.link.frame = async status => {
+      f.requests.push(status);
+      return currentFrame;
+   };
+   await f.tick();
+   expect(f.writes.at(-1)?.commands?.session).toBe(s3);
+   expect(f.writes.at(-1)?.revision).toBe(1);
+});
+
+test('cancelActiveHold tracks received or lost hold_end to terminal receipt via outstanding without replaying', async () => {
+   for (const mode of ['received', 'lost', 'applied'] as const) {
+      const session = 'd'.repeat(32);
+      const f = fixture({ ...homeFrame, commands: { session, version: 2 }, interactionEpoch: 1 });
+      const holdEnds: string[] = [];
+      const queries: string[] = [];
+      f.link.gesture = async (_rev, action, _source, _index, meta) => {
+         if (action !== 'hold_end') return { ok: true, status: 'applied' };
+         holdEnds.push(meta!.commandId!);
+         if (mode === 'lost') throw new Error('lost');
+         if (mode === 'received') return { ok: false, status: 'received' };
+         return { ok: true, status: 'applied' };
+      };
+      f.link.receipt = async (s, commandId) => {
+         expect(s).toBe(session);
+         queries.push(commandId);
+         return queries.length === 1
+            ? { ok: false, status: 'executing' }
+            : { ok: true, status: 'applied' };
+      };
+      await f.open();
+      await f.lens.input('hold_start', 'ring');
+
+      // Taking glasses off mid-hold invokes cancelActiveHold('wear_lost') while link remains active.
+      f.lens.changed({ ...worn, wear: 'off' });
+      await settle();
+
+      await f.tick();
+      await f.tick();
+      await f.tick();
+      expect(holdEnds).toHaveLength(1);
+      if (mode === 'applied') {
+         expect(queries).toEqual([]);
+      } else {
+         expect(queries).toEqual([holdEnds[0]!, holdEnds[0]!]);
+      }
+   }
+});
+
+test('double during active PTT on home cancels hold and closes G2 mic without calling page.exit() or sending exit', async () => {
+   let time = 1000;
+   const session = 'e'.repeat(32);
+   const events: string[] = [];
+   const audioControlCalls: [boolean, AudioInputSource | undefined][] = [];
+   const audioPosts: { holdId: string; phase: AudioChunkPhase }[] = [];
+   const gestures: [number, Gesture, GestureMeta | undefined][] = [];
+   const bleStates: boolean[] = [];
+
+   const bridge = {
+      async audioControl(isOpen: boolean, source?: AudioInputSource) {
+         audioControlCalls.push([isOpen, source]);
+         return true;
+      },
+   } as Pick<EvenAppBridge, 'audioControl'>;
+   const ptt = new G2PttController(
+      bridge,
+      { waitForIdle: async () => {}, setAudioActive: active => bleStates.push(active) },
+      undefined,
+      () => time,
+   );
+
+   let currentFrame: Frame = {
+      ...homeFrame,
+      commands: { session, version: 2 },
+      interactionEpoch: 1,
+      audioPolicy: { pttAllowed: true, carlyCallActive: false, sampleRate: 16000 },
+   };
+   const page: Page = {
+      async snapshot() { return worn; },
+      async start() { events.push('start'); return true; },
+      async show() { return true; },
+      exit() { events.push('dialog'); },
+   };
+   const link: Link = {
+      async frame() { return currentFrame; },
+      async gesture(rev, g, _src, _idx, meta) {
+         gestures.push([rev, g, meta]);
+         return g === 'hold_start' ? { ok: true, status: 'received' } : { ok: true, status: 'applied' };
+      },
+      async audio(holdId, phase) {
+         audioPosts.push({ holdId, phase });
+         return true;
+      },
+   };
+   const lens = new Lens(page, () => {}, () => {}, () => time, { ptt });
+   lens.connect(link);
+   await settle();
+   time += 1000;
+   lens.tick();
+   await settle();
+
+   // 1. Active PTT on home: double must cancel hold, close G2 mic, stay in-app (NO page.exit(), NO 'exit' gesture).
+   await lens.input('hold_start', 'ring');
+   await settle();
+   expect(ptt.isActive()).toBe(true);
+   expect(audioControlCalls).toEqual([[true, AudioInputSource.Glasses]]);
+   const homeHoldId = gestures[0]![2]?.holdId!;
+   expect(homeHoldId.startsWith('ptt-')).toBe(true);
+
+   await lens.input('double', 'ring');
+   await settle();
+   expect(events).toEqual(['start']); // page.exit() MUST NOT be called!
+   expect(ptt.isActive()).toBe(false);
+   expect(audioControlCalls).toEqual([[true, AudioInputSource.Glasses], [false, undefined]]);
+   expect(bleStates).toEqual([true, false]);
+   expect(audioPosts).toEqual([{ holdId: homeHoldId, phase: 'cancel' }]);
+   expect(gestures.map(g => g[1])).toEqual(['hold_start', 'hold_end']);
+   expect(gestures[1]![2]?.holdId).toBe(homeHoldId);
+
+   // 2. Active Telegram PTT on review (when dictation frame rebuild is deferred):
+   // double closes local G2 mic immediately and sends 'back' (for Rust TgReplyCancel, not exit or hold_end).
+   gestures.length = 0;
+   audioControlCalls.length = 0;
+   audioPosts.length = 0;
+   currentFrame = {
+      ...homeFrame,
+      revision: 2,
+      interactionEpoch: 2,
+      mode: 'telegram',
+      screen: 'review',
+      review: true,
+      commands: { session, version: 2 },
+      audioPolicy: { pttAllowed: true, carlyCallActive: false, sampleRate: 16000 },
+   };
+   time += 1000;
+   lens.tick();
+   await settle();
+
+   await lens.input('hold_start', 'ring');
+   await settle();
+   expect(ptt.isActive()).toBe(true);
+   const tgHoldId = gestures[0]![2]?.holdId!;
+
+   await lens.input('double', 'ring');
+   await settle();
+   expect(events).toEqual(['start']);
+   expect(ptt.isActive()).toBe(false);
+   expect(audioControlCalls).toEqual([[true, AudioInputSource.Glasses], [false, undefined]]);
+   expect(audioPosts).toEqual([{ holdId: tgHoldId, phase: 'cancel' }]);
+   expect(gestures.map(g => g[1])).toEqual(['hold_start', 'back']);
+});
+
+test('cancelActiveHold preserves interactionEpoch and rev after shown is invalidated and never sends session without interactionEpoch', async () => {
+   const session = 'f'.repeat(32);
+   const frameWithEpoch: Frame = {
+      ...homeFrame,
+      revision: 4,
+      interactionEpoch: 7,
+      commands: { session, version: 2 },
+   };
+   const f = fixture(frameWithEpoch);
+   const queries: string[] = [];
+   f.link.gesture = async (rev, action, source, index, meta) => {
+      f.gestures.push([rev, action, source, index, meta]);
+      if (action === 'hold_end') return { ok: false, status: 'received' };
+      return { ok: true, status: 'applied' };
+   };
+   f.link.receipt = async (s, commandId) => {
+      expect(s).toBe(session);
+      queries.push(commandId);
+      return { ok: true, status: 'applied' };
+   };
+   await f.open();
+   await f.lens.input('hold_start', 'ring');
+
+   // Invalidate this.shown mid-hold via FRESH expiry (3 ticks of companion silence while still worn).
+   f.link.frame = async () => { throw new Error('offline'); };
+   await f.tick();
+   await f.tick();
+   await f.tick();
+   expect(f.writes.at(-1)).toBeNull();
+
+   // Trigger cancelActiveHold('wear_lost') while this.shown === null.
+   f.lens.changed({ ...worn, wear: 'off' });
+   await settle();
+   const holdEnd = f.gestures.at(-1)!;
+   expect(holdEnd[0]).toBe(4);
+   expect(holdEnd[1]).toBe('hold_end');
+   expect(holdEnd[4]?.session).toBe(session);
+   expect(holdEnd[4]?.interactionEpoch).toBe(7);
+
+   // Receipt still polls cleanly to terminal status.
+   f.link.frame = async () => frameWithEpoch;
+   await f.tick();
+   expect(queries).toEqual([holdEnd[4]!.commandId!]);
+
+   // Defense-in-depth: if interactionEpoch is absent, session MUST NOT be attached.
+   const fNoEpoch = fixture({ ...homeFrame, revision: 2, commands: { session, version: 2 } });
+   await fNoEpoch.open();
+   await fNoEpoch.lens.input('hold_start', 'ring');
+   fNoEpoch.lens.changed({ ...worn, wear: 'off' });
+   await settle();
+   const noEpochEnd = fNoEpoch.gestures.at(-1)!;
+   expect(noEpochEnd[1]).toBe('hold_end');
+   expect(noEpochEnd[4]?.interactionEpoch).toBeUndefined();
+   expect(noEpochEnd[4]?.session).toBeUndefined();
+});
+
+test('double during active Telegram hold sends back (never hold_end) even while writing or acting is true', async () => {
+   const session = '9'.repeat(32);
+
+   // Case A: writing === true (e.g., thread -> dictation text upgrade in flight).
+   {
+      let time = 1000;
+      const writeGate = Promise.withResolvers<boolean>();
+      let writeCount = 0;
+      let currentFrame: Frame = {
+         ...homeFrame,
+         revision: 1,
+         interactionEpoch: 3,
+         mode: 'telegram',
+         screen: 'thread',
+         focusId: 'thread:n1',
+         commands: { session, version: 2 },
+         audioPolicy: { pttAllowed: false, carlyCallActive: false },
+      };
+      const gestures: [number, Gesture, GestureMeta | undefined][] = [];
+      const page: Page = {
+         async snapshot() { return worn; },
+         async start() { return true; },
+         async show() { return ++writeCount === 2 ? writeGate.promise : true; },
+         exit() { throw new Error('must not exit'); },
+      };
+      const link: Link = {
+         async frame() { return currentFrame; },
+         async gesture(rev, g, _src, _idx, meta) {
+            gestures.push([rev, g, meta]);
+            return { ok: true, status: 'applied' };
+         },
+      };
+      const lens = new Lens(page, () => {}, () => {}, () => time);
+      lens.connect(link);
+      await settle();
+      time += 1000;
+      lens.tick();
+      await settle();
+
+      await lens.input('hold_start', 'ring');
+      currentFrame = { ...currentFrame, revision: 2, interactionEpoch: 4, screen: 'dictation', focusId: 'dictation:n1' };
+      time += 1000;
+      lens.tick();
+      await settle();
+      expect(lens.stateFlags().writing).toBe(true);
+
+      await lens.input('double', 'ring');
+      await settle();
+      expect(gestures.map(g => g[1])).toEqual(['hold_start', 'back']);
+      expect(gestures[1]![2]?.session).toBe(session);
+      expect(gestures[1]![2]?.interactionEpoch).toBe(3);
+
+      writeGate.resolve(true);
+      await settle();
+      expect(gestures.map(g => g[1])).toEqual(['hold_start', 'back']);
+   }
+
+   // Case B: acting === true (hold_start POST still in flight on Telegram review with G2 PTT).
+   {
+      let time = 1000;
+      const holdStartGate = Promise.withResolvers<void>();
+      const audioControlCalls: [boolean, AudioInputSource | undefined][] = [];
+      const audioPosts: { holdId: string; phase: AudioChunkPhase }[] = [];
+      const gestures: [number, Gesture, GestureMeta | undefined][] = [];
+      const bridge = {
+         async audioControl(isOpen: boolean, source?: AudioInputSource) {
+            audioControlCalls.push([isOpen, source]);
+            return true;
+         },
+      } as Pick<EvenAppBridge, 'audioControl'>;
+      const ptt = new G2PttController(
+         bridge,
+         { waitForIdle: async () => {}, setAudioActive() {} },
+         undefined,
+         () => time,
+      );
+      const reviewFrame: Frame = {
+         ...homeFrame,
+         revision: 5,
+         interactionEpoch: 8,
+         mode: 'telegram',
+         screen: 'review',
+         review: true,
+         focusId: 'review:n1',
+         commands: { session, version: 2 },
+         audioPolicy: { pttAllowed: true, carlyCallActive: false, sampleRate: 16000 },
+      };
+      const page: Page = {
+         async snapshot() { return worn; },
+         async start() { return true; },
+         async show() { return true; },
+         exit() { throw new Error('must not exit'); },
+      };
+      const link: Link = {
+         async frame() { return reviewFrame; },
+         async gesture(rev, g, _src, _idx, meta) {
+            gestures.push([rev, g, meta]);
+            if (g === 'hold_start') {
+               await holdStartGate.promise;
+               return { ok: true, status: 'received' };
+            }
+            return { ok: true, status: 'applied' };
+         },
+         async audio(holdId, phase) {
+            audioPosts.push({ holdId, phase });
+            return true;
+         },
+      };
+      const lens = new Lens(page, () => {}, () => {}, () => time, { ptt });
+      lens.connect(link);
+      await settle();
+      time += 1000;
+      lens.tick();
+      await settle();
+
+      const startPromise = lens.input('hold_start', 'ring');
+      expect(lens.stateFlags().acting).toBe(true);
+
+      // User double-taps while hold_start POST is still in flight -> must queue 'back' (never send hold_end).
+      await lens.input('double', 'ring');
+      expect(gestures.map(g => g[1])).toEqual(['hold_start']);
+
+      holdStartGate.resolve();
+      await startPromise;
+      await settle();
+
+      expect(gestures.map(g => g[1])).toEqual(['hold_start', 'back']);
+      expect(gestures[1]![0]).toBe(5);
+      expect(gestures[1]![2]?.session).toBe(session);
+      expect(gestures[1]![2]?.interactionEpoch).toBe(8);
+      expect(gestures[1]![2]?.targetId).toBe('review:n1');
+      // G2 mic was never opened and /audio cancel was sent cleanly.
+      expect(audioControlCalls).toEqual([]);
+      expect(audioPosts).toEqual([{ holdId: gestures[0]![2]!.holdId!, phase: 'cancel' }]);
+   }
 });

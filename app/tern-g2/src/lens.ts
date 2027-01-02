@@ -792,6 +792,9 @@ type ActiveHold = {
    targetId: string | null;
    startedAt: number;
    pttStarted: boolean;
+   rev: number;
+   interactionEpoch?: number;
+   session?: string;
 };
 
 type PendingHoldEnd = {
@@ -799,6 +802,17 @@ type PendingHoldEnd = {
    source: InputSource;
    index: number | null;
    targetId: string | null;
+   rev?: number;
+   interactionEpoch?: number;
+   session?: string;
+};
+
+type PendingCancelBack = {
+   source: InputSource;
+   rev: number;
+   targetId: string | null;
+   interactionEpoch?: number;
+   session?: string;
 };
 
 export type LensOptions = {
@@ -832,6 +846,7 @@ export class Lens {
    private epoch = 0;
    private request = 0;
    private highest = -1;
+   private lastSession: string | null = null;
    private shown: Frame | null = null;
    private shownLayout: PageLayout | null = null;
    private pendingFrame: Frame | null = null;
@@ -846,6 +861,7 @@ export class Lens {
    private holdSeq = 0;
    private activeHold: ActiveHold | null = null;
    private pendingHoldEnd: PendingHoldEnd | null = null;
+   private pendingCancelBack: PendingCancelBack | null = null;
    private holdWatchdog: ReturnType<typeof setTimeout> | null = null;
 
    private pollListener: ((ms: number) => void) | null = null;
@@ -985,22 +1001,28 @@ export class Lens {
 
    connect(link: Link) {
       this.outstanding.clear();
+      this.pendingHoldEnd = null;
+      this.pendingCancelBack = null;
       this.link = link;
       this.bridgeAckAt = -Infinity;
       this.highest = -1;
+      this.lastSession = null;
       this.pendingFrame = null;
       this.syncPollInterval();
       this.tick();
    }
 
    disconnect() {
-      this.outstanding.clear();
       this.cancelActiveHold('disconnect');
+      this.outstanding.clear();
+      this.pendingHoldEnd = null;
+      this.pendingCancelBack = null;
       this.sample++;
       this.firstEvent = null;
       this.bridgeAckAt = -Infinity;
       this.link = null;
       this.highest = -1;
+      this.lastSession = null;
       this.pendingFrame = null;
       this.sampledAt = -Infinity;
       this.invalidate();
@@ -1049,33 +1071,59 @@ export class Lens {
       const active = this.activeHold;
       this.activeHold = null;
       this.pendingHoldEnd = null;
+      this.pendingCancelBack = null;
       if (this.ptt?.isActive()) {
          void this.ptt.cancel(this.pttContext(), reason);
       }
       if (active && this.link) {
          const link = this.link;
-         const rev = this.shown?.revision ?? 0;
+         const current = this.shown;
+         const rev = current?.revision ?? active.rev;
+         const started = this.now();
+         const commandId = `cmd-${++this.cmdSeq}-${started}`;
          const meta: GestureMeta = {
-            commandId: `cmd-${++this.cmdSeq}-${this.now()}`,
+            commandId,
             holdId: active.holdId,
          };
-         if (this.shown?.commands && this.shown.interactionEpoch !== undefined) {
-            meta.session = this.shown.commands.session;
-            meta.interactionEpoch = this.shown.interactionEpoch;
-         }
+         const interactionEpoch = current?.interactionEpoch ?? active.interactionEpoch;
+         if (interactionEpoch !== undefined) meta.interactionEpoch = interactionEpoch;
+         const session = current?.commands?.session ?? active.session ?? this.lastSession;
+         if (session && interactionEpoch !== undefined) meta.session = session;
          if (active.targetId !== null) meta.targetId = active.targetId;
-         void link.gesture(rev, 'hold_end', active.source, null, meta).catch(() => undefined);
+         if (meta.session && link.receipt && this.outstanding.size < 16) {
+            this.outstanding.set(commandId, {
+               session: meta.session,
+               action: 'hold_end',
+               source: active.source,
+               rev,
+               since: started,
+               polling: true,
+            });
+         }
          this.trace?.record({
             rawEnvelope: 'gesture',
             eventType: 'hold_end',
             source: active.source,
             stateFlags: this.stateFlags(),
-            commandId: meta.commandId ?? null,
-            screen: this.shown ? resolveScreen(this.shown) : 'idle',
+            commandId,
+            screen: current ? resolveScreen(current) : 'idle',
             rev,
             dropReason: reason,
             resultStatus: 'cancelled',
          });
+         void link.gesture(rev, 'hold_end', active.source, null, meta)
+            .then(res => {
+               if (link !== this.link || (res?.status !== 'received' && res?.status !== 'executing')) {
+                  this.outstanding.delete(commandId);
+               }
+            })
+            .catch(error => {
+               this.denied(link, error);
+            })
+            .finally(() => {
+               const pending = this.outstanding.get(commandId);
+               if (pending) pending.polling = false;
+            });
       }
    }
 
@@ -1301,10 +1349,17 @@ export class Lens {
       const firstAck = this.now() - this.bridgeAckAt >= this.pollIntervalMs() + FRESH;
       this.bridgeAckAt = this.now();
       if (firstAck) this.update();
-      if (frame.commands && this.shown?.commands && frame.commands.session !== this.shown.commands.session) {
-         this.highest = -1;
-         this.invalidate();
-         return;
+      if (frame.commands) {
+         if (this.lastSession !== null && frame.commands.session !== this.lastSession) {
+            this.highest = -1;
+            this.lastSession = frame.commands.session;
+            if (this.shown || this.writing) {
+               this.invalidate();
+               return;
+            }
+         } else {
+            this.lastSession = frame.commands.session;
+         }
       }
       const isRecoveryFrame = frame.revision === 0 && Boolean(frame.recoveryHint);
       if (!status.ready || !this.status().ready || (!isRecoveryFrame && frame.revision < this.highest)) {
@@ -1383,24 +1438,79 @@ export class Lens {
    }
 
    private flushPendingHoldEnd() {
+      if (this.acting) return;
+      const cancel = this.pendingCancelBack;
+      if (cancel) {
+         this.pendingCancelBack = null;
+         void this.dispatchCancelBack(cancel);
+         return;
+      }
       const release = this.pendingHoldEnd;
-      if (!release || this.acting) return;
+      if (!release) return;
       this.pendingHoldEnd = null;
       void this.dispatchHoldEnd(release);
+   }
+
+   private async dispatchCancelBack(cancel: PendingCancelBack) {
+      const link = this.link;
+      if (!link || this.appBackground) return;
+      const current = this.shown;
+      const rev = current?.revision ?? cancel.rev;
+      const commandId = `cmd-${++this.cmdSeq}-${this.now()}`;
+      const meta: GestureMeta = { commandId };
+      const interactionEpoch = current?.interactionEpoch ?? cancel.interactionEpoch;
+      if (interactionEpoch !== undefined) meta.interactionEpoch = interactionEpoch;
+      const session = current?.commands?.session ?? cancel.session;
+      if (session && interactionEpoch !== undefined) meta.session = session;
+      const targetId = current?.focusId ?? cancel.targetId;
+      if (targetId !== null) meta.targetId = targetId;
+
+      this.acting = true;
+      const started = this.now();
+      try {
+         if (meta.session && link.receipt && this.outstanding.size < 16) {
+            this.outstanding.set(commandId, {
+               session: meta.session, action: 'back', source: cancel.source, rev, since: started, polling: true,
+            });
+         }
+         const res = await link.gesture(rev, 'back', cancel.source, null, meta);
+         const ackMs = Math.max(0, this.now() - started);
+         this.recordGestureTrace('back', cancel.source, commandId, res, ackMs, null, rev);
+         if (res?.status !== 'received' && res?.status !== 'executing') this.outstanding.delete(commandId);
+         if (link === this.link && !this.appBackground) {
+            if (res?.status === 'stale') {
+               this.tick();
+            } else {
+               void this.poll();
+            }
+         }
+      } catch (error) {
+         this.denied(link, error);
+         if (link === this.link && error instanceof HttpError && error.status === 409 && !this.appBackground) {
+            this.tick();
+         }
+      } finally {
+         const pending = this.outstanding.get(commandId);
+         if (pending) pending.polling = false;
+         this.acting = false;
+         this.flushPendingHoldEnd();
+      }
    }
 
    private async dispatchHoldEnd(release: PendingHoldEnd) {
       const link = this.link;
       if (!link || this.appBackground) return;
       const current = this.shown;
-      const rev = current?.revision ?? 0;
+      const rev = current?.revision ?? release.rev ?? 0;
       const commandId = `cmd-${++this.cmdSeq}-${this.now()}`;
       const meta: GestureMeta = {
          commandId,
          holdId: release.holdId,
       };
-      if (current?.interactionEpoch !== undefined) meta.interactionEpoch = current.interactionEpoch;
-      if (current?.commands) meta.session = current.commands.session;
+      const interactionEpoch = current?.interactionEpoch ?? release.interactionEpoch;
+      if (interactionEpoch !== undefined) meta.interactionEpoch = interactionEpoch;
+      const session = current?.commands?.session ?? release.session;
+      if (session && interactionEpoch !== undefined) meta.session = session;
       if (release.targetId !== null) meta.targetId = release.targetId;
 
       this.acting = true;
@@ -1486,11 +1596,15 @@ export class Lens {
          if (this.ptt?.isActive()) {
             void this.ptt.stop(this.pttContext(), 'hold_end');
          }
+         if (!active && this.pendingCancelBack) return;
          const release: PendingHoldEnd = {
             holdId: active?.holdId ?? null,
             source,
             index,
             targetId: active?.targetId ?? this.resolveTargetId(action, index),
+            ...(active ? { rev: active.rev } : {}),
+            ...(active?.interactionEpoch !== undefined ? { interactionEpoch: active.interactionEpoch } : {}),
+            ...(active?.session ? { session: active.session } : {}),
          };
          if (!link || this.appBackground || (!current && !active)) {
             this.recordGestureTrace('hold_end', source, `cmd-${++this.cmdSeq}`, undefined, null, 'not_ready');
@@ -1501,6 +1615,37 @@ export class Lens {
             return;
          }
          await this.dispatchHoldEnd(release);
+         return;
+      }
+
+      if (action === 'double' && (this.activeHold || this.ptt?.isActive())) {
+         const isTelegramHold = current?.mode === 'telegram' &&
+            (screen === 'thread' || screen === 'review' || screen === 'dictation');
+         if (!isTelegramHold || !link || !current || !this.status().ready) {
+            this.cancelActiveHold('user_cancel');
+            return;
+         }
+         // Active Telegram dictation/confirm hold: NEVER send hold_end (which runs TgReplyFinish).
+         // Close local G2 mic immediately, clear activeHold, and dispatch 'back' directly
+         // (or defer until in-flight acting completes so it lands after hold_start).
+         this.clearHoldWatchdog();
+         this.activeHold = null;
+         this.pendingHoldEnd = null;
+         if (this.ptt?.isActive()) {
+            void this.ptt.cancel(this.pttContext(), 'user_cancel');
+         }
+         const cancel: PendingCancelBack = {
+            source,
+            rev: current.revision,
+            targetId: this.resolveTargetId('double', index),
+            ...(current.interactionEpoch !== undefined ? { interactionEpoch: current.interactionEpoch } : {}),
+            ...(current.commands ? { session: current.commands.session } : {}),
+         };
+         if (this.acting) {
+            this.pendingCancelBack = cancel;
+            return;
+         }
+         await this.dispatchCancelBack(cancel);
          return;
       }
 
@@ -1537,6 +1682,9 @@ export class Lens {
             targetId,
             startedAt: this.now(),
             pttStarted,
+            rev: current.revision,
+            ...(current.interactionEpoch !== undefined ? { interactionEpoch: current.interactionEpoch } : {}),
+            ...(current.commands ? { session: current.commands.session } : {}),
          };
          this.clearHoldWatchdog();
          this.holdWatchdog = setTimeout(() => {
