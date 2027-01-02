@@ -1261,15 +1261,17 @@ public final class TelegramNoticeService extends NotificationListenerService {
             }
             int code = conn.getResponseCode();
             int outcome = classifyHttpStatus(code);
-            if (outcome == RELAY_PUSH_OK) {
-                relayDirty = false;
-                lastRelaySuccessMs = System.currentTimeMillis();
-            } else {
-                relayDirty = true;
+            synchronized (RELAY_EXEC) {
+                if (version == RELAY_VERSION.get()) {
+                    relayDirty = outcome != RELAY_PUSH_OK;
+                    if (!relayDirty) lastRelaySuccessMs = System.currentTimeMillis();
+                }
             }
             return outcome;
         } catch (Exception ignored) {
-            relayDirty = true;
+            synchronized (RELAY_EXEC) {
+                if (version == RELAY_VERSION.get()) relayDirty = true;
+            }
             return RELAY_PUSH_RETRY;
         } finally {
             if (conn != null) conn.disconnect();
@@ -1309,9 +1311,9 @@ public final class TelegramNoticeService extends NotificationListenerService {
                 ? context.getApplicationContext()
                 : context;
         lastAppContext = appCtx;
-        relayDirty = true;
-        final long version = RELAY_VERSION.incrementAndGet();
         synchronized (RELAY_EXEC) {
+            relayDirty = true;
+            final long version = RELAY_VERSION.incrementAndGet();
             if (pendingRelayPush != null) {
                 pendingRelayPush.cancel(false);
             }
