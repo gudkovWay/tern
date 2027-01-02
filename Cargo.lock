@@ -9954,6 +9954,7 @@ dependencies = [
  "tern-clawdi",
  "tern-docs",
  "tern-icons",
+ "tern-learn",
  "tern-lens",
  "tern-plugins",
  "tern-prompt",
@@ -10117,6 +10118,21 @@ dependencies = [
  "stencil-icons",
  "stencil-icons-build",
  "stencil-svg",
+]
+
+[[package]]
+name = "tern-learn"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "libc",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

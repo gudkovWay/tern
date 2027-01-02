@@ -124,6 +124,7 @@ tern-ask = { path = "app/tern-ask" }
 tern-carly = { path = "app/tern-carly" }
 tern-clawdi = { path = "app/tern-clawdi" }
 tern-docs = { path = "app/tern-docs" }
+tern-learn = { path = "app/tern-learn" }
 tern-lens = { path = "app/tern-lens" }
 tern-plugins = { path = "app/tern-plugins" }
 tern-prompt = { path = "app/tern-prompt" }
