@@ -669,7 +669,7 @@ fn sync_view(ui: &mut Document, view: &mut CarlyView, carly: &Carly, around: &Ar
 			let meta = if asks_now {
 				match turn.error.as_deref() {
 					Some("Stopped") => Some(stencil_i18n::tr!("files_carly.carly_block.stopped")),
-					_ if !turn.started && !turn.done => {
+					_ if !turn.started && !turn.done && turn.heard => {
 						Some(stencil_i18n::tr!("files_carly.carly_block.waiting"))
 					},
 					_ => None,
@@ -1035,5 +1035,87 @@ mod tests {
 		assert_eq!(when(day(10, 1), &now), "Thursday 15:12");
 		// A week back reads as a date.
 		assert_eq!(when(day(9, 30), &now), "Wed, 30 Sep at 15:12");
+	}
+
+	#[test]
+	fn outgoing_bubble_and_tail_resolve_carly_palette_from_component_host() {
+		use stencil_ui::css::Property;
+
+		let mut doc = Document::new();
+		let body = doc.body();
+		let root = doc.mount_component::<CarlyBlockPane>(
+			body,
+			BlockProps {
+				turns: vec![Rc::new(TurnProps {
+					id:           1,
+					arrive:       false,
+					quiet:        false,
+					folded:       false,
+					time:         None,
+					quiet_label:  String::new(),
+					quiet_open:   false,
+					quiet_member: false,
+					asks:         true,
+					asked:        String::from("Hallo"),
+					live_spoken:  false,
+					has_context:  false,
+					context:      String::new(),
+					revealed:     false,
+					mentions:     Vec::new(),
+					meta:         None,
+					out_tail:     true,
+					inc_visible:  false,
+					alert_head:   None,
+					steps:        StepsProps::default(),
+					answer:       Rc::default(),
+					in_tail:      false,
+					typing:       false,
+					error:        None,
+				})],
+				..BlockProps::default()
+			},
+		);
+		doc.resolve_styles(root);
+		let bubble = doc
+			.query_all_in(root, ".out .cb-bubble")
+			.unwrap()
+			.into_iter()
+			.next()
+			.expect("outgoing bubble");
+		let tail = doc
+			.query_all_in(bubble, ".cb-tail")
+			.unwrap()
+			.into_iter()
+			.next()
+			.expect("outgoing bubble tail");
+		let bg = doc
+			.node(bubble)
+			.style()
+			.computed
+			.color(Property::BackgroundColor);
+		let tail_color = doc.node(tail).style().computed.color(Property::Color);
+		assert!(bg.a() > 0.9, "outgoing bubble background must resolve --carly-bubble, got {bg:?}");
+		assert_eq!(tail_color, bg, "tail must match bubble background, not inherit white text");
+		let [r, _, b] = bg.to_rgba8().rgb().0;
+		assert!(b > 200 && r < 50, "expected blue --carly-bubble, got {bg:?}");
+	}
+
+	#[test]
+	fn live_partial_spoken_turn_does_not_show_waiting_until_finalized() {
+		let mut doc = Document::new();
+		let body = doc.body();
+		let mut view = mount(&mut doc, body, 1);
+		let mut carly = Carly::default();
+		let mut live = Turn::new(Kind::Spoken, String::from("Алло"));
+		live.id = 1;
+		let mut queued = Turn::new(Kind::Spoken, String::from("Открой вкладку"));
+		queued.id = 2;
+		queued.heard = true;
+		carly.turns = vec![live, queued];
+		let around = Around { working: true, link: None, talks: true };
+		sync_view(&mut doc, &mut view, &carly, &around, &now());
+		let props = &view.pane(&doc).props;
+		assert_eq!(props.turns[0].meta.as_deref(), None);
+		assert_eq!(props.turns[1].meta.as_deref(), Some("Waiting"));
 	}
 }

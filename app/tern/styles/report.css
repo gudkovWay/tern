@@ -266,6 +266,6 @@
    is blue whatever accent the theme gives primary actions, the blue of Tern's assistant, as it starts an agent */
 @scope (.toast.tn-fix) {
 	.toast-act.primary {
-		--accent-fill: var(--carly-blue);
+		--accent-fill: var(--carly-blue, #4f8cff);
 	}
 }

@@ -18,8 +18,9 @@
    (`--tn-bar`, window px). */
 
 /* Carly's brand palette: the glow inside her pill, the block's gradient, the blue of the
-   actions that start her (report.css) and the block's bubbles */
-:root {
+   actions that start her (report.css) and the block's bubbles. Attached as a component sheet,
+   so custom properties must live on `:host` (component sheets cannot style `:root`). */
+:host {
 	--carly-pink: #ff4f9a;
 	--carly-violet: #7b5cff;
 	--carly-blue: #4f8cff;
