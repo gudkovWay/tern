@@ -99,7 +99,25 @@ pub(super) fn over_link(
 	running: Option<&str>,
 	progress: &mut dyn FnMut(u64, u64),
 ) -> Result<bool, String> {
+	over_link_at(&service::build_url(), service::target(), build, install, running, progress)
+}
+
+/// [`over_link`] vouching `build` against the signed manifest on `base` for
+/// `target`.
+fn over_link_at(
+	base: &str,
+	target: &str,
+	build: Build,
+	install: &Install,
+	running: Option<&str>,
+	progress: &mut dyn FnMut(u64, u64),
+) -> Result<bool, String> {
 	let _span = tracing::debug_span!("remote_update_over_link").entered();
+	if !update::is_plain_name(&build.id) || !update::is_plain_name(&build.name) {
+		return Err(
+			stencil_i18n::tr!("core.update.the_build_service_named_a_build_or_file_tern").into_owned(),
+		);
+	}
 	if running == Some(build.commit.as_str()) {
 		return Ok(false);
 	}
@@ -107,7 +125,14 @@ pub(super) fn over_link(
 		tracing::info!(commit = %build.commit, "the build asked for is installed already");
 		return Ok(true);
 	}
-	let offer = update::Offer::from(build);
+	let mut offer = update::Offer::from(build);
+	offer.sha256 = offer.sha256.to_ascii_lowercase();
+	if !update::is_sha256(&offer.sha256) {
+		return Err(
+			stencil_i18n::tr!("core.update.the_build_service_sent_no_sha_256_for_the").into_owned(),
+		);
+	}
+	let offer = offer.vouch(base, target, None)?;
 	tracing::info!(build = %offer.release.label(), bytes = offer.size, "update over the link started");
 	update::install_offer(&offer, install, progress)?;
 	Ok(true)
@@ -346,4 +371,137 @@ fn status(command: &mut Command) -> Result<bool, String> {
 		.status()
 		.map(|s| s.success())
 		.map_err(|e| format!("{}: {e}", command.get_program().display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{
+		fs,
+		io::{BufRead as _, BufReader, Write as _},
+		net::TcpListener,
+		sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		},
+	};
+
+	use sha2::{Digest as _, Sha256};
+	use stencil_encoding::hex;
+
+	use super::*;
+
+	fn serve_build(
+		name: &str,
+		bytes: Vec<u8>,
+		sha256: &str,
+		signed: bool,
+	) -> (String, Arc<AtomicUsize>) {
+		let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+		let base = format!("http://{}", listener.local_addr().expect("addr"));
+		let manifest = crate::signed::tests::manifest("tern", "0.1.0", "stable", &[(
+			name,
+			service::target(),
+			bytes.len() as u64,
+			sha256,
+		)]);
+		let signature = crate::signed::tests::sign(&manifest);
+		let downloads = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&downloads);
+		stencil_thread::Builder::new("fake-remote-update", stencil_thread::Qos::User)
+			.spawn(move || {
+				for stream in listener.incoming().flatten() {
+					let mut reader = BufReader::new(&stream);
+					let mut head = String::new();
+					let _ = reader.read_line(&mut head);
+					let path = head
+						.split_whitespace()
+						.nth(1)
+						.unwrap_or_default()
+						.to_owned();
+					let (status, body) = if path == "/web/tern/0.1.0/tern-build-manifest.txt" {
+						if signed {
+							("200 OK", manifest.clone())
+						} else {
+							("404 Not Found", Vec::new())
+						}
+					} else if path == "/web/tern/0.1.0/tern-build-manifest.txt.sig" {
+						if signed {
+							("200 OK", signature.clone())
+						} else {
+							("404 Not Found", Vec::new())
+						}
+					} else if path.starts_with("/files/") {
+						counter.fetch_add(1, Ordering::SeqCst);
+						("200 OK", bytes.clone())
+					} else {
+						("404 Not Found", Vec::new())
+					};
+					let mut out = &stream;
+					let _ = write!(
+						out,
+						"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						body.len()
+					);
+					let _ = out.write_all(&body);
+				}
+			})
+			.expect("spawn");
+		(base, downloads)
+	}
+
+	#[test]
+	fn over_link_rejects_unsigned_and_traversal_builds() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let (name, bytes, install) = crate::update::tests::package(tmp.path(), "forged");
+		let sha = hex::encode(&Sha256::digest(&bytes));
+		let (base, downloads) = serve_build(&name, bytes.clone(), &sha, false);
+
+		let unsigned = Build {
+			id:         String::from("20260930-120000-abcdef0"),
+			version:    String::from("0.1.0"),
+			commit:     String::from("abcdef0123456789"),
+			created_at: String::from("2026-09-30T12:00:00Z"),
+			name:       name.clone(),
+			size:       bytes.len() as u64,
+			sha256:     sha.clone(),
+			download:   format!("{base}/files/{name}"),
+		};
+		assert!(
+			over_link_at(&base, service::target(), unsigned.clone(), &install, None, &mut |_, _| {})
+				.is_err()
+		);
+
+		let traversal = Build { name: String::from("../escape.tar.gz"), ..unsigned };
+		assert!(
+			over_link_at(&base, service::target(), traversal, &install, None, &mut |_, _| {}).is_err()
+		);
+
+		assert_eq!(downloads.load(Ordering::SeqCst), 0, "must not download rejected builds");
+		assert_eq!(fs::read_to_string(install.exe()).expect("exe"), "old");
+	}
+
+	#[test]
+	fn over_link_installs_signed_build() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let (name, bytes, install) = crate::update::tests::package(tmp.path(), "new");
+		let sha = hex::encode(&Sha256::digest(&bytes));
+		let (base, downloads) = serve_build(&name, bytes.clone(), &sha, true);
+		let build = Build {
+			id:         String::from("20260930-120000-abcdef0"),
+			version:    String::from("0.1.0"),
+			commit:     String::from("abcdef0123456789"),
+			created_at: String::from("2026-09-30T12:00:00Z"),
+			name:       name.clone(),
+			size:       bytes.len() as u64,
+			sha256:     sha,
+			download:   format!("{base}/files/{name}"),
+		};
+		assert_eq!(
+			over_link_at(&base, service::target(), build, &install, None, &mut |_, _| {})
+				.expect("signed build installs"),
+			true
+		);
+		assert_eq!(downloads.load(Ordering::SeqCst), 1);
+		assert_eq!(fs::read_to_string(install.exe()).expect("exe"), "new");
+	}
 }

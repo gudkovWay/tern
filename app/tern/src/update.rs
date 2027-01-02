@@ -333,7 +333,12 @@ impl Offer {
 	///
 	/// # Errors
 	/// Why the build isn't installed, to show.
-	fn vouch(self, base: &str, target: &str, exact: Option<&str>) -> Result<Self, String> {
+	pub(crate) fn vouch(
+		self,
+		base: &str,
+		target: &str,
+		exact: Option<&str>,
+	) -> Result<Self, String> {
 		let version = self.release.version.as_str();
 		let refuse = |why: &signed::Refusal| {
 			tracing::warn!(build = %self.release.id, reason = %why, "update not signed by Stencil");
@@ -440,6 +445,16 @@ struct LatestFile {
 	sha256: String,
 }
 
+/// Whether `s` is a single safe archive or build filename (no path separators
+/// or leading dot).
+pub(crate) fn is_plain_name(s: &str) -> bool {
+	!s.is_empty()
+		&& !s.starts_with('.')
+		&& s
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Reads the build service's answer, refusing names that could leave the
 /// updates folder.
 fn parse_offer(body: &[u8]) -> Result<Offer, String> {
@@ -449,14 +464,7 @@ fn parse_offer(body: &[u8]) -> Result<Offer, String> {
 			e = stencil_i18n::Arg::display(&e)
 		)
 	})?;
-	let plain = |s: &str| {
-		!s.is_empty()
-			&& !s.starts_with('.')
-			&& s
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-	};
-	if !plain(&latest.build.id) || !plain(&latest.file.name) {
+	if !is_plain_name(&latest.build.id) || !is_plain_name(&latest.file.name) {
 		return Err(
 			stencil_i18n::tr!("core.update.the_build_service_named_a_build_or_file_tern").into_owned(),
 		);
@@ -2151,6 +2159,11 @@ fn stage(
 	progress: &mut dyn FnMut(Step),
 ) -> Result<(), String> {
 	let _span = tracing::debug_span!("update_stage").entered();
+	if !is_plain_name(&offer.name) {
+		return Err(
+			stencil_i18n::tr!("core.update.the_build_service_named_a_build_or_file_tern").into_owned(),
+		);
+	}
 	let _ = fs::remove_dir_all(dir);
 	fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 	let root = dir.join("root");
@@ -4500,5 +4513,37 @@ pub(crate) mod tests {
 		// Old claims don't pile up.
 		assert!(claim_restart(tmp.path(), "43", start + CLAIM_FOR * 20).expect("much later"));
 		assert!(!tmp.path().join("restart-42").exists());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn stage_rejects_path_traversal_archive_name() {
+		use std::sync::atomic::Ordering;
+		let tmp = tempfile::tempdir().expect("tmp");
+		let (name, bytes, install) = package(tmp.path(), "evil");
+		let sha = hex::encode(&Sha256::digest(&bytes));
+		let index = serve_index(&name, bytes, &sha, None);
+		let stage_dir = tmp.path().join("stage");
+		let victim = tmp.path().join("victim.tar.gz");
+		fs::write(&victim, "precious").expect("victim");
+		for bad_name in ["../victim.tar.gz", "/tmp/victim.tar.gz", ".hidden.tar.gz", "sub/a.tar.gz"] {
+			let offer = Offer {
+				release:       release("20260930-120000-abcdef0", "abcdef0123456789"),
+				name:          String::from(bad_name),
+				size:          10,
+				sha256:        sha.clone(),
+				download:      format!("{}/files/{name}", index.base),
+				patch:         None,
+				patch_pending: false,
+				tree:          None,
+			};
+			let err = stage(&offer, &install, &stage_dir, &mut drop).unwrap_err();
+			assert_eq!(
+				index.downloads.load(Ordering::SeqCst),
+				0,
+				"must reject {bad_name} before download: {err}"
+			);
+			assert_eq!(fs::read_to_string(&victim).expect("victim preserved"), "precious");
+		}
 	}
 }

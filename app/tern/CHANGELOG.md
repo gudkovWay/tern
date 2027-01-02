@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Remote user-service updates now verify the Stencil-signed release manifest and reject invalid archive names before downloading
+
 ## 1.1.0
 
 ### Added
