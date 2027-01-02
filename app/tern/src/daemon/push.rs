@@ -94,6 +94,50 @@ pub(super) fn notification_id(grant: &str, pane: u64) -> String {
 	format!("{grant}.pane-{pane}")
 }
 
+/// The id of Proactive Carly proposal `proposal_id`'s notification on the
+/// phone of grant `grant`.
+pub(super) fn proposal_notification_id(grant: &str, proposal_id: &str) -> String {
+	format!("{grant}.proposal-{proposal_id}")
+}
+
+/// Seals a Proactive Carly `Proposal` alert (or [`Kind::Clear`] once decided)
+/// under `grant`'s AES-256-GCM key.
+///
+/// # Errors
+/// When the system gives no random nonce or the text cannot be sealed.
+#[expect(clippy::too_many_arguments, reason = "explicit sealed push metadata fields")]
+pub(super) fn proposal_message(
+	grant: &Grant,
+	proposal_id: &str,
+	pane: u64,
+	kind: Kind,
+	seq: u64,
+	title: &str,
+	body: &str,
+	host: &str,
+	at: u64,
+	now: Instant,
+) -> Result<Message, SealError> {
+	let id = proposal_notification_id(&grant.grant, proposal_id);
+	let text = seal::Text { seq, at, host, pane, title, body };
+	let sealed = sealed::seal(
+		&grant.key,
+		&grant.grant,
+		&id,
+		kind.as_str(),
+		&text.plain(),
+		seal::MAX_SEALED,
+	)?;
+	Ok(Message {
+		grant:   grant.grant.clone(),
+		url:     grant.notify_url(),
+		secret:  grant.secret.clone(),
+		id,
+		what:    What::Notify { kind, sealed },
+		expires: now + kind.ttl(),
+	})
+}
+
 /// The id of grant `grant`'s live surface on its phone: its states are
 /// sealed for it, and a newer one replaces an older one still waiting to
 /// be posted.

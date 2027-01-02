@@ -509,6 +509,116 @@ impl Daemon {
 		self.push.store.pushed(told, at);
 	}
 
+	/// Pushes a daemon Proactive Carly [`tern_carly::coordinator::Proposal`] to
+	/// remote phones over existing E2EE push grants.
+	///
+	/// Respects both the silent-digest default (`ProposalSeverity::Info` is
+	/// never pushed) and [`Watch::Here`] desk presence (no phone interrupt while
+	/// the owner is actively at a local desktop window).
+	pub(super) fn push_proposal(&mut self, proposal: &tern_carly::coordinator::Proposal) {
+		use tern_carly::coordinator::ProposalSeverity;
+		if matches!(proposal.severity, ProposalSeverity::Info) {
+			return;
+		}
+		if self.push.store.grants().is_empty() {
+			return;
+		}
+		let now = Instant::now();
+		if matches!(self.watch(now), Watch::Here { .. }) {
+			return;
+		}
+		let at = unix_now();
+		let kind = match proposal.severity {
+			ProposalSeverity::Critical => Kind::Failed,
+			ProposalSeverity::Urgent | ProposalSeverity::ActionNeeded => Kind::NeedsYou,
+			ProposalSeverity::Info => return,
+		};
+		let grant_ids: Vec<String> = self
+			.push
+			.store
+			.grants()
+			.iter()
+			.filter(|g| g.needs)
+			.map(|g| g.grant.clone())
+			.collect();
+		let pane = proposal.optional_pane.unwrap_or(0);
+		for grant_id in grant_ids {
+			let Some(seq) = self.push.store.bump_seq(&grant_id, at) else {
+				continue;
+			};
+			let Some(grant) = self.push.store.get(&grant_id) else {
+				continue;
+			};
+			match push::proposal_message(
+				grant,
+				&proposal.id,
+				pane,
+				kind,
+				seq,
+				&proposal.title,
+				&proposal.summary,
+				&self.push.host,
+				at,
+				now,
+			) {
+				Ok(message) => {
+					tracing::debug!(
+						proposal = %proposal.id,
+						seq,
+						device = %grant.device,
+						"pushing Carly Proposal"
+					);
+					self.push.sender.post(message);
+				},
+				Err(error) => {
+					tracing::warn!(proposal = %proposal.id, %error, "cannot seal Carly Proposal push");
+				},
+			}
+		}
+		self.push.store.flush();
+	}
+
+	/// Clears a previously pushed Proactive Carly Proposal notification across
+	/// all phone grants once the proposal is decided on any device.
+	pub(super) fn clear_proposal_push(&mut self, proposal_id: &str) {
+		if self.push.store.grants().is_empty() {
+			return;
+		}
+		let now = Instant::now();
+		let at = unix_now();
+		let grant_ids: Vec<String> = self
+			.push
+			.store
+			.grants()
+			.iter()
+			.filter(|g| g.needs)
+			.map(|g| g.grant.clone())
+			.collect();
+		for grant_id in grant_ids {
+			let Some(seq) = self.push.store.bump_seq(&grant_id, at) else {
+				continue;
+			};
+			let Some(grant) = self.push.store.get(&grant_id) else {
+				continue;
+			};
+			if let Ok(message) = push::proposal_message(
+				grant,
+				proposal_id,
+				0,
+				Kind::Clear,
+				seq,
+				"",
+				"",
+				&self.push.host,
+				at,
+				now,
+			) {
+				self.push.sender.post(message);
+			}
+		}
+		self.push.store.flush();
+	}
+
 	/// Posts each live surface what the panes amount to at `now` (`at` in
 	/// Unix seconds) when that changed, when the policy left it a call
 	/// (the grants in `announced`) or when its time came. With the host's

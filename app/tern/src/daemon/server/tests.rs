@@ -1302,6 +1302,7 @@ fn a_chat_whose_folder_is_missing_waits_for_it_instead_of_resuming_elsewhere() {
 		keep_awake:         false,
 		hibernate_snapshot: None,
 		hibernate_draft:    None,
+		carly_owner:        None,
 	};
 	let (_wakeup, notes) = channel().expect("channel");
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
@@ -3904,6 +3905,7 @@ pub(super) fn fed_pane(daemon: &mut Daemon, pane: u64, window: &str) {
 		keep_awake: false,
 		instance: 1,
 		last_cpu: None,
+		owner: PaneOwner::User,
 	});
 }
 

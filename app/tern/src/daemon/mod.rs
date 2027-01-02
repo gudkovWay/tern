@@ -811,6 +811,14 @@ pub const SOCKET_ENV: &str = "TERN_DAEMON_SOCKET";
 /// [`wire::QUICK_LEVEL`]).
 pub const QUICK_WINDOW: &str = "quick";
 
+/// The reserved hidden daemon window key for background Proactive Carly L2
+/// workers.
+///
+/// Excluded from `reopens()`, `every::merge`, tray/visible tab listings, and
+/// normal phone/G2 session lists until a worker PTY is explicitly promoted
+/// (`promote_carly_worker`) into a visible window.
+pub const CARLY_HIDDEN_WINDOW: &str = "carly";
+
 /// The daemon as Tern's launch agent (`so.stencil.tern.daemon`).
 ///
 /// `tern daemon` on the default socket, which launchd starts on macOS when

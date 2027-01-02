@@ -433,6 +433,15 @@ pub enum Reply {
 		/// JSON-encoded `tern_plugins::live::WindowCall`.
 		request: String,
 	},
+	/// Answer to [`Request::CarlyBoard`] `id`, or with `id == 0` an unsolicited
+	/// broadcast of [`crate::daemon::omp::CarlyBoardReply::Snapshot`] JSON
+	/// ([`CARLY_SWARM_LEVEL`]).
+	CarlyBoard {
+		/// Matching request id (`0` for unsolicited snapshot broadcast).
+		id:     u64,
+		/// JSON-encoded `crate::daemon::omp::CarlyBoardReply`.
+		result: String,
+	},
 	/// Pane `pane` went to sleep: what a window needs to show it without its
 	/// program ([`HIBERNATE_LEVEL`]).
 	Hibernated {

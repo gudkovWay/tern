@@ -360,6 +360,14 @@ pub(super) struct SessionState {
 	/// Coalescing consumer independent of the transient host-window picker.
 	pub(super) follow_sessions: bool,
 	pub(super) sessions: Option<Vec<wire::SessionSnapshot>>,
+	/// Latest non-blocking daemon Proactive Carly Swarm Board snapshot cached
+	/// from `Reply::CarlyBoard { id: 0, .. }` broadcasts or RPC responses.
+	pub(super) carly_board:       Option<tern_carly::coordinator::SwarmSnapshot>,
+	/// Whether [`Self::carly_board`] changed since the UI last drained it.
+	pub(super) carly_board_dirty: bool,
+	/// Latest asynchronous Proactive Carly Swarm Board error (`id == 0`) so
+	/// `CarlyView` can clear pending button states and surface failures.
+	pub(super) carly_board_error: Option<String>,
 	/// Where file hub replies and link news go (`crate::files::client`).
 	pub(super) files:     Option<crate::files::client::LinkSink>,
 	/// Where canvas hub replies and link news go (`crate::canvas::client`).
@@ -1155,6 +1163,25 @@ impl Shared {
 					None => self.push(Update::LayoutSwapped { id, swapped, revision }),
 				}
 			},
+			Reply::CarlyBoard { id: 0, result } => {
+				match serde_json::from_str::<crate::daemon::omp::CarlyBoardReply>(&result) {
+					Ok(crate::daemon::omp::CarlyBoardReply::Snapshot(snapshot)) => {
+						let mut session = self.session.lock();
+						session.carly_board = Some(snapshot);
+						session.carly_board_dirty = true;
+						session.carly_board_error = None;
+						drop(session);
+						self.notify(Capability::Session);
+					},
+					Ok(crate::daemon::omp::CarlyBoardReply::Error { message }) => {
+						let mut session = self.session.lock();
+						session.carly_board_error = Some(message);
+						drop(session);
+						self.notify(Capability::Session);
+					},
+					_ => {},
+				}
+			},
 			Reply::Inspect { id, .. }
 			| Reply::Process { id, .. }
 			| Reply::Put { id, .. }
@@ -1168,7 +1195,8 @@ impl Shared {
 			| Reply::Shown { id, .. }
 			| Reply::PushGrant { id, .. }
 			| Reply::Plugins { id, .. }
-			| Reply::PluginOp { id, .. } => {
+			| Reply::PluginOp { id, .. }
+			| Reply::CarlyBoard { id, .. } => {
 				let answer = self.subsystems().answers.remove(id);
 				if let Some(answer) = answer {
 					let _ = answer.send(reply);

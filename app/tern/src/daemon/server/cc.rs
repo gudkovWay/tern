@@ -478,6 +478,7 @@ impl Daemon {
 			keep_awake: false,
 			instance: 1,
 			last_cpu: None,
+			owner: super::PaneOwner::User,
 		});
 		self.announce(pane, None, |_| true);
 		self.sync_panes();

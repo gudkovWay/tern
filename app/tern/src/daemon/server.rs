@@ -83,7 +83,7 @@ use stencil_term::{
 use tern_lens::Registry;
 
 use super::{
-	QUICK_WINDOW,
+	CARLY_HIDDEN_WINDOW, QUICK_WINDOW,
 	identity::{IDENTITY_ENV, Identity, PANE_ENV, PANE_SOCKET_ENV, WINDOW_KEY_ENV},
 	json,
 	looks::Looks,
@@ -133,6 +133,8 @@ mod attention;
 mod ayugram_draft;
 mod bundled;
 mod carly;
+#[cfg(hosts)]
+mod carly_tasks;
 #[cfg(desktop)]
 mod carly_voice;
 mod cast;
@@ -356,6 +358,10 @@ enum Note {
 	/// A hosted Carly queued replies ([`Daemon::carly_events`]).
 	#[cfg(hosts)]
 	Carly(CarlyKey),
+	/// An async Proactive Carly L0/L1/autopilot worker posted a result
+	/// ([`Daemon::carly_tasks_note`]).
+	#[cfg(hosts)]
+	CarlyTask(carly_tasks::CarlyTaskNote),
 	/// A headless Carly live voice bridge completed an offer or failed
 	/// ([`Daemon::carly_voice_note`]).
 	#[cfg(desktop)]
@@ -508,6 +514,9 @@ struct Daemon {
 	/// The user's omp gateway and the hosted Carlys.
 	#[cfg(hosts)]
 	agents:       Agents,
+	/// Daemon-side Proactive Carly Swarm Board & L0/L1/L2 coordinator runtime.
+	#[cfg(hosts)]
+	carly_tasks:  carly_tasks::CarlyTasks,
 	/// Active headless WebRTC↔Opus voice bridges for hosted Carlys.
 	#[cfg(desktop)]
 	carly_voices: carly_voice::Bridges,
@@ -873,6 +882,8 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 		daemon.gc_snapshots();
 	}
 	#[cfg(hosts)]
+	daemon.carly_tasks_reconcile();
+	#[cfg(hosts)]
 	{
 		let keeper_notes = Arc::clone(&daemon.notes);
 		super::keepalive::start(move || {
@@ -1097,6 +1108,8 @@ impl Daemon {
 		let notes = Arc::new(notes);
 		#[cfg(hosts)]
 		let push = push::Pushes::new(store.push_grants(), &notes);
+		#[cfg(hosts)]
+		let carly_tasks = carly_tasks::CarlyTasks::new(store.carly_board());
 		Self {
 			panes: BTreeMap::new(),
 			closed: VecDeque::new(),
@@ -1191,6 +1204,8 @@ impl Daemon {
 						cache:     cache.join("carly"),
 					}),
 			},
+			#[cfg(hosts)]
+			carly_tasks,
 			#[cfg(desktop)]
 			carly_voices: carly_voice::Bridges::default(),
 			#[cfg(hosts)]
@@ -1607,6 +1622,8 @@ impl Daemon {
 			#[cfg(hosts)]
 			self.close_questions();
 			#[cfg(hosts)]
+			self.carly_tasks_due(Instant::now());
+			#[cfg(hosts)]
 			self.push_due(Instant::now());
 			self.autosave();
 			if self.idled_out(Instant::now()) {
@@ -1620,12 +1637,18 @@ impl Daemon {
 	/// [`IDLE_EXIT`], or [`FIRST_CLIENT`] while no client has connected yet;
 	/// the idle stretch starts at the first call that finds it so. The
 	/// tray is no client here: the daemon's own helper neither holds it
-	/// nor is the first window it waits for.
+	/// nor is the first window it waits for. Active daemon-owned Proactive
+	/// Carly monitors or in-flight runs also keep the daemon alive.
 	fn idled_out(&mut self, now: Instant) -> bool {
-		let idle = self
-			.clients
-			.values()
-			.all(|c| c.conn.kind == ClientKind::Tray)
+		#[cfg(hosts)]
+		let carly_active = self.carly_tasks.keeps_daemon_alive();
+		#[cfg(not(hosts))]
+		let carly_active = false;
+		let idle = !carly_active
+			&& self
+				.clients
+				.values()
+				.all(|c| c.conn.kind == ClientKind::Tray)
 			&& self
 				.panes
 				.values()
@@ -2288,6 +2311,7 @@ impl Daemon {
 				pane.state_dirty = true;
 				pane.open = false;
 				pane.attention.ended();
+				pane.attention.record_exited(status);
 				exits.push((id, status));
 			}
 		}
@@ -2493,6 +2517,8 @@ impl Daemon {
 			Note::TrayIcon(on) => self.tray.want(on),
 			#[cfg(hosts)]
 			Note::Carly(key) => self.carly_events(&key),
+			#[cfg(hosts)]
+			Note::CarlyTask(note) => self.carly_tasks_note(note),
 			#[cfg(desktop)]
 			Note::CarlyVoice(note) => self.carly_voice_note(note),
 			#[cfg(hosts)]
@@ -2519,7 +2545,8 @@ impl Daemon {
 				| Request::Control { line: json, .. }
 				| Request::ControlAnswer { reply: json, .. }
 				| Request::PluginOp { op: json, .. }
-				| Request::PluginWindowAnswer { reply: json, .. } => json.len(),
+				| Request::PluginWindowAnswer { reply: json, .. }
+				| Request::CarlyBoard { op: json, .. } => json.len(),
 				Request::Paste { text, flavors, .. } => {
 					text.len() + flavors.iter().map(|(_, data)| data.len()).sum::<usize>()
 				},
@@ -2551,6 +2578,9 @@ impl Daemon {
 		};
 		if let Some(p) = typed.and_then(|pane| self.panes.get_mut(&pane)) {
 			p.attention.answered();
+			// Manual user input into a Carly-owned pane immediately revokes
+			// Carly's automatic send rights (takeover safety).
+			p.revoke_carly_auto_send();
 		}
 		// Its user, not its view (TSP events, reports), is the pane's last
 		// typist, whose viewer hosts the program's live audio by default.
@@ -2772,6 +2802,21 @@ impl Daemon {
 			Request::PluginOp { id, op } => self.plugin_op(from, id, &op),
 			Request::PluginWindowAnswer { call, reply } => {
 				self.plugin_window_answer(from, call, &reply);
+			},
+			Request::CarlyBoard { id, op } => {
+				#[cfg(hosts)]
+				self.carly_board_request(from, id, &op);
+				#[cfg(not(hosts))]
+				{
+					let _ = op;
+					if let Ok(result) = serde_json::to_string(
+						&crate::daemon::omp::CarlyBoardReply::Error {
+							message: String::from("Carly Swarm Board is not hosted on this device"),
+						},
+					) {
+						self.send(from, &Reply::CarlyBoard { id, result });
+					}
+				}
 			},
 			Request::PluginLocale(locale) => self.set_plugin_locale(from, locale),
 			Request::PluginUiInput { pane, input } => self.ui_input(from, pane, input),
@@ -3555,6 +3600,18 @@ impl Daemon {
 		{
 			return;
 		}
+		// Push initial Proactive Carly Swarm Board snapshot so Desktop Inbox,
+		// G2 Queue, and Proactive Voice Offers see pre-existing / post-Handoff
+		// Proposals immediately on connect without waiting for a manual poll.
+		#[cfg(hosts)]
+		if screens && version >= wire::CARLY_SWARM_LEVEL {
+			let snap = self.carly_tasks.board.snapshot(jiff::Timestamp::now());
+			if let Ok(result) = serde_json::to_string(&super::omp::CarlyBoardReply::Snapshot(snap))
+				&& !client.send(&Reply::CarlyBoard { id: 0, result })
+			{
+				return;
+			}
+		}
 		let shown: Vec<u64> = shown.into_iter().map(|(pane, _)| pane).collect();
 		// No list names the tray: a build from before it would not read
 		// its kind.
@@ -4123,6 +4180,7 @@ impl Daemon {
 			keep_awake: false,
 			instance,
 			last_cpu: None,
+			owner: PaneOwner::User,
 		});
 		self.prompt_open(spawn.pane);
 		self.sync_panes();
@@ -4343,6 +4401,7 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::PluginReload { .. } => "plugin_reload",
 		Request::PluginOp { .. } => "plugin_op",
 		Request::PluginWindowAnswer { .. } => "plugin_window_answer",
+		Request::CarlyBoard { .. } => "carly_board",
 		Request::PluginLocale(_) => "plugin_locale",
 		Request::PluginUiInput { .. } => "plugin_ui_input",
 		Request::PluginUiSync { .. } => "plugin_ui_sync",
@@ -4509,6 +4568,9 @@ fn answer(id: u64, pane: &mut Pane) -> (Vec<Event>, Vec<Hook>, Observed, bool, b
 				}
 				pane.attention.answered();
 				asked = true;
+				let finished_cmd = pane.running.as_ref().map(|(line, _)| line.clone());
+				pane.attention
+					.record_command_finished(finished_cmd, Some(exit_status), quit);
 				if let Some((line, began)) = pane.running.take() {
 					let took_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
 					pane.cut_off = (!quit).then(|| (line.clone(), handle));

@@ -272,11 +272,12 @@ pub(super) fn window_key(key: &str) -> bool {
 /// Whether a launch or a restart reopens the window of key `key` whose
 /// structure no window shows, and the tray offers it
 /// ([`wire::Summary::kept`]): any but the quick terminal's
-/// ([`QUICK_WINDOW`]), which only the quick terminal opens. The first
+/// ([`QUICK_WINDOW`]), which only the quick terminal opens, and Carly's
+/// reserved hidden worker window ([`CARLY_HIDDEN_WINDOW`]). The first
 /// window's (the empty key) is one too, for a restart whose windows showed
 /// other keys: a launch's first window takes it itself.
 pub(super) fn reopens(key: &str) -> bool {
-	key != QUICK_WINDOW
+	key != QUICK_WINDOW && key != CARLY_HIDDEN_WINDOW
 }
 
 /// Whether structure `layout` names the remote session its window shows

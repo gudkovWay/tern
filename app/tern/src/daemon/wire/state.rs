@@ -64,6 +64,19 @@ pub struct HandoffChild {
 	pub timed_out:   bool,
 }
 
+/// Explicit daemon-owned Carly worker ownership metadata preserved across
+/// [`Handoff`] and persisted [`PaneState`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CarlyPaneOwner {
+	/// Owning Swarm Board task identifier.
+	pub task_id:  String,
+	/// Owning Swarm Board durable run identifier.
+	pub run_id:   String,
+	/// `true` once the owner manually took over or promoted this PTY into a
+	/// visible tab (immediately revoking Carly's automatic send rights).
+	pub promoted: bool,
+}
+
 /// A pane's program as it crosses the `exec` of a [`Handoff`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct HandoffPane {
@@ -78,6 +91,8 @@ pub struct HandoffPane {
 	/// Per-pane OSC 7577 authentication token, kept across a daemon upgrade so
 	/// still-running processes on this PTY can keep reporting.
 	pub resume_token: Option<String>,
+	/// Explicit daemon-owned Carly worker metadata, if this pane belongs to Carly.
+	pub carly_owner:  Option<CarlyPaneOwner>,
 }
 
 impl std::fmt::Debug for HandoffPane {
@@ -88,6 +103,7 @@ impl std::fmt::Debug for HandoffPane {
 			.field("pid", &self.pid)
 			.field("window", &self.window)
 			.field("resume_token", &self.resume_token.as_ref().map(|_| "<redacted>"))
+			.field("carly_owner", &self.carly_owner)
 			.finish()
 	}
 }
@@ -145,6 +161,11 @@ impl Handoff {
 					pid:          p.pid,
 					window:       p.window.clone(),
 					resume_token: p.resume_token.clone(),
+					carly_owner:  p.carly_owner.as_ref().map(|o| pb::CarlyOwner {
+						task_id:  o.task_id.clone(),
+						run_id:   o.run_id.clone(),
+						promoted: o.promoted,
+					}),
 				})
 				.collect(),
 			listener:   self.listener,
@@ -192,6 +213,11 @@ impl Handoff {
 					pid:          p.pid,
 					window:       p.window,
 					resume_token: p.resume_token,
+					carly_owner:  p.carly_owner.map(|o| CarlyPaneOwner {
+						task_id:  o.task_id,
+						run_id:   o.run_id,
+						promoted: o.promoted,
+					}),
 				})
 				.collect(),
 			listener:   pb.listener,
@@ -315,6 +341,8 @@ pub struct PaneState {
 	/// Its tab's resource ceilings it was started with ([`Spawn::limits`]),
 	/// kept when it restarts.
 	pub limits:             Option<TabLimits>,
+	/// Explicit daemon-owned Carly worker ownership metadata, if owned by Carly.
+	pub carly_owner:        Option<CarlyPaneOwner>,
 }
 
 /// One accepted OSC 7577 program resume record persisted on a [`PaneState`].

@@ -806,7 +806,7 @@ impl Daemon {
 		let tx = client.conn.tx.clone();
 		let client_version = client.conn.version;
 		match request {
-			VoiceRequest::Start { mut voice } => {
+			VoiceRequest::Start { mut voice, purpose } => {
 				if let Err(error) = check_voice_protocol_version(client_version) {
 					tracing::warn!(
 						client = from,
@@ -836,7 +836,34 @@ impl Daemon {
 					);
 					return;
 				}
-				if voice.trim().is_empty()
+				// Resolve proactive ProposalBriefing against the daemon's authoritative
+				// Swarm Board so Gemini Live always speaks the sanitized Russian report.
+				let resolved_purpose = match purpose {
+					Some(tern_carly::coordinator::VoicePurpose::ProposalBriefing {
+						proposal_id,
+						revision,
+						script,
+					}) => match self.carly_tasks.resolve_voice_briefing(&proposal_id, revision, &script) {
+						Ok(resolved) => resolved,
+						Err(error) => {
+							send_omp(
+								&tx,
+								id,
+								&OmpReply::Voice(VoiceReply::Event(VoiceBridgeEvent::Ended(Some(error)))),
+							);
+							return;
+						},
+					},
+					Some(other) => other,
+					None => tern_carly::coordinator::VoicePurpose::Interactive,
+				};
+				let is_proposal_briefing = matches!(
+					resolved_purpose,
+					tern_carly::coordinator::VoicePurpose::ProposalBriefing { .. }
+				);
+				if is_proposal_briefing {
+					voice = String::from(tern_carly::gemini::PODCASTER);
+				} else if voice.trim().is_empty()
 					&& let Some(dirs) = &self.agents.carly_dirs
 					&& let Some(config) = dirs.workspace.parent()
 				{
@@ -871,9 +898,18 @@ impl Daemon {
 						started_at: Instant::now(), watchdog: None, media: BridgeMedia::Gemini { mic, muted: false },
 					};
 					entry.send_event(VoiceBridgeEvent::Phase("connecting".into()));
-					tracing::info!(bridge_id, session_id = id, "Carly Gemini Live phone bridge");
+					tracing::info!(
+						bridge_id,
+						session_id = id,
+						briefing = is_proposal_briefing,
+						"Carly Gemini Live phone bridge"
+					);
 					self.carly_voices.active.insert(key.clone(), entry);
-					self.agents.carlys[&key].worker.gemini(bridge_id, tern_carly::gemini::Phone::new(rx, move |opus| downstream.send_opus(opus)));
+					self.agents.carlys[&key].worker.gemini_with_purpose(
+						bridge_id,
+						tern_carly::gemini::Phone::new(rx, move |opus| downstream.send_opus(opus)),
+						resolved_purpose,
+					);
 					return;
 				}
 				let notes_open = Arc::clone(&self.notes);

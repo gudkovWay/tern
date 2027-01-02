@@ -27,6 +27,48 @@ impl Typed {
 	}
 }
 
+/// Explicit daemon-owned pane ownership metadata (replaces command-string
+/// heuristics for background Carly L2 workers and survives `Handoff`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "owner", rename_all = "snake_case")]
+pub(super) enum PaneOwner {
+	/// Ordinary owner-created terminal/agent pane.
+	#[default]
+	User,
+	/// Background L2 worker spawned and tracked by Proactive Carly.
+	Carly {
+		/// Swarm Board task id.
+		task_id:  String,
+		/// Swarm Board durable run id.
+		run_id:   String,
+		/// `true` once promoted into a visible tab or manually taken over
+		/// (immediately revoking Carly's automatic send rights).
+		promoted: bool,
+	},
+}
+
+impl PaneOwner {
+	pub(super) fn from_wire(owner: Option<wire::CarlyPaneOwner>) -> Self {
+		match owner {
+			Some(wire::CarlyPaneOwner { task_id, run_id, promoted }) => {
+				Self::Carly { task_id, run_id, promoted }
+			},
+			None => Self::User,
+		}
+	}
+
+	pub(super) fn to_wire(&self) -> Option<wire::CarlyPaneOwner> {
+		match self {
+			Self::User => None,
+			Self::Carly { task_id, run_id, promoted } => Some(wire::CarlyPaneOwner {
+				task_id:  task_id.clone(),
+				run_id:   run_id.clone(),
+				promoted: *promoted,
+			}),
+		}
+	}
+}
+
 /// Explicit origin classification for a daemon pane so agent-spawned peer panes
 /// (`tern-peer` / `omp-agy-peer`) are excluded uniformly from owner pushes and
 /// dashboards without relying on brittle CLI flags like `--session-id`.
@@ -181,6 +223,8 @@ pub(super) struct Pane {
 	/// Per-process `(pid, started, cpu_ns)` samples at the last idle scan and
 	/// when they were read, to tell a quiet program from a busy one.
 	pub(super) last_cpu:      Option<(Vec<(u32, u64, u64)>, Instant)>,
+	/// Explicit daemon-owned pane owner (`User` vs `Carly { task_id, run_id, promoted }`).
+	pub(super) owner:         PaneOwner,
 }
 
 /// What the daemon knows of a tmux client in front of a pane's shell,
@@ -281,16 +325,55 @@ impl Pane {
 		matches!(self.sleep, Sleep::Waking(_))
 	}
 
+	/// Whether this pane is a hidden Proactive Carly worker (excluded from
+	/// visible listings, tray, `every::merge`, and owner push notifications).
+	pub(super) fn is_hidden_carly_worker(&self) -> bool {
+		matches!(self.owner, PaneOwner::Carly { promoted: false, .. })
+			|| self.window == CARLY_HIDDEN_WINDOW
+	}
+
+	/// Whether Proactive Carly currently holds automatic send rights to this
+	/// pane (`false` for user panes and immediately `false` after promotion or
+	/// manual takeover).
+	#[allow(dead_code, reason = "used on hosts by CarlyTasks auto-send gate and tests")]
+	pub(super) const fn can_carly_auto_send(&self) -> bool {
+		matches!(self.owner, PaneOwner::Carly { promoted: false, .. })
+	}
+
+	/// Marks a Carly-owned pane as promoted/taken over, immediately revoking
+	/// Carly's automatic send rights. Returns `true` if auto-send was revoked
+	/// on this call.
+	pub(super) fn revoke_carly_auto_send(&mut self) -> bool {
+		if let PaneOwner::Carly { promoted, .. } = &mut self.owner
+			&& !*promoted
+		{
+			*promoted = true;
+			self.state_dirty = true;
+			return true;
+		}
+		false
+	}
+
+	/// Wire representation of Carly ownership for state saves and Handoff.
+	pub(super) fn carly_owner_wire(&self) -> Option<wire::CarlyPaneOwner> {
+		self.owner.to_wire()
+	}
+
 	/// Classifies who originated this pane (`Owner | AgentSpawned | Unknown`).
 	///
-	/// Preserves `TERN_PEER_SESSION`, `OMP_TEST_PEER`, and `$XDG_RUNTIME_DIR/omp-agy-peer`
-	/// registry compatibility while deliberately NOT treating `--session-id` as a peer marker
-	/// (manual owner sessions frequently pass `--session-id`).
+	/// Explicit daemon-owned hidden Carly workers are always classified as
+	/// `AgentSpawned` without inspecting command strings. Also preserves
+	/// `TERN_PEER_SESSION`, `OMP_TEST_PEER`, and `$XDG_RUNTIME_DIR/omp-agy-peer`
+	/// registry compatibility while deliberately NOT treating `--session-id` as
+	/// a peer marker (manual owner sessions frequently pass `--session-id`).
 	pub(super) fn origin(&self, pane_id: u64) -> PaneOrigin {
 		self.origin_with_peers(pane_id, &peer_blocks())
 	}
 
 	pub(super) fn origin_with_peers(&self, pane_id: u64, peers: &std::collections::HashSet<u64>) -> PaneOrigin {
+		if self.is_hidden_carly_worker() {
+			return PaneOrigin::AgentSpawned;
+		}
 		if peers.contains(&pane_id) { return PaneOrigin::AgentSpawned; }
 		if self.args.iter().any(|a| has_explicit_peer_marker(a)) {
 			return PaneOrigin::AgentSpawned;
@@ -564,6 +647,7 @@ mod agent_kind_tests {
 			keep_awake: false,
 			instance: 1,
 			last_cpu: None,
+			owner: PaneOwner::User,
 		}
 	}
 

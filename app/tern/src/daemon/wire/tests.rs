@@ -387,6 +387,10 @@ fn every_message_round_trips_through_a_frame() {
 			call:  12,
 			reply: String::from("{\"op\":\"errors\",\"errors\":[]}"),
 		},
+		Request::CarlyBoard {
+			id: 13,
+			op: String::from("{\"op\":\"snapshot\"}"),
+		},
 		Request::PaneSave { id: 4, pane: u64::MAX },
 		Request::PaneCredit { pane: 4, bytes: 1 << 20 },
 		Request::Record { pane: 4, action: RecordAction::Start { title: String::from("cargo ü") } },
@@ -528,6 +532,10 @@ fn every_message_round_trips_through_a_frame() {
 		Reply::PluginWindowCall {
 			call:    12,
 			request: String::from("{\"op\":\"errors\"}"),
+		},
+		Reply::CarlyBoard {
+			id:     13,
+			result: String::from("{\"kind\":\"error\",\"message\":\"ok\"}"),
 		},
 		Reply::PushGrant { id: 9, error: None },
 		Reply::PushGrant { id: 9, error: Some(String::from("only a paired phone may")) },
@@ -1521,6 +1529,7 @@ fn pane(pane: u64, keep_open: bool, prompt: Option<PromptStyle>) -> PaneState {
 		keep_awake: false,
 		hibernate_snapshot: None,
 		hibernate_draft: None,
+		carly_owner: None,
 		cwd: String::from("/tmp"),
 		width: 640,
 		height: 480,
@@ -1763,6 +1772,11 @@ fn a_handoff_file_round_trips() {
 				pid:          4242,
 				window:       String::new(),
 				resume_token: Some(String::from("dummy-token-replace-me")),
+				carly_owner:  Some(CarlyPaneOwner {
+					task_id:  String::from("task-1"),
+					run_id:   String::from("run-1"),
+					promoted: false,
+				}),
 			},
 			HandoffPane {
 				pane:         2,
@@ -1770,6 +1784,7 @@ fn a_handoff_file_round_trips() {
 				pid:          4243,
 				window:       String::from("2"),
 				resume_token: None,
+				carly_owner:  None,
 			},
 		],
 		listener:   5,

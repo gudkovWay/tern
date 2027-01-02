@@ -167,6 +167,7 @@ impl Daemon {
 					pid: p.term.child_pid()?,
 					window: p.window.clone(),
 					resume_token: p.term.resume_token().map(|t| t.as_str().to_owned()),
+					carly_owner: p.carly_owner_wire(),
 				})
 			})
 			.collect();
@@ -374,6 +375,7 @@ impl Daemon {
 				Some(line) if saved.cut_off => (None, None, Some((line, handle))),
 				line => (handle, line.map(|line| (line, Instant::now())), None),
 			};
+			let owner = super::PaneOwner::from_wire(pane.carly_owner.or(saved.carly_owner.clone()));
 			self.panes.insert(saved.pane, Pane {
 				term,
 				open: saved.exited.is_none(),
@@ -412,6 +414,7 @@ impl Daemon {
 				keep_awake: saved.keep_awake,
 				instance: 1,
 				last_cpu: None,
+				owner,
 			});
 			// The engine starts over; the shell's state comes with its
 			// next prompt.
@@ -436,6 +439,8 @@ impl Daemon {
 		}
 		self.saves.store.seed(seeded);
 		self.tell_notes();
+		#[cfg(hosts)]
+		self.carly_tasks_reconcile();
 	}
 
 	/// Pane `saved`'s screen and scrollback as they were, its commands read

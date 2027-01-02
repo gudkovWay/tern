@@ -314,6 +314,7 @@ impl Daemon {
 			keep_awake: p.keep_awake,
 			hibernate_snapshot: None,
 			hibernate_draft: None,
+			carly_owner: p.carly_owner_wire(),
 		}
 	}
 
@@ -502,6 +503,7 @@ impl Daemon {
 		}
 		if let Some(p) = self.panes.get_mut(&pane.pane) {
 			p.keep_awake = pane.keep_awake;
+			p.owner = PaneOwner::from_wire(pane.carly_owner.clone());
 			p.resize(pane.cols, pane.rows, pane.width, pane.height);
 			if let Some(seed) = seed {
 				let screen = p.term.screen_mut();

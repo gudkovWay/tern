@@ -2660,6 +2660,176 @@ impl Client {
 		self.shared.send(&Request::PluginWindowAnswer { call, reply });
 	}
 
+	fn carly_board_call(
+		&self,
+		request: &super::omp::CarlyBoardRequest,
+	) -> Result<super::omp::CarlyBoardReply, String> {
+		if self.level() < wire::CARLY_SWARM_LEVEL {
+			return Err(String::from(
+				"the running daemon is too old for Proactive Carly Swarm Board RPCs; restart the daemon",
+			));
+		}
+		let op = serde_json::to_string(request).map_err(|e| e.to_string())?;
+		match self
+			.ask(|id| Request::CarlyBoard { id, op }, Some(QUERY))
+			.map_err(|e| e.to_string())?
+		{
+			Reply::CarlyBoard { result, .. } => {
+				let parsed: super::omp::CarlyBoardReply =
+					serde_json::from_str(&result).map_err(|e| e.to_string())?;
+				if let super::omp::CarlyBoardReply::Error { message } = parsed {
+					return Err(message);
+				}
+				Ok(parsed)
+			},
+			Reply::Error { error, .. } => Err(error),
+			_ => Err(String::from("unexpected daemon reply to CarlyBoard request")),
+		}
+	}
+
+	fn carly_board_send_async(&self, request: &super::omp::CarlyBoardRequest) {
+		if self.level() < wire::CARLY_SWARM_LEVEL {
+			return;
+		}
+		if let Ok(op) = serde_json::to_string(request) {
+			self.shared.send(&Request::CarlyBoard { id: 0, op });
+		}
+	}
+
+	/// Synchronously fetches the daemon's current Proactive Carly
+	/// [`tern_carly::coordinator::SwarmSnapshot`] and refreshes the local cache.
+	pub fn carly_board_snapshot(&self) -> Result<tern_carly::coordinator::SwarmSnapshot, String> {
+		match self.carly_board_call(&super::omp::CarlyBoardRequest::Snapshot)? {
+			super::omp::CarlyBoardReply::Snapshot(snapshot) => {
+				let mut session = self.shared.session.lock();
+				session.carly_board = Some(snapshot.clone());
+				session.carly_board_dirty = false;
+				Ok(snapshot)
+			},
+			other => Err(format!("unexpected CarlyBoard reply: {other:?}")),
+		}
+	}
+
+	/// Synchronously decides a daemon Proposal by `(proposal_id, revision, action_id)`
+	/// with idempotent multi-device semantics and live `ShaLock` verification.
+	pub fn carly_decide_proposal(
+		&self,
+		proposal_id: &str,
+		revision: u64,
+		action_id: &str,
+		actor: &str,
+		surface: &str,
+	) -> Result<tern_carly::coordinator::Proposal, String> {
+		let req = super::omp::CarlyBoardRequest::DecideProposal {
+			proposal_id: proposal_id.to_owned(),
+			revision,
+			action_id:   action_id.to_owned(),
+			actor:       actor.to_owned(),
+			surface:     surface.to_owned(),
+		};
+		match self.carly_board_call(&req)? {
+			super::omp::CarlyBoardReply::Proposal(proposal) => Ok(proposal),
+			other => Err(format!("unexpected CarlyBoard reply: {other:?}")),
+		}
+	}
+
+	/// Synchronously sets the daemon-confirmed global Carly Kill-Switch.
+	pub fn carly_set_paused(
+		&self,
+		paused: bool,
+		reason: Option<&str>,
+	) -> Result<tern_carly::coordinator::KillSwitch, String> {
+		let req = super::omp::CarlyBoardRequest::SetPaused {
+			paused,
+			reason: reason.map(str::to_owned),
+		};
+		match self.carly_board_call(&req)? {
+			super::omp::CarlyBoardReply::KillSwitch(ks) => Ok(ks),
+			other => Err(format!("unexpected CarlyBoard reply: {other:?}")),
+		}
+	}
+
+	/// Synchronously promotes an existing hidden Carly worker PTY (`pane_id`)
+	/// into a visible tab of `target_window` and revokes Carly auto-send rights.
+	pub fn carly_promote_worker(&self, pane_id: u64, target_window: &str) -> Result<(), String> {
+		let req = super::omp::CarlyBoardRequest::PromoteWorker {
+			pane_id,
+			target_window: target_window.to_owned(),
+		};
+		match self.carly_board_call(&req)? {
+			super::omp::CarlyBoardReply::Promoted { .. } => Ok(()),
+			other => Err(format!("unexpected CarlyBoard reply: {other:?}")),
+		}
+	}
+
+	/// Fire-and-forget request for an updated `SwarmSnapshot`; when it arrives
+	/// the cache updates and `Capability::Session` wakes the UI without blocking.
+	pub fn request_carly_board_snapshot(&self) {
+		self.carly_board_send_async(&super::omp::CarlyBoardRequest::Snapshot);
+	}
+
+	/// Returns the most recently cached `SwarmSnapshot` without blocking (0 ms).
+	pub fn carly_board_cached(&self) -> Option<tern_carly::coordinator::SwarmSnapshot> {
+		self.shared.session.lock().carly_board.clone()
+	}
+
+	/// Returns the latest `SwarmSnapshot` only if it updated since the last call.
+	pub fn take_carly_board_snapshot(&self) -> Option<tern_carly::coordinator::SwarmSnapshot> {
+		let mut session = self.shared.session.lock();
+		if session.carly_board_dirty {
+			session.carly_board_dirty = false;
+			session.carly_board.clone()
+		} else {
+			None
+		}
+	}
+
+	/// Drains the last asynchronous Proactive Carly Swarm Board error (`id == 0`),
+	/// clearing pending UI states when a fire-and-forget action fails (e.g.
+	/// `ShaLockMismatch` or daemon refusal).
+	pub fn take_carly_board_error(&self) -> Option<String> {
+		self.shared.session.lock().carly_board_error.take()
+	}
+
+	/// Non-blocking fire-and-forget Proposal decision for UI threads; the daemon
+	/// broadcasts the refreshed `SwarmSnapshot` to all connected windows.
+	pub fn carly_decide_proposal_async(
+		&self,
+		proposal_id: &str,
+		revision: u64,
+		action_id: &str,
+		actor: &str,
+		surface: &str,
+	) {
+		let req = super::omp::CarlyBoardRequest::DecideProposal {
+			proposal_id: proposal_id.to_owned(),
+			revision,
+			action_id:   action_id.to_owned(),
+			actor:       actor.to_owned(),
+			surface:     surface.to_owned(),
+		};
+		self.carly_board_send_async(&req);
+	}
+
+	/// Non-blocking fire-and-forget Kill-Switch toggle for UI threads; the daemon
+	/// broadcasts the confirmed state via `SwarmSnapshot`.
+	pub fn carly_set_paused_async(&self, paused: bool, reason: Option<&str>) {
+		let req = super::omp::CarlyBoardRequest::SetPaused {
+			paused,
+			reason: reason.map(str::to_owned),
+		};
+		self.carly_board_send_async(&req);
+	}
+
+	/// Non-blocking fire-and-forget hidden worker promotion for UI threads.
+	pub fn carly_promote_worker_async(&self, pane_id: u64, target_window: &str) {
+		let req = super::omp::CarlyBoardRequest::PromoteWorker {
+			pane_id,
+			target_window: target_window.to_owned(),
+		};
+		self.carly_board_send_async(&req);
+	}
+
 	/// Tells the daemon this window takes relayed opens ([`Request::Opens`]):
 	/// only then does it get [`Update::OpenCall`]s.
 	pub fn take_opens(&self) {

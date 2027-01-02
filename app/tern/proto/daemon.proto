@@ -914,6 +914,13 @@ message Request {
     uint64 call = 1;
     string reply = 2;
   }
+  // A daemon Proactive Carly Swarm Board operation (level 90): JSON-encoded
+  // `daemon::omp::CarlyBoardRequest`. `id == 0` requests an async snapshot
+  // broadcast (`Reply.CarlyBoard` with `id == 0`).
+  message CarlyBoard {
+    uint64 id = 1;
+    string op = 2;
+  }
   // Pane `pane`'s screen and whole scrollback as the daemon keeps them
   // (level 60), answered by `Reply.PaneSaved` (`tern record` starts from
   // them). A window sends it only to daemons at level 60 or later.
@@ -1124,6 +1131,8 @@ message Request {
     // Level 88: live plugin lifecycle & diagnostics.
     PluginOp plugin_op = 94;
     PluginWindowAnswer plugin_window_answer = 95;
+    // Level 90: Proactive Carly Swarm Board RPCs.
+    CarlyBoard carly_board = 96;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 23, 29, 71;
@@ -2040,6 +2049,14 @@ message Reply {
     repeated Host hosts = 1;
   }
 
+  // The answer to `Request.CarlyBoard` (with matching `id`), or with `id == 0`
+  // an unsolicited broadcast of `daemon::omp::CarlyBoardReply::Snapshot` JSON
+  // whenever the Proactive Carly Swarm Board changes (level 90).
+  message CarlyBoard {
+    uint64 id = 1;
+    string result = 2;
+  }
+
   oneof kind {
     Welcome welcome = 1;
     Snapshot snapshot = 2;
@@ -2152,6 +2169,8 @@ message Reply {
     // Level 88: live plugin lifecycle & diagnostics.
     PluginOp plugin_op = 76;
     PluginWindowCall plugin_window_call = 77;
+    // Level 90: Proactive Carly Swarm Board RPCs & snapshot broadcasts.
+    CarlyBoard carly_board = 78;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;
@@ -2223,6 +2242,16 @@ message PaneState {
   optional string hibernate_snapshot = 26;
   // The unsent prompt draft it had when it went to sleep.
   optional string hibernate_draft = 27;
+  // Explicit daemon-owned Carly worker ownership metadata (level 90).
+  CarlyOwner carly_owner = 28;
+}
+
+// Explicit daemon-owned Carly worker metadata preserved across Handoff and
+// daemon state saves (replaces command-string heuristics).
+message CarlyOwner {
+  string task_id = 1;
+  string run_id = 2;
+  bool promoted = 3;
 }
 
 // One accepted OSC 7577 program resume record for a pane.
@@ -2361,4 +2390,6 @@ message HandoffPane {
   // Per-pane OSC 7577 authentication token so still-running processes can
   // continue reporting across a daemon upgrade handover.
   optional string resume_token = 5;
+  // Explicit daemon-owned Carly worker metadata preserved across Handoff.
+  CarlyOwner carly_owner = 6;
 }

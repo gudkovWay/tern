@@ -315,9 +315,20 @@ impl OmpSession {
 		self.inbox.state.lock().agent.drain(..).collect()
 	}
 
-	/// Starts a host-bridged headless WebRTC live voice call (`voice`: empty
-	/// to inherit the host/omp default).
+	/// Starts a host-bridged headless WebRTC or Gemini Live voice call
+	/// (`voice`: empty to inherit the host/omp default).
 	pub fn voice_start(&self, voice: &str) {
+		self.voice_start_with_purpose(voice, tern_carly::coordinator::VoicePurpose::Interactive);
+	}
+
+	/// Starts a host-bridged voice call with an explicit
+	/// [`tern_carly::coordinator::VoicePurpose`] (`Interactive` or proactive
+	/// `ProposalBriefing`).
+	pub fn voice_start_with_purpose(
+		&self,
+		voice: &str,
+		purpose: tern_carly::coordinator::VoicePurpose,
+	) {
 		{
 			let mut state = self.inbox.state.lock();
 			state.voice_active = true;
@@ -325,12 +336,31 @@ impl OmpSession {
 			state.voice_audio.clear();
 			state.voice_events.clear();
 		}
+		let purpose = match purpose {
+			tern_carly::coordinator::VoicePurpose::Interactive => None,
+			other => Some(other),
+		};
 		send_omp(
 			&self.shared,
 			self.id,
 			&crate::daemon::omp::OmpRequest::Voice(VoiceRequest::Start {
 				voice: voice.to_owned(),
+				purpose,
 			}),
+		);
+	}
+
+	/// Starts a proactive Gemini Live voice briefing for daemon Proposal
+	/// `(proposal_id, revision)`. The daemon resolves the sanitized Russian
+	/// briefing script directly from its authoritative `SwarmBoard`.
+	pub fn voice_start_briefing(&self, voice: &str, proposal_id: &str, revision: u64) {
+		self.voice_start_with_purpose(
+			voice,
+			tern_carly::coordinator::VoicePurpose::ProposalBriefing {
+				proposal_id: proposal_id.to_owned(),
+				revision,
+				script:      String::new(),
+			},
 		);
 	}
 

@@ -197,13 +197,21 @@ use super::*;
 /// [`PLUGIN_LIVE_LEVEL`]).
 /// 89: a phone shares the active Carly page with local windows through
 /// an omp session ([`LENS_LEVEL`]).
+/// 90: daemon Proactive Carly Swarm Board RPCs (`Request::CarlyBoard`,
+/// `Reply::CarlyBoard`), explicit `CarlyPaneOwner` across Handoff, and
+/// `VoicePurpose::ProposalBriefing` ([`CARLY_SWARM_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 89;
+pub const VERSION: u32 = 90;
+
+/// First daemon supporting Proactive Carly Swarm Board RPCs
+/// ([`Request::CarlyBoard`], [`Reply::CarlyBoard`]), explicit `PaneOwner::Carly`
+/// handoff metadata, and `VoicePurpose::ProposalBriefing`.
+pub const CARLY_SWARM_LEVEL: u32 = 90;
 
 /// First daemon that can relay a phone's active Carly page.
 pub const LENS_LEVEL: u32 = 89;

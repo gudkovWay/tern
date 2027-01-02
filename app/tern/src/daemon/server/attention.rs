@@ -12,6 +12,7 @@
 #[cfg(hosts)]
 use std::time::SystemTime;
 use std::{
+	collections::VecDeque,
 	path::Path,
 	time::{Duration, Instant},
 };
@@ -26,7 +27,7 @@ use super::{
 };
 use crate::{
 	attention::{self, AttentionState, Prompt},
-	daemon::QUICK_WINDOW,
+	daemon::{CARLY_HIDDEN_WINDOW, QUICK_WINDOW},
 };
 
 /// The least time between two summaries to the followers: a pane whose
@@ -61,6 +62,42 @@ impl Anchor {
 	}
 }
 
+/// Non-destructive daemon attention/lifecycle event observed by multiple
+/// independent consumers (e.g. `push.rs` and `carly_tasks.rs`) via cursors
+/// without stealing transitions from each other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AttentionEventKind {
+	/// Pane transitioned into a new [`AttentionState`] with its status/notice
+	/// message.
+	StateChanged {
+		state:   AttentionState,
+		message: String,
+	},
+	/// OSC 133 `CommandFinished` observed on this pane's shell.
+	CommandFinished {
+		command:     Option<String>,
+		exit_status: Option<i32>,
+		quit:        bool,
+	},
+	/// Pane's root process exited with `status`.
+	PaneExited {
+		status: i32,
+	},
+}
+
+/// One sequence-numbered event in a pane's non-destructive fan-out ring buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AttentionEvent {
+	pub(super) seq:  u64,
+	pub(super) kind: AttentionEventKind,
+	pub(super) at:   Instant,
+}
+
+/// Bounded fan-out event capacity per pane so multiple independent cursor
+/// consumers (Carly L0 watchers, push, tests) never miss transitions or grow
+/// unbounded memory.
+const MAX_FANOUT_EVENTS: usize = 64;
+
 /// What a pane's program asks of its user.
 #[derive(Debug)]
 pub(super) struct Attention {
@@ -76,6 +113,11 @@ pub(super) struct Attention {
 	/// It waits with a notification, not a status report: no report will
 	/// say it stopped, so the user typing into it does.
 	noticed:            bool,
+	/// Non-destructive fan-out ring buffer written BEFORE `entered` is ever
+	/// consumed by [`Attention::take_entered`].
+	fanout:             VecDeque<AttentionEvent>,
+	/// Monotonic sequence number for [`Self::fanout`].
+	fanout_seq:         u64,
 	/// The states it entered since the push policy last looked, oldest
 	/// first, each with what it said of it ([`Attention::take_entered`]):
 	/// every change exactly once, however many one stretch of output made.
@@ -119,6 +161,8 @@ impl Attention {
 			since:                  Instant::now(),
 			prompt:                 None,
 			noticed:                false,
+			fanout:                 VecDeque::new(),
+			fanout_seq:             0,
 			#[cfg(hosts)]
 			entered:                Vec::new(),
 			#[cfg(hosts)]
@@ -168,6 +212,55 @@ impl Attention {
 		self.state
 	}
 
+	/// When it entered its current state.
+	#[allow(dead_code, reason = "used on hosts by CarlyTasks Idle>=3m hold gate")]
+	pub(super) const fn since(&self) -> Instant {
+		self.since
+	}
+
+	/// Non-destructively returns every fan-out event with `seq > cursor` in
+	/// chronological order along with the updated cursor. Never interferes with
+	/// [`Attention::take_entered`].
+	#[allow(dead_code, reason = "used on hosts by CarlyTasks non-destructive event watcher")]
+	pub(super) fn events_since(&self, cursor: u64) -> (Vec<AttentionEvent>, u64) {
+		let events: Vec<AttentionEvent> = self
+			.fanout
+			.iter()
+			.filter(|ev| ev.seq > cursor)
+			.cloned()
+			.collect();
+		let next = events.last().map_or(cursor.max(self.fanout_seq), |ev| ev.seq);
+		(events, next)
+	}
+
+	/// Appends an OSC 133 `CommandFinished` event to the non-destructive
+	/// fan-out buffer.
+	pub(super) fn record_command_finished(
+		&mut self,
+		command: Option<String>,
+		exit_status: Option<i32>,
+		quit: bool,
+	) {
+		self.push_fanout(AttentionEventKind::CommandFinished { command, exit_status, quit });
+	}
+
+	/// Appends a `PaneExited` event to the non-destructive fan-out buffer.
+	pub(super) fn record_exited(&mut self, status: i32) {
+		self.push_fanout(AttentionEventKind::PaneExited { status });
+	}
+
+	fn push_fanout(&mut self, kind: AttentionEventKind) {
+		self.fanout_seq = self.fanout_seq.saturating_add(1);
+		if self.fanout.len() >= MAX_FANOUT_EVENTS {
+			self.fanout.pop_front();
+		}
+		self.fanout.push_back(AttentionEvent {
+			seq: self.fanout_seq,
+			kind,
+			at: Instant::now(),
+		});
+	}
+
 	/// What it said of that.
 	#[cfg(hosts)]
 	pub(super) fn message(&self) -> &str {
@@ -197,6 +290,7 @@ impl Attention {
 		// How it stood before the takeover is no news to a phone.
 		#[cfg(hosts)]
 		taken.entered.clear();
+		taken.fanout.clear();
 		taken
 	}
 
@@ -276,6 +370,12 @@ impl Attention {
 	fn transition(&mut self, state: AttentionState, message: &str) {
 		self.state = state;
 		self.since = Instant::now();
+		// Record into the non-destructive fan-out buffer BEFORE `entered` so
+		// `push.rs::take_entered()` never steals transitions from Carly watchers.
+		self.push_fanout(AttentionEventKind::StateChanged {
+			state,
+			message: message.to_owned(),
+		});
 		#[cfg(hosts)]
 		{
 			if self.entered.len() == MAX_ENTERED {
@@ -324,7 +424,12 @@ impl Pane {
 
 	#[cfg(hosts)]
 	fn session_snapshot(&self, pane: u64, peers: &std::collections::HashSet<u64>) -> Option<super::wire::SessionSnapshot> {
-		if self.shadow.is_some() || self.exited.is_some() || self.is_hibernated() || self.is_waking() {
+		if self.shadow.is_some()
+			|| self.exited.is_some()
+			|| self.is_hibernated()
+			|| self.is_waking()
+			|| self.is_hidden_carly_worker()
+		{
 			return None;
 		}
 		let harness = self.detect_agent_kind()?.to_ascii_uppercase();
@@ -470,7 +575,7 @@ impl Daemon {
 		let panes: Vec<PaneSummary> = self
 			.panes
 			.iter()
-			.filter(|(_, p)| p.shadow.is_none())
+			.filter(|(_, p)| p.shadow.is_none() && !p.is_hidden_carly_worker())
 			.map(|(&pane, p)| p.summary(pane, windows().any(|(_, c)| c.view.shown.contains(&pane))))
 			.collect();
 		let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -479,7 +584,7 @@ impl Daemon {
 		let running = self
 			.panes
 			.values()
-			.filter(|p| p.shadow.is_none() && p.exited.is_none())
+			.filter(|p| p.shadow.is_none() && p.exited.is_none() && !p.is_hidden_carly_worker())
 			.count();
 		// A window showing every window shows no key of its own.
 		let mut attached: Vec<String> = windows()
@@ -515,7 +620,9 @@ impl Daemon {
 				.windows
 				.layouts
 				.keys()
-				.filter(|key| *key != QUICK_WINDOW && !self.shows(key))
+				.filter(|key| {
+					*key != QUICK_WINDOW && *key != CARLY_HIDDEN_WINDOW && !self.shows(key)
+				})
 				.cloned()
 				.collect(),
 			clients,

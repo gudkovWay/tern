@@ -1205,6 +1205,7 @@ mod tests {
 			keep_awake: false,
 			hibernate_snapshot: None,
 			hibernate_draft: None,
+			carly_owner: None,
 		};
 		let layout = r#"{"panes":[{"id":7},{"id":9}],"space":1}"#;
 		let state = State {

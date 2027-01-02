@@ -902,6 +902,7 @@ mod tests {
 				pid: 42,
 				window: String::from("w"),
 				resume_token: None,
+				carly_owner: None,
 			}],
 			listener,
 			lock,

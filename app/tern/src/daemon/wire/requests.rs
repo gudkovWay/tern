@@ -776,6 +776,16 @@ pub enum Request {
 		/// JSON-encoded `tern_plugins::live::WindowReply`.
 		reply: String,
 	},
+	/// A daemon Proactive Carly Swarm Board operation (`snapshot`,
+	/// `decide_proposal`, `set_paused`, `promote_worker`), answered by
+	/// [`Reply::CarlyBoard`] with `id` (or broadcast on `id == 0`;
+	/// [`CARLY_SWARM_LEVEL`]).
+	CarlyBoard {
+		/// The client's correlation id (`0` for fire-and-forget async refresh).
+		id: u64,
+		/// JSON-encoded `crate::daemon::omp::CarlyBoardRequest`.
+		op: String,
+	},
 	/// Pane `pane`'s screen and whole scrollback as the daemon keeps them,
 	/// answered by [`Reply::PaneSaved`] ([`SAVE_LEVEL`]): what `tern
 	/// record` starts from.

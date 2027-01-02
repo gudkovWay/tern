@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// The commands, as `tern <command>` (`crate::completion` completes each).
-pub(crate) const COMMANDS: [&str; 32] = [
+pub(crate) const COMMANDS: [&str; 33] = [
 	"ls",
 	"inspect",
 	"new",
@@ -56,6 +56,7 @@ pub(crate) const COMMANDS: [&str; 32] = [
 	"db",
 	"browser",
 	"plugin",
+	"carly",
 	"restart",
 	"reopen",
 	"quick",
@@ -68,7 +69,7 @@ pub(crate) const COMMANDS: [&str; 32] = [
 /// Every command's syntax, a line each (some take two), as `tern <command>
 /// --help` and a wrong call show them (`crate::completion` completes every
 /// flag they name).
-pub(crate) const SYNTAX: [(&str, &str); 51] = [
+pub(crate) const SYNTAX: [(&str, &str); 57] = [
 	("ls", "tern ls [--json]                          "),
 	("inspect", "tern inspect [--json] | tern inspect sessions --json"),
 	("new", "tern new session NAME [LAUNCH]            "),
@@ -116,6 +117,12 @@ pub(crate) const SYNTAX: [(&str, &str); 51] = [
 	("plugin", "tern plugin link DIR | unlink ID          "),
 	("plugin", "tern plugin types DIR                     "),
 	("plugin", "      "),
+	("carly", "tern carly status [--json]                "),
+	("carly", "tern carly pause [REASON...] [--json]     "),
+	("carly", "tern carly resume [--json]                "),
+	("carly", "tern carly proposals [--json]             "),
+	("carly", "tern carly approve ID ACTION [--revision REV] [--json]"),
+	("carly", "tern carly deny ID [--revision REV] [--json]"),
 	("restart", "tern restart [--json]                     "),
 	("reopen", "tern reopen [KEY...] [--json]             "),
 	("quick", "tern quick                                "),
@@ -171,6 +178,12 @@ const SYNTAX_DESCRIPTIONS: [Option<&str>; SYNTAX.len()] = [
 	Some("daemon.cli.plugin_summary_5"),
 	Some("daemon.cli.plugin_summary_6"),
 	Some("daemon.cli.plugin_summary_7"),
+	None,
+	None,
+	None,
+	None,
+	None,
+	None,
 	Some("daemon.cli.restart_summary"),
 	Some("daemon.cli.reopen_summary"),
 	Some("daemon.cli.quick_summary"),
@@ -263,7 +276,7 @@ fn usage(name: &str) -> String {
 	// The plugins directory, restarts and the quick terminal are the
 	// machine's, not a window's, and reopen names its windows itself;
 	// transfers go to the window showing the pane.
-	if !matches!(name, "plugin" | "restart" | "reopen" | "quick" | "download" | "upload") {
+	if !matches!(name, "plugin" | "carly" | "restart" | "reopen" | "quick" | "download" | "upload") {
 		text.push_str("\n\n");
 		text.push_str(&window_note());
 	}
@@ -1185,6 +1198,132 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			args.allow(&[])?;
 			let text = (!args.words.is_empty() || !args.command.is_empty()).then(|| args.text(0));
 			super::copy::copy(text.as_deref())?;
+			Ok(ExitCode::SUCCESS)
+		},
+		("carly", ["status"]) => {
+			args.allow(&[])?;
+			let client = connect_carly_cli()?;
+			let snap = client.carly_board_snapshot().map_err(io::Error::other)?;
+			if json {
+				print_json(&snap)?;
+			} else {
+				let state = if snap.kill_switch.paused { "paused" } else { "active" };
+				let mut text = format!(
+					"Carly ({}) · {state}\nQuota: {:?} ({})\nHelium turns today: {}/{}\nMonitors: {} active / {} enabled · Workers: {} · Pending proposals: {}",
+					snap.host_id,
+					snap.quota.status,
+					snap.quota.reason,
+					snap.daily_helium_turns_used,
+					snap.daily_helium_turn_limit,
+					snap.active_monitors,
+					snap.enabled_monitors,
+					snap.active_workers,
+					snap.pending_proposals.len(),
+				);
+				if let Some(reason) = &snap.kill_switch.reason {
+					let _ = write!(text, "\nPause reason: {reason}");
+				}
+				out(&text);
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("carly", ["pause", rest @ ..]) => {
+			args.allow(&[])?;
+			let reason = (!rest.is_empty()).then(|| rest.join(" "));
+			let client = connect_carly_cli()?;
+			let ks = client
+				.carly_set_paused(true, reason.as_deref())
+				.map_err(io::Error::other)?;
+			if json {
+				print_json(&ks)?;
+			} else {
+				out("Carly background paused");
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("carly", ["resume"]) => {
+			args.allow(&[])?;
+			let client = connect_carly_cli()?;
+			let ks = client
+				.carly_set_paused(false, None)
+				.map_err(io::Error::other)?;
+			if json {
+				print_json(&ks)?;
+			} else {
+				out("Carly background resumed");
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("carly", ["proposals"]) => {
+			args.allow(&[])?;
+			let client = connect_carly_cli()?;
+			let snap = client.carly_board_snapshot().map_err(io::Error::other)?;
+			if json {
+				print_json(&snap.pending_proposals)?;
+			} else if snap.pending_proposals.is_empty() {
+				out("No pending Carly proposals.");
+			} else {
+				let mut lines = Vec::new();
+				for p in &snap.pending_proposals {
+					let opts: Vec<&str> = p.options.iter().map(|o| o.id.as_str()).collect();
+					lines.push(format!(
+						"{} (rev {}) [{:?}] {} — {} [options: {}]",
+						p.id,
+						p.rev,
+						p.severity,
+						p.title,
+						p.summary,
+						opts.join(", ")
+					));
+				}
+				out(&lines.join("\n"));
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("carly", ["approve", id, action]) => {
+			args.allow(&["--revision"])?;
+			let client = connect_carly_cli()?;
+			let rev = resolve_proposal_revision(&client, id, args.value("--revision"))?;
+			let decided = client
+				.carly_decide_proposal(id, rev, action, "owner", "cli")
+				.map_err(io::Error::other)?;
+			if json {
+				print_json(&decided)?;
+			} else {
+				out(&format!(
+					"Proposal {} (rev {}) -> {:?} ({})",
+					decided.id, decided.rev, decided.status, action
+				));
+			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("carly", ["deny", id]) => {
+			args.allow(&["--revision"])?;
+			let client = connect_carly_cli()?;
+			let rev = resolve_proposal_revision(&client, id, args.value("--revision"))?;
+			let snap = client.carly_board_snapshot().map_err(io::Error::other)?;
+			let deny_action = snap
+				.pending_proposals
+				.iter()
+				.find(|p| p.id == *id)
+				.and_then(|p| {
+					p.options
+						.iter()
+						.find(|o| matches!(o.id.as_str(), "reject" | "dismiss" | "decline" | "defer"))
+						.map(|o| o.id.clone())
+				})
+				.unwrap_or_else(|| String::from("reject"));
+			let decided = client
+				.carly_decide_proposal(id, rev, &deny_action, "owner", "cli")
+				.map_err(io::Error::other)?;
+			if json {
+				print_json(&decided)?;
+			} else {
+				out(&format!(
+					"Proposal {} (rev {}) -> {:?} ({})",
+					decided.id, decided.rev, decided.status, deny_action
+				));
+			}
 			Ok(ExitCode::SUCCESS)
 		},
 		("plugin", ["list"]) => {
@@ -2166,6 +2305,34 @@ fn process_text(process: &ProcessInfo) -> String {
 		line(&stencil_i18n::tr!("daemon.cli.program"), process.child.as_ref()),
 		line(&stencil_i18n::tr!("daemon.cli.front"), process.foreground.as_ref())
 	)
+}
+
+fn connect_carly_cli() -> Result<Client, Fail> {
+	let socket = script::socket()
+		.ok_or_else(|| io::Error::other("session daemon socket unavailable"))?;
+	let (client, _) = Client::connect_as(&socket, ClientKind::Cli, "")?;
+	Ok(client)
+}
+
+fn resolve_proposal_revision(
+	client: &Client,
+	id: &str,
+	explicit: Option<&str>,
+) -> Result<u64, Fail> {
+	if let Some(raw) = explicit {
+		return raw
+			.parse::<u64>()
+			.map_err(|_| Fail::Usage(format!("invalid --revision `{raw}`")));
+	}
+	let snap = client.carly_board_snapshot().map_err(io::Error::other)?;
+	snap.pending_proposals
+		.iter()
+		.find(|p| p.id == id)
+		.map(|p| p.rev)
+		.ok_or_else(|| Fail::Io(io::Error::new(
+			io::ErrorKind::NotFound,
+			format!("pending proposal `{id}` not found"),
+		)))
 }
 
 #[cfg(test)]

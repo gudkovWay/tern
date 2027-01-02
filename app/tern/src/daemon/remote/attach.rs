@@ -23,7 +23,7 @@ use std::{
 use stencil_i18n::{Arg, tr};
 
 use super::{HostSpec, Options, add_host, connect_with, hosts};
-use crate::daemon::{QUICK_WINDOW, wire::Summary};
+use crate::daemon::{CARLY_HIDDEN_WINDOW, QUICK_WINDOW, wire::Summary};
 
 /// What a link starts with: Tern's scheme and the `attach` host.
 const PREFIX: &str = "tern://attach";
@@ -144,7 +144,7 @@ fn windows_of(summary: &Summary) -> Vec<Window> {
 		.iter()
 		.map(|key| (key.as_str(), true))
 		.chain(summary.kept.iter().map(|key| (key.as_str(), false)))
-		.filter(|(key, _)| *key != QUICK_WINDOW)
+		.filter(|(key, _)| *key != QUICK_WINDOW && *key != CARLY_HIDDEN_WINDOW)
 		.collect();
 	// Keys count from 2 after the empty one: shorter is lower. The sort is
 	// stable, so a key both open and kept stays open.

@@ -309,6 +309,9 @@ impl From<&Request> for pb::Request {
 					reply: reply.clone(),
 				})
 			},
+			Request::CarlyBoard { id, op } => {
+				Kind::CarlyBoard(request::CarlyBoard { id: *id, op: op.clone() })
+			},
 			&Request::PaneSave { id, pane } => Kind::PaneSave(request::PaneSave { id, pane }),
 			&Request::PaneCredit { pane, bytes } => {
 				Kind::PaneCredit(request::PaneCredit { pane, bytes })
@@ -586,6 +589,7 @@ impl TryFrom<pb::Request> for Request {
 			Kind::PluginWindowAnswer(m) => {
 				Self::PluginWindowAnswer { call: m.call, reply: m.reply }
 			},
+			Kind::CarlyBoard(m) => Self::CarlyBoard { id: m.id, op: m.op },
 			Kind::PaneSave(m) => Self::PaneSave { id: m.id, pane: m.pane },
 			Kind::PaneCredit(m) => Self::PaneCredit { pane: m.pane, bytes: m.bytes },
 			Kind::Record(m) => Self::Record {
@@ -914,6 +918,9 @@ impl From<&Reply> for pb::Reply {
 					request: request.clone(),
 				})
 			},
+			Reply::CarlyBoard { id, result } => {
+				Kind::CarlyBoard(reply::CarlyBoard { id: *id, result: result.clone() })
+			},
 			Reply::TmuxCc { pane, view } => {
 				Kind::TmuxCc(reply::TmuxCc { pane: *pane, view: view.clone() })
 			},
@@ -1146,6 +1153,7 @@ impl TryFrom<pb::Reply> for Reply {
 			Kind::PluginWindowCall(m) => {
 				Self::PluginWindowCall { call: m.call, request: m.request }
 			},
+			Kind::CarlyBoard(m) => Self::CarlyBoard { id: m.id, result: m.result },
 			Kind::TmuxCc(m) => Self::TmuxCc { pane: m.pane, view: m.view },
 			Kind::Hibernated(m) => Self::Hibernated {
 				pane:             m.pane,
@@ -1443,6 +1451,11 @@ impl From<&PaneState> for pb::PaneState {
 			history:            pane.history.clone(),
 			plugin:             pane.plugin.as_ref().map(pb::PluginLaunch::from),
 			limits:             pane.limits.as_ref().map(pb::TabLimits::from),
+			carly_owner:        pane.carly_owner.as_ref().map(|o| pb::CarlyOwner {
+				task_id:  o.task_id.clone(),
+				run_id:   o.run_id.clone(),
+				promoted: o.promoted,
+			}),
 		}
 	}
 }
@@ -1478,6 +1491,11 @@ impl TryFrom<pb::PaneState> for PaneState {
 			history:            pb.history,
 			plugin:             pb.plugin.map(PluginLaunch::from),
 			limits:             limits_of(pb.limits)?,
+			carly_owner:        pb.carly_owner.map(|o| CarlyPaneOwner {
+				task_id:  o.task_id,
+				run_id:   o.run_id,
+				promoted: o.promoted,
+			}),
 		})
 	}
 }

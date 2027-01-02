@@ -401,6 +401,7 @@ impl Daemon {
 				keep_awake: false,
 				instance,
 				last_cpu: None,
+				owner: super::PaneOwner::User,
 			});
 			self.sync_panes();
 			Ok(())

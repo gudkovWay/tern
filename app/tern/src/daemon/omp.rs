@@ -49,11 +49,16 @@ mod opus_b64 {
 /// Live voice bridge requests carried on an [`OmpRequest::Voice`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceRequest {
-	/// Start a host-bridged headless WebRTC live voice call (`voice`: empty
-	/// for host/omp default).
+	/// Start a host-bridged headless WebRTC or Gemini Live voice call (`voice`:
+	/// empty for host/omp default; optional `purpose` for proactive proposal
+	/// briefings).
 	Start {
 		/// Requested realtime voice name, or empty for default.
-		voice: String,
+		voice:   String,
+		/// Optional voice purpose (`Interactive` by default; `ProposalBriefing`
+		/// for accepted proactive briefing calls).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		purpose: Option<tern_carly::coordinator::VoicePurpose>,
 	},
 	/// Mute or unmute upstream microphone audio.
 	Mute(bool),
@@ -98,6 +103,69 @@ pub enum VoiceBridgeEvent {
 	Said(String, bool),
 	/// The live voice call ended (`Some(error)` when it failed or was rejected).
 	Ended(Option<String>),
+}
+
+/// JSON payload carried on [`super::wire::Request::CarlyBoard`] (level
+/// [`super::wire::CARLY_SWARM_LEVEL`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CarlyBoardRequest {
+	/// Fetch the current [`tern_carly::coordinator::SwarmSnapshot`].
+	Snapshot,
+	/// Idempotently decide a pending daemon Proposal (with live `ShaLock` check).
+	DecideProposal {
+		/// Proposal identifier.
+		proposal_id: String,
+		/// Proposal revision seen by the caller.
+		revision:    u64,
+		/// Selected option action id.
+		action_id:   String,
+		/// Approving actor id (e.g. `"owner"`).
+		actor:       String,
+		/// Originating UI surface (`"desktop"`, `"phone"`, `"g2"`, `"voice"`, `"cli"`).
+		surface:     String,
+	},
+	/// Toggle the daemon-confirmed global background Kill-Switch.
+	SetPaused {
+		/// `true` to pause all background L1/L2 and Tier 1 autopilot work.
+		paused: bool,
+		/// Optional human-readable pause reason.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		reason: Option<String>,
+	},
+	/// Promote an existing hidden Carly worker PTY into a visible tab and
+	/// immediately revoke Carly's automatic send rights.
+	PromoteWorker {
+		/// Live hidden worker pane id.
+		pane_id:       u64,
+		/// Target visible window key (`""` for primary/focused window).
+		target_window: String,
+	},
+}
+
+/// JSON payload carried on [`super::wire::Reply::CarlyBoard`] (level
+/// [`super::wire::CARLY_SWARM_LEVEL`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CarlyBoardReply {
+	/// Complete read-only projection for Desktop/Mobile `CarlyView` & CLI.
+	Snapshot(tern_carly::coordinator::SwarmSnapshot),
+	/// Decided Proposal state returned from `DecideProposal`.
+	Proposal(tern_carly::coordinator::Proposal),
+	/// Updated daemon-confirmed Kill-Switch state returned from `SetPaused`.
+	KillSwitch(tern_carly::coordinator::KillSwitch),
+	/// Hidden worker PTY was promoted into a visible tab.
+	Promoted {
+		/// Promoted pane id.
+		pane_id:       u64,
+		/// Window key now showing the pane.
+		target_window: String,
+	},
+	/// Structured error message when an operation was refused or failed.
+	Error {
+		/// Concise error explanation.
+		message: String,
+	},
 }
 
 /// What a window asks an omp session.

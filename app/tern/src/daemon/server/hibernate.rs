@@ -2690,6 +2690,7 @@ impl Daemon {
 			keep_awake:    saved.keep_awake,
 			instance:      1,
 			last_cpu:      None,
+			owner:         PaneOwner::from_wire(saved.carly_owner.clone()),
 		});
 		self.sync_panes();
 	}

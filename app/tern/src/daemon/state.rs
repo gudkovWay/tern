@@ -1564,6 +1564,13 @@ impl Store {
 		Some(self.path.as_ref()?.with_added_extension("push"))
 	}
 
+	/// Where the daemon keeps Proactive Carly's atomic Swarm Board state
+	/// (`<state file>.carly-board.json`).
+	#[cfg(hosts)]
+	pub(super) fn carly_board(&self) -> Option<PathBuf> {
+		Some(self.path.as_ref()?.with_added_extension("carly-board.json"))
+	}
+
 	/// The state a daemon before this one left: `Ok(Some(state))` when read,
 	/// `Ok(None)` when absent, and `Err(error)` when unreadable or corrupt.
 	pub(super) fn load(&self) -> io::Result<Option<State>> {
@@ -1936,6 +1943,7 @@ mod tests {
 			keep_awake:         false,
 			hibernate_snapshot: None,
 			hibernate_draft:    None,
+			carly_owner:        None,
 		}
 	}
 

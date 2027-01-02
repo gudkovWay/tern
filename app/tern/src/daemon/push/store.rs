@@ -96,7 +96,7 @@ pub(in crate::daemon) struct Grant {
 	/// Who gave it: the only client that replaces or revokes it.
 	owner: Actor,
 	/// It hears of a pane that starts waiting.
-	pub(super) needs: bool,
+	pub(in crate::daemon) needs: bool,
 	/// It hears of finished and failed turns.
 	pub(super) turns: bool,
 	/// The number of its last push (0: none yet).
@@ -394,6 +394,16 @@ impl Store {
 			grant.pushed.insert(push.pane, push.kind);
 		}
 		self.dirty = true;
+	}
+
+	/// Advances and returns the next sequence number for `grant` when pushing a
+	/// non-pane notification (such as a Proactive Carly `Proposal`).
+	pub(in crate::daemon) fn bump_seq(&mut self, grant: &str, now: u64) -> Option<u64> {
+		let grant = self.grants.iter_mut().find(|g| g.grant == grant)?;
+		grant.seq = grant.seq.saturating_add(1);
+		grant.used = now;
+		self.dirty = true;
+		Some(grant.seq)
 	}
 
 	/// State number `seq` of grant `grant`'s live surface went to the
