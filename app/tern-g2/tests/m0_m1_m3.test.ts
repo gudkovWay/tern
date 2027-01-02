@@ -622,7 +622,7 @@ test('M3.1: display() BLE mutex suppresses heavy non-blank rebuilds during activ
    page.setAudioActive!(true);
    expect(await page.show({
       revision: 2, mode: 'telegram', screen: 'thread', title: 'Chat', lines: ['Msg'], page: 1, pages: 1,
-   })).toBe(true);
+   })).toBe('deferred');
    expect(rebuilds).toHaveLength(1);
 
    // Wear-off privacy clear ALWAYS preempts even during active PTT!

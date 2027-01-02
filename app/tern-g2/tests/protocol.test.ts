@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { DeviceConnectType, type DeviceStatus } from '@evenrealities/even_hub_sdk';
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
 import { battery } from '../src/even';
+import contract from './command-v2.json';
 import {
    companion, HttpError, pair, parseFrame, parseGestureResponse, TOKEN, WIDGET,
    type Frame, type Gesture, type HudData, type InputSource, type Mode, type Status, type StorageBridge,
@@ -25,6 +26,29 @@ test('installed plugin announces its release and rejects unsupported frame proto
    expect(await companion('token', '0.1.6').frame(status)).toEqual(frame);
    expect(request.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ ...status, protocol: 1, pluginVersion: '0.1.6' }));
    expect(() => parseFrame({ ...frame, protocol: 2 })).toThrow('incompatible');
+});
+
+test('bound command protocol rejects malformed capabilities and mismatched receipts', async () => {
+   const { session } = contract;
+   for (const status of [...contract.pending, ...contract.terminal]) {
+      expect<string | undefined>(parseGestureResponse({ ok: status === 'applied', status }).status).toBe(status);
+   }
+   const frame: Frame = {
+      protocol: 1, commands: { version: 2, session }, revision: 12, interactionEpoch: 7,
+      mode: 'queue', title: '', lines: [], page: 1, pages: 1,
+   };
+   expect(parseFrame(frame)).toEqual(frame);
+   expect(() => parseFrame({ ...frame, commands: { session, version: 3 } })).toThrow('commands');
+   expect(() => parseFrame({ ...frame, interactionEpoch: undefined })).toThrow('commands');
+   const request = spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ok: false, status: 'received' }))
+      .mockResolvedValueOnce(Response.json({ ok: false, status: 'executing', receipt: { commandId: 'a', status: 'executing' } }))
+      .mockResolvedValueOnce(Response.json({ ok: true, status: 'applied', receipt: { commandId: 'b', status: 'applied' } }));
+   const link = companion('private');
+   expect((await link.gesture(12, 'select', 'ring', 0, { session, interactionEpoch: 7, commandId: 'a' }))?.status).toBe('received');
+   expect((await link.receipt!(session, 'a')).status).toBe('executing');
+   expect(request.mock.calls[1]?.[0]).toBe('http://127.0.0.1:47621/receipt');
+   await expect(link.receipt!(session, 'a')).rejects.toThrow('receipt');
 });
 
 test('SDK write failure preserves a working pair', async () => {

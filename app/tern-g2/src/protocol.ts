@@ -5,7 +5,7 @@ export type Wear = 'worn' | 'off' | 'case' | 'charging' | 'unknown' | 'disconnec
 export type Mode = 'dashboard' | 'queue' | 'call' | 'telegram' | 'pulse' | 'idle';
 export type Gesture = 'up' | 'down' | 'select' | 'back' | 'exit' | 'hold_start' | 'hold_end' | 'menu';
 export type InputSource = 'glasses_r' | 'glasses_l' | 'ring' | 'unknown';
-export type GestureResultStatus = 'applied' | 'stale' | 'rejected' | 'unknown';
+export type GestureResultStatus = 'received' | 'executing' | 'applied' | 'stale' | 'rejected' | 'unknown';
 export type AudioChunkPhase = 'chunk' | 'end' | 'cancel';
 
 export type PluginScreen =
@@ -174,6 +174,7 @@ export type Status = {
 };
 
 export type Frame = {
+   commands?: { version: 2; session: string };
    protocol?: 1;
    sectionTitle?: string;
    revision: number;
@@ -200,6 +201,7 @@ export type Frame = {
 };
 
 export type GestureMeta = {
+   session?: string;
    commandId?: string;
    interactionEpoch?: number;
    targetId?: string | null;
@@ -225,7 +227,7 @@ const HUD_KINDS: readonly HudKind[] = [
 ];
 const SESSION_STATUSES: readonly SessionStatus[] = ['waiting', 'blocked', 'working'];
 const SESSION_ORIGINS: readonly SessionOrigin[] = ['owner', 'agent_spawned', 'unknown'];
-const RESULT_STATUSES: readonly GestureResultStatus[] = ['applied', 'stale', 'rejected', 'unknown'];
+const RESULT_STATUSES: readonly GestureResultStatus[] = ['received', 'executing', 'applied', 'stale', 'rejected', 'unknown'];
 
 export class HttpError extends Error {
    constructor(readonly status: number) {
@@ -233,7 +235,7 @@ export class HttpError extends Error {
    }
 }
 
-async function post(path: '/pair' | '/frame' | '/gesture' | '/trace', body: object, token?: string) {
+async function post(path: '/pair' | '/frame' | '/gesture' | '/receipt' | '/trace', body: object, token?: string) {
    const controller = new AbortController();
    const timer = setTimeout(() => controller.abort(), path === '/pair' ? 5000 : 950);
    try {
@@ -251,7 +253,9 @@ async function post(path: '/pair' | '/frame' | '/gesture' | '/trace', body: obje
          },
          body: JSON.stringify(body),
       });
-      if (!response.ok) throw new HttpError(response.status);
+      if (!response.ok && !(path === '/receipt' && (response.status === 409 || response.status === 400))) {
+         throw new HttpError(response.status);
+      }
       if (path === '/trace') return { ok: true };
       return (await response.json()) as unknown;
    } finally {
@@ -571,6 +575,12 @@ export function parseFrame(raw: unknown): Frame {
       if (data.protocol !== 1) throw new Error('incompatible Tern protocol');
       frame.protocol = 1;
    }
+   if (data.commands !== undefined) {
+      const c = data.commands;
+      if (!isRecord(c) || c.version !== 2 || typeof c.session !== 'string' ||
+         !/^[0-9a-f]{32}$/.test(c.session) || !isNonNegInt(data.interactionEpoch)) throw new Error('commands');
+      frame.commands = { version: 2, session: c.session };
+   }
    if (data.sectionTitle !== undefined) {
       if (typeof data.sectionTitle !== 'string' || data.sectionTitle.length > 128) throw new Error('frame');
       frame.sectionTitle = data.sectionTitle;
@@ -655,6 +665,7 @@ export function parseGestureResponse(raw: unknown): GestureResponse {
 
 export type Link = {
    frame(status: Status): Promise<Frame>;
+   receipt?(session: string, commandId: string): Promise<GestureResponse>;
    gesture(
       revision: number,
       gesture: Gesture,
@@ -672,6 +683,11 @@ export function companion(token: string, pluginVersion?: string): Link {
          const body = pluginVersion ? { ...status, protocol: 1, pluginVersion } : status;
          return parseFrame(await post('/frame', body, token));
       },
+      async receipt(session, commandId) {
+         const result = parseGestureResponse(await post('/receipt', { session, commandId }, token));
+         if (result.receipt?.commandId !== commandId) throw new Error('receipt');
+         return result;
+      },
       async gesture(
          revision: number,
          gesture: Gesture,
@@ -682,6 +698,7 @@ export function companion(token: string, pluginVersion?: string): Link {
          const payload: Record<string, unknown> = { revision, gesture, source, index };
          if (meta) {
             if (meta.commandId !== undefined) payload.commandId = meta.commandId;
+            if (meta.session !== undefined) payload.session = meta.session;
             if (meta.interactionEpoch !== undefined) payload.interactionEpoch = meta.interactionEpoch;
             if (meta.targetId !== undefined) payload.targetId = meta.targetId;
             if (meta.listIndex !== undefined) payload.listIndex = meta.listIndex;

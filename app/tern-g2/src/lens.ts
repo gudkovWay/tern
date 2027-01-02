@@ -20,7 +20,7 @@ export type Device = {
 export type Page = {
    snapshot(): Promise<Device | null>;
    start(initialFrame?: Frame | null): Promise<boolean>;
-   show(frame: Frame | null): Promise<boolean>;
+   show(frame: Frame | null): Promise<boolean | 'deferred'>;
    exit(): void;
    waitForIdle?(): Promise<void>;
    setAudioActive?(active: boolean): void;
@@ -560,7 +560,7 @@ export function layout(frame: Frame | null): PageLayout {
    }
 
    // Native ListContainer screens: Question (prompt + options list), Queue (Запросы Tern), Sessions (Сессии).
-   if (screen === 'question') {
+   if (screen === 'question' && !frame.review) {
       const options = buildQueueOrSessionListItems(frame, 'question');
       if (options.length > 0) {
          const header = formatHeader(frame.title || 'Вопрос', frame.page, frame.pages, WIDTH);
@@ -840,6 +840,9 @@ export class Lens {
    private acting = false;
 
    private cmdSeq = 0;
+   private readonly outstanding = new Map<string, {
+      session: string; action: Gesture; source: InputSource; rev: number; since: number; polling: boolean;
+   }>();
    private holdSeq = 0;
    private activeHold: ActiveHold | null = null;
    private pendingHoldEnd: PendingHoldEnd | null = null;
@@ -981,6 +984,7 @@ export class Lens {
    }
 
    connect(link: Link) {
+      this.outstanding.clear();
       this.link = link;
       this.bridgeAckAt = -Infinity;
       this.highest = -1;
@@ -990,6 +994,7 @@ export class Lens {
    }
 
    disconnect() {
+      this.outstanding.clear();
       this.cancelActiveHold('disconnect');
       this.sample++;
       this.firstEvent = null;
@@ -1054,6 +1059,10 @@ export class Lens {
             commandId: `cmd-${++this.cmdSeq}-${this.now()}`,
             holdId: active.holdId,
          };
+         if (this.shown?.commands && this.shown.interactionEpoch !== undefined) {
+            meta.session = this.shown.commands.session;
+            meta.interactionEpoch = this.shown.interactionEpoch;
+         }
          if (active.targetId !== null) meta.targetId = active.targetId;
          void link.gesture(rev, 'hold_end', active.source, null, meta).catch(() => undefined);
          this.trace?.record({
@@ -1230,7 +1239,27 @@ export class Lens {
          this.observe(sample?.wear ?? 'unknown');
       });
       void this.poll();
+      this.pollReceipts(this.link);
       this.flushTrace();
+   }
+
+   // Query by original id only. A lost POST response never resubmits a command.
+   private pollReceipts(link: Link) {
+      if (!link.receipt) return;
+      for (const [id, pending] of this.outstanding) {
+         if (pending.polling) continue;
+         pending.polling = true;
+         const expired = this.now() - pending.since > 15000;
+         const query: Promise<GestureResponse> = expired
+            ? Promise.resolve({ ok: false, status: 'unknown' })
+            : link.receipt(pending.session, id);
+         void query.then(result => {
+            if (link !== this.link || !this.outstanding.has(id)) return;
+            if (result.status === 'received' || result.status === 'executing') return;
+            this.outstanding.delete(id);
+            this.recordGestureTrace(pending.action, pending.source, id, result, null, null, pending.rev);
+         }).catch(error => this.denied(link, error)).finally(() => { pending.polling = false; });
+      }
    }
 
    private flushTrace() {
@@ -1272,6 +1301,11 @@ export class Lens {
       const firstAck = this.now() - this.bridgeAckAt >= this.pollIntervalMs() + FRESH;
       this.bridgeAckAt = this.now();
       if (firstAck) this.update();
+      if (frame.commands && this.shown?.commands && frame.commands.session !== this.shown.commands.session) {
+         this.highest = -1;
+         this.invalidate();
+         return;
+      }
       const isRecoveryFrame = frame.revision === 0 && Boolean(frame.recoveryHint);
       if (!status.ready || !this.status().ready || (!isRecoveryFrame && frame.revision < this.highest)) {
          return;
@@ -1310,6 +1344,13 @@ export class Lens {
       const lensMs = Math.max(0, this.now() - renderStart);
       this.writing = false;
       this.checkFreshness();
+      if (ok === 'deferred' && epoch === this.epoch && this.status().ready) {
+         // The phone retains the latest snapshot. A fresh poll retries even the
+         // same revision because neither shown nor the render receipt advanced.
+         this.pendingFrame = null;
+         this.flushPendingHoldEnd();
+         return;
+      }
       if (!ok || epoch !== this.epoch || !this.status().ready) {
          this.clearing = true;
          this.invalidate();
@@ -1333,6 +1374,7 @@ export class Lens {
       });
       this.update();
       this.flushPendingHoldEnd();
+      if (frame.commands && frame.review) void this.poll();
       const next = this.pendingFrame;
       this.pendingFrame = null;
       if (next && next.revision > frame.revision && epoch === this.epoch && this.status().ready) {
@@ -1358,14 +1400,21 @@ export class Lens {
          holdId: release.holdId,
       };
       if (current?.interactionEpoch !== undefined) meta.interactionEpoch = current.interactionEpoch;
+      if (current?.commands) meta.session = current.commands.session;
       if (release.targetId !== null) meta.targetId = release.targetId;
 
       this.acting = true;
       const started = this.now();
       try {
+         if (meta.session && link.receipt && this.outstanding.size < 16) {
+            this.outstanding.set(commandId, {
+               session: meta.session, action: 'hold_end', source: release.source, rev, since: started, polling: true,
+            });
+         }
          const res = await link.gesture(rev, 'hold_end', release.source, release.index, meta);
          const ackMs = Math.max(0, this.now() - started);
-         this.recordGestureTrace('hold_end', release.source, commandId, res, ackMs, null);
+         this.recordGestureTrace('hold_end', release.source, commandId, res, ackMs, null, rev);
+         if (res?.status !== 'received' && res?.status !== 'executing') this.outstanding.delete(commandId);
          if (link === this.link && !this.appBackground) {
             void this.poll();
          }
@@ -1375,6 +1424,8 @@ export class Lens {
             this.tick();
          }
       } finally {
+         const pending = this.outstanding.get(commandId);
+         if (pending) pending.polling = false;
          this.acting = false;
          this.flushPendingHoldEnd();
       }
@@ -1387,8 +1438,9 @@ export class Lens {
       response: GestureResponse | void,
       ackMs: number | null,
       dropReason: string | null,
+      rev = this.shown?.revision ?? null,
    ) {
-      const status = response && typeof response === 'object' ? (response.status ?? (response.ok ? 'applied' : 'rejected')) : 'applied';
+      const status = response?.status ?? 'unknown';
       this.trace?.record({
          rawEnvelope: 'gesture',
          eventType: gesture,
@@ -1397,7 +1449,7 @@ export class Lens {
          commandId,
          screen: this.shown ? resolveScreen(this.shown) : 'idle',
          focusId: this.shown?.focusId ?? null,
-         rev: this.shown?.revision ?? null,
+         rev,
          epoch: this.shown?.interactionEpoch ?? null,
          dropReason,
          resultStatus: dropReason ? 'dropped' : status,
@@ -1466,6 +1518,7 @@ export class Lens {
       const commandId = `cmd-${++this.cmdSeq}-${this.now()}`;
       const targetId = this.resolveTargetId(action, index);
       const meta: GestureMeta = { commandId };
+      if (current.commands) meta.session = current.commands.session;
       if (current.interactionEpoch !== undefined) meta.interactionEpoch = current.interactionEpoch;
       if (targetId !== null) meta.targetId = targetId;
       if (action === 'menu' && index !== null) {
@@ -1492,7 +1545,7 @@ export class Lens {
                this.cancelActiveHold('hold_watchdog');
             }
          }, HOLD_WATCHDOG_MS);
-         if (pttStarted && this.ptt) {
+         if (pttStarted && this.ptt && !current.commands) {
             void this.ptt.start(holdId, () => this.pttContext());
          }
       }
@@ -1500,9 +1553,26 @@ export class Lens {
       this.acting = true;
       const started = this.now();
       try {
+         if (meta.session && link.receipt && this.outstanding.size < 16) {
+            this.outstanding.set(commandId, {
+               session: meta.session, action: gesture, source, rev: current.revision, since: started, polling: true,
+            });
+         }
          const response = await link.gesture(current.revision, gesture, source, index, meta);
+         if (gesture === 'hold_start' && current.commands && meta.holdId?.startsWith('ptt-') && this.ptt &&
+             response?.status === 'received') {
+            const holdId = meta.holdId;
+            if (this.activeHold?.holdId === holdId && link === this.link) {
+               void this.ptt.start(holdId, () => this.pttContext()).then(opened => {
+                  if (!opened) void link.audio?.(holdId, 'cancel').catch(() => false);
+               });
+            } else {
+               void link.audio?.(holdId, 'cancel').catch(() => false);
+            }
+         }
          const ackMs = Math.max(0, this.now() - started);
-         this.recordGestureTrace(gesture, source, commandId, response, ackMs, null);
+         this.recordGestureTrace(gesture, source, commandId, response, ackMs, null, current.revision);
+         if (response?.status !== 'received' && response?.status !== 'executing') this.outstanding.delete(commandId);
 
          if (link === this.link && !this.appBackground && gesture !== 'exit') {
             const status = response && typeof response === 'object' ? response.status : undefined;
@@ -1515,11 +1585,16 @@ export class Lens {
             }
          }
       } catch (error) {
+         if (gesture === 'hold_start' && meta.holdId?.startsWith('ptt-') && current.commands) {
+            void link.audio?.(meta.holdId, 'cancel').catch(() => false);
+         }
          this.denied(link, error);
          if (link === this.link && error instanceof HttpError && error.status === 409 && !this.appBackground) {
             this.tick();
          }
       } finally {
+         const pending = this.outstanding.get(commandId);
+         if (pending) pending.polling = false;
          this.acting = false;
          this.flushPendingHoldEnd();
       }

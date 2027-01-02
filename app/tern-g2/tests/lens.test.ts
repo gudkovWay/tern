@@ -921,6 +921,82 @@ test('Even Hub Home Widget layout.json and manifest.json satisfy Astra v3 geomet
       .toBeLessThanOrEqual(56);
 });
 
+test('deferred BLE rebuild is not seen, traced as presented or used for targeting until rendered', async () => {
+   const f = fixture();
+   await f.open();
+   let busy = true;
+   f.page.show = async frame => {
+      if (busy && frame) return 'deferred';
+      f.writes.push(frame);
+      return true;
+   };
+   const second: Frame = { ...homeFrame, screen: 'question', revision: 2 };
+   f.link.frame = async status => { f.requests.push(status); return second; };
+   await f.tick();
+   await f.tick();
+   expect(f.requests.at(-1)?.seen).toBe(1);
+   expect(f.lens.activeScreen()).toBe('home');
+   expect(f.writes).toEqual([homeFrame]);
+   busy = false;
+   await f.tick();
+   await f.tick();
+   expect(f.requests.at(-1)?.seen).toBe(2);
+   expect(f.lens.activeScreen()).toBe('question');
+   expect(f.writes).toEqual([homeFrame, second]);
+});
+
+test('a received or lost release is queried to completion without replaying the hold', async () => {
+   for (const lost of [false, true]) {
+      const session = 'c'.repeat(32);
+      const f = fixture({ ...homeFrame, commands: { session, version: 2 }, interactionEpoch: 1 });
+      const releases: string[] = [];
+      const queries: string[] = [];
+      f.link.gesture = async (_rev, action, _source, _index, meta) => {
+         if (action !== 'hold_end') return { ok: true, status: 'applied' };
+         releases.push(meta!.commandId!);
+         if (lost) throw new Error('lost');
+         return { ok: false, status: 'received' };
+      };
+      f.link.receipt = async (_session, commandId) => {
+         queries.push(commandId);
+         return { ok: true, status: 'applied' };
+      };
+      await f.open();
+      await f.lens.input('hold_start', 'ring');
+      await f.lens.input('hold_end', 'ring');
+      await f.tick();
+      await f.tick();
+      expect(releases.length).toBe(1);
+      expect(queries).toEqual(releases);
+   }
+});
+
+test('lost command response is resolved by a read-only receipt, never another gesture', async () => {
+   const session = 'a'.repeat(32);
+   const f = fixture({ ...homeFrame, commands: { session, version: 2 }, interactionEpoch: 42 });
+   let sent = 0;
+   let id = '';
+   const queries: string[] = [];
+   f.link.gesture = async (_rev, _action, _source, _index, meta) => {
+      sent++;
+      expect(meta?.session).toBe(session);
+      id = meta!.commandId!;
+      throw new Error('response lost');
+   };
+   f.link.receipt = async (s, commandId) => {
+      queries.push(`${s}/${commandId}`);
+      return queries.length === 1 ? { ok: false, status: 'executing' } : { ok: true, status: 'applied' };
+   };
+   await f.open();
+   await f.lens.input('select', 'ring', 0);
+   await f.tick();
+   await f.tick();
+   await f.tick();
+   expect(sent).toBe(1);
+   expect(id.length).toBeGreaterThan(0);
+   expect(queries).toEqual([`${session}/${id}`, `${session}/${id}`]);
+});
+
 test('newer frame revision arriving mid-write coalesces without blanking the lens', async () => {
    let currentFrame: Frame = { ...homeFrame, revision: 1 };
    const f = fixture(currentFrame);

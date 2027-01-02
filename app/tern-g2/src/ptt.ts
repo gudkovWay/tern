@@ -45,6 +45,8 @@ export function hasPcm16Speech(pcm: Uint8Array): boolean {
 export class G2PttController {
    private micOpen = false;
    private starting = false;
+   private closing = false;
+   private failed = false;
    private activeHoldId: string | null = null;
    private startedAt = 0;
    private lastSpeechAt = 0;
@@ -71,7 +73,7 @@ export class G2PttController {
    ) {}
 
    isActive(): boolean {
-      return this.micOpen || this.starting;
+      return this.micOpen || this.starting || this.closing;
    }
 
    currentHoldId(): string | null {
@@ -126,6 +128,7 @@ export class G2PttController {
    }
 
    canStart(ctx: PttContext): { ok: true } | { ok: false; reason: string } {
+      if (this.closing) return { ok: false, reason: 'ptt_closing' };
       if (!ctx.audioPolicy?.pttAllowed) return { ok: false, reason: 'ptt_disallowed' };
       if (!ctx.worn) return { ok: false, reason: 'ptt_not_worn' };
       if (ctx.osOverlayOpen) return { ok: false, reason: 'ptt_blocked_overlay' };
@@ -152,6 +155,7 @@ export class G2PttController {
       }
 
       this.starting = true;
+      this.failed = false;
       this.activeHoldId = holdId;
       this.activeLink = ctx.link;
       this.pendingCancelReason = null;
@@ -263,9 +267,9 @@ export class G2PttController {
       this.streamQueue = this.streamQueue
          .then(async () => {
             try {
-               await link.audio?.(holdId, 'chunk', chunk, sampleRate);
+               if (!this.failed && !await link.audio?.(holdId, 'chunk', chunk, sampleRate)) this.failed = true;
             } catch {
-               // Errors surface on end/cancel or next status poll; always zero buffer below.
+               this.failed = true;
             } finally {
                chunk.fill(0);
             }
@@ -306,18 +310,20 @@ export class G2PttController {
       this.totalBytes = 0;
       this.speechDetected = false;
 
-      // Wait for queued chunk uploads to drain and zero their buffers before sending end/cancel.
-      await this.streamQueue.catch(() => undefined);
-
-      // NEVER call audioControl(false) unless mic was actually opened!
+      // Close the physical microphone immediately, not after queued network I/O.
+      this.closing = true;
       if (wasMicOpen) {
          await this.bridge.audioControl(false).catch(() => false);
       }
       this.bleGate.setAudioActive(false);
 
+      await this.streamQueue;
+      if (this.failed) phase = 'cancel';
       if (holdId && link?.audio) {
-         await link.audio(holdId, phase, new Uint8Array(0), sampleRate).catch(() => false);
+         const ok = await link.audio(holdId, phase, new Uint8Array(0), sampleRate).catch(() => false);
+         if (!ok) this.failed = true;
       }
+      this.closing = false;
 
       this.trace?.record({
          rawEnvelope: 'ptt',
@@ -328,8 +334,8 @@ export class G2PttController {
          screen: ctx.screen,
          rev: ctx.rev,
          epoch: ctx.epoch,
-         dropReason: phase === 'cancel' ? reason : null,
-         resultStatus: phase,
+         dropReason: this.failed ? 'upload_failed' : phase === 'cancel' ? reason : null,
+         resultStatus: this.failed ? 'unknown' : phase,
       });
    }
 }

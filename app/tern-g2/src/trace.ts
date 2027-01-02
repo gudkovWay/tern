@@ -1,6 +1,8 @@
 import type { InputSource } from './protocol';
 
-export const BUILD_REV = 'g2-v2-m0-m3';
+import manifest from '../app.json';
+
+export const BUILD_REV = manifest.version;
 export const SDK_VER = '0.0.16';
 export const DEFAULT_TRACE_CAPACITY = 256;
 export const DEFAULT_TRACE_FLUSH_BATCH = 16;

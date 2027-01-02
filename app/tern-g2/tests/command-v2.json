@@ -1,0 +1,6 @@
+{
+   "version": 2,
+   "session": "1234567890abcdef1234567890abcdef",
+   "pending": ["received", "executing"],
+   "terminal": ["applied", "stale", "rejected", "unknown"]
+}

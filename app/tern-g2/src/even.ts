@@ -318,7 +318,7 @@ export function display(bridge: EvenAppBridge, _options?: DisplayOptions | null)
 
          // During active G2 PTT mic capture, suppress heavy non-blank page rebuilds to keep BLE clean.
          if (audioActive) {
-            return true;
+            return 'deferred' as const;
          }
 
          const gen = ++pageGeneration;
