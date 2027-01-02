@@ -304,6 +304,19 @@ impl Agent {
 		self.voice
 	}
 
+	/// Whether voice runs on the in-process Gemini Live session rather than in
+	/// the omp child.
+	fn uses_gemini(&self) -> bool {
+		#[cfg(desktop)]
+		{
+			self.gemini.is_some()
+		}
+		#[cfg(not(desktop))]
+		{
+			false
+		}
+	}
+
 	/// Whether the child runs.
 	pub const fn running(&self) -> bool {
 		self.child.is_some()
@@ -482,6 +495,7 @@ impl Agent {
 						continue;
 					}
 					call.recorder.record(Kind::Queued, &id, &text);
+					self.rollover();
 					let live = Some((generation, id));
 					let text = prompt::request(&format!("{}\n{context}", self.live_context()), &text);
 					self.queue.push_back(Job::Prompt(Message { text, images: Vec::new(), live }, Origin::Voice));
@@ -816,31 +830,34 @@ impl Agent {
 				|| child.turn.is_some()
 				|| child.live.is_some()
 				|| child.stopping.is_some()
-				|| self.dictation.is_some()
-				|| self.voice_remote
 			{
 				return;
 			}
-			#[cfg(desktop)]
-			if self.gemini.is_some() { return; }
-			if self.voice {
-				self.voice_resume = Some(self.voice_name.clone());
-				let id = self.id();
-				if let Some(child) = &mut self.child {
-					child
-						.process
-						.send(&json!({ "id": id, "type": "live_stop" }));
-					child.stopping = Some(id);
+			// Only an omp-hosted voice session (not in-process Gemini Live) or active
+			// omp dictation owns the child process. Defer replacement while remote
+			// omp WebRTC or dictation holds it, without starving queued jobs.
+			let child_voice = self.voice && !self.uses_gemini();
+			let defer = self.dictation.is_some() || (child_voice && self.voice_remote);
+			if !defer {
+				if child_voice {
+					self.voice_resume = Some(self.voice_name.clone());
+					let id = self.id();
+					if let Some(child) = &mut self.child {
+						child
+							.process
+							.send(&json!({ "id": id, "type": "live_stop" }));
+						child.stopping = Some(id);
+					}
+					return;
 				}
-				return;
-			}
-			self.child = None;
-			let refresh = std::mem::take(&mut self.refresh);
-			if refresh {
-				self.ensure_child();
-			}
-			if let Some(voice) = self.voice_resume.take() {
-				self.voice_start(&voice);
+				self.child = None;
+				let refresh = std::mem::take(&mut self.refresh);
+				if refresh {
+					self.ensure_child();
+				}
+				if let Some(voice) = self.voice_resume.take() {
+					self.voice_start(&voice);
+				}
 			}
 		}
 		if self.queue.is_empty() {
@@ -924,7 +941,8 @@ impl Agent {
 				.push(Event::Dictation(Dictation::Ended(String::new(), Some(why.clone()))));
 		}
 		let said = dropped || dictated;
-		if std::mem::take(&mut self.voice) {
+		if self.voice && !self.uses_gemini() {
+			self.voice = false;
 			self.voice_remote = false;
 			self.voice_resume = None;
 			self.events.push(Event::Voice(Voice::Ended(Some(why))));
@@ -939,20 +957,33 @@ impl Agent {
 	/// flush and resets are dropped. Whether the window heard of one.
 	fn discard(&mut self, jobs: VecDeque<Job>, why: &str) -> bool {
 		let mut fetches = 0;
-		let dropped: Vec<Event> = jobs
-			.into_iter()
-			.rev()
-			.filter_map(|job| match job {
-				Job::Prompt(_, origin) if origin.shown() => {
-					Some(Event::Dropped(origin, why.to_owned()))
+		let mut dropped = Vec::new();
+		for job in jobs.into_iter().rev() {
+			match job {
+				Job::Prompt(message, origin) => {
+					#[cfg(desktop)]
+					if let Some((generation, id)) = message.live
+						&& let Some(call) = &mut self.gemini
+						&& call.generation == generation
+					{
+						let answer = "Нет подтверждённого результата. Не утверждай, что задача выполнена.";
+						call.recorder.record(crate::replay::Kind::Error, &id, answer);
+						let _ = call
+							.control
+							.send(crate::gemini::Control::Answer(id, answer.into()));
+					}
+					#[cfg(not(desktop))]
+					drop(message);
+					if origin.shown() {
+						dropped.push(Event::Dropped(origin, why.to_owned()));
+					}
 				},
 				Job::Messages => {
 					fetches += 1;
-					None
 				},
-				_ => None,
-			})
-			.collect();
+				Job::NewSession => {},
+			}
+		}
 		let said = !dropped.is_empty() || fetches > 0;
 		// Drops the window has yet to hear are of older prompts (each failed
 		// start drops the one just queued): these go ahead of them, keeping
@@ -1574,13 +1605,13 @@ impl Agent {
 		if matches!(child.job, Some((_, Job::Messages))) {
 			self.events.push(Event::History(Err(why.to_owned())));
 		}
-		if let Some((_, Job::Prompt(_, origin))) = child.job {
-			self.settle(origin, child.turn, Some(why.to_owned()));
+		if let Some((_, Job::Prompt(message, origin))) = child.job {
+			self.finish_prompt(message, origin, child.turn, Some(why.to_owned()));
 		} else if let Some(turn) = child.turn {
 			let origin = turn.origin.unwrap_or(Origin::Voice);
 			self.settle(origin, Some(turn), Some(why.to_owned()));
 		}
-		if self.voice {
+		if self.voice && !self.uses_gemini() {
 			self.voice = false;
 			self.voice_remote = false;
 			self
@@ -1614,15 +1645,15 @@ impl Agent {
 		if said {
 			self.events.push(Event::History(Err(why.clone())));
 		}
-		if let Some((_, Job::Prompt(_, origin))) = child.job {
-			self.settle(origin, child.turn, Some(why.clone()));
+		if let Some((_, Job::Prompt(message, origin))) = child.job {
+			self.finish_prompt(message, origin, child.turn, Some(why.clone()));
 			said |= origin.shown();
 		} else if let Some(turn) = child.turn {
 			let origin = turn.origin.unwrap_or(Origin::Voice);
 			self.settle(origin, Some(turn), Some(why.clone()));
 			said |= origin.shown();
 		}
-		if self.voice {
+		if self.voice && !self.uses_gemini() {
 			self.voice = false;
 			self.voice_remote = false;
 			self
@@ -2139,6 +2170,84 @@ done
 			[Kind::Heard, Kind::Phone, Kind::Heard, Kind::Queued, Kind::Sent, Kind::Result, Kind::Said, Kind::Cancel, Kind::End]);
 		assert_eq!(replay.events[4].text, crate::HELIUM_LOW);
 		assert!(!serde_json::to_string(&replay).unwrap().contains("<context>"));
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn gemini_phone_call_survives_daily_rollover_and_drains_queued_prompt_and_history() {
+		use crate::gemini::{Call, Control, News};
+		let mut fake = Fake::new();
+		fake.carly.set_model(crate::HELIUM_LOW);
+		let yesterday = Zoned::now().date().yesterday().unwrap();
+		fake.carly.save_day(Day { day: Some(yesterday), turns: 2 });
+		let (call, tx, rx) = Call::fixture();
+		fake.carly.gemini = Some(call);
+		fake.carly.voice_remote = true;
+		fake.carly.voice = true;
+		tx.send(News::Voice(Voice::Heard("Что сейчас происходит в Тёрне?".into(), true)))
+			.unwrap();
+		tx.send(News::Ask {
+			id:      "call_1".into(),
+			text:    "Что сейчас происходит в Тёрне?".into(),
+			context: "Мы говорим про Тёрн.".into(),
+		})
+		.unwrap();
+		// Prompt starts the child (pushing Flush + NewSession ahead of it), then
+		// history queues behind the prompt just as opening the Carly block does.
+		fake.carly.poll(Instant::now());
+		fake.carly.history();
+		let events = fake.until(|agent, events| {
+			!agent.busy()
+				&& events.iter().any(|e| matches!(e, Event::Done(Origin::Voice, ..)))
+				&& events.iter().any(|e| matches!(e, Event::History(Ok(_))))
+		});
+		assert!(
+			events.iter().any(|e| matches!(e, Event::Done(Origin::Voice, text, None) if text == "Hello there")),
+			"{events:?}"
+		);
+		assert!(
+			matches!(rx.try_recv(), Ok(Control::Answer(id, ref text)) if id == "call_1" && text == "Hello there")
+		);
+		assert!(fake.carly.voice(), "Gemini Live call must stay up across omp rollover");
+		assert_eq!(fake.carly.conversation(), 1);
+		let log = fake.log();
+		let flush = log.find("[memory flush]").expect("rollover flush");
+		let new = log.find(r#""type":"new_session""#).expect("rollover new_session");
+		let bootstrap = log[new..].find("bootstrap-begin").expect("refreshed child") + new;
+		let prompt = log.find("Что сейчас происходит в Тёрне?").expect("voice prompt");
+		let messages = log.find(r#""type":"get_messages""#).expect("history fetch");
+		assert!(flush < new && new < bootstrap && bootstrap < prompt && prompt < messages, "{log}");
+		assert!(!log.contains(r#""type":"live_stop""#), "Gemini Live is not hosted in omp: {log}");
+	}
+
+	#[test]
+	fn remote_omp_voice_defers_replacement_without_starving_queue() {
+		let mut fake = Fake::new();
+		fake.carly.voice_connect("v=0\r\nfake-offer\r\n", "sol");
+		fake.until(|_, events| {
+			events
+				.iter()
+				.any(|e| matches!(e, Event::Voice(Voice::Answer(_))))
+		});
+		fake.carly.configure(
+			prompt::Host { name: String::from("Tern"), guide: String::from("Updated guide.") },
+			Vec::new(),
+		);
+		fake.carly.ask("hi", Vec::new(), "");
+		fake.carly.history();
+		let events = fake.until(|agent, events| {
+			!agent.busy()
+				&& events.iter().any(|e| matches!(e, Event::Done(Origin::User, ..)))
+				&& events.iter().any(|e| matches!(e, Event::History(Ok(_))))
+		});
+		assert!(events.iter().any(|e| matches!(e, Event::Done(Origin::User, _, None))), "{events:?}");
+		assert!(fake.carly.voice(), "remote omp WebRTC call stays alive");
+		assert_eq!(fake.log().matches("args:").count(), 1, "replacement deferred until voice ends");
+		fake.carly.voice_stop();
+		fake.until(|agent, _| !agent.voice());
+		fake.carly.ask("after voice", Vec::new(), "");
+		fake.settled();
+		assert_eq!(fake.log().matches("args:").count(), 2, "stale child replaced after voice ends");
 	}
 	#[cfg(desktop)]
 	#[test]
