@@ -355,6 +355,7 @@ impl Call {
 #[derive(Default)]
 struct Turn {
 	heard:      String,
+	asked:      String,
 	said:       String,
 	pending:    Option<(String, Instant)>,
 	active:     Option<String>,
@@ -369,12 +370,18 @@ struct Turn {
 }
 
 impl Turn {
+	fn prompt_text(&self) -> &str {
+		if self.asked.is_empty() { &self.heard } else { &self.asked }
+	}
+
 	// Google sends input transcription independently of tool calls. Coalesce
 	// late chunks, never substitute model-generated arguments for the user's
 	// words.
 	fn update(&mut self, value: &Value, now: Instant) {
 		let content = &value["serverContent"];
-		if let Some(text) = content["inputTranscription"]["text"].as_str() {
+		if !self.dispatched
+			&& let Some(text) = content["inputTranscription"]["text"].as_str()
+		{
 			self.heard.push_str(text);
 			self.action = dialogue::action(&self.heard);
 			if let Some((_, due)) = &mut self.pending {
@@ -440,7 +447,8 @@ impl Turn {
 		self.active = Some(id.clone());
 		self.dispatched = true;
 		self.finished = false;
-		let text = self.heard.trim();
+		let raw = std::mem::take(&mut self.heard);
+		let text = raw.trim();
 		let usable = !text.is_empty()
 			&& !matches!(
 				text
@@ -449,7 +457,11 @@ impl Turn {
 					.as_str(),
 				"в очки" | "в очках"
 			);
-		Some((id, usable.then(|| text.to_owned())))
+		let out = usable.then(|| text.to_owned());
+		if let Some(ref asked) = out {
+			self.asked.clone_from(asked);
+		}
+		Some((id, out))
 	}
 
 	fn withheld(&self) -> bool {
@@ -547,6 +559,31 @@ mod tests {
 		turn.reset();
 		turn.update(&json!({"serverContent":{"inputTranscription":{"text":"Открой новую вкладку."},"turnComplete":true}}), now);
 		assert_ne!(turn.take(due).unwrap().0, id, "intentional repeat is a new request");
+	}
+
+	#[test]
+	fn speech_after_dispatch_does_not_glue_onto_previous_transcript() {
+		let mut turn = Turn::default();
+		let now = Instant::now();
+		let due = now + Duration::from_secs(1);
+		turn.update(&json!({
+			"toolCall":{"functionCalls":[{"id":"call_1","name":"carly"}]},
+			"serverContent":{"inputTranscription":{"text":"Что сейчас происходит в Тёрне?"}}
+		}), now);
+		assert_eq!(
+			turn.take(due),
+			Some(("call_1".into(), Some("Что сейчас происходит в Тёрне?".into())))
+		);
+		assert!(turn.heard.is_empty(), "dispatched transcript must not stay in partial buffer");
+		assert_eq!(turn.prompt_text(), "Что сейчас происходит в Тёрне?");
+		turn.update(&json!({"serverContent":{"inputTranscription":{"text":"Алло."}}}), due);
+		turn.update(&json!({"serverContent":{"inputTranscription":{"text":"Понятно."}}}), due);
+		assert!(turn.heard.is_empty(), "late speech while active must not concatenate onto finalized turn");
+		assert_eq!(turn.prompt_text(), "Что сейчас происходит в Тёрне?");
+		assert!(turn.answer("call_1", "Открыто 3 вкладки.").is_some());
+		turn.reset();
+		turn.update(&json!({"serverContent":{"inputTranscription":{"text":"Открой вкладку"}}}), due);
+		assert_eq!(turn.heard, "Открой вкладку");
 	}
 
 	#[test]
@@ -782,7 +819,7 @@ async fn run(
 					if let Some(id) = turn.active.take() {
 						emit(News::Cancel(id));
 					}
-					dialogue.remember(&turn.heard, "");
+					dialogue.remember(turn.prompt_text(), "");
 					turn.reset();
 					suppress = false;
 				}
@@ -802,7 +839,9 @@ async fn run(
 				if content.get("inputTranscription").is_some() {
 					last_activity = now;
 					last_input = Some(now);
-					emit(News::Voice(Voice::Heard(turn.heard.clone(), false)));
+					if !turn.dispatched && !turn.heard.is_empty() {
+						emit(News::Voice(Voice::Heard(turn.heard.clone(), false)));
+					}
 				}
 				let undecided = turn.heard.trim().is_empty() && !turn.finished && !turn.answered;
 				if turn.withheld() || suppress {
@@ -827,7 +866,7 @@ async fn run(
 				}
 				if turn.finished && turn.pending.is_none() && turn.active.is_none() {
 					if !turn.cancelled {
-						dialogue.remember(&turn.heard, &turn.said);
+						dialogue.remember(turn.prompt_text(), &turn.said);
 						if !turn.dispatched && !turn.heard.is_empty() { emit(News::Voice(Voice::Heard(std::mem::take(&mut turn.heard), true))); }
 						if !turn.said.is_empty() { emit(News::Voice(Voice::Said(std::mem::take(&mut turn.said), true))); }
 					}

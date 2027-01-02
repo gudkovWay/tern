@@ -1751,15 +1751,23 @@ pub(super) fn poll_shared(app: &mut Tern) {
 fn apply(app: &mut Tern, event: Event) {
 	match event {
 		Event::Started(Origin::Voice) => {
-			if !app
+			if let Some(turn) = app
+				.carly
+				.turns
+				.iter_mut()
+				.find(|t| t.kind == Kind::Spoken && !t.started && !t.done)
+			{
+				turn.started = true;
+			} else if !app
 				.carly
 				.turns
 				.last()
 				.is_some_and(|t| t.kind == Kind::Spoken && !t.done)
 			{
-				push(app, Turn::new(Kind::Spoken, String::new()));
-			}
-			if let Some(turn) = app.carly.turns.last_mut() {
+				let mut turn = Turn::new(Kind::Spoken, String::new());
+				turn.started = true;
+				push(app, turn);
+			} else if let Some(turn) = app.carly.turns.last_mut() {
 				turn.started = true;
 			}
 		},
