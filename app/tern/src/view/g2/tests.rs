@@ -172,6 +172,9 @@ fn live_call_hold_mutes_or_runs_push_to_talk_on_release() {
 		HudCmd::Mute(true)
 	);
 	assert!(!hud.ptt_active);
+	assert_eq!(hud.on_gesture("hold_start", "ring", None, ctx(true, true, false, 0, 410)), HudCmd::Mute(false));
+	assert!(hud.release_ptt(), "detach must send mute");
+	assert!(!hud.release_ptt(), "delayed hold_end cannot toggle the call again");
 	// Tap while speaking interrupts (barge-in).
 	assert_eq!(
 		hud.on_gesture("select", "glasses_r", None, ctx(true, false, true, 0, 500)),
@@ -327,6 +330,11 @@ fn three_level_notification_tree_navigates_apps_chats_thread_and_pops_on_phone_s
 	assert_eq!(hud.tg_level, NoticeLevel::Chats { app: "ayugram".into() });
 	assert_eq!(hud.view, HudView::Telegram);
 
+	// A delayed tap still names Алекс; index zero now belongs to Дизайн.
+	hud.on_gesture_v2("select", "ring", Some(0), None, Some("chat:tg1"), Some(0), None, 0,
+		ctx(false, false, false, 0, now + 1100));
+	assert_eq!(hud.tg_level, NoticeLevel::Chats { app: "ayugram".into() });
+
 	// Дизайн read on phone -> pops to Level 1 (Apps) since Ozon still exists!
 	hud.sync_telegram(vec![n_ozon], now + 2000);
 	assert_eq!(hud.tg_level, NoticeLevel::Apps);
@@ -356,6 +364,23 @@ fn voice_reply_review_confirms_via_voice_and_2x_back_never_sends() {
 	hud.sync_telegram(vec![notice], now);
 	hud.view = HudView::Telegram;
 	hud.tg_level = NoticeLevel::Thread { app: "ayugram".into(), notice_id: "tg42".into() };
+
+	for (release, gesture) in [(false, "double"), (true, "back")] {
+		let context = ctx(false, false, false, 0, now);
+		hud.on_gesture("hold_start", "ring", None, context);
+		if release { hud.on_gesture("hold_end", "ring", None, context); }
+		let frame = bridge::Frame {
+			mode: "telegram".into(), screen: "dictation".into(), focus_id: "dictation:tg42".into(),
+			..Default::default()
+		};
+		let input = bridge::GestureInput {
+			gesture: gesture.into(), source: "ring".into(), revision: 1, session: None, command_id: None,
+			interaction_epoch: None, target_id: None, hold_id: None, menu_item_id: None, list_index: None, index: None,
+		};
+		assert_eq!(runtime::resolve(&mut hud, &input, &frame, &Snapshot::default(), context), Ok(HudCmd::TgReplyCancel));
+		assert_eq!(hud.on_reply_stt(Ok("late".into()), now), HudCmd::None);
+		assert!(!hud.tg_reply_active());
+	}
 
 	// Saying "устраивает" INSIDE the dictation body MUST NOT trigger send!
 	// It must enter Review displaying the literal dictated text.

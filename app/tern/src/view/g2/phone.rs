@@ -18,7 +18,7 @@ use super::{
 	audio::OpusCodec,
 	bridge::{
 		AudioPolicy, Bridge, Frame, G2AudioEvent, HudData, HudVoice, LedgerStatus, ListItem,
-		Receipt, WidgetSummary,
+		WidgetSummary,
 	},
 	carly,
 	display::{
@@ -26,6 +26,7 @@ use super::{
 		hud::{GestureCtx, Hud, HudCmd, HudView, NoticeLevel, ReplyPhase, menu_items, recording_status},
 	},
 	now_ms, scrub_telegram_projection,
+	runtime::{self, AudioOwner, Destination},
 };
 use crate::{
 	daemon::omp::VoiceBridgeEvent,
@@ -76,7 +77,6 @@ pub(super) struct Phone {
 	recovery:          bool,
 	last_release_ack:  Option<Instant>,
 	fault:             Option<String>,
-	last:              Option<Instant>,
 	last_full:         Option<Instant>,
 	call:              Option<Call>,
 	audio:             audio::Status,
@@ -84,8 +84,10 @@ pub(super) struct Phone {
 	last_draft:        Option<(u64, String, Instant)>,
 	hud:               Hud,
 	previous:          Option<Model>,
+	desktop_revision:  u64,
 	revision:          u64,
 	interaction_epoch: u64,
+	presented_call:    Option<u64>,
 	interaction_key:   Option<(String, bool, bool, bool, usize, u64, u8, usize, usize, bool)>,
 	recent_revs:       VecDeque<u64>,
 	queue_rev:         u64,
@@ -101,9 +103,10 @@ pub(super) struct Phone {
 	dash_at:           Option<Instant>,
 	dash_key:          (usize, Option<u64>, Option<u8>, bool, u64),
 	widget_summary:    WidgetSummary,
-	last_receipt:       Option<Receipt>,
-	ptt_carly_pending:  bool,
-	g2_ptt_reply_owner: bool,
+	owner:             AudioOwner,
+	hold:              Option<String>,
+	hold_since:        Option<Instant>,
+	call_link:         Option<OmpSession>,
 	last_bridge:        Option<(Frame, usize, Option<String>, WidgetSummary)>,
 	last_bridge_at:    Option<Instant>,
 	next_draft_ticket: u64,
@@ -131,17 +134,19 @@ fn format_call_start_error(raw: &str) -> String {
 }
 
 impl Phone {
+	pub(super) fn audio_busy(&self) -> bool {
+		!matches!(self.owner, AudioOwner::Idle | AudioOwner::Dictation(_))
+	}
+
 	pub(super) fn draft(&mut self, capture: u64, target: String) {
 		self.last_draft = Some((capture, target, Instant::now()));
-		self.last = None;
 		self.last_full = None;
 	}
 
-	pub(super) fn due(&self, app: &Tern, live: bool) -> bool {
-		(live || self.viewer_open || self.bridge.is_some() || self.last_draft.is_some() || phone_voice::active(app))
-			&& self.last.is_none_or(|when| {
-				when.elapsed() >= Duration::from_millis(if live { 20 } else { 450 })
-			})
+	pub(super) fn cadence(&self, live: bool) -> Option<Duration> {
+		if live { return Some(Duration::from_millis(20)); }
+		(self.viewer_open || self.bridge.is_some() || self.last_draft.is_some() || self.transfer.is_some())
+			.then_some(Duration::from_millis(450))
 	}
 
 	pub(super) fn enable_lens(&mut self, enabled: bool) {
@@ -162,9 +167,7 @@ impl Phone {
 			self.last_draft = None;
 			self.last_bridge = None;
 			self.last_bridge_at = None;
-			self.last_receipt = None;
-			self.ptt_carly_pending = false;
-			self.g2_ptt_reply_owner = false;
+			self.reset_input();
 			self.recent_revs.clear();
 		}
 	}
@@ -175,15 +178,26 @@ impl Phone {
 			&& self.fault.is_none()
 			&& !app.session.ephemeral()
 		{
-			audio::register_wake(app.service_wake(Capability::Call));
-			match Bridge::open(app.service_wake(Capability::Call)) {
+			let wake = stencil_thread::Wake::Later(runtime::DEVICE.lock().wake.clone());
+			match Bridge::open(wake) {
 				Ok(bridge) => self.bridge = Some(bridge),
 				Err(reason) => self.fault = Some(format!("Нет связи с Even Hub: {reason}")),
 			}
 		}
 	}
 
+	pub(super) fn detach(&mut self) {
+		self.viewer_open = false;
+		self.disconnect();
+		self.last_bridge = None;
+		self.last_bridge_at = None;
+		if let Some(bridge) = &self.bridge { bridge.detach(); }
+	}
+
 	pub(super) fn disconnect(&mut self) {
+		self.reset_input();
+		self.interaction_key = None;
+		self.recent_revs.clear();
 		if self.transfer.take().is_some() {
 			self.viewer_status = "Связь с ПК потеряна · получение не подтверждено".into();
 		}
@@ -192,10 +206,35 @@ impl Phone {
 	}
 
 	pub(super) fn finish(&mut self) {
+		self.call_link = None;
+		self.owner = AudioOwner::Idle;
+		self.hold = None;
 		self.call = None;
 		self.audio = audio::Status::default();
 		self.hud.ptt_active = false;
 		self.last_full = None;
+	}
+
+	fn reset_input(&mut self) {
+		if self.hud.release_ptt() {
+			audio::mute(true);
+			if let Some(link) = &self.call_link { link.voice_mute(true); }
+			if let Some(call) = &mut self.call { call.codec.clear_capture(); }
+			self.audio = audio::status();
+		}
+		if let Some(bridge) = &self.bridge && let AudioOwner::Hold { id, .. } = &self.owner {
+			bridge.cancel_audio(id);
+		}
+		self.hold_since = None;
+		self.hold = None;
+		self.hud.tg_reply = None;
+		if !matches!(self.owner, AudioOwner::Call(_)) { self.owner = AudioOwner::Idle; }
+	}
+
+	pub(super) fn complete(&self, id: &str, status: LedgerStatus) {
+		if let Some(bridge) = &self.bridge {
+			bridge.record_command_status(id, status, self.revision, None);
+		}
 	}
 
 	fn poll_telegram(&mut self, lens_enabled: bool, now: u64) {
@@ -282,7 +321,6 @@ impl Phone {
 		thinking: bool,
 	) {
 		let now_inst = Instant::now();
-		self.last = Some(now_inst);
 		self.last_full = Some(now_inst);
 		let now = now_ms();
 		m.online = link.is_some() || carly::call_host(app).is_some_and(|(_, held)| held);
@@ -292,11 +330,11 @@ impl Phone {
 			m.paired = status.paired;
 			m.plugin_version = status.plugin_version;
 			m.recovery = self.recovery;
-			if status.ready && status.seen != 0
+			if status.ready
 				&& let Some(version) = m.plugin_version.as_deref()
 				&& self.last_release_ack.is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
 			{
-				audio::report_release(version);
+				audio::report_release(version, status.seen);
 				self.last_release_ack = Some(now_inst);
 			}
 			m.battery = status.battery;
@@ -327,6 +365,13 @@ impl Phone {
 			m.ring = false;
 			m.wearing = false;
 			m.wear = if m.lens { "Нет связи" } else { "Выключены" }.into();
+		}
+
+		if !m.wearing && (self.hud.ptt_active || !matches!(self.owner, AudioOwner::Call(_))) {
+			self.reset_input();
+		}
+		if matches!(self.owner, AudioOwner::Idle | AudioOwner::Dictation(_)) {
+			self.owner = phone_voice::dictation_capture(app).map_or(AudioOwner::Idle, AudioOwner::Dictation);
 		}
 
 		let tg_active = m.lens && m.paired;
@@ -495,25 +540,15 @@ impl Phone {
 					} else {
 						String::from("question")
 					};
-					focus_id = format!("queue:{}", m.target);
+					focus_id = if m.review { format!("review:{}", snapshot.revision) } else {
+						format!("queue:{}", snapshot.revision)
+					};
 					primary_action = if m.review {
 						String::from("confirm")
 					} else {
 						String::from("open")
 					};
-					list_items = m
-						.lines
-						.iter()
-						.enumerate()
-						.map(|(i, line)| ListItem {
-							id:        format!("queue:{i}"),
-							label:     line.trim_start_matches(['›', ' ']).to_owned(),
-							sub:       None,
-							target_id: Some(format!("queue:{i}")),
-							badge:     None,
-							selected:  line.starts_with('›'),
-						})
-						.collect();
+					list_items = runtime::queue_items(snapshot, &m.lines);
 					"queue"
 				},
 				HudView::Sessions => {
@@ -549,6 +584,7 @@ impl Phone {
 						m.footer = "1×: Старт · 2×: Домой".into();
 						primary_action = String::from("start_call");
 					} else if m.review {
+						focus_id = format!("review:{}", snapshot.revision);
 						m.footer = "1×: Подтвердить · 2×: Назад".into();
 						primary_action = String::from("confirm");
 					} else {
@@ -731,10 +767,16 @@ impl Phone {
 			tg_reply_stage,
 			tg_review,
 		);
-		let interaction_changed = self.interaction_key.as_ref() != Some(&ik);
+		let call_id = self.call.as_ref().map(|call| call.epoch);
+		let interaction_changed = self.presented_call != call_id || self.interaction_key.as_ref() != Some(&ik)
+			|| (show && self.last_bridge.as_ref().is_some_and(|(prev, ..)| {
+				prev.screen != screen_name || prev.focus_id != focus_id || prev.primary_action != primary_action
+					|| prev.list_items.iter().map(|r| &r.id).ne(list_items.iter().map(|r| &r.id))
+			}));
 		if interaction_changed {
 			self.interaction_epoch = self.interaction_epoch.saturating_add(1).max(1);
 			self.interaction_key = Some(ik);
+			self.presented_call = call_id;
 			self.recent_revs.clear();
 		}
 
@@ -745,7 +787,7 @@ impl Phone {
 		page.level = page.level / 20 * 20;
 
 		let audio_policy = AudioPolicy {
-			ptt_allowed:         show && !m.live,
+			ptt_allowed:         show && !m.live && (self.owner == AudioOwner::Idle || matches!(self.owner, AudioOwner::Hold { .. })),
 			carly_call_active:   m.live,
 			private_audio_ready: private_audio_ok,
 			text_fallback:       m.live && !private_audio_ok,
@@ -754,7 +796,7 @@ impl Phone {
 			silence_timeout_ms:  8_000,
 		};
 
-		let frame_changed = self.last_bridge.as_ref().is_none_or(|(prev, ..)| {
+		let frame_changed = self.bridge.is_some() && self.last_bridge.as_ref().is_none_or(|(prev, ..)| {
 			prev.mode != frame_mode
 				|| prev.screen != (if show { screen_name.as_str() } else { "idle" })
 				|| prev.interaction_epoch != self.interaction_epoch
@@ -816,6 +858,7 @@ impl Phone {
 				});
 			if needs_present {
 				let frame = Frame {
+					commands: Some(bridge.protocol()),
 					protocol: Some(1),
 					section_title: match screen_name.as_str() {
 						"home" if show => Some("Входящие"),
@@ -840,7 +883,7 @@ impl Phone {
 					list_items:        if show { list_items } else { Vec::new() },
 					focus_card:        if show { Some(focus_card) } else { None },
 					sessions:          if show { sessions_snapshot } else { Vec::new() },
-					receipt:           self.last_receipt.clone(),
+					receipt:           None,
 					audio_policy:      Some(audio_policy),
 					recovery_hint:     None,
 				};
@@ -867,16 +910,17 @@ impl Phone {
 			}
 		}
 
-		if self.previous.as_ref() != Some(&page)
+		if (page_changed || self.previous.as_ref() != Some(&page))
 			&& (page_changed
 				|| self
 					.last_sent
 					.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)))
 		{
 			if let Some(link) = link {
+				self.desktop_revision = self.revision;
 				link.lens(Message::Page {
 					from:     0,
-					revision: self.revision,
+					revision: self.desktop_revision,
 					model:    Box::new(page.clone()),
 				});
 				self.last_sent = Some(now_inst);
@@ -896,14 +940,14 @@ impl Driver {
 			},
 			Action::End if self.started.is_some() => {
 				audio::end();
-				if let Some(link) = &self.link {
+				if let Some(link) = &self.phone.call_link {
 					link.voice_stop();
 				}
 				self.finish("Звонок завершён");
 			},
 			Action::Mute(on) if self.started.is_some() => {
 				audio::mute(on);
-				if let Some(link) = &self.link {
+				if let Some(link) = &self.phone.call_link {
 					link.voice_mute(on);
 				}
 				if on && let Some(call) = &mut self.phone.call {
@@ -913,7 +957,7 @@ impl Driver {
 			},
 			Action::Silence if self.started.is_some() => {
 				audio::flush();
-				if let Some(link) = &self.link {
+				if let Some(link) = &self.phone.call_link {
 					link.voice_interrupt();
 				}
 			},
@@ -945,9 +989,7 @@ impl Driver {
 				self.phone.bridge = None;
 				self.phone.last_bridge = None;
 				self.phone.last_bridge_at = None;
-				self.phone.last_receipt = None;
-				self.phone.ptt_carly_pending = false;
-				self.phone.g2_ptt_reply_owner = false;
+				self.phone.reset_input();
 				self.phone.recent_revs.clear();
 				self.phone.fault = None;
 				self.notice.clear();
@@ -972,6 +1014,10 @@ impl Driver {
 
 	fn begin_phone(&mut self, app: &mut Tern) -> Result<(), String> {
 		let host = self.host.ok_or("Подключи компьютер в Tern")?;
+		if self.phone.owner != AudioOwner::Idle || phone_voice::active(app) {
+			return Err("Сначала завершите диктовку".into());
+		}
+		let link = app.session.screen_client(host.0).ok_or("Нет активной сессии с ПК")?.omp_session();
 		if self.link.is_none() {
 			return Err("Нет активной сессии с ПК".into());
 		}
@@ -992,13 +1038,15 @@ impl Driver {
 		let held = carly::claim_call(app).inspect_err(|_| audio::end())?;
 		let mut voice_started = false;
 		let mut voice_started_at = None;
-		if held && let Some(link) = &self.link {
+		if held {
 			tracing::info!(epoch = status.epoch, session_id = link.prompt_ticket(), "Carly phone call");
 			link.voice_start(&app.session.settings.carly.voice);
 			voice_started = true;
 			voice_started_at = Some(Instant::now());
 		}
 		let private_ok = status.playback_allowed();
+		self.phone.call_link = Some(link);
+		self.phone.owner = AudioOwner::Call(status.epoch);
 		self.started = Some(Instant::now());
 		self.phone.call = Some(Call {
 			host,
@@ -1034,7 +1082,6 @@ impl Driver {
 	/// downstream Opus → PCM → single `write_playback` JNI call (strictly gated
 	/// on private headset audio).
 	pub(super) fn pump_voice_fast(&mut self, _app: &mut Tern) -> bool {
-		self.phone.last = Some(Instant::now());
 		let events = self.drain_voice_events();
 		self.pump_voice_audio();
 		if events || self.started.is_none() {
@@ -1118,6 +1165,10 @@ impl Driver {
 
 	pub(super) fn advance_phone(&mut self, app: &mut Tern) {
 		self.phone.configure(app);
+		if self.phone.hold_since.is_some_and(|t| t.elapsed() > Duration::from_secs(40)) {
+			self.phone.reset_input();
+			phone_voice::cancel_g2_reply(app);
+		}
 		if self.started.is_some() {
 			self.pump_voice(app);
 		}
@@ -1132,7 +1183,7 @@ impl Driver {
 					self.phone.viewer_status.clone_from(&self.notice);
 				},
 				Message::Control { revision, action, .. }
-					if revision == self.phone.revision
+					if revision == self.phone.desktop_revision
 						&& self
 							.phone
 							.previous
@@ -1146,12 +1197,8 @@ impl Driver {
 			}
 		}
 
-		// Drain G2 PTT 16 kHz PCM16LE audio events (`POST /audio`), strictly
-		// serialized against 48 kHz Carly calls.
-		while let Some(audio_ev) = self.phone.bridge.as_ref().and_then(Bridge::take_audio_event) {
-			self.handle_g2_audio_event(app, audio_ev);
-		}
-
+		// Update real resources before translating a displayed target.
+		self.phone.poll_telegram(app.session.settings.carly.g2_lens, now_ms());
 		// Drain ALL queued gestures cleanly (never lose `hold_end` across
 		// `interaction_epoch` / revision transitions!).
 		for _ in 0..16 {
@@ -1159,6 +1206,7 @@ impl Driver {
 				break;
 			};
 			if !app.session.settings.carly.g2_lens {
+				if let Some(id) = &input.command_id { self.phone.complete(id, LedgerStatus::Rejected); }
 				continue;
 			}
 			let is_hold_end = input.gesture == "hold_end";
@@ -1170,8 +1218,76 @@ impl Driver {
 				}
 				continue;
 			}
-			let snap = self.queue.current();
-			let ctx = GestureCtx {
+			if !is_hold_end {
+				self.phone.interaction_key = None;
+			}
+			let status = self.execute_gesture(app, &input);
+			if matches!(status, LedgerStatus::Stale | LedgerStatus::Rejected)
+				&& input.gesture == "hold_start"
+				&& let Some(id) = &input.hold_id
+				&& let Some(bridge) = &self.phone.bridge
+			{
+				bridge.cancel_audio(id);
+			}
+			if let Some(id) = &input.command_id {
+				self.phone.complete(id, status);
+			}
+		}
+		// An end may have reached loopback before the UI processed hold_start.
+		while let Some(event) = self.phone.bridge.as_ref().and_then(Bridge::take_audio_event) {
+			self.handle_g2_audio_event(app, event);
+		}
+	}
+
+	fn execute_gesture(&mut self, app: &mut Tern, input: &super::bridge::GestureInput) -> LedgerStatus {
+		use LedgerStatus::{Applied, Executing, Rejected, Stale, Unknown};
+		let is_end = input.gesture == "hold_end";
+		let is_start = input.gesture == "hold_start";
+		let hold = input.hold_id.as_deref();
+		let ptt = hold.is_some_and(|id| id.starts_with("ptt-"));
+		let Some((frame, ..)) = &self.phone.last_bridge else { return Stale };
+		if is_end {
+			if hold.is_none() || hold != self.phone.hold.as_deref() { return Stale; }
+			self.phone.hold = None;
+			if !ptt { self.phone.hold_since = None; }
+		} else {
+			if input.interaction_epoch != Some(frame.interaction_epoch) { return Stale; }
+			if self.phone.presented_call != self.phone.call.as_ref().map(|call| call.epoch) { return Stale; }
+			if frame.audio_policy.as_ref().is_some_and(|p| p.carly_call_active != self.started.is_some()) {
+				return Stale;
+			}
+			if is_start && frame.mode == "telegram" {
+				let expected = if let Some(reply) = &self.phone.hud.tg_reply {
+					format!("review:{}", reply.notice_id)
+				} else if let NoticeLevel::Thread { notice_id, .. } = &self.phone.hud.tg_level {
+					format!("thread:{notice_id}")
+				} else { return Stale };
+				if frame.focus_id != expected { return Stale; }
+			}
+			if self.phone.hold.is_some() && !matches!(input.gesture.as_str(), "back" | "double" | "exit") {
+				return Rejected;
+			}
+			if frame.mode == "queue" || frame.review {
+				self.queue.refresh(app, now_ms());
+				if self.queue.current().revision != self.phone.queue_rev { return Stale; }
+			}
+			if is_start {
+				let Some(id) = hold else { return Rejected };
+				if self.started.is_none() {
+					if phone_voice::active(app) || !self.phone.owner.start(id, &self.phone.hud) {
+						return Rejected;
+					}
+					if !ptt && matches!(self.phone.owner, AudioOwner::Hold { destination: Destination::Carly, .. }) {
+						self.phone.owner = AudioOwner::Idle;
+						return Rejected;
+					}
+				}
+				self.phone.hold = Some(id.to_owned());
+				self.phone.hold_since = Some(Instant::now());
+			}
+		}
+		let snap = self.queue.current();
+		let ctx = GestureCtx {
 				live:         self.started.is_some(),
 				muted:        self.phone.audio.muted,
 				speaking:     self.phone.audio.speaking
@@ -1187,82 +1303,57 @@ impl Driver {
 				limits_pages: self.phone.limits_pages.max(1),
 				now_ms:       now_ms(),
 			};
-			let sessions_count = self.phone.dash.hud.sessions.len();
-			let is_g2_ptt = input
-				.hold_id
-				.as_deref()
-				.is_some_and(|h| h.starts_with("ptt-"));
-			let cmd = self.phone.hud.on_gesture_v2(
-				&input.gesture,
-				&input.source,
-				input.index,
-				input.menu_item_id,
-				input.target_id.as_deref(),
-				input.list_index,
-				input.hold_id.as_deref(),
-				sessions_count,
-				ctx,
-			);
-			if let Some(cid) = input.command_id {
-				self.phone.last_receipt = Some(Receipt {
-					command_id: Some(cid),
-					status:     LedgerStatus::Applied,
-					text:       None,
-				});
-			}
-			self.run_hud_cmd(app, cmd, is_g2_ptt);
+		let position = |hud: &Hud| (hud.view, hud.tg_state_key(), hud.limits_page, hud.sessions_cursor, hud.call_scroll);
+		let prior = position(&self.phone.hud);
+		let Ok(cmd) = runtime::resolve(&mut self.phone.hud, input, frame, snap, ctx) else {
+			if is_start { self.phone.reset_input(); }
+			return Stale;
+		};
+		let before = snap.revision;
+		let telegram = frame.mode == "telegram";
+		if matches!(cmd, HudCmd::QueueConfirm) {
+			let Some(id) = input.command_id.as_deref() else { return Rejected };
+			self.reading = None;
+			let (effect, submitted) = self.queue.confirm_command(app, now_ms(), Some(id));
+			self.apply_effect(app, effect);
+			return if submitted { Executing } else { Rejected };
 		}
+		let selection = matches!(cmd, HudCmd::QueueOpenSelected | HudCmd::QueueOpenIndex(_) | HudCmd::QueueSelectOption(_));
+		let start_call = matches!(cmd, HudCmd::StartCall);
+		let reply = matches!(cmd, HudCmd::TgReplyStart { .. });
+		let mute = if let HudCmd::Mute(on) = &cmd { Some(*on) } else { None };
+		let outcome = match &cmd {
+			HudCmd::TgReplyDraft { .. } | HudCmd::TgReplySend { .. } | HudCmd::RefreshLimits
+				| HudCmd::Interrupt | HudCmd::StartCall | HudCmd::TgReplyFinish => Unknown,
+			HudCmd::None if (is_start || is_end) && ptt => Unknown,
+			HudCmd::None if input.gesture == "select" && telegram
+				&& matches!(self.phone.hud.tg_level, NoticeLevel::Chats { .. })
+				&& input.target_id.as_deref().is_some_and(|s| s.starts_with("chat:")) => Stale,
+			HudCmd::None if !is_end && position(&self.phone.hud) == prior => Rejected,
+			_ => Applied,
+		};
+		self.run_hud_cmd(app, cmd, ptt);
+		if (selection && self.queue.current().revision == before) || (start_call && self.started.is_none())
+			|| (reply && self.phone.owner == AudioOwner::Idle) {
+			Rejected
+		} else if mute.is_some_and(|on| on != self.phone.audio.muted) {
+			Unknown
+		} else { outcome }
 	}
 
 	fn handle_g2_audio_event(&mut self, app: &mut Tern, event: G2AudioEvent) {
-		if self.started.is_some() {
-			// Strict serialization: 48 kHz Carly call owns audio.
-			if let G2AudioEvent::Finished { mut pcm, .. } = event {
-				pcm.fill(0);
-			}
-			return;
-		}
-		self.phone.g2_ptt_reply_owner = false;
 		match event {
-			G2AudioEvent::Cancelled { .. } => {
-				self.phone.ptt_carly_pending = false;
-				if self.phone.hud.tg_reply_active() {
-					let cmd = self.phone.hud.on_reply_stt(Ok(String::new()), now_ms());
-					self.run_hud_cmd(app, cmd, false);
+			G2AudioEvent::Cancelled { hold_id } => {
+				if self.phone.owner.finish(&hold_id) {
+					self.on_tg_reply_stt(app, Ok(String::new()));
 				}
 			},
-			G2AudioEvent::Finished { pcm, .. } => {
-				let host = self
-					.host
-					.map(|(id, _)| id)
-					.unwrap_or_else(|| app.session.current_host());
-				let is_tg_context = self.phone.hud.tg_reply_active()
-					|| (self.phone.hud.view == HudView::Telegram
-						&& matches!(self.phone.hud.tg_level, NoticeLevel::Thread { .. }));
-				if is_tg_context {
-					self.phone.ptt_carly_pending = false;
-					// Ensure a ReplySession exists if G2 PTT streamed directly
-					// without a phone-side `start_g2_reply` capture.
-					if !self.phone.hud.tg_reply_active()
-						&& let NoticeLevel::Thread { app: ref a, ref notice_id } =
-							self.phone.hud.tg_level
-						&& a == "ayugram"
-						&& let Some(notice) =
-							self.phone.hud.tg_notices.iter().find(|n| n.id == *notice_id)
-					{
-						let chat = notice.chat_title().to_owned();
-						let id = notice.id.clone();
-						self.phone.hud.tg_reply = Some(display::hud::ReplySession {
-							notice_id:  id,
-							chat,
-							can_reply:  notice.can_reply,
-							started_ms: now_ms(),
-							phase:      ReplyPhase::Transcribing,
-						});
-					}
-				} else {
-					self.phone.ptt_carly_pending = true;
+			G2AudioEvent::Finished { hold_id, mut pcm } => {
+				if !self.phone.owner.finish(&hold_id) {
+					pcm.fill(0);
+					return;
 				}
+				let host = self.host.map_or_else(|| app.session.current_host(), |(id, _)| id);
 				if let Err(err) = phone_voice::transcribe_g2_pcm(app, host, pcm) {
 					self.on_tg_reply_stt(app, Err(err));
 				}
@@ -1302,11 +1393,8 @@ impl Driver {
 				let effect = self.queue.select_option(app, idx, now_ms());
 				self.apply_effect(app, effect);
 			},
-			HudCmd::QueueConfirm => {
-				self.reading = None;
-				let effect = self.queue.confirm(app, now_ms());
-				self.apply_effect(app, effect);
-			},
+			// Only execute_gesture has the required reviewed target and command id.
+			HudCmd::QueueConfirm => {},
 			HudCmd::QueueBack => {
 				self.reading = None;
 				self.queue.back(app, now_ms());
@@ -1323,32 +1411,32 @@ impl Driver {
 				self.reading = None;
 			},
 			HudCmd::TgReplyStart { chat, .. } => {
-				if is_g2_ptt {
-					// G2 glasses microphone (`POST /audio`) owns audio capture;
-					// do NOT open the phone microphone or collide with it.
-					self.phone.g2_ptt_reply_owner = true;
-				} else {
-					self.phone.g2_ptt_reply_owner = false;
+				if !is_g2_ptt {
 					let host = self
 						.host
 						.map(|(id, _)| id)
 						.unwrap_or_else(|| app.session.current_host());
 					if let Err(err) = phone_voice::start_g2_reply(app, host, &chat) {
+						self.phone.owner = AudioOwner::Idle;
+						self.phone.hold = None;
 						let cmd = self.phone.hud.on_reply_stt(Err(err), now_ms());
 						self.run_hud_cmd(app, cmd, false);
 					}
 				}
 			},
 			HudCmd::TgReplyFinish => {
-				if is_g2_ptt || self.phone.g2_ptt_reply_owner {
-					// Wait for `POST /audio` `X-Phase: end` to deliver PCM into
-					// `transcribe_g2_pcm` — never race ahead and clear `tg_reply`!
-				} else if !phone_voice::finish_g2_reply(app) {
-					self.on_tg_reply_stt(app, Ok(String::new()));
+				if !is_g2_ptt {
+					if let AudioOwner::Hold { id, .. } = &self.phone.owner {
+						let id = id.clone();
+						self.phone.owner.finish(&id);
+					}
+					if !phone_voice::finish_g2_reply(app) {
+						self.on_tg_reply_stt(app, Ok(String::new()));
+					}
 				}
 			},
 			HudCmd::TgReplyCancel => {
-				self.phone.g2_ptt_reply_owner = false;
+				self.phone.reset_input();
 				phone_voice::cancel_g2_reply(app);
 			},
 			HudCmd::TgReplySend { notice_id, chat, text } => {
@@ -1365,7 +1453,7 @@ impl Driver {
 				if source_still_exists && audio::reply_notice(&notice_id, &text) {
 					self.phone
 						.hud
-						.set_reply_feedback(format!("Отправлено › {chat}"), now);
+						.set_reply_feedback(format!("Передано приложению › {chat}"), now);
 					self.phone.tg_epoch = None;
 				} else {
 					// Notification vanished or RemoteInput rejected: save draft safely!
@@ -1379,9 +1467,10 @@ impl Driver {
 	}
 
 	pub(super) fn on_tg_reply_stt(&mut self, app: &mut Tern, result: Result<String, String>) {
-		self.phone.g2_ptt_reply_owner = false;
-		if self.phone.ptt_carly_pending {
-			self.phone.ptt_carly_pending = false;
+		let Some(destination) = self.phone.owner.result(&self.phone.hud) else { return };
+		self.phone.hold_since = None;
+		self.phone.hold = None;
+		if destination == Destination::Carly {
 			match result {
 				Ok(raw) => {
 					let text = raw.trim();
@@ -1483,7 +1572,7 @@ impl Driver {
 
 	fn drain_voice_events(&mut self) -> bool {
 		let mut any = false;
-		while let Some(link) = &self.link {
+		while let Some(link) = &self.phone.call_link {
 			let Some(event) = link.take_voice_event() else { break };
 			any = true;
 			match event {
@@ -1523,7 +1612,7 @@ impl Driver {
 	}
 
 	fn pump_voice_audio(&mut self) {
-		let (Some(call), Some(link)) = (&mut self.phone.call, &self.link) else {
+		let (Some(call), Some(link)) = (&mut self.phone.call, &self.phone.call_link) else {
 			return;
 		};
 		if !call.voice_started {
@@ -1589,7 +1678,7 @@ impl Driver {
 		};
 		let status = audio::status();
 		if !status.active || call.epoch != status.epoch {
-			if let Some(link) = &self.link {
+			if let Some(link) = &self.phone.call_link {
 				link.voice_stop();
 			}
 			self.finish(status.error.as_deref().unwrap_or("Звонок завершён"));
@@ -1600,7 +1689,7 @@ impl Driver {
 		if call.private_audio_was && !now_private {
 			audio::flush();
 			call.playback_flushed = true;
-			if let Some(link) = &self.link {
+			if let Some(link) = &self.phone.call_link {
 				while link.take_voice_opus().is_some() {}
 			}
 			self.notice = String::from("Гарнитура отключена · текст на G2");
@@ -1619,7 +1708,7 @@ impl Driver {
 		}
 		if self.host != Some(call.host) || owner != Some((call.host.0, true)) {
 			audio::end();
-			if let Some(link) = &self.link {
+			if let Some(link) = &self.phone.call_link {
 				link.voice_stop();
 			}
 			let reason = if call.claiming.is_some() {
@@ -1633,7 +1722,7 @@ impl Driver {
 		call.claiming = None;
 		self.phone.audio = status;
 
-		let Some(link) = &self.link else {
+		let Some(link) = &self.phone.call_link else {
 			audio::end();
 			self.finish("Потеряна связь с ПК · звонок завершён");
 			return;

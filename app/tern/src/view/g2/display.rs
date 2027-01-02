@@ -367,6 +367,11 @@ pub(super) mod hud {
 			)
 		}
 
+		/// A lost release or a detached lens must restore a temporarily opened mic.
+		pub(crate) fn release_ptt(&mut self) -> bool {
+			std::mem::take(&mut self.ptt_active)
+		}
+
 		pub(crate) fn tg_reply_active(&self) -> bool {
 			self.tg_reply.is_some()
 		}
@@ -904,8 +909,7 @@ pub(super) mod hud {
 					HudCmd::None
 				},
 				"hold_end" => {
-					if self.ptt_active {
-						self.ptt_active = false;
+					if self.release_ptt() {
 						return HudCmd::Mute(true);
 					}
 					HudCmd::None
@@ -1074,10 +1078,14 @@ pub(super) mod hud {
 						match self.tg_level.clone() {
 							NoticeLevel::Apps => {
 								let groups = self.active_apps();
-								let chosen_idx = list_index
-									.or(index)
-									.unwrap_or(self.tg_app_cursor)
-									.min(groups.len().saturating_sub(1));
+								let chosen_idx = if let Some(name) = target_id.and_then(|s| s.strip_prefix("app:")) {
+									let Some(i) = groups.iter().position(|(a, _)| *a == name) else {
+										return HudCmd::None;
+									};
+									i
+								} else {
+									list_index.or(index).unwrap_or(self.tg_app_cursor)
+								};
 								if let Some(&(app, count)) = groups.get(chosen_idx) {
 									let single_id = if app != "ayugram" && count == 1 {
 										self.app_notices(app).first().map(|n| n.id.clone())
@@ -1100,13 +1108,15 @@ pub(super) mod hud {
 							NoticeLevel::Chats { app } => {
 								let (chosen, chosen_id) = {
 									let list = self.app_notices(&app);
-									let idx = target_id
-										.and_then(|tid| tid.strip_prefix("chat:").or(Some(tid)))
-										.and_then(|nid| list.iter().position(|n| n.id == nid))
-										.or(list_index)
-										.or(index)
-										.unwrap_or(self.tg_chat_cursor)
-										.min(list.len().saturating_sub(1));
+									let idx = if let Some(target) = target_id {
+										let id = target.strip_prefix("chat:").unwrap_or(target);
+										let Some(i) = list.iter().position(|n| n.id == id) else {
+											return HudCmd::None;
+										};
+										i
+									} else {
+										list_index.or(index).unwrap_or(self.tg_chat_cursor)
+									};
 									(idx, list.get(idx).map(|n| n.id.clone()))
 								};
 								if let Some(notice_id) = chosen_id {

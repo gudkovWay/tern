@@ -116,8 +116,8 @@ impl Server {
 			status,
 		);
 		if status == 200 {
-			assert_eq!(reply["ok"], true);
-			assert_eq!(reply["status"], "applied");
+			assert_eq!(reply["ok"], false);
+			assert_eq!(reply["status"], "unknown");
 		}
 	}
 
@@ -875,6 +875,25 @@ fn frame_hud_serializes_exact_camel_case_contract_and_omits_optional_none_fields
 }
 
 #[test]
+fn command_contract_matches_the_companion_including_legacy_pending_outcomes() {
+	let fixture: Value = serde_json::from_str(include_str!(
+		"../../../../../tern-g2/tests/command-v2.json"
+	)).unwrap();
+	let protocol = server(memory()).bridge.protocol();
+	assert_eq!(fixture["version"], protocol.version);
+	assert_eq!(fixture["session"].as_str().unwrap().len(), protocol.session.len());
+	use LedgerStatus::*;
+	let pending = [Received, Executing];
+	let terminal = [Applied, Stale, Rejected, Unknown];
+	assert_eq!(fixture["pending"], json!(pending));
+	assert_eq!(fixture["terminal"], json!(terminal));
+	for status in pending {
+		assert_eq!(status.compatible(false), Unknown);
+		assert_eq!(status.compatible(true), status);
+	}
+}
+
+#[test]
 fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_end() {
 	let s = server(memory());
 	let (token, _) = s.pair();
@@ -882,8 +901,11 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 	s.present_epoch(20, 5, "dashboard", "Home", false, None);
 	assert_eq!(s.poll(&token, 0)["revision"], 20);
 
-	// 1. Idempotent retry with same commandId MUST execute once and return cached applied.
+	// Queue acceptance is not execution. Duplicate requests and status reads are side-effect free.
+	let session = s.bridge.protocol().session;
+	let query = json!({"commandId":"cmd-001", "session":session});
 	let body = json!({
+		"session": session,
 		"commandId": "cmd-001",
 		"revision": 20,
 		"interactionEpoch": 5,
@@ -894,16 +916,20 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 		"listIndex": 0
 	});
 	let r1 = s.post("/gesture", body.clone(), &token, "", 200);
-	assert_eq!(r1["ok"], true);
-	assert_eq!(r1["status"], "applied");
-	let r2 = s.post("/gesture", body, &token, "", 200);
-	assert_eq!(r2["ok"], true);
-	assert_eq!(r2["status"], "applied");
+	assert_eq!(r1["ok"], false);
+	assert_eq!(r1["status"], "received");
+	let r2 = s.post("/gesture", body.clone(), &token, "", 200);
+	assert_eq!(r2, r1);
 	// Exactly ONE gesture queued despite two POSTs!
 	let g = s.bridge.take_gesture().expect("single queued gesture");
 	assert_eq!(g.command_id.as_deref(), Some("cmd-001"));
 	assert_eq!(g.target_id.as_deref(), Some("inbox:ayugram"));
 	assert_eq!(g.list_index, Some(0));
+	assert!(s.bridge.take_gesture().is_none());
+	assert_eq!(s.post("/receipt", query.clone(), &token, "", 200)["status"], "executing");
+	s.bridge.record_command_status("cmd-001", LedgerStatus::Applied, 21, None);
+	assert_eq!(s.post("/receipt", query, &token, "", 200)["status"], "applied");
+	assert_eq!(s.post("/gesture", body, &token, "", 200)["status"], "applied");
 	assert!(s.bridge.take_gesture().is_none());
 
 	// 2. Menu ID 0 is forbidden by Even SDK -> rejected (400).
@@ -922,7 +948,7 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 		"",
 		200,
 	);
-	assert_eq!(m_ok["status"], "applied");
+	assert_eq!(m_ok["status"], "unknown");
 	assert_eq!(s.bridge.take_gesture().unwrap().menu_item_id, Some(3));
 
 	// 3. `hold_end` with `holdId` survives `interaction_epoch` transition!
@@ -947,7 +973,7 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 		"",
 		200,
 	);
-	assert_eq!(late["status"], "applied");
+	assert_eq!(late["status"], "unknown");
 	assert_eq!(s.bridge.take_gesture().unwrap().hold_id.as_deref(), Some("hold-43"));
 
 	// 4. Direct RequestLedger capacity & TTL invariants (120s TTL, max 1024 entries).
@@ -965,6 +991,168 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 			.is_none(),
 		"expired after 120s TTL"
 	);
+}
+
+#[test]
+fn reattaching_keeps_pairing_but_never_replays_queued_or_inflight_input() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	s.present(7, None);
+	s.poll(&token, 0);
+	let session = s.bridge.protocol().session;
+	for id in ["executing", "queued"] {
+		s.post("/gesture", json!({"commandId":id, "session":session, "gesture":"select",
+			"source":"ring","interactionEpoch":7,"revision":7}), &token, "", 200);
+	}
+	assert_eq!(s.bridge.take_gesture().unwrap().command_id.as_deref(), Some("executing"));
+	s.bridge.detach();
+	assert!(s.bridge.status().paired);
+	assert!(s.bridge.take_gesture().is_none());
+	assert_eq!(s.poll(&token, 7)["revision"], 0);
+	assert_eq!(s.post("/receipt", json!({"commandId":"executing","session":session}), &token, "", 200)["status"], "unknown");
+	s.post("/receipt", json!({"commandId":"queued","session":session}), &token, "", 409);
+	s.gesture(&token, 7, 409);
+}
+
+#[test]
+fn stale_queued_hold_releases_only_its_reservation() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	let capability = s.bridge.protocol();
+	let show = |rev| {
+		s.bridge.present(Frame {
+			commands: Some(capability.clone()), revision: rev, interaction_epoch: rev,
+			mode: "dashboard".into(), focus_id: "home".into(),
+			audio_policy: Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		}, 0, None, WidgetSummary::default());
+		s.poll(&token, 0);
+	};
+	let hold = |id: &str, rev| {
+		s.post("/gesture", json!({"commandId":id,"session":capability.session,
+			"revision":rev,"interactionEpoch":rev,"gesture":"hold_start","source":"ring",
+			"targetId":"home","holdId":id}), &token, "", 200)
+	};
+	show(1);
+	hold("ptt-a", 1);
+	show(2);
+	assert!(s.bridge.take_gesture().is_none());
+	assert_eq!(hold("ptt-b", 2)["status"], "received");
+	s.bridge.cancel_audio("ptt-a");
+	assert_eq!(s.bridge.shared.state.lock().lens.ptt_active.as_ref().unwrap().hold_id, "ptt-b");
+}
+
+#[cfg(native)]
+#[test]
+fn loopback_to_terminal_requires_rendered_review_and_preserves_second_page_identity() {
+	use crate::view::{
+		g2::{display::hud::{GestureCtx, Hud, HudCmd, HudView}, runtime},
+		g2_queue::{Queue, Snapshot, tests::fixture},
+	};
+	let (mut app, programs) = fixture(&["A", "B", "C", "D", "E"]);
+	for (i, program) in programs.iter().enumerate() {
+		program.question(&mut app, &format!("Ask {i}"), ["a", "b", "c", "d", "e", "f"]);
+	}
+	let mut q = Queue::default();
+	q.list(&mut app, 0);
+	let mut hud = Hud::default();
+	hud.view = HudView::Queue;
+	let server = server(memory());
+	let (token, _) = server.pair();
+	server.poll(&token, 0);
+	let show = |s: &Snapshot| {
+		let frame = Frame {
+			commands: Some(server.bridge.protocol()), revision: s.revision, interaction_epoch: s.revision,
+			mode: "queue".into(), review: s.review, page: s.page, pages: s.pages,
+			focus_id: format!("{}:{}", if s.review { "review" } else { "queue" }, s.revision),
+			list_items: runtime::queue_items(s, &s.lines), ..Default::default()
+		};
+		server.bridge.present(frame.clone(), s.waiting, None, WidgetSummary::default());
+		assert_eq!(server.poll(&token, 0)["revision"], s.revision);
+		frame
+	};
+	let tap = |frame: &Frame, index: Option<usize>, id: &str, code| {
+		let target = index.map_or(&frame.focus_id, |i| &frame.list_items[i].id);
+		server.post("/gesture", json!({"session":frame.commands.as_ref().unwrap().session,
+			"commandId":id, "revision":frame.revision, "interactionEpoch":frame.interaction_epoch,
+			"gesture":"select", "source":"ring", "targetId":target, "listIndex":index}), &token, "", code)
+	};
+	let take = |hud: &mut Hud, frame: &Frame, s: &Snapshot| {
+		let ctx = GestureCtx { live:false, muted:false, speaking:false, waiting:s.waiting, list:s.list,
+			review:s.review, reading:false, limits_pages:1, now_ms:1 };
+		let input = server.bridge.take_gesture().unwrap();
+		runtime::resolve(hud, &input, frame, s, ctx).unwrap()
+	};
+	for _ in 0..4 { q.step(&mut app, true, 0); }
+	let frame = show(q.current());
+	assert_eq!(frame.page, 2);
+	tap(&frame, Some(0), "open", 200);
+	let HudCmd::QueueOpenIndex(question) = take(&mut hud, &frame, q.current()) else { panic!() };
+	assert_eq!(question, 4);
+	q.open_index(&mut app, question, 1);
+	let title = q.current().title.clone();
+	for _ in 0..4 { q.step(&mut app, true, 2); }
+	let frame = show(q.current());
+	assert_eq!(frame.page, 2);
+	tap(&frame, Some(1), "choose", 200);
+	tap(&frame, Some(1), "second", 200);
+	let HudCmd::QueueSelectOption(option) = take(&mut hud, &frame, q.current()) else { panic!() };
+	assert_eq!(option, 5);
+	q.select_option(&mut app, option, 3);
+	assert!(server.bridge.take_gesture().is_none());
+	let review = show(q.current());
+	assert!(review.review);
+	tap(&review, None, "unseen", 409);
+	assert!(programs.iter().all(|p| p.output().is_empty()));
+	server.poll(&token, review.revision);
+	assert_eq!(tap(&review, None, "commit", 200)["status"], "received");
+	assert_eq!(take(&mut hud, &review, q.current()), HudCmd::QueueConfirm);
+	q.confirm(&mut app, 4);
+	let outputs: Vec<_> = programs.iter().enumerate().filter(|(_, p)| !p.output().is_empty()).collect();
+	assert_eq!(outputs.len(), 1);
+	assert!(title.contains(&format!("Ask {}", outputs[0].0)), "{title}");
+	assert!(outputs[0].1.output().contains("choice.5"));
+	tap(&review, None, "commit", 200);
+	assert!(server.bridge.take_gesture().is_none());
+}
+
+#[test]
+fn rapid_taps_cannot_confirm_a_review_that_was_not_displayed() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	s.poll(&token, 0);
+	let capability = s.bridge.protocol();
+	let show = |rev, review| {
+		s.bridge.present(Frame {
+			commands: Some(capability.clone()), revision: rev, interaction_epoch: rev,
+			review, mode: "queue".into(), screen: "question".into(),
+			focus_id: if review { "review:42" } else { "queue:41" }.into(),
+			..Frame::default()
+		}, 1, None, WidgetSummary::default());
+		s.poll(&token, 0);
+	};
+	let select = |id: &str, rev, target: &str, status| {
+		s.post("/gesture", json!({"commandId":id,"session":capability.session,
+			"revision":rev,"interactionEpoch":rev,"gesture":"select","source":"ring","targetId":target}),
+			&token, "", status)
+	};
+	show(1, false);
+	select("first", 1, "queue:41", 200);
+	select("second", 1, "queue:41", 200);
+	assert_eq!(s.bridge.take_gesture().unwrap().command_id.as_deref(), Some("first"));
+	assert!(s.bridge.take_gesture().is_none());
+	select("second", 1, "queue:41", 409);
+	assert_eq!(s.bridge.shared.state.lock().ledger.lookup("second", Instant::now()).unwrap().0, LedgerStatus::Stale);
+	show(2, true);
+	select("unseen", 2, "review:42", 409);
+	s.poll(&token, 2);
+	select("wrong", 2, "review:41", 409);
+	select("confirm", 2, "review:42", 200);
+	assert_eq!(s.bridge.take_gesture().unwrap().command_id.as_deref(), Some("confirm"));
+	select("again", 2, "review:42", 409);
+	assert!(s.bridge.take_gesture().is_none());
 }
 
 #[test]
@@ -1049,6 +1237,10 @@ fn audio_ptt_route_buffers_16khz_pcm_and_serializes_against_carly_call() {
 	// Stream two chunks + end (>= 0.2s = 6400 bytes).
 	let chunk = vec![0x2Au8; 4000];
 	post_audio("h1", "16000", "chunk", &chunk, 200);
+	post_audio("old", "16000", "cancel", &[], 409);
+	post_audio("old", "16000", "end", &[], 409);
+	post_audio("old", "16000", "chunk", &chunk, 409);
+	assert!(s.bridge.take_audio_event().is_none());
 	post_audio("h1", "16000", "chunk", &chunk, 200);
 	post_audio("h1", "16000", "end", &[], 200);
 	match s.bridge.take_audio_event().expect("finished audio event") {

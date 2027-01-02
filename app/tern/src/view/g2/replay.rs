@@ -248,8 +248,9 @@ pub(in crate::view) fn open(app: &mut Tern) {
 			return Err(io::Error::other("Не удалось открыть просмотр"));
 		}
 		#[cfg(target_os = "android")]
-		if let Some(driver) = &mut app.g2.driver {
+		if let Some(mut driver) = app.g2.take() {
 			driver.phone.viewer_open = true;
+			app.g2.put(driver);
 		}
 		Ok(())
 	})();

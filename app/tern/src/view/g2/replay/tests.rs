@@ -105,6 +105,21 @@ fn voice_never_routes_an_ambiguous_or_incidental_request() {
 }
 
 #[test]
+fn suppressed_rebuild_never_appears_in_replay() {
+	let mut recorder = Recorder::default();
+	let now = Instant::now();
+	candidate(&mut recorder, 1, "home", "One");
+	recorder.seen(1, now);
+	candidate(&mut recorder, 2, "question", "Two");
+	recorder.trace(&serde_json::json!({"entries":[
+		{"rawEnvelope":"frame","eventType":"present","resultStatus":"deferred","rev":2},
+		{"rawEnvelope":"gesture","eventType":"select","resultStatus":"received","rev":2}
+	]}), now);
+	let clip = recorder.clip(now, "test", Request::default()).unwrap();
+	assert_eq!(clip.frames.iter().map(|f| f.rev).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
 fn trace_only_exports_presented_frames_and_bounded_diagnostics() {
 	let mut r = Recorder::default();
 	let now = Instant::now();

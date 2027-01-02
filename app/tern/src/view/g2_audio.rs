@@ -123,11 +123,11 @@ pub fn open_even() -> bool {
 }
 
 /// Only the manifest version, never the bearer, frame or pairing code.
-pub fn report_release(version: &str) {
+pub fn report_release(version: &str, rendered: u64) {
 	let _ = with_activity(|env, activity| {
 		let version = env.new_string(version)?;
-		env.call_method(activity, jni_str!("reportEvenRelease"), jni_sig!("(Ljava/lang/String;)V"), &[
-			JValue::Object(&version),
+		env.call_method(activity, jni_str!("reportEvenRelease"), jni_sig!("(Ljava/lang/String;J)V"), &[
+			JValue::Object(&version), JValue::Long(rendered as i64),
 		])?.v()
 	});
 }

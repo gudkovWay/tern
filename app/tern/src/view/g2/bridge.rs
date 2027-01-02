@@ -296,11 +296,22 @@ pub(crate) struct AudioPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LedgerStatus {
+	Received,
+	Executing,
 	Applied,
 	Stale,
 	Rejected,
 	#[default]
 	Unknown,
+}
+
+impl LedgerStatus {
+	fn compatible(self, modern: bool) -> Self {
+		match self {
+			Self::Received | Self::Executing if !modern => Self::Unknown,
+			status => status,
+		}
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +418,7 @@ pub(crate) struct GestureInput {
 	pub list_index:        Option<usize>,
 	pub menu_item_id:      Option<u8>,
 	pub hold_id:           Option<String>,
+	pub session:           Option<String>,
 }
 
 /// One completed or cancelled 16 kHz mono PCM16LE G2 PTT audio stream from
@@ -420,6 +432,9 @@ pub(crate) enum G2AudioEvent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Frame {
+	/// Capability advertised only by a runtime that can bind commands and report outcomes.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub commands: Option<CommandProtocol>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub protocol: Option<u8>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -456,6 +471,12 @@ pub(super) struct Frame {
 	pub audio_policy:      Option<AudioPolicy>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub recovery_hint:     Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct CommandProtocol {
+	pub version: u8,
+	pub session: String,
 }
 
 /// Dev/preview `/widget` payload carrying BOTH the 14 Astra v3 `manifest.json`
@@ -560,6 +581,7 @@ struct Lens {
 	/// separately from `last_poll` device liveness.
 	frame:             Option<(Instant, Frame)>,
 	sent_recent:       VecDeque<SentFrame>,
+	spent_epoch:       Option<u64>,
 	gestures:          VecDeque<GestureInput>,
 	ptt_active:        Option<ActivePttAudio>,
 	audio_events:      VecDeque<G2AudioEvent>,
@@ -637,6 +659,7 @@ impl Lens {
 				&& prev.interaction_epoch == frame.interaction_epoch
 		});
 		if !same_interaction {
+			self.spent_epoch = None;
 			// NEVER drop `hold_end` / `holdId`-bound releases across
 			// interaction_epoch transitions!
 			self.gestures
@@ -673,7 +696,7 @@ impl Lens {
 		let Some((_, frame)) = &self.frame else {
 			return false;
 		};
-		self.sent_recent.iter().any(|s| {
+		self.spent_epoch != Some(frame.interaction_epoch) && self.sent_recent.iter().any(|s| {
 			s.revision == revision
 				&& s.interaction_epoch == frame.interaction_epoch
 				&& s.mode == frame.mode
@@ -700,6 +723,9 @@ impl Lens {
 		let Some((_, frame)) = &self.frame else {
 			return false;
 		};
+		if self.spent_epoch == Some(frame.interaction_epoch) {
+			return false;
+		}
 		if let Some(req_epoch) = interaction_epoch
 			&& req_epoch != frame.interaction_epoch
 		{
@@ -803,6 +829,17 @@ struct State {
 }
 
 impl State {
+	fn outcome(&mut self, id: &str, now: Instant) -> Option<(LedgerStatus, u64, Option<String>)> {
+		let (status, rev, text) = self.ledger.lookup(id, now)?;
+		if status == LedgerStatus::Received
+			&& !self.lens.gestures.iter().any(|g| g.command_id.as_deref() == Some(id))
+		{
+			self.ledger.record(id.to_owned(), LedgerStatus::Stale, rev, None, now);
+			return Some((LedgerStatus::Stale, rev, None));
+		}
+		Some((status, rev, text))
+	}
+
 	fn activate(&mut self, credentials: Credentials) {
 		self.lens.zero_ptt();
 		self.lens = Lens::default();
@@ -829,6 +866,7 @@ struct Shared {
 	// I/O.
 	store: Mutex<Secrets>,
 	wake:  Wake,
+	session: String,
 }
 
 fn save(store: &Secrets, credentials: Credentials) -> Result<(), u16> {
@@ -844,7 +882,7 @@ fn ledger_reply(
 ) -> Reply {
 	let ok = matches!(status, LedgerStatus::Applied);
 	let http_status = match status {
-		LedgerStatus::Applied | LedgerStatus::Unknown => 200,
+		LedgerStatus::Received | LedgerStatus::Executing | LedgerStatus::Applied | LedgerStatus::Unknown => 200,
 		LedgerStatus::Stale => 409,
 		LedgerStatus::Rejected => 400,
 	};
@@ -1120,7 +1158,15 @@ impl Shared {
 					}
 				}
 			},
+			Action::Receipt { command_id, session } => {
+				let (status, rev, text) = (session == self.session)
+					.then(|| state.outcome(&command_id, accepted))
+					.flatten()
+					.unwrap_or((LedgerStatus::Unknown, 0, None));
+				ledger_reply(Some(&command_id), status, rev, text.as_deref())
+			},
 			Action::Gesture {
+				session,
 				revision,
 				gesture,
 				source,
@@ -1132,10 +1178,13 @@ impl Shared {
 				menu_item_id,
 				hold_id,
 			} => {
-				if let Some(cid) = command_id.as_deref()
-					&& let Some((status, rev, receipt)) = state.ledger.lookup(cid, accepted)
+				let modern = session.is_some();
+				if session.as_ref().is_some_and(|s| *s != self.session) {
+					ledger_reply(command_id.as_deref(), LedgerStatus::Stale, 0, None)
+				} else if let Some(cid) = command_id.as_deref()
+					&& let Some((status, rev, receipt)) = state.outcome(cid, accepted)
 				{
-					ledger_reply(Some(cid), status, rev, receipt.as_deref())
+					ledger_reply(Some(cid), status.compatible(modern), rev, receipt.as_deref())
 				} else {
 					let _ = state.lens.expire();
 					let current_rev = state
@@ -1169,7 +1218,10 @@ impl Shared {
 							current_rev,
 							Some("invalid_menu_id"),
 						)
-					} else if !state.lens.can_gesture(
+					} else if state.lens.frame.as_ref().is_some_and(|(_, frame)| {
+						frame.commands.is_some() && frame.review && matches!(gesture.as_str(), "select" | "hold_start")
+							&& (!modern || state.lens.seen != revision || target_id.as_ref() != Some(&frame.focus_id))
+					}) || !state.lens.can_gesture(
 						revision,
 						&gesture,
 						interaction_epoch,
@@ -1192,14 +1244,28 @@ impl Shared {
 						if let Some(cid) = command_id.clone() {
 							state.ledger.record(
 								cid,
-								LedgerStatus::Applied,
+								LedgerStatus::Received,
 								revision,
 								None,
 								accepted,
 							);
 						}
+						if gesture == "hold_start" && let Some(id) = hold_id.as_deref().filter(|id| id.starts_with("ptt-")) {
+							if state.lens.ptt_active.is_some() || state.lens.carly_call_active
+								|| state.lens.wear.as_deref() != Some("worn")
+								|| !state.lens.frame.as_ref().is_some_and(|(_, f)| f.audio_policy.as_ref().is_some_and(|p| p.ptt_allowed))
+							{
+								if let Some(cid) = command_id.as_ref() {
+									state.ledger.record(cid.clone(), LedgerStatus::Rejected, revision, None, accepted);
+								}
+								ledger_reply(command_id.as_deref(), LedgerStatus::Rejected, revision, None).send(stream, origin);
+								return;
+							}
+							state.lens.ptt_active = Some(ActivePttAudio { hold_id: id.into(), pcm: Vec::new() });
+						}
 						let cid_copy = command_id.clone();
 						state.lens.gestures.push_back(GestureInput {
+							session,
 							revision,
 							gesture,
 							source,
@@ -1216,7 +1282,7 @@ impl Shared {
 						{
 							state.lens.dirty = true;
 						}
-						ledger_reply(cid_copy.as_deref(), LedgerStatus::Applied, revision, None)
+						ledger_reply(cid_copy.as_deref(), LedgerStatus::Received.compatible(modern), revision, None)
 					}
 				}
 			},
@@ -1228,6 +1294,12 @@ impl Shared {
 						409,
 						&json!({"ok": false, "status": "rejected", "reason": "carly_call_active"}),
 					)
+				} else if state.lens.ptt_active.as_ref().map_or_else(
+					|| state.lens.frame.as_ref().is_some_and(|(_, f)| f.commands.is_some()) || phase != AudioPhase::Chunk,
+					|active| active.hold_id != hold_id,
+				) {
+					pcm.fill(0);
+					Reply::json_status(409, &json!({"ok":false, "status":"stale"}))
 				} else if !state.lens.ready && !matches!(phase, AudioPhase::Cancel) {
 					pcm.fill(0);
 					Reply::json_status(
@@ -1252,14 +1324,7 @@ impl Shared {
 							Reply::json(&json!({"ok": true, "status": "applied", "phase": "cancel"}))
 						},
 						AudioPhase::Chunk => {
-							let need_reset = lens
-								.ptt_active
-								.as_ref()
-								.is_none_or(|a| a.hold_id != hold_id);
-							if need_reset {
-								if let Some(mut old) = lens.ptt_active.take() {
-									old.clear_zero();
-								}
+							if lens.ptt_active.is_none() {
 								lens.ptt_active = Some(ActivePttAudio {
 									hold_id: hold_id.clone(),
 									pcm:     Vec::with_capacity(pcm.len().max(16_000)),
@@ -1285,18 +1350,13 @@ impl Shared {
 							}
 						},
 						AudioPhase::End => {
-							let mut collected = match lens.ptt_active.take() {
-								Some(mut active) if active.hold_id == hold_id => {
-									std::mem::take(&mut active.pcm)
-								},
-								Some(mut other) => {
-									other.clear_zero();
-									Vec::new()
-								},
-								None => Vec::new(),
-							};
+							let mut active = lens.ptt_active.take().expect("validated hold");
+							let mut collected = std::mem::take(&mut active.pcm);
 							if collected.len().saturating_add(pcm.len()) <= MAX_PTT_AUDIO_BYTES {
 								collected.extend_from_slice(&pcm);
+							} else {
+								collected.fill(0);
+								collected.clear();
 							}
 							pcm.fill(0);
 							let total = collected.len();
@@ -1372,6 +1432,7 @@ impl Bridge {
 			state: Mutex::new(State { credentials, ..State::default() }),
 			store: Mutex::new(store),
 			wake,
+			session: hex::encode(&random::<16>()?),
 		});
 		let (stop, stopped) = oneshot::channel();
 		let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1388,6 +1449,25 @@ impl Bridge {
 			.spawn(move || runtime.block_on(http::serve(listener, server, stopped)))
 			.map_err(|e| e.to_string())?;
 		Ok(Self { shared, stop: Some(stop), worker: Some(worker) })
+	}
+
+	pub(super) fn detach(&self) {
+		let mut state = self.shared.state.lock();
+		state.lens.zero_ptt();
+		state.lens.gestures.clear();
+		state.lens.sent_recent.clear();
+		state.lens.frame = None;
+		state.lens.seen = 0;
+		state.lens.data_expired = true;
+		for entry in state.ledger.entries.values_mut() {
+			if entry.status == LedgerStatus::Executing {
+				entry.status = LedgerStatus::Unknown;
+			}
+		}
+	}
+
+	pub(super) fn protocol(&self) -> CommandProtocol {
+		CommandProtocol { version: 2, session: self.shared.session.clone() }
 	}
 
 	pub(super) fn pair(&self) -> Result<String, String> {
@@ -1487,18 +1567,42 @@ impl Bridge {
 	/// gestures.
 	pub(super) fn take_gesture(&self) -> Option<GestureInput> {
 		let mut state = self.shared.state.lock();
-		let lens = &mut state.lens;
-		let _ = lens.expire();
-		while let Some(input) = lens.gestures.pop_front() {
-			if input.gesture == "hold_end" || lens.current(input.revision) {
+		let _ = state.lens.expire();
+		while let Some(input) = state.lens.gestures.pop_front() {
+			let current = input.gesture == "hold_end" || state.lens.current(input.revision);
+			if let Some(id) = &input.command_id {
+				let status = if current { LedgerStatus::Executing } else { LedgerStatus::Stale };
+				state.ledger.record(id.clone(), status, input.revision, None, Instant::now());
+			}
+			if !current && input.gesture == "hold_start"
+				&& let Some(id) = input.hold_id.as_deref()
+				&& state.lens.ptt_active.as_ref().is_some_and(|a| a.hold_id == id)
+			{
+				state.lens.ptt_active = None;
+			}
+			if current {
+				// A select must not turn into a confirmation while its successor
+				// is still queued against the old frame. Release is a separate lease.
+				if input.gesture != "hold_end"
+					&& let Some((_, frame)) = &state.lens.frame
+					&& frame.commands.is_some()
+				{
+					state.lens.spent_epoch = Some(frame.interaction_epoch);
+				}
 				return Some(input);
 			}
 		}
 		None
 	}
 
-	/// Pops the next completed or cancelled 16 kHz G2 PTT audio event.
-	#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+	/// A refusal affects only the capture reserved by that particular start.
+	pub(super) fn cancel_audio(&self, hold: &str) {
+		let mut state = self.shared.state.lock();
+		if state.lens.ptt_active.as_ref().is_some_and(|a| a.hold_id == hold) {
+			state.lens.ptt_active = None;
+		}
+	}
+
 	pub(super) fn take_audio_event(&self) -> Option<G2AudioEvent> {
 		let mut state = self.shared.state.lock();
 		state.lens.audio_events.pop_front()
@@ -1515,9 +1619,10 @@ impl Bridge {
 		receipt: Option<String>,
 	) {
 		let mut state = self.shared.state.lock();
-		state
-			.ledger
-			.record(command_id.to_owned(), status, revision, receipt, Instant::now());
+		let now = Instant::now();
+		if matches!(state.ledger.lookup(command_id, now), Some((LedgerStatus::Executing, _, _))) {
+			state.ledger.record(command_id.to_owned(), status, revision, receipt, now);
+		}
 	}
 
 	/// Refreshes the active frame timestamp without cloning or rewriting its

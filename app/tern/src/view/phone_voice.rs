@@ -300,6 +300,19 @@ fn jump_to_target_pane(app: &mut Tern) {
 	render(app);
 }
 
+/// Java callbacks can outlive the Activity and its DictationController.
+fn next_capture_id() -> u64 {
+	use std::sync::atomic::{AtomicU64, Ordering};
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn dictation_capture(app: &Tern) -> Option<u64> {
+	let voice = &app.phone_ui.voice;
+	(!matches!(voice.phase, Phase::Idle) && !is_g2_reply_active(app)).then_some(voice.capture_id)
+}
+
 /// Whether the voice or inline prompt-enhancer controller needs periodic ticks.
 pub fn active(app: &Tern) -> bool {
 	!matches!(app.phone_ui.voice.phase, Phase::Idle)
@@ -1061,10 +1074,11 @@ pub(super) fn transcribe_g2_pcm(
 		app.phone_ui.voice.phase,
 		Phase::Starting | Phase::Recording { .. } | Phase::Transcribing
 	) {
-		cancel(app);
+		pcm_16k.fill(0);
+		return Err("Диктовка уже активна".into());
 	}
 	ensure_channel(app);
-	let next_capture = app.phone_ui.voice.capture_id.wrapping_add(1).max(1);
+	let next_capture = next_capture_id();
 	let vc = &mut app.phone_ui.voice;
 	vc.capture_id = next_capture;
 	vc.request_id = vc.request_id.wrapping_add(1);
@@ -1086,9 +1100,9 @@ pub(super) fn start_g2_reply(app: &mut Tern, host: HostId, chat: &str) -> Result
 		app.phone_ui.voice.phase,
 		Phase::Starting | Phase::Recording { .. } | Phase::Transcribing
 	) {
-		cancel(app);
+		return Err("Диктовка уже активна".into());
 	}
-	let next_capture = app.phone_ui.voice.capture_id.wrapping_add(1).max(1);
+	let next_capture = next_capture_id();
 	let badge = if chat.trim().is_empty() {
 		String::from("G2 Ответ")
 	} else {
@@ -1213,7 +1227,12 @@ fn target_badge(app: &Tern, target: VoiceTarget) -> String {
 }
 
 fn start(app: &mut Tern, target: VoiceTarget) {
-	let next_capture = app.phone_ui.voice.capture_id.wrapping_add(1).max(1);
+	#[cfg(target_os = "android")]
+	if super::g2::device_audio_busy(app) {
+		toast_level(&mut app.ui, ToastLevel::Info, "Микрофон занят", "Завершите звонок или запись G2");
+		return;
+	}
+	let next_capture = next_capture_id();
 	let badge = target_badge(app, target);
 	match platform_dictation_start(next_capture, &badge) {
 		Ok(true) => {
@@ -2585,6 +2604,15 @@ fn platform_voice_rms() -> f32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_recreated_controller_never_reuses_an_old_native_capture_id() {
+		let mut first = DictationController::default();
+		first.capture_id = next_capture_id();
+		let mut second = DictationController::default();
+		second.capture_id = next_capture_id();
+		assert_ne!(first.capture_id, second.capture_id);
+	}
 
 	#[test]
 	fn sheet_dictation_exposes_pause_without_taking_back_or_surviving_its_editor() {

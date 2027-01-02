@@ -54,7 +54,9 @@ pub(super) enum Action {
 		launch_source:   Option<String>,
 		os_overlay_open: Option<bool>,
 	},
+	Receipt { command_id: String, session: String },
 	Gesture {
+		session:           Option<String>,
 		revision:          u64,
 		gesture:           String,
 		source:            String,
@@ -152,10 +154,18 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 			}
 			Action::Frame { wear, ready, seen, battery, ring, launch_source, os_overlay_open, plugin_version }
 		},
+		"/receipt" => {
+			let (command_id, session) = decode!(command_id: String, session: String);
+			if command_id.trim().is_empty() || command_id.len() > 128 || session.len() != 32 {
+				return Err(400);
+			}
+			Action::Receipt { command_id, session }
+		},
 		"/gesture" => {
 			#[derive(Deserialize)]
 			#[serde(deny_unknown_fields, rename_all = "camelCase")]
 			struct GestureBody {
+				session:           Option<String>,
 				revision:          u64,
 				gesture:           String,
 				source:            String,
@@ -175,6 +185,7 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 				hold_id:           Option<String>,
 			}
 			let GestureBody {
+				session,
 				revision,
 				gesture,
 				source,
@@ -191,6 +202,7 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 				"up" | "down" | "select" | "back" | "double" | "exit" | "hold_start" | "hold_end"
 					| "menu"
 			) || !matches!(source.as_str(), "glasses_r" | "glasses_l" | "ring" | "unknown")
+				|| session.as_ref().is_some_and(|s| s.len() != 32 || command_id.is_none() || interaction_epoch.is_none())
 				|| command_id.as_deref().is_some_and(|s| s.trim().is_empty() || s.len() > 128)
 				|| target_id.as_deref().is_some_and(|s| s.len() > 128)
 				|| hold_id.as_deref().is_some_and(|s| s.trim().is_empty() || s.len() > 64)
@@ -198,6 +210,7 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 				return Err(400);
 			}
 			Action::Gesture {
+				session,
 				revision,
 				gesture,
 				source,
@@ -301,7 +314,7 @@ fn head<'a>(bytes: &'a [u8], host: &str) -> Result<Head<'a>, u16> {
 	if asset.is_none()
 		&& !matches!(
 			path,
-			"/pair" | "/frame" | "/gesture" | "/widget" | "/notify" | "/audio" | "/trace"
+			"/pair" | "/frame" | "/gesture" | "/receipt" | "/widget" | "/notify" | "/audio" | "/trace"
 		)
 	{
 		return Err(404);
@@ -553,10 +566,28 @@ pub(super) async fn serve(
 	};
 	let host: Arc<str> = addr.to_string().into();
 	let mut clients = JoinSet::new();
+	// Device expiry and privacy clearing must not require another HTTP request
+	// or a visible Android window. A detached producer never renews its lease.
+	#[cfg(target_os = "android")]
+	let mut maintenance = tokio::time::interval(Duration::from_secs(2));
 	loop {
 		tokio::select! {
 			biased;
 			_ = &mut stopped => break,
+			_ = async {
+				#[cfg(target_os = "android")]
+				maintenance.tick().await;
+				#[cfg(not(target_os = "android"))]
+				std::future::pending::<()>().await;
+			} => {
+				let mut state = shared.state.lock();
+				let was_ready = state.lens.ready;
+				let renew = state.lens.expire();
+				if renew || was_ready != state.lens.ready {
+					drop(state);
+					shared.wake.wake();
+				}
+			},
 			_ = clients.join_next(), if !clients.is_empty() => {},
 			result = listener.accept() => {
 				let Ok((mut stream, peer)) = result else {

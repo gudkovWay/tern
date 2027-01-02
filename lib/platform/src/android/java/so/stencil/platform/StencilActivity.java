@@ -1020,12 +1020,12 @@ public final class StencilActivity extends NativeActivity {
         }
     }
 
-    public void reportEvenRelease(String version) {
+    public void reportEvenRelease(String version, long rendered) {
         long last = TelegramNoticeService.relaySuccessMs();
         long age = System.currentTimeMillis() - last;
         String relay = !TelegramNoticeService.hasWidgetRelayConfig(this) ? "missing"
                 : last > 0 && age >= 0 && age < 180000 ? "ok" : "waiting";
-        android.util.Log.i("TernRelease", "g2=" + version + " protocol=1 ready relay=" + relay);
+        android.util.Log.i("TernRelease", "g2=" + version + " protocol=1 ready rendered=" + rendered + " relay=" + relay);
     }
 
     public String carlyCallStart() {

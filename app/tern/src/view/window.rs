@@ -1590,7 +1590,6 @@ impl Doc for Tern {
 		{
 			super::phone_overlay::poll(self);
 			super::phone_voice::poll(self);
-			super::g2::phone_poll(self);
 		}
 	}
 
@@ -1793,7 +1792,6 @@ impl Doc for Tern {
 			}
 			super::phone_overlay::poll(self);
 			super::phone_voice::poll(self);
-			super::g2::phone_poll(self);
 		}
 		self.drain_deferred();
 		// Frames without a host turn (headless sessions) publish here.

@@ -6,6 +6,8 @@
 pub(super) mod audio;
 #[cfg(any(test, target_os = "android"))]
 pub(super) mod bridge;
+#[cfg(any(test, target_os = "android"))]
+mod runtime;
 mod display;
 pub(super) mod replay;
 #[cfg(target_os = "android")]
@@ -36,7 +38,35 @@ pub(super) struct State {
 	pub(super) model: Model,
 	#[cfg(desktop)]
 	pub(super) received: Option<(u64, replay::Target)>,
-	driver:           Option<Box<Driver>>,
+	#[cfg(not(target_os = "android"))]
+	driver: Option<Box<Driver>>,
+	#[cfg(target_os = "android")]
+	generation: u64,
+	#[cfg(target_os = "android")]
+	early_stt: Option<Result<String, String>>,
+}
+
+impl State {
+	fn take(&mut self) -> Option<Box<Driver>> {
+		#[cfg(target_os = "android")]
+		return runtime::DEVICE.lock().take(self.generation);
+		#[cfg(not(target_os = "android"))]
+		self.driver.take()
+	}
+
+	fn put(&mut self, driver: Box<Driver>) {
+		#[cfg(target_os = "android")]
+		runtime::DEVICE.lock().put(self.generation, driver);
+		#[cfg(not(target_os = "android"))]
+		{ self.driver = Some(driver); }
+	}
+}
+
+#[cfg(target_os = "android")]
+impl Drop for State {
+	fn drop(&mut self) {
+		runtime::DEVICE.lock().detach(self.generation);
+	}
 }
 
 #[derive(Default)]
@@ -140,28 +170,32 @@ pub(super) fn install(app: &mut Tern) {
 	if app.is_quick() || app.is_embed() {
 		return;
 	}
-	app.g2.driver = Some(Box::default());
+	#[cfg(not(target_os = "android"))]
+	{ app.g2.driver = Some(Box::default()); }
+	#[cfg(target_os = "android")]
+	{
+		let mut device = runtime::DEVICE.lock();
+		app.g2.generation = device.attach(app.service_wake(Capability::Call));
+		let wake = device.wake.clone();
+		drop(device);
+		super::g2_audio::register_wake(stencil_thread::Wake::Later(wake));
+	}
 	let owner = app.ui.body();
 	// Session changes cover a question arriving without the user ever opening
 	// Attention; Carly wakes cover OmpSession replies and local desktop voice.
 	super::services::after_views(app, owner, &[Capability::Session], |app| {
 		// Apply the session poll first. A final change (including the only
 		// question) needn't be followed by any more frames or output.
-		if let Some(d) = &mut app.g2.driver {
+		if let Some(mut d) = app.g2.take() {
 			d.last_queue = None;
+			app.g2.put(d);
 		}
 		update(app, None);
 	});
 	super::services::after_views(app, owner, &[Capability::Carly], |app| {
-		let reset_queue = app
-			.g2
-			.driver
-			.as_ref()
-			.is_some_and(|d| !desktop_levels_only(app, d));
-		if reset_queue
-			&& let Some(d) = &mut app.g2.driver
-		{
-			d.last_queue = None;
+		if let Some(mut d) = app.g2.take() {
+			if !desktop_levels_only(app, &d) { d.last_queue = None; }
+			app.g2.put(d);
 		}
 		update(app, None);
 	});
@@ -182,8 +216,9 @@ pub(super) struct Selection {
 
 #[cfg(target_os = "android")]
 pub(super) fn save_replay(app: &mut Tern) {
-	if let Some(driver) = &mut app.g2.driver {
+	if let Some(mut driver) = app.g2.take() {
 		let status = driver.capture_replay(replay::record::Request::default());
+		app.g2.put(driver);
 		stencil_kit::toast(&mut app.ui, "G2 Replay", &status);
 	}
 }
@@ -207,14 +242,24 @@ pub(super) fn sync_voice(app: &mut Tern, live: bool) {
 }
 
 #[cfg(target_os = "android")]
+pub(super) fn device_audio_busy(app: &mut Tern) -> bool {
+	let Some(driver) = app.g2.take() else { return true };
+	let busy = driver.phone.audio_busy();
+	app.g2.put(driver);
+	busy
+}
+
+#[cfg(target_os = "android")]
 pub(super) fn late_reply(app: &mut Tern, result: &str) {
 	if app.session.settings.carly.g2_lens
-		&& let Some(driver) = &mut app.g2.driver
-		&& driver.started.is_none()
+		&& let Some(mut driver) = app.g2.take()
 	{
-		driver.reading = Some(Reading::new(result));
-		driver.reply = result.to_owned();
-		driver.notice = "Carly · ответ после звонка".into();
+		if driver.started.is_none() {
+			driver.reading = Some(Reading::new(result));
+			driver.reply = result.to_owned();
+			driver.notice = "Carly · ответ после звонка".into();
+		}
+		app.g2.put(driver);
 	}
 }
 
@@ -222,19 +267,22 @@ pub(super) fn late_reply(app: &mut Tern, result: &str) {
 pub(super) fn draft_ready(app: &mut Tern, capture: u64) {
 	if let Some((id, target, _)) = super::phone_voice::lens_status(app)
 		&& id == capture
-		&& let Some(driver) = &mut app.g2.driver
+		&& let Some(mut driver) = app.g2.take()
 	{
 		driver.phone.draft(id, target);
+		app.g2.put(driver);
 	}
 }
 
 #[cfg(target_os = "android")]
 pub(super) fn on_reply_stt(app: &mut Tern, result: Result<String, String>) {
-	let Some(mut driver) = app.g2.driver.take() else {
+	let Some(mut driver) = app.g2.take() else {
+		// Local dispatch failures can complete during advance_phone.
+		app.g2.early_stt = Some(result);
 		return;
 	};
 	driver.on_tg_reply_stt(app, result);
-	app.g2.driver = Some(driver);
+	app.g2.put(driver);
 	update(app, None);
 }
 
@@ -244,36 +292,28 @@ pub(super) fn on_reply_stt(_app: &mut Tern, _result: Result<String, String>) {}
 
 #[cfg(target_os = "android")]
 fn phone_tick(app: &mut Tern) {
-	let Some(mut driver) = app.g2.driver.take() else {
+	let Some(mut driver) = app.g2.take() else {
 		return;
 	};
 	let need_full = driver.started.is_none() || driver.pump_voice_fast(app);
-	app.g2.driver = Some(driver);
+	app.g2.put(driver);
 	if need_full {
 		update(app, None);
 	}
 }
 
-#[cfg(target_os = "android")]
-pub(super) fn phone_poll(app: &mut Tern) {
-	if app
-		.g2
-		.driver
-		.as_ref()
-		.is_some_and(|d| d.phone.due(app, d.started.is_some()))
-	{
-		phone_tick(app);
-	}
-}
-
 fn update(app: &mut Tern, action: Option<(Selection, Action)>) {
-	let Some(mut driver) = app.g2.driver.take() else {
+	let Some(mut driver) = app.g2.take() else {
 		return;
 	};
 	let before = driver.started;
 	driver.connect(app);
 	#[cfg(target_os = "android")]
 	driver.advance_phone(app);
+	#[cfg(target_os = "android")]
+	if let Some(result) = app.g2.early_stt.take() {
+		driver.on_tg_reply_stt(app, result);
+	}
 	#[cfg(desktop)]
 	driver.advance_desktop(app);
 	if let Some((seen, action)) = action
@@ -300,7 +340,7 @@ fn update(app: &mut Tern, action: Option<(Selection, Action)>) {
 	if app.ui.state::<Selection>(app.ui.body()) != Some(&selection) {
 		app.ui.set_state(app.ui.body(), selection);
 	}
-	app.g2.driver = Some(driver);
+	app.g2.put(driver);
 	if app.g2.model != next {
 		app.g2.model = next;
 		g2_ui::sync(app);
@@ -501,6 +541,15 @@ impl Driver {
 	}
 
 	fn results(&mut self, app: &Tern) {
+		#[cfg(target_os = "android")]
+		while let Some((command, outcome)) = self.queue.take_command_result() {
+			let status = match outcome {
+				Some(true) => bridge::LedgerStatus::Applied,
+				Some(false) => bridge::LedgerStatus::Rejected,
+				None => bridge::LedgerStatus::Unknown,
+			};
+			self.phone.complete(&command, status);
+		}
 		while let Some(result) = self.queue.take_receipt() {
 			if self.started.is_some() {
 				self.reply = result;
