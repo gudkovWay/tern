@@ -519,6 +519,29 @@ fn collect_hud_with_limits(
 			if origin == PaneOrigin::AgentSpawned {
 				continue;
 			}
+			if let Some(row) = &pane.agent.snapshot {
+				match row.harness.as_str() {
+					"OMP" => omp_count += 1,
+					"AGY" => agy_count += 1,
+					_ => {},
+				}
+				let (rank, badge) = match row.status.as_str() {
+					"waiting" => (0, "ЖДЁТ"),
+					"blocked" => (1, "БЛОК"),
+					"working" => (2, "РАБОТА"),
+					_ => continue,
+				};
+				let title = clamp(&strip_tofu(&row.title), 22);
+				ranked_sessions.push((rank, row.state_since, HudSession {
+					id: format!("{id}:{}", row.instance),
+					harness: row.harness.clone(), name: title.clone(), title,
+					status: row.status.clone(), state: badge.into(), activity: row.activity.clone(),
+					turn_started_at: row.turn_started_at, state_since: row.state_since,
+					origin: row.origin.clone(), urgent: rank <= 1,
+				}, None));
+				continue;
+			}
+			// Standalone terminals and older hosts have no session snapshot.
 			let kind = classify_agent_pane(pane);
 			match kind {
 				Some(AgentKind::Omp) => omp_count += 1,

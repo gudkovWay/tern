@@ -3368,6 +3368,7 @@ impl Session {
 		self.attached.resyncs.retain(|id| host_of(*id) != host);
 		for pane in self.panes.iter_mut().filter(|p| host_of(p.id) == host) {
 			pane.cancel_restart();
+			pane.agent.snapshot = None;
 			// Its sleep went with the daemon that kept it; a reattach says
 			// again whether it sleeps.
 			if std::mem::take(&mut pane.hibernated) {
@@ -3471,6 +3472,7 @@ impl Session {
 				.with(Events::LAYOUT_CHANGED)
 				.with(Events::CWD_CHANGED),
 		);
+		client.follow_sessions();
 		let me = client.conn_id();
 		let listed = self.inspect_later(host, client);
 		self.attached.presence.insert(host, Presence {
@@ -3562,6 +3564,17 @@ impl Session {
 		};
 		let events = p.feed.as_ref().map_or_default(EventFeed::drain);
 		let mut changed = self.hear_events(host, events);
+		if let Some(rows) = self.host(host).and_then(|h| h.link.client()).and_then(Client::take_sessions) {
+			let mut rows: std::collections::HashMap<_, _> = rows.into_iter()
+				.map(|snapshot| (tagged(host, snapshot.pane), snapshot)).collect();
+			for pane in self.panes.iter_mut().filter(|pane| host_of(pane.id) == host) {
+				let next = rows.remove(&pane.id).filter(|row| row.instance == pane.instance);
+				if pane.agent.snapshot != next {
+					pane.agent.snapshot = next;
+					changed = true;
+				}
+			}
+		}
 		let Some(p) = self.attached.presence.get_mut(&host) else {
 			return changed;
 		};

@@ -2696,6 +2696,19 @@ impl Client {
 		EventFeed(rx)
 	}
 
+	pub(crate) fn follow_sessions(&self) {
+		if self.shared.level() < wire::ATTENTION_LEVEL { return; }
+		let mut state = self.shared.session.lock();
+		if state.follow_sessions { return; }
+		state.follow_sessions = true;
+		drop(state);
+		self.shared.send(&Request::Attention { on: true });
+	}
+
+	pub(crate) fn take_sessions(&self) -> Option<Vec<wire::SessionSnapshot>> {
+		self.shared.session.lock().sessions.take()
+	}
+
 	/// Follows what the daemon's panes ask of their user
 	/// ([`Request::Attention`]): how they stand now, then each change,
 	/// arrive on the feed (replacing an earlier one), which ends the

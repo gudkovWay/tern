@@ -155,6 +155,13 @@ fn in_local_peer_registry(_pane_id: u64) -> bool {
 /// Unified `PaneOrigin` classification used across `notices.rs`, `push.rs`,
 /// `g2_queue.rs`, and `g2_dashboard.rs`.
 pub(crate) fn pane_origin(pane: &Pane) -> PaneOrigin {
+	if let Some(snapshot) = &pane.agent.snapshot {
+		return match snapshot.origin.as_str() {
+			"owner" => PaneOrigin::Owner,
+			"agent_spawned" => PaneOrigin::AgentSpawned,
+			_ => PaneOrigin::Unknown,
+		};
+	}
 	if pane
 		.commands
 		.running

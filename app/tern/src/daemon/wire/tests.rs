@@ -620,6 +620,12 @@ fn every_message_round_trips_through_a_frame() {
 					shown:    false,
 				},
 			],
+			session_protocol: 1,
+			sessions: vec![SessionSnapshot {
+				pane: 2, instance: 3, revision: 4, decision: Some(5),
+				harness: "OMP".into(), status: "waiting".into(), origin: "owner".into(),
+				..Default::default()
+			}],
 			running:  3,
 			working:  1,
 			waiting:  u32::MAX,

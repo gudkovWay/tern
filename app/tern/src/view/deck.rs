@@ -108,6 +108,14 @@ impl Mark {
 	}
 
 	fn reported(p: &Pane) -> Option<Self> {
+		if let Some(snapshot) = &p.agent.snapshot && !p.hibernated {
+			match snapshot.status.as_str() {
+				"working" => return Some(Self::Working),
+				"waiting" | "blocked" => return Some(if p.state() == Some(State::Error) { Self::Failed } else { Self::Waiting }),
+				"idle" if !matches!(p.state(), Some(State::Done | State::Error)) => return None,
+				_ => {},
+			}
+		}
 		let current = p.statuses().is_some_and(Records::reported);
 		match p.state() {
 			Some(State::Blocked) => Some(Self::Waiting),

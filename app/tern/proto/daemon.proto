@@ -1160,6 +1160,21 @@ message Approval {
   bool scopes = 3;
 }
 
+// Host-owned agent facts. No prompt bodies, credentials or terminal text.
+message SessionSnapshot {
+  uint64 pane = 1;
+  uint64 instance = 2;
+  uint64 revision = 3;
+  string harness = 4;
+  string origin = 5;
+  string status = 6;
+  uint64 state_since = 7;
+  uint64 turn_started_at = 8;
+  string title = 9;
+  string activity = 10;
+  optional uint64 decision = 11;
+}
+
 // One pane in a `Reply.Attention`.
 message PaneSummary {
   uint64 pane = 1;
@@ -1450,6 +1465,9 @@ message Reply {
     // update is installed, which `Request.Restart` has it become (level
     // 49).
     bool outdated = 8;
+    // Zero means no authoritative feed, not an empty set of agents.
+    uint32 session_protocol = 9;
+    repeated SessionSnapshot sessions = 10;
   }
   // The answer to `Request.PushGrant` `id` (level 50): the daemon keeps
   // the grant, or `error` says why not.

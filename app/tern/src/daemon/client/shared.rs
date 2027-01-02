@@ -357,6 +357,9 @@ pub(super) struct SessionState {
 	/// Where the panes' attention summaries go while they are followed
 	/// ([`Client::attend`]).
 	pub(super) attention: Option<Sender<Summary>>,
+	/// Coalescing consumer independent of the transient host-window picker.
+	pub(super) follow_sessions: bool,
+	pub(super) sessions: Option<Vec<wire::SessionSnapshot>>,
 	/// Where file hub replies and link news go (`crate::files::client`).
 	pub(super) files:     Option<crate::files::client::LinkSink>,
 	/// Where canvas hub replies and link news go (`crate::canvas::client`).
@@ -1203,8 +1206,20 @@ impl Shared {
 				}
 				self.notify(Capability::Open);
 			},
-			Reply::Attention(summary) => {
-				let feed = self.session.lock().attention.clone();
+			Reply::Attention(mut summary) => {
+				let (feed, following) = {
+					let mut state = self.session.lock();
+					let following = state.follow_sessions;
+					if following {
+						state.sessions = Some(if summary.session_protocol == 1 {
+							if state.attention.is_some() { summary.sessions.clone() } else { std::mem::take(&mut summary.sessions) }
+						} else {
+							Vec::new()
+						});
+					}
+					(state.attention.clone(), following)
+				};
+				if following { self.notify(Capability::Session); }
 				// Nobody reads the feed any more: stop the daemon sending it
 				// (unless a newer feed took its place meanwhile).
 				if let Some(tx) = feed
@@ -1218,8 +1233,9 @@ impl Shared {
 					if ours {
 						session.attention = None;
 					}
+					let stop = ours && !session.follow_sessions;
 					drop(session);
-					if ours {
+					if stop {
 						self.send(&Request::Attention { on: false });
 					}
 				} else {
@@ -1482,8 +1498,9 @@ impl Shared {
 	#[cfg(native)]
 	pub(in crate::daemon) fn reconnected(&self) {
 		let (events, attending) = {
-			let session = self.session.lock();
-			(session.feed.as_ref().map(|(events, _)| *events), session.attention.is_some())
+			let mut session = self.session.lock();
+			if session.follow_sessions { session.sessions = Some(Vec::new()); }
+			(session.feed.as_ref().map(|(events, _)| *events), session.attention.is_some() || session.follow_sessions)
 		};
 		if let Some(events) = events {
 			self.send(&Request::Subscribe { events });

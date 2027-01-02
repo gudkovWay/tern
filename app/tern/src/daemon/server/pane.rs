@@ -57,6 +57,26 @@ fn has_explicit_peer_marker(text: &str) -> bool {
 		|| text.contains("TERN_PANE_ORIGIN=agent_spawned")
 }
 
+/// Read the registry once per feed sample, not once per agent. Parse exact
+/// identifiers: a record for block 123 must never classify block 12.
+pub(super) fn peer_blocks() -> std::collections::HashSet<u64> {
+	let mut blocks = std::collections::HashSet::new();
+	let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return blocks };
+	let Ok(entries) = std::fs::read_dir(Path::new(&dir).join("omp-agy-peer")) else { return blocks };
+	for entry in entries.flatten() {
+		if !entry.file_type().is_ok_and(|ty| ty.is_file()) { continue; }
+		let Ok(raw) = std::fs::read(entry.path()) else { continue };
+		let Ok(record) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
+		if let Some(id) = record["block"].as_u64().or_else(|| record["block"].as_str()?.parse().ok()) {
+			blocks.insert(id);
+		}
+		if let Some(id) = record["ref"].as_str().and_then(|s| s.split_once('-')?.0.parse().ok()) {
+			blocks.insert(id);
+		}
+	}
+	blocks
+}
+
 /// One pane's program.
 pub(super) struct Pane {
 	/// The program and its authoritative screen.
@@ -267,6 +287,11 @@ impl Pane {
 	/// registry compatibility while deliberately NOT treating `--session-id` as a peer marker
 	/// (manual owner sessions frequently pass `--session-id`).
 	pub(super) fn origin(&self, pane_id: u64) -> PaneOrigin {
+		self.origin_with_peers(pane_id, &peer_blocks())
+	}
+
+	pub(super) fn origin_with_peers(&self, pane_id: u64, peers: &std::collections::HashSet<u64>) -> PaneOrigin {
+		if peers.contains(&pane_id) { return PaneOrigin::AgentSpawned; }
 		if self.args.iter().any(|a| has_explicit_peer_marker(a)) {
 			return PaneOrigin::AgentSpawned;
 		}
@@ -284,25 +309,6 @@ impl Pane {
 			let env_str = String::from_utf8_lossy(&env);
 			if has_explicit_peer_marker(&env_str) {
 				return PaneOrigin::AgentSpawned;
-			}
-		}
-		if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-			let peer_dir = Path::new(&runtime_dir).join("omp-agy-peer");
-			if let Ok(entries) = std::fs::read_dir(peer_dir) {
-				let needle_block = format!("\"block\":{pane_id}");
-				let needle_block_sp = format!("\"block\": {pane_id}");
-				let needle_ref = format!("\"ref\":\"{pane_id}-");
-				for entry in entries.flatten() {
-					let path = entry.path();
-					if path.is_file()
-						&& let Ok(raw) = std::fs::read_to_string(&path)
-						&& (raw.contains(&needle_block)
-							|| raw.contains(&needle_block_sp)
-							|| raw.contains(&needle_ref))
-					{
-						return PaneOrigin::AgentSpawned;
-					}
-				}
 			}
 		}
 		if !self.identity.hops.is_empty() {

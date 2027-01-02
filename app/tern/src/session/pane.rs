@@ -666,6 +666,7 @@ impl Pane {
 		self.hibernate_meta = None;
 		self.commands.handles.command_started();
 		self.agent.listed_omp_session = None;
+		self.agent.snapshot = None;
 		self.cold_search = None;
 		self.pending_chunks.clear();
 		self.can_sleep = false;
@@ -992,6 +993,8 @@ pub struct AgentOrigin {
 
 /// A pane's agent: what an agent block runs and the prompt handed to it.
 pub struct AgentTurn {
+	/// The current host's authoritative agent state, absent on standalone/older hosts.
+	pub snapshot: Option<crate::daemon::wire::SessionSnapshot>,
 	/// What an agent block runs through the login shell; `None` for a
 	/// shell block.
 	pub command:            Option<String>,
@@ -1136,6 +1139,7 @@ impl Pane {
 		Self {
 			id,
 			agent: AgentTurn {
+				snapshot: None,
 				command,
 				pending: false,
 				prompt: None,

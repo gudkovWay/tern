@@ -666,6 +666,8 @@ impl From<&Summary> for reply::Attention {
 				.map(pb::ClientSummary::from)
 				.collect(),
 			outdated: summary.outdated,
+			session_protocol: summary.session_protocol,
+			sessions: summary.sessions.clone(),
 		}
 	}
 }
@@ -691,6 +693,8 @@ impl TryFrom<reply::Attention> for Summary {
 				.map(ClientSummary::try_from)
 				.collect::<Result<_, _>>()?,
 			outdated: pb.outdated,
+			session_protocol: pb.session_protocol,
+			sessions: pb.sessions,
 		})
 	}
 }

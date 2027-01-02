@@ -70,7 +70,7 @@ pub(crate) const COMMANDS: [&str; 32] = [
 /// flag they name).
 pub(crate) const SYNTAX: [(&str, &str); 51] = [
 	("ls", "tern ls [--json]                          "),
-	("inspect", "tern inspect [--json]                     "),
+	("inspect", "tern inspect [--json] | tern inspect sessions --json"),
 	("new", "tern new session NAME [LAUNCH]            "),
 	("new", "tern new tab [SESSION] [LAUNCH]           "),
 	("split", "tern split BLOCK right|down [LAUNCH]      "),
@@ -548,6 +548,14 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			} else {
 				out(&tree_text(&tree, false));
 			}
+			Ok(ExitCode::SUCCESS)
+		},
+		("inspect", ["sessions"]) if json => {
+			args.allow(&[])?;
+			let socket = script::socket().ok_or_else(|| io::Error::other("session daemon unavailable"))?;
+			let (client, _) = Client::connect_as(&socket, ClientKind::Cli, "")?;
+			let summary = client.attend().and_then(|feed| feed.recv_timeout(SUMMARY_WAIT));
+			print_json(&widget_sessions(summary)?)?;
 			Ok(ExitCode::SUCCESS)
 		},
 		("inspect", []) => {
@@ -1591,6 +1599,40 @@ fn record(args: &Args, dir: Option<&Path>, stop: bool) -> Result<ExitCode, Fail>
 /// keeps.
 const SUMMARY_WAIT: Duration = Duration::from_secs(10);
 
+/// The widget is a read-only projection. Never turn an old daemon or a lost
+/// subscription into an authoritative empty snapshot.
+fn widget_sessions(summary: Option<wire::Summary>) -> io::Result<serde_json::Value> {
+	let summary = summary.filter(|s| s.session_protocol == 1)
+		.ok_or_else(|| io::Error::other("session snapshot unavailable or incompatible"))?;
+	let mut omp = 0;
+	let mut agy = 0;
+	let mut rows = Vec::new();
+	for row in summary.sessions {
+		if row.origin == "agent_spawned" { continue; }
+		match row.harness.as_str() {
+			"OMP" => omp += 1,
+			"AGY" => agy += 1,
+			_ => continue,
+		}
+		let rank = match row.status.as_str() {
+			"idle" => continue,
+			"waiting" => 0,
+			"blocked" => 1,
+			"working" => 2,
+			_ => return Err(io::Error::other("unknown agent status")),
+		};
+		rows.push((rank, row.state_since, row.pane, serde_json::json!({
+			"id": format!("{}:{}", row.pane, row.instance),
+			"harness": row.harness, "origin": row.origin, "title": row.title,
+			"activity": row.activity, "status": row.status, "state": row.status,
+			"turnStartedAt": row.turn_started_at, "stateSince": row.state_since,
+		})));
+	}
+	rows.sort_by_key(|r| (r.0, r.1, r.2));
+	let sessions: Vec<_> = rows.into_iter().map(|r| r.3).collect();
+	Ok(serde_json::json!({"version":1,"omp_count":omp,"agy_count":agy,"sessions":sessions}))
+}
+
 /// `tern reopen [KEY]...`: has a window on this machine open the windows
 /// of keys `keys` again, in place, their sessions as the daemon keeps them
 /// while no window shows them (every window kept so when `keys` names
@@ -2129,6 +2171,27 @@ fn process_text(process: &ProcessInfo) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn widget_sessions_distinguishes_unavailable_idle_and_private_peers() {
+		assert!(widget_sessions(None).is_err());
+		assert!(widget_sessions(Some(wire::Summary::default())).is_err());
+		let mut summary = wire::Summary { session_protocol: 1, ..Default::default() };
+		let row = |pane, status: &str, origin: &str| wire::SessionSnapshot {
+			pane, instance: 3, harness: "OMP".into(), status: status.into(), origin: origin.into(),
+			..Default::default()
+		};
+		summary.sessions.push(row(1, "idle", "owner"));
+		summary.sessions.push(row(2, "waiting", "agent_spawned"));
+		let idle = widget_sessions(Some(summary.clone())).unwrap();
+		assert_eq!(idle["omp_count"], 1);
+		assert_eq!(idle["sessions"], serde_json::json!([]));
+		summary.sessions.push(row(3, "working", "owner"));
+		summary.sessions.push(row(4, "waiting", "owner"));
+		let active = widget_sessions(Some(summary)).unwrap();
+		assert_eq!(active["sessions"][0]["id"], "4:3");
+		assert_eq!(active["sessions"][1]["id"], "3:3");
+	}
 
 	/// `words` as owned strings.
 	fn strings(words: &[&str]) -> Vec<String> {

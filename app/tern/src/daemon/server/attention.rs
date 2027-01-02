@@ -101,6 +101,8 @@ pub(super) struct Attention {
 	/// machine slept.
 	#[cfg(hosts)]
 	began:              SystemTime,
+	#[cfg(hosts)]
+	turn:               Option<SystemTime>,
 }
 
 /// The most state changes of a pane kept for the push policy's next look
@@ -129,6 +131,8 @@ impl Attention {
 			receipt:                None,
 			#[cfg(hosts)]
 			began:                  SystemTime::now(),
+			#[cfg(hosts)]
+			turn:                   None,
 		}
 	}
 
@@ -281,6 +285,11 @@ impl Attention {
 			self.spent = false;
 			self.question += 1;
 			self.began = SystemTime::now();
+			if matches!(state, AttentionState::Working | AttentionState::Waiting) {
+				self.turn.get_or_insert(self.began);
+			} else {
+				self.turn = None;
+			}
 		}
 		#[cfg(not(hosts))]
 		let _ = message;
@@ -311,6 +320,35 @@ impl Pane {
 		} else {
 			title.to_owned()
 		}
+	}
+
+	#[cfg(hosts)]
+	fn session_snapshot(&self, pane: u64, peers: &std::collections::HashSet<u64>) -> Option<super::wire::SessionSnapshot> {
+		if self.shadow.is_some() || self.exited.is_some() || self.is_hibernated() || self.is_waking() {
+			return None;
+		}
+		let harness = self.detect_agent_kind()?.to_ascii_uppercase();
+		let a = &self.attention;
+		let decision = (a.state == AttentionState::Waiting && !a.spent && a.prompt.is_some())
+			.then_some(a.question);
+		let (status, activity) = match a.state {
+			AttentionState::Waiting if !a.spent && (decision.is_some() || a.noticed ||
+				self.term.screen().status().current().is_some_and(|r| matches!(r.blocker,
+					Some(stencil_term::status::Blocker::Permission | stencil_term::status::Blocker::Question)))) =>
+				("waiting", "Ждёт ответа"),
+			AttentionState::Waiting if !a.spent => ("blocked", "Блокировка"),
+			AttentionState::Failed => ("blocked", "Ошибка"),
+			AttentionState::Working => ("working", "Выполняет задачу"),
+			_ => ("idle", ""),
+		};
+		let millis = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+		Some(super::wire::SessionSnapshot {
+			pane, instance: self.instance, revision: a.question, decision,
+			origin: self.origin_with_peers(pane, peers).as_str().into(), harness, status: status.into(),
+			title: self.label().chars().filter(|c| !c.is_control()).take(44).collect(),
+			activity: activity.into(), state_since: millis(a.began),
+			turn_started_at: millis(a.turn.unwrap_or(a.began)),
+		})
 	}
 
 	/// What a [`Summary`] tells of it as pane `pane`, `shown` or not, its
@@ -460,7 +498,14 @@ impl Daemon {
 			})
 			.collect();
 		clients.sort_unstable_by_key(|c| c.conn);
+		#[cfg(hosts)]
+		let peers = super::pane::peer_blocks();
 		Summary {
+			session_protocol: if cfg!(hosts) { 1 } else { 0 },
+			#[cfg(hosts)]
+			sessions: self.panes.iter().filter_map(|(&id, pane)| pane.session_snapshot(id, &peers)).collect(),
+			#[cfg(not(hosts))]
+			sessions: Vec::new(),
 			running: count(running),
 			working: in_state(AttentionState::Working),
 			waiting: in_state(AttentionState::Waiting),

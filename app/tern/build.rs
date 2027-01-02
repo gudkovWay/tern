@@ -92,6 +92,7 @@ fn protocol() {
 	let descriptors = protox::compile(PROTOS, ["proto"])
 		.unwrap_or_else(|error| panic!("the daemon protocol schema does not compile:\n{error:?}"));
 	prost_build::Config::new()
+		.message_attribute(".tern.daemon.SessionSnapshot", "#[derive(serde::Serialize)] #[serde(rename_all = \"camelCase\")]")
 		.bytes(["."])
 		.btree_map(["."])
 		.compile_fds(descriptors)

@@ -5486,6 +5486,9 @@ fn a_panes_status_reports_say_how_it_stands_and_what_it_waits_with() {
 	let working = told_once(&mut daemon, &rx, &mut at);
 	assert_eq!(stands(&working, 7), (AttentionState::Working, ""));
 	assert_eq!((working.working, working.waiting), (1, 0));
+	assert_eq!(working.session_protocol, 1);
+	assert_eq!(working.sessions[0].status, "working");
+	assert_eq!(working.sessions[0].harness, "OMP");
 
 	let blocked = b"\x1b]7501;state=blocked:kind=permission:app=omp:msg=QWxsb3cgZWRpdD8=\x07";
 	written(&mut daemon, 7, blocked);
@@ -5493,6 +5496,10 @@ fn a_panes_status_reports_say_how_it_stands_and_what_it_waits_with() {
 	assert_eq!(stands(&waiting, 7), (AttentionState::Waiting, "Allow edit?"));
 	assert_eq!((waiting.working, waiting.waiting), (0, 1));
 	assert_eq!(waiting.panes[0].approval, None, "it shows no approval to answer");
+	assert_eq!(waiting.sessions[0].status, "waiting");
+	assert_eq!(waiting.sessions[0].turn_started_at, working.sessions[0].turn_started_at);
+	assert!(waiting.sessions[0].revision > working.sessions[0].revision);
+	assert!(waiting.sessions[0].decision.is_none());
 	// It has waited since it blocked, whatever it wrote after.
 	written(&mut daemon, 7, b"still here");
 	at += Duration::from_secs(60);
@@ -5573,6 +5580,8 @@ fn only_a_follower_hears_how_the_panes_stand_as_it_asks_and_after_each_change() 
 		label: None,
 	};
 	let expected = wire::Summary {
+		session_protocol: 1,
+		sessions: Vec::new(),
 		panes:    vec![pane(7, "", false), pane(9, "2", false)],
 		running:  2,
 		working:  0,

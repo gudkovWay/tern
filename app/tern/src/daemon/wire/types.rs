@@ -673,11 +673,17 @@ pub struct TmuxOverlay {
 	pub active: bool,
 }
 
+pub use crate::pb::daemon::SessionSnapshot;
+
 /// What a daemon's panes ask of their user and who looks at them
 /// ([`Reply::Attention`]): what a tray icon or a phone's notifications
 /// show without a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+	/// Zero for a daemon predating agent snapshots.
+	pub session_protocol: u32,
+	/// Latest whole projection, including idle agents for accurate counts.
+	pub sessions: Vec<SessionSnapshot>,
 	/// Every pane of every window key, by id (tmux mirrors aside).
 	pub panes:    Vec<PaneSummary>,
 	/// How many panes' programs still run.
