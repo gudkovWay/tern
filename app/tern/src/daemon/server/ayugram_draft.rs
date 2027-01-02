@@ -213,7 +213,9 @@ fn match_chat(result: &Value, query: &str) -> Option<(String, String)> {
 		.or_else(|| result.get("items").and_then(Value::as_array))
 		.or_else(|| result.as_array())?;
 
-	let mut candidates: Vec<(String, String, String)> = Vec::new();
+	let mut candidate = None;
+	let lower = query.trim().to_lowercase();
+	if lower.is_empty() { return None; }
 	for item in items {
 		let id = item
 			.get("chatId")
@@ -241,42 +243,24 @@ fn match_chat(result: &Value, query: &str) -> Option<(String, String)> {
 			.trim()
 			.trim_start_matches('@')
 			.to_owned();
-		candidates.push((id, title, username));
+		if title.to_lowercase() == lower
+			|| (!username.is_empty() && username.to_lowercase() == lower.trim_start_matches('@'))
+		{
+			if candidate.is_some() { return None; }
+			candidate = Some((id, if title.is_empty() { query.to_owned() } else { title }));
+		}
 	}
-	if candidates.is_empty() {
-		return None;
-	}
+	candidate
+}
 
-	let q_lower = query.trim().to_lowercase();
-	let q_user = q_lower.trim_start_matches('@');
-
-	// 1. Exact case-insensitive title or username match.
-	if let Some((id, title, _)) = candidates.iter().find(|(_, title, user)| {
-		title.to_lowercase() == q_lower
-			|| (!user.is_empty() && user.to_lowercase() == q_user)
-	}) {
-		return Some((id.clone(), if title.is_empty() { query.to_owned() } else { title.clone() }));
-	}
-	// 2. Single result returned by AyuGram search.
-	if candidates.len() == 1 {
-		let (id, title, _) = &candidates[0];
-		return Some((id.clone(), if title.is_empty() { query.to_owned() } else { title.clone() }));
-	}
-	// 3. Prefix match on title.
-	if let Some((id, title, _)) = candidates
-		.iter()
-		.find(|(_, title, _)| title.to_lowercase().starts_with(&q_lower))
-	{
-		return Some((id.clone(), title.clone()));
-	}
-	// 4. Substring match on title.
-	if let Some((id, title, _)) = candidates
-		.iter()
-		.find(|(_, title, _)| title.to_lowercase().contains(&q_lower))
-	{
-		return Some((id.clone(), title.clone()));
-	}
-	None
+#[cfg(all(test, unix))]
+#[test]
+fn cloud_draft_requires_one_exact_target() {
+	let chats = json!([{"id": 1, "title": "Owner"}, {"id": 2, "title": "Owner"}]);
+	assert_eq!(match_chat(&chats, "Owner"), None);
+	let chat = json!([{"id": 3, "title": "Owner team"}]);
+	assert_eq!(match_chat(&chat, "Owner"), None);
+	assert_eq!(match_chat(&chat, "owner TEAM").unwrap().0, "3");
 }
 
 #[cfg(all(test, unix))]
