@@ -17,6 +17,7 @@ mod dock_ask;
 mod draft;
 mod files_width;
 mod focus_follows_mouse;
+mod learn;
 mod mission_blocks;
 mod monochrome;
 mod open_no_focus;

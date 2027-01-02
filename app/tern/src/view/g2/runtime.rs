@@ -429,6 +429,8 @@ pub(super) fn resolve(
 	let stale = LedgerStatus::Stale;
 	if input.gesture != "hold_end" {
 		let expected_view = match frame.mode.as_str() {
+			"learn" => HudView::Learn,
+			"dashboard" if frame.screen == "learn" => HudView::Learn,
 			"telegram" => HudView::Telegram,
 			"queue" => HudView::Queue,
 			"call" => HudView::Call,
@@ -437,6 +439,9 @@ pub(super) fn resolve(
 			_ => return Err(stale),
 		};
 		if hud.view != expected_view { return Err(stale); }
+		if expected_view == HudView::Learn {
+			return resolve_learn(hud, input, frame);
+		}
 		if frame.screen == "dictation" && !(frame.mode == "telegram"
 			&& matches!(input.gesture.as_str(), "back" | "double")
 			&& hud.tg_reply.as_ref().is_some_and(|reply| frame.focus_id == format!("dictation:{}", reply.notice_id))) {
@@ -444,6 +449,10 @@ pub(super) fn resolve(
 		}
 	}
 	let mut target = input.target_id.as_deref();
+	// A stale Learn gesture MUST NEVER resolve against agent Queue/Call/Telegram!
+	if target.is_some_and(|t| t.starts_with("learn:")) {
+		return Err(stale);
+	}
 	let index = input.list_index.or(input.index);
 	if input.gesture == "select" {
 		if index.is_none() {
@@ -497,6 +506,107 @@ pub(super) fn resolve(
 		input.list_index, input.hold_id.as_deref(), frame.sessions.len(), ctx);
 	debug_assert!(!matches!(cmd, HudCmd::QueueConfirm | HudCmd::TgReplySend { .. }));
 	Ok(cmd)
+}
+
+/// Strictly generation-fenced gesture resolver for `HudView::Learn`.
+///
+/// Enforces exact `(revision, interaction_epoch, focus_id | target_id)` equality
+/// against BOTH the offered `Frame` and the live `hud.learn` session so stale
+/// taps or duplicate commands can never grade the next card or confirm an agent
+/// approval.
+fn resolve_learn(
+	hud: &mut Hud,
+	input: &GestureInput,
+	frame: &Frame,
+) -> Result<HudCmd, LedgerStatus> {
+	let stale = LedgerStatus::Stale;
+	if input.revision != frame.revision
+		|| input.interaction_epoch != Some(frame.interaction_epoch)
+	{
+		return Err(stale);
+	}
+	let target = input.target_id.as_deref();
+	let index = input.list_index.or(input.index);
+
+	match input.gesture.as_str() {
+		"select" => {
+			if frame.list_items.is_empty() {
+				// Phase 1 (Prompt) or Phase 2 (Reveal): 1× tap must match exact `focusId`.
+				if index.is_some()
+					|| target != Some(frame.focus_id.as_str())
+					|| hud.learn.matches_advance_target(&frame.focus_id).is_none()
+				{
+					return Err(stale);
+				}
+				Ok(HudCmd::LearnAdvance { target_id: frame.focus_id.clone() })
+			} else {
+				// Phase 3 (Grade): 1× tap must match offered list item AND live `(node, cue, rating, rev)`.
+				let matched_target = if let Some(i) = index {
+					let offered = frame.list_items.get(i).ok_or(stale)?;
+					if target.is_none() || offered.target_id.as_deref() != target {
+						return Err(stale);
+					}
+					target.ok_or(stale)?
+				} else {
+					let t = target.ok_or(stale)?;
+					if !frame
+						.list_items
+						.iter()
+						.any(|row| row.target_id.as_deref() == Some(t))
+					{
+						return Err(stale);
+					}
+					t
+				};
+				if hud.learn.parse_grade_target(matched_target).is_none() {
+					return Err(stale);
+				}
+				Ok(HudCmd::LearnGrade { target_id: matched_target.to_owned() })
+			}
+		},
+		"back" | "double" => {
+			hud.view = HudView::Dashboard;
+			Ok(HudCmd::None)
+		},
+		"up" | "down" => {
+			hud.learn.step(input.gesture == "down");
+			Ok(HudCmd::None)
+		},
+		"menu" => {
+			if !frame.menu_items.iter().any(|m| Some(m.id) == input.menu_item_id) {
+				return Err(stale);
+			}
+			let cmd = hud.on_gesture_v2(
+				"menu",
+				&input.source,
+				input.index,
+				input.menu_item_id,
+				target,
+				input.list_index,
+				input.hold_id.as_deref(),
+				frame.sessions.len(),
+				GestureCtx {
+					live:         false,
+					muted:        false,
+					speaking:     false,
+					waiting:      0,
+					list:         false,
+					review:       false,
+					reading:      false,
+					limits_pages: 1,
+					now_ms:       0,
+				},
+			);
+			Ok(cmd)
+		},
+		"hold_start" => {
+			if target != Some(frame.focus_id.as_str()) {
+				return Err(stale);
+			}
+			Ok(HudCmd::None)
+		},
+		_ => Err(stale),
+	}
 }
 
 #[cfg(test)]

@@ -87,15 +87,18 @@ pub(super) mod hud {
 	use std::collections::VecDeque;
 
 	use super::{Model, wrap_lines};
-	use crate::view::{
-		g2::{
-			audio::TelegramNotice,
-			bridge::{
-				FocusCard, HudData, HudSession, HudThread, HudThreadMsg, HudTree, HudTreeApp,
-				HudTreeChat, HudVoice, ListItem, MenuItem,
+	use crate::{
+		learn::g2_session::LearnHudSession,
+		view::{
+			g2::{
+				audio::TelegramNotice,
+				bridge::{
+					FocusCard, HudData, HudSession, HudThread, HudThreadMsg, HudTree, HudTreeApp,
+					HudTreeChat, HudVoice, ListItem, MenuItem,
+				},
 			},
+			g2_dashboard::{format_hhmm, relative_age, strip_tofu},
 		},
-		g2_dashboard::{format_hhmm, relative_age, strip_tofu},
 	};
 
 	const TOAST_MS: u64 = 4_500;
@@ -116,6 +119,8 @@ pub(super) mod hud {
 		if live {
 			items.push(MenuItem { id: 6, name: String::from("Микрофон") });
 			items.push(MenuItem { id: 7, name: String::from("Завершить звонок") });
+		} else {
+			items.push(MenuItem { id: 6, name: String::from("Учёба") });
 		}
 		items
 	}
@@ -128,6 +133,7 @@ pub(super) mod hud {
 		Sessions,
 		Call,
 		Telegram,
+		Learn,
 	}
 
 	impl HudView {
@@ -137,7 +143,7 @@ pub(super) mod hud {
 				Self::Queue => Self::Sessions,
 				Self::Sessions => Self::Call,
 				Self::Call => Self::Telegram,
-				Self::Telegram => Self::Dashboard,
+				Self::Telegram | Self::Learn => Self::Dashboard,
 			}
 		}
 	}
@@ -291,6 +297,9 @@ pub(super) mod hud {
 		TgReplyCancel,
 		TgReplySend { notice_id: String, chat: String, text: String },
 		TgReplyDraft { notice_id: String, chat: String, text: String },
+		LearnOpen,
+		LearnAdvance { target_id: String },
+		LearnGrade { target_id: String },
 	}
 
 	#[derive(Clone, Debug)]
@@ -335,6 +344,7 @@ pub(super) mod hud {
 		pub tg_chat_cursor:  usize,
 		pub tg_thread_page:  usize,
 		pub tg_reply:        Option<ReplySession>,
+		pub learn:           LearnHudSession,
 		tg_feedback:         Option<Feedback>,
 		tg_seeded:           bool,
 		tg_seen:             VecDeque<String>,
@@ -342,6 +352,66 @@ pub(super) mod hud {
 	}
 
 	impl Hud {
+		/// Programmatic entry into the dedicated Even G2 Learn HUD session
+		/// (strictly isolated from agent approval `Snapshot`s).
+		pub(crate) fn open_learn_session(
+			&mut self,
+			store: Option<&tern_learn::store::LearnStore>,
+			now_ms: i64,
+		) {
+			self.learn.open(store, now_ms);
+			self.view = HudView::Learn;
+		}
+
+		/// Opens the Even G2 Learn HUD session using the default `LearnStore`.
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+		pub(crate) fn open_learn_session_default(&mut self, now_ms: i64) {
+			self.open_learn_session(None, now_ms);
+		}
+
+		/// State key tuple for `Bridge` interaction-epoch invalidation on Learn frames.
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+		pub(crate) fn learn_state_key(&self) -> (u64, u8, usize, usize) {
+			self.learn.state_key()
+		}
+
+		/// Renders the active Learn card (`Prompt` / `Reveal` / `Grade` / `Done`)
+		/// into `m` and returns `(list_items, focus_id, primary_action)`.
+		pub(crate) fn render_learn(&self, m: &mut Model) -> (Vec<ListItem>, String, String) {
+			let view = self.learn.frame_view();
+			m.right_lines.clear();
+			m.sensitive = false;
+			m.title = view.title;
+			m.lines = view.lines;
+			m.footer = view.footer;
+			m.review = view.review;
+			m.list = !view.list_items.is_empty();
+			m.page = view.page;
+			m.pages = view.pages;
+			let list_items = view
+				.list_items
+				.into_iter()
+				.map(|item| ListItem {
+					id:        item.id,
+					label:     item.label,
+					sub:       None,
+					target_id: Some(item.target_id),
+					badge:     None,
+					selected:  item.selected,
+				})
+				.collect();
+			(list_items, view.focus_id, view.primary_action.to_owned())
+		}
+
+		/// Populates the structured [`HudData`] payload for `HudView::Learn`
+		/// (`kind: "learn"`, private notification fields scrubbed).
+		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+		pub(crate) fn build_learn_hud(&self, mut base: HudData) -> HudData {
+			base.scrub_private();
+			base.kind = String::from("learn");
+			base
+		}
+
 		#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 		pub(crate) fn clear_telegram(&mut self) {
 			self.tg_notices.clear();
@@ -894,7 +964,7 @@ pub(super) mod hud {
 					// delegation (never legacy view-cycling mid-PTT!). Also skip
 					// view-cycling whenever `hold_id` belongs to a G2 glasses mic PTT.
 					let is_g2_ptt = hold_id.is_some_and(|h| h.starts_with("ptt-"));
-					if self.view == HudView::Dashboard || is_g2_ptt {
+					if self.view == HudView::Dashboard || self.view == HudView::Learn || is_g2_ptt {
 						return HudCmd::None;
 					}
 					if !ctx.review {
@@ -945,7 +1015,8 @@ pub(super) mod hud {
 								self.ptt_active = false;
 								HudCmd::Mute(!ctx.muted)
 							} else {
-								HudCmd::None
+								self.view = HudView::Learn;
+								HudCmd::LearnOpen
 							}
 						},
 						Some(7) => {
@@ -1129,9 +1200,25 @@ pub(super) mod hud {
 						}
 						HudCmd::None
 					},
+					HudView::Learn => {
+						let Some(target) = target_id.filter(|s| !s.is_empty()) else {
+							return HudCmd::None;
+						};
+						if self.learn.matches_advance_target(target).is_some() {
+							HudCmd::LearnAdvance { target_id: target.to_owned() }
+						} else if self.learn.parse_grade_target(target).is_some() {
+							HudCmd::LearnGrade { target_id: target.to_owned() }
+						} else {
+							HudCmd::None
+						}
+					},
 				},
 				"back" | "double" => match self.view {
 					HudView::Dashboard => HudCmd::None,
+					HudView::Learn => {
+						self.view = HudView::Dashboard;
+						HudCmd::None
+					},
 					HudView::Queue => {
 						if !ctx.list {
 							HudCmd::QueueBack
@@ -1237,6 +1324,10 @@ pub(super) mod hud {
 									}
 								},
 							}
+							HudCmd::None
+						},
+						HudView::Learn => {
+							self.learn.step(down);
 							HudCmd::None
 						},
 					}

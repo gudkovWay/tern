@@ -47,6 +47,9 @@
 //! - `tern plain COMMAND [ARGS…]` runs `COMMAND` with its own terminal
 //!   interface rather than Tern's native one (`TERN_TSP=0`), in any shell
 //!   (`tern::plain`).
+//! - `tern docs …` prints Tern's built-in book (`tern::docs`).
+//! - `tern learn …` runs Tern Learn (OMP <-> AGY study store, variants, FSRS-6
+//!   reviews, `.terncanvas` export, backups, and diagnostics) (`tern::learn`).
 //! - `tern plugin list|reload|dir|install|remove|link|unlink|types …` manages
 //!   the plugins in the plugins directory (`tern::plugins::cli`).
 //! - `tern ls|inspect|new|split|run|move|rename|focus|close|kill|wait|
@@ -316,6 +319,8 @@ fn main() -> ExitCode {
 		#[cfg(hosts)]
 		Some("docs") => tern::docs::main(),
 		#[cfg(hosts)]
+		Some("learn") => tern::learn::main(),
+		#[cfg(hosts)]
 		Some("perf") => tern::background_profile::report::main(),
 		#[cfg(desktop)]
 		Some("report") => tern::report::cli::main(),
@@ -437,7 +442,7 @@ fn trace(command: Option<&str>) {
 			init(stencil_trace::Config::new("Tern", "tern-crash-report"));
 		},
 		Some(command)
-			if matches!(command, "whoami" | "themes" | "docs" | "perf" | "report")
+			if matches!(command, "whoami" | "themes" | "docs" | "learn" | "perf" | "report")
 				|| tern::daemon::cli::handles(command) =>
 		{
 			init(config("tern").without_file());
@@ -557,6 +562,7 @@ fn is_command_line(command: &str) -> bool {
 			| "whoami"
 			| "themes"
 			| "docs"
+			| "learn"
 			| "perf"
 			| "report"
 			| "cloud"
@@ -601,6 +607,7 @@ mod tests {
 			&["daemon"][..],
 			&["--version"],
 			&["help"],
+			&["learn", "status"],
 			&["shot"],
 			&["film"],
 			&["ssh", "host"],

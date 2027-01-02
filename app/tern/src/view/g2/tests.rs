@@ -28,7 +28,8 @@ fn hud_cycles_views_on_hold_uses_non_zero_menu_1_to_7_and_back_never_hangs_up() 
 	// Menu items strictly use non-zero IDs 1..=7 (0 is forbidden by Even SDK).
 	let idle_menu = menu_items(false);
 	let idle_ids: Vec<u8> = idle_menu.iter().map(|m| m.id).collect();
-	assert_eq!(idle_ids, vec![1, 2, 3, 4, 5]);
+	assert_eq!(idle_ids, vec![1, 2, 3, 4, 5, 6]);
+	assert_eq!(idle_menu[5].name, "Учёба");
 	let live_menu = menu_items(true);
 	let live_ids: Vec<u8> = live_menu.iter().map(|m| m.id).collect();
 	assert_eq!(live_ids, vec![1, 2, 3, 4, 5, 6, 7]);
@@ -957,4 +958,302 @@ fn returning_to_options_preserves_the_queue_and_hangup_clears_the_reader() {
 	assert!(
 		!idle.live && idle.lines.is_empty() && idle.transcript.is_empty() && idle.answer.is_empty()
 	);
+}
+
+#[test]
+fn learn_hud_menu_entry_three_phase_fencing_and_queue_isolation() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let paths = tern_learn::LearnPaths::from_roots(
+		dir.path().join("data"),
+		dir.path().join("export"),
+	);
+	let store = tern_learn::store::LearnStore::open(paths).expect("open learn store");
+	let now = 1_767_212_000_000_i64;
+	let mut hud = Hud::default();
+
+	// Menu 6 (`Учёба`) when not in Carly call enters HudView::Learn via HudCmd::LearnOpen.
+	assert_eq!(
+		hud.on_gesture_v2(
+			"menu",
+			"ring",
+			Some(6),
+			Some(6),
+			None,
+			None,
+			None,
+			0,
+			ctx(false, false, false, 0, now as u64),
+		),
+		HudCmd::LearnOpen
+	);
+	assert_eq!(hud.view, HudView::Learn);
+
+	// Programmatic open backed by isolated LearnStore.
+	hud.open_learn_session(Some(&store), now);
+	let mut m = Model::default();
+	let (items1, focus1, primary1) = hud.render_learn(&mut m);
+	assert!(items1.is_empty());
+	assert!(!m.review);
+	assert!(!m.sensitive);
+	assert_eq!(primary1, "reveal");
+	assert!(focus1.starts_with("learn:prompt:"));
+	assert_eq!(m.footer, "1×: Ответ · 2×: Назад");
+
+	let build_frame = |rev: u64, epoch: u64, model: &Model, items: Vec<bridge::ListItem>, focus: String, primary: String| {
+		bridge::Frame {
+			revision: rev,
+			interaction_epoch: epoch,
+			mode: "learn".into(),
+			screen: "learn".into(),
+			title: model.title.clone(),
+			lines: model.lines.clone(),
+			footer: model.footer.clone(),
+			review: model.review,
+			page: model.page,
+			pages: model.pages,
+			focus_id: focus,
+			primary_action: primary,
+			list_items: items,
+			menu_items: menu_items(false),
+			..bridge::Frame::default()
+		}
+	};
+
+	let frame1 = build_frame(10, 1, &m, items1, focus1.clone(), primary1);
+	let active_queue = Snapshot {
+		revision: 99,
+		review:   true,
+		waiting:  1,
+		list:     false,
+		..Snapshot::default()
+	};
+	let gctx = ctx(false, false, false, 1, now as u64);
+
+	// Stale revision or mismatched interaction_epoch or mismatched targetId MUST fail as Stale.
+	for bad in [
+		bridge::GestureInput {
+			revision: 9,
+			interaction_epoch: Some(1),
+			gesture: "select".into(),
+			source: "glasses_r".into(),
+			index: None,
+			list_index: None,
+			target_id: Some(focus1.clone()),
+			command_id: Some("cmd-stale-rev".into()),
+			menu_item_id: None,
+			hold_id: None,
+			session: Some("a".repeat(32)),
+			cancels_ptt: false,
+		},
+		bridge::GestureInput {
+			revision: 10,
+			interaction_epoch: Some(2),
+			gesture: "select".into(),
+			source: "glasses_r".into(),
+			index: None,
+			list_index: None,
+			target_id: Some(focus1.clone()),
+			command_id: Some("cmd-stale-epoch".into()),
+			menu_item_id: None,
+			hold_id: None,
+			session: Some("a".repeat(32)),
+			cancels_ptt: false,
+		},
+		bridge::GestureInput {
+			revision: 10,
+			interaction_epoch: Some(1),
+			gesture: "select".into(),
+			source: "glasses_r".into(),
+			index: None,
+			list_index: None,
+			target_id: Some("learn:prompt:wrong:cue:0".into()),
+			command_id: Some("cmd-bad-target".into()),
+			menu_item_id: None,
+			hold_id: None,
+			session: Some("a".repeat(32)),
+			cancels_ptt: false,
+		},
+	] {
+		assert_eq!(
+			runtime::resolve(&mut hud, &bad, &frame1, &active_queue, gctx),
+			Err(bridge::LedgerStatus::Stale)
+		);
+	}
+
+	// Valid Phase 1 (Prompt) 1× tap -> LearnAdvance -> Phase 2 (Reveal, review = true).
+	let ok1 = bridge::GestureInput {
+		revision: 10,
+		interaction_epoch: Some(1),
+		gesture: "select".into(),
+		source: "glasses_r".into(),
+		index: None,
+		list_index: None,
+		target_id: Some(focus1.clone()),
+		command_id: Some("cmd-p1".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &ok1, &frame1, &active_queue, gctx),
+		Ok(HudCmd::LearnAdvance { target_id: focus1.clone() })
+	);
+	assert!(hud.learn.advance_with_target(&focus1));
+
+	let (items2, focus2, primary2) = hud.render_learn(&mut m);
+	assert!(m.review, "Reveal frame must set review=true");
+	assert!(items2.is_empty());
+	assert!(focus2.starts_with("learn:reveal:"));
+	assert_ne!(focus1, focus2);
+	let frame2 = build_frame(11, 2, &m, items2, focus2.clone(), primary2);
+
+	// CRITICAL INVARIANT: Reveal (`review=true`) MUST NEVER resolve as HudCmd::QueueConfirm
+	// even when `active_queue.review == true`!
+	let ok2 = bridge::GestureInput {
+		revision: 11,
+		interaction_epoch: Some(2),
+		gesture: "select".into(),
+		source: "glasses_r".into(),
+		index: None,
+		list_index: None,
+		target_id: Some(focus2.clone()),
+		command_id: Some("cmd-p2".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	let cmd2 = runtime::resolve(&mut hud, &ok2, &frame2, &active_queue, gctx).unwrap();
+	assert_eq!(cmd2, HudCmd::LearnAdvance { target_id: focus2.clone() });
+	assert_ne!(cmd2, HudCmd::QueueConfirm);
+	assert!(hud.learn.advance_with_target(&focus2));
+
+	// Phase 3: Grade list (Помню / Трудно / Снова / Неясно).
+	let (items3, focus3, primary3) = hud.render_learn(&mut m);
+	assert!(!m.review);
+	assert_eq!(items3.len(), 4);
+	let good_target = items3[0].target_id.clone().unwrap();
+	let frame3 = build_frame(12, 3, &m, items3, focus3, primary3);
+
+	// Stale Reveal tap replayed against Grade MUST be rejected!
+	assert_eq!(
+		runtime::resolve(&mut hud, &ok2, &frame3, &active_queue, gctx),
+		Err(bridge::LedgerStatus::Stale)
+	);
+
+	// Mismatched listIndex vs targetId MUST be rejected!
+	let mismatch_idx = bridge::GestureInput {
+		revision: 12,
+		interaction_epoch: Some(3),
+		gesture: "select".into(),
+		source: "ring".into(),
+		index: Some(1),
+		list_index: Some(1),
+		target_id: Some(good_target.clone()),
+		command_id: Some("cmd-mismatch-idx".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &mismatch_idx, &frame3, &active_queue, gctx),
+		Err(bridge::LedgerStatus::Stale)
+	);
+
+	// Valid Grade select -> LearnGrade -> persists to LearnStore!
+	let ok3 = bridge::GestureInput {
+		revision: 12,
+		interaction_epoch: Some(3),
+		gesture: "select".into(),
+		source: "ring".into(),
+		index: Some(0),
+		list_index: Some(0),
+		target_id: Some(good_target.clone()),
+		command_id: Some("cmd-p3".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &ok3, &frame3, &active_queue, gctx),
+		Ok(HudCmd::LearnGrade { target_id: good_target.clone() })
+	);
+	let graded = hud
+		.learn
+		.apply_grade(&good_target, now, "g2", 2100)
+		.expect("grade persisted");
+	assert!(graded.persisted);
+	assert_eq!(store.schedule(&graded.node_id).unwrap().reps, 1);
+
+	// Stale Learn target arriving after switching to Queue MUST NEVER confirm agent approval!
+	hud.view = HudView::Queue;
+	let queue_frame = bridge::Frame {
+		revision: 50,
+		interaction_epoch: 10,
+		mode: "queue".into(),
+		screen: "question".into(),
+		review: true,
+		focus_id: "review:99".into(),
+		..bridge::Frame::default()
+	};
+	let stale_learn_on_queue = bridge::GestureInput {
+		revision: 50,
+		interaction_epoch: Some(10),
+		gesture: "select".into(),
+		source: "glasses_r".into(),
+		index: None,
+		list_index: None,
+		target_id: Some(good_target),
+		command_id: Some("cmd-cross-leak".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &stale_learn_on_queue, &queue_frame, &active_queue, gctx),
+		Err(bridge::LedgerStatus::Stale)
+	);
+
+	// 2× Back on Learn exits cleanly back to Dashboard.
+	hud.view = HudView::Learn;
+	let (items4, focus4, primary4) = hud.render_learn(&mut m);
+	let frame4 = build_frame(13, 4, &m, items4, focus4.clone(), primary4);
+	let back = bridge::GestureInput {
+		revision: 13,
+		interaction_epoch: Some(4),
+		gesture: "back".into(),
+		source: "glasses_r".into(),
+		index: None,
+		list_index: None,
+		target_id: Some(focus4),
+		command_id: Some("cmd-back".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &back, &frame4, &active_queue, gctx),
+		Ok(HudCmd::None)
+	);
+	assert_eq!(hud.view, HudView::Dashboard);
+
+	// HudData for Learn has kind="learn" and zero leaked private notifications.
+	let learn_hud = hud.build_learn_hud(bridge::HudData {
+		kind: "dashboard".into(),
+		chats: vec![bridge::HudChat {
+			id: "c1".into(),
+			name: "Private".into(),
+			count: 1,
+			age: "1м".into(),
+			preview: "Secret".into(),
+		}],
+		..bridge::HudData::default()
+	});
+	assert_eq!(learn_hud.kind, "learn");
+	assert!(learn_hud.chats.is_empty());
 }

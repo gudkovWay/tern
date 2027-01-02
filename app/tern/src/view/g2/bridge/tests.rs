@@ -2000,3 +2000,153 @@ fn telegram_ptt_cancel_gesture_succeeds_against_deferred_frame_and_stops_audio()
 		400,
 	);
 }
+
+#[test]
+fn learn_frame_fences_unseen_revision_stale_epoch_bad_target_and_duplicate_command_id() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	let session = s.bridge.protocol().session;
+	let _ = s.poll(&token, 0);
+
+	// Present Learn Grade frame with generation-bound list targets.
+	let good_target = "learn:grade:l1-base-rate:cue-l1-base-rate-1:good:3";
+	let frame = Frame {
+		commands:          Some(s.bridge.protocol()),
+		protocol:          Some(1),
+		revision:          101,
+		interaction_epoch: 5,
+		mode:              "learn".into(),
+		screen:            "learn".into(),
+		title:             "L1 · Базовая частота".into(),
+		lines:             vec!["Что меняется при редком классе?".into()],
+		footer:            "1×: Оценить · 2×: Назад".into(),
+		review:            false,
+		page:              1,
+		pages:             1,
+		focus_id:          "learn:grade:l1-base-rate:cue-l1-base-rate-1:3".into(),
+		primary_action:    "apply_grade".into(),
+		list_items:        vec![
+			ListItem {
+				id:        good_target.into(),
+				label:     "Помню".into(),
+				target_id: Some(good_target.into()),
+				selected:  true,
+				..ListItem::default()
+			},
+			ListItem {
+				id:        "learn:grade:l1-base-rate:cue-l1-base-rate-1:again:3".into(),
+				label:     "Снова".into(),
+				target_id: Some("learn:grade:l1-base-rate:cue-l1-base-rate-1:again:3".into()),
+				..ListItem::default()
+			},
+		],
+		..Frame::default()
+	};
+	s.bridge.present(frame, 0, None, WidgetSummary::default());
+	let polled = s.poll(&token, 0);
+	assert_eq!(polled["mode"], "learn");
+	assert_eq!(polled["screen"], "learn");
+
+	// 1. Tap BEFORE glasses ACK `seen: 101` MUST be rejected as HTTP 409 Stale!
+	s.post(
+		"/gesture",
+		json!({
+			"session": session,
+			"revision": 101,
+			"interactionEpoch": 5,
+			"gesture": "select",
+			"source": "ring",
+			"index": 0,
+			"listIndex": 0,
+			"targetId": good_target,
+			"commandId": "learn-before-seen",
+		}),
+		&token,
+		"",
+		409,
+	);
+	assert!(s.bridge.take_gesture().is_none());
+
+	// Glasses ACK `seen: 101`.
+	let _ = s.poll(&token, 101);
+
+	// 2. Mismatched targetId (old card) -> HTTP 409 Stale.
+	s.post(
+		"/gesture",
+		json!({
+			"session": session,
+			"revision": 101,
+			"interactionEpoch": 5,
+			"gesture": "select",
+			"source": "ring",
+			"index": 0,
+			"listIndex": 0,
+			"targetId": "learn:grade:l1-base-rate:cue-l1-base-rate-1:good:2",
+			"commandId": "learn-stale-target",
+		}),
+		&token,
+		"",
+		409,
+	);
+
+	// 3. Mismatched interactionEpoch -> HTTP 409 Stale.
+	s.post(
+		"/gesture",
+		json!({
+			"session": session,
+			"revision": 101,
+			"interactionEpoch": 4,
+			"gesture": "select",
+			"source": "ring",
+			"index": 0,
+			"listIndex": 0,
+			"targetId": good_target,
+			"commandId": "learn-stale-epoch",
+		}),
+		&token,
+		"",
+		409,
+	);
+
+	// 4. Valid Grade tap -> accepted once (`received`), duplicate `commandId` returns
+	// ledger status without enqueueing a second gesture!
+	let ok = s.post(
+		"/gesture",
+		json!({
+			"session": session,
+			"revision": 101,
+			"interactionEpoch": 5,
+			"gesture": "select",
+			"source": "ring",
+			"index": 0,
+			"listIndex": 0,
+			"targetId": good_target,
+			"commandId": "learn-grade-1",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(ok["status"], "received");
+	let dup = s.post(
+		"/gesture",
+		json!({
+			"session": session,
+			"revision": 101,
+			"interactionEpoch": 5,
+			"gesture": "select",
+			"source": "ring",
+			"index": 0,
+			"listIndex": 0,
+			"targetId": good_target,
+			"commandId": "learn-grade-1",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(dup["status"], "received");
+	let taken = s.bridge.take_gesture().expect("single queued learn gesture");
+	assert_eq!(taken.target_id.as_deref(), Some(good_target));
+	assert!(s.bridge.take_gesture().is_none(), "duplicate commandId must never enqueue twice");
+}

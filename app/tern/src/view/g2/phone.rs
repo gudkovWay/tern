@@ -88,6 +88,7 @@ pub(super) struct Phone {
 	revision:          u64,
 	interaction_epoch: u64,
 	presented_call:    Option<u64>,
+	presented_learn:   Option<(u64, u8, usize, usize)>,
 	interaction_key:   Option<(String, bool, bool, bool, usize, u64, u8, usize, usize, bool)>,
 	recent_revs:       VecDeque<u64>,
 	queue_rev:         u64,
@@ -135,6 +136,13 @@ fn format_call_start_error(raw: &str) -> String {
 impl Phone {
 	pub(super) fn audio_busy(&self) -> bool {
 		!matches!(self.session.owner, AudioOwner::Idle | AudioOwner::Dictation(_))
+	}
+
+	/// Programmatically opens the dedicated Even G2 Learn review session.
+	#[allow(dead_code)]
+	pub(super) fn open_learn_session(&mut self) {
+		self.hud.open_learn_session_default(now_ms() as i64);
+		self.last_full = None;
 	}
 
 	pub(super) fn draft(&mut self, capture: u64, target: String) {
@@ -755,6 +763,14 @@ impl Phone {
 					}
 					"telegram"
 				},
+				HudView::Learn => {
+					let (items, focus, primary) = self.hud.render_learn(m);
+					list_items = items;
+					screen_name = String::from("learn");
+					focus_id = focus;
+					primary_action = primary;
+					"learn"
+				},
 			}
 		};
 
@@ -790,6 +806,7 @@ impl Phone {
 						self.tg_enabled,
 						now,
 					)),
+					HudView::Learn => Some(self.hud.build_learn_hud(self.dash.hud.clone())),
 				}
 			}
 		} else {
@@ -809,7 +826,10 @@ impl Phone {
 			tg_review,
 		);
 		let call_id = self.call.as_ref().map(|call| call.epoch);
-		let interaction_changed = self.presented_call != call_id || self.interaction_key.as_ref() != Some(&ik)
+		let learn_key = (self.hud.view == HudView::Learn).then(|| self.hud.learn_state_key());
+		let interaction_changed = self.presented_call != call_id
+			|| self.presented_learn != learn_key
+			|| self.interaction_key.as_ref() != Some(&ik)
 			|| (show && self.last_bridge.as_ref().is_some_and(|(prev, ..)| {
 				prev.screen != screen_name || prev.focus_id != focus_id || prev.primary_action != primary_action
 					|| prev.list_items.iter().map(|r| &r.id).ne(list_items.iter().map(|r| &r.id))
@@ -818,6 +838,7 @@ impl Phone {
 			self.interaction_epoch = self.interaction_epoch.saturating_add(1).max(1);
 			self.interaction_key = Some(ik);
 			self.presented_call = call_id;
+			self.presented_learn = learn_key;
 			self.recent_revs.clear();
 		}
 
@@ -1288,7 +1309,9 @@ impl Driver {
 		let hold = input.hold_id.as_deref();
 		let ptt = hold.is_some_and(|id| id.starts_with("ptt-"));
 		let Some((frame, ..)) = self.phone.last_bridge.as_ref() else { return Stale };
-		let needs_queue_refresh = !is_end && (frame.mode == "queue" || frame.review);
+		let needs_queue_refresh = !is_end
+			&& (frame.mode == "queue"
+				|| (frame.review && frame.mode != "learn" && frame.mode != "telegram"));
 		if needs_queue_refresh {
 			self.queue.refresh(app, now_ms());
 			if self.queue.current().revision != self.phone.queue_rev { return Stale; }
@@ -1310,7 +1333,16 @@ impl Driver {
 			limits_pages: self.phone.limits_pages.max(1),
 			now_ms:       now_ms(),
 		};
-		let position = |hud: &Hud| (hud.view, hud.tg_state_key(), hud.limits_page, hud.sessions_cursor, hud.call_scroll);
+		let position = |hud: &Hud| {
+			(
+				hud.view,
+				hud.tg_state_key(),
+				hud.learn_state_key(),
+				hud.limits_page,
+				hud.sessions_cursor,
+				hud.call_scroll,
+			)
+		};
 		let prior = position(&self.phone.hud);
 		let frame = &self.phone.last_bridge.as_ref().expect("checked").0;
 		let telegram = frame.mode == "telegram";
@@ -1347,6 +1379,27 @@ impl Driver {
 			let (effect, submitted) = self.queue.confirm_command(app, now_ms(), Some(id));
 			self.apply_effect(app, effect);
 			return if submitted { Executing } else { Rejected };
+		}
+		if let HudCmd::LearnAdvance { target_id } = cmd {
+			return if self.phone.hud.learn.advance_with_target(&target_id) {
+				Applied
+			} else {
+				Stale
+			};
+		}
+		if let HudCmd::LearnGrade { target_id } = cmd {
+			return if self
+				.phone
+				.hud
+				.learn
+				.apply_grade(&target_id, now_ms() as i64, "g2", 0)
+				.is_some()
+			{
+				self.phone.dash_at = None;
+				Applied
+			} else {
+				Stale
+			};
 		}
 		let selection = matches!(cmd, HudCmd::QueueOpenSelected | HudCmd::QueueOpenIndex(_) | HudCmd::QueueSelectOption(_));
 		let start_call = matches!(cmd, HudCmd::StartCall);
@@ -1494,6 +1547,11 @@ impl Driver {
 			HudCmd::TgReplyDraft { notice_id, chat, text } => {
 				self.save_tg_draft(notice_id, chat, text, now_ms());
 			},
+			HudCmd::LearnOpen => {
+				self.phone.hud.open_learn_session_default(now_ms() as i64);
+			},
+			// Handled directly inside execute_gesture with strict Stale/Applied reporting.
+			HudCmd::LearnAdvance { .. } | HudCmd::LearnGrade { .. } => {},
 		}
 	}
 

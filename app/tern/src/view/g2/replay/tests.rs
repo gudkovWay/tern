@@ -193,3 +193,120 @@ fn saved_history_rotates_and_viewer_keeps_markup_inert() {
 		write_private(Path::new(&out), &html).unwrap();
 	}
 }
+
+#[test]
+fn learn_frames_record_prompt_reveal_grade_and_friends_sanitization_stays_safe() {
+	let mut r = Recorder::default();
+	let now = Instant::now();
+
+	// Phase 1: Learn Prompt (non-sensitive -> recorded unmasked in private Разбор)
+	let prompt_page = Model {
+		title:     "L1 · Ловушка трёх знаменателей".into(),
+		lines:     vec!["Какой знаменатель у FPR?".into()],
+		sensitive: false,
+		..Model::default()
+	};
+	let prompt_frame = Frame {
+		revision:          10,
+		interaction_epoch: 1,
+		mode:              "learn".into(),
+		screen:            "learn".into(),
+		title:             prompt_page.title.clone(),
+		lines:             prompt_page.lines.clone(),
+		footer:            "1×: Ответ · 2×: Назад".into(),
+		review:            false,
+		page:              1,
+		pages:             1,
+		..Frame::default()
+	};
+	r.offer(&prompt_frame, &prompt_page);
+	r.seen(10, now);
+
+	// Phase 2: Learn Reveal (`review = true`)
+	let reveal_page = Model {
+		title:     "L1 · Ловушка трёх знаменателей".into(),
+		lines:     vec!["FPR = FP / (FP + TN)".into(), "Знаменатель — все истинные 0".into()],
+		review:    true,
+		sensitive: false,
+		..Model::default()
+	};
+	let reveal_frame = Frame {
+		revision:          11,
+		interaction_epoch: 2,
+		mode:              "learn".into(),
+		screen:            "learn".into(),
+		title:             reveal_page.title.clone(),
+		lines:             reveal_page.lines.clone(),
+		footer:            "1×: Оценить · 2×: Назад".into(),
+		review:            true,
+		page:              1,
+		pages:             1,
+		..Frame::default()
+	};
+	r.offer(&reveal_frame, &reveal_page);
+	r.seen(11, now + Duration::from_millis(800));
+
+	// Phase 3: Learn Grade (`list_items` with 4 ratings)
+	let grade_page = Model {
+		title:     "L1 · Ловушка трёх знаменателей".into(),
+		lines:     vec!["Какой знаменатель у FPR?".into()],
+		list:      true,
+		sensitive: false,
+		..Model::default()
+	};
+	let grade_frame = Frame {
+		revision:          12,
+		interaction_epoch: 3,
+		mode:              "learn".into(),
+		screen:            "learn".into(),
+		title:             grade_page.title.clone(),
+		lines:             grade_page.lines.clone(),
+		footer:            "1×: Оценить · 2×: Назад".into(),
+		review:            false,
+		page:              1,
+		pages:             1,
+		list_items:        ["Помню", "Трудно", "Снова", "Неясно"]
+			.iter()
+			.enumerate()
+			.map(|(i, label)| ListItem {
+				id:        format!("learn:grade:n:c:{i}:3"),
+				label:     (*label).into(),
+				target_id: Some(format!("learn:grade:n:c:{i}:3")),
+				selected:  i == 0,
+				..ListItem::default()
+			})
+			.collect(),
+		..Frame::default()
+	};
+	r.offer(&grade_frame, &grade_page);
+	r.seen(12, now + Duration::from_millis(1600));
+
+	// Sensitive private thread frame beside Learn MUST remain masked.
+	candidate(&mut r, 13, "thread", "PRIVATE WORK CHAT");
+	r.seen(13, now + Duration::from_millis(2400));
+
+	let clip = r
+		.clip(
+			now + Duration::from_secs(3),
+			"0.1.10",
+			Request::spoken("Сохрани последние 15 секунд для друзей").unwrap(),
+		)
+		.expect("learn replay clip");
+	assert!(clip.demo, "Для друзей request sets demo=true");
+	assert!(clip.note.is_empty(), "Для друзей strips spoken note");
+	assert_eq!(clip.frames.len(), 4);
+	assert_eq!(clip.frames[0].screen, "learn");
+	assert!(!clip.frames[0].masked && !clip.frames[0].review);
+	assert!(clip.frames[1].review && !clip.frames[1].masked);
+	assert_eq!(clip.frames[2].items, vec!["Помню", "Трудно", "Снова", "Неясно"]);
+	assert!(clip.frames[3].masked, "private thread must stay masked");
+
+	let encoded = clip.encode().expect("valid clip JSON");
+	assert!(!encoded.contains("PRIVATE WORK CHAT"));
+	let html = viewer(&[clip]).expect("offline viewer HTML");
+	// Player contains allowlisted Learn screen labels and redacted Для друзей literals.
+	assert!(html.contains("learn:'Учёба'"));
+	assert!(html.contains("Ответ на карточку"));
+	assert!(html.contains("Вопрос карточки"));
+	assert!(html.contains("Оцените ответ"));
+}

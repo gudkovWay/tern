@@ -1289,9 +1289,25 @@ impl Shared {
 					let review_blocked = state.lens.frame.as_ref().is_some_and(|(_, frame)| {
 						frame.commands.is_some()
 							&& frame.review
+							&& frame.mode != "learn"
 							&& matches!(gesture.as_str(), "select" | "hold_start")
 							&& (target_id.as_ref() != Some(&frame.focus_id)
 								|| (require_v2 && (!modern || state.lens.seen != revision)))
+					});
+					let learn_blocked = state.lens.frame.as_ref().is_some_and(|(_, frame)| {
+						frame.commands.is_some()
+							&& frame.mode == "learn"
+							&& matches!(gesture.as_str(), "select" | "hold_start")
+							&& (!modern
+								|| state.lens.seen != revision
+								|| (frame.list_items.is_empty()
+									&& target_id.as_ref() != Some(&frame.focus_id))
+								|| (!frame.list_items.is_empty()
+									&& gesture == "select"
+									&& !frame.list_items.iter().any(|item| {
+										target_id.is_some()
+											&& item.target_id.as_deref() == target_id.as_deref()
+									})))
 					});
 					let cancels_ptt =
 						state.lens.is_active_ptt_cancel(revision, &gesture, interaction_epoch, accepted);
@@ -1312,6 +1328,7 @@ impl Shared {
 							Some("invalid_menu_id"),
 						)
 					} else if review_blocked
+						|| learn_blocked
 						|| !state.lens.can_gesture(
 							revision,
 							&gesture,

@@ -41,7 +41,10 @@ impl Recorder {
 			..Shot::default()
 		};
 		if !page.sensitive
-			&& matches!(frame.screen.as_str(), "home" | "queue" | "question" | "sessions")
+			&& matches!(
+				frame.screen.as_str(),
+				"home" | "queue" | "question" | "sessions" | "learn"
+			)
 		{
 			shot.title = bounded(&page.title);
 			shot.lines = page.lines.iter().take(6).map(|l| bounded(l)).collect();

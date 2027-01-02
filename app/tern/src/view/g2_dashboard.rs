@@ -841,11 +841,13 @@ fn collect_hud_with_limits(
 		let dur = relative_age(s.state_since, now_ms);
 		clamp(&format!("{} · {} · {dur}", s.harness, s.title), 28)
 	};
-	let widget_focus = match top_session {
-		Some(s) => format!("{}\n{}", format_agent_row(s), clamp(&s.activity, 28)),
-		None if online => String::from("Нет активных задач\nTern подключён"),
-		None => String::from("Нет активных задач\nПК не в сети"),
+	let learn_idle = if top_session.is_none() && waiting == 0 {
+		crate::learn::g2_session::cached_idle_summary(now_ms as i64)
+	} else {
+		None
 	};
+	let widget_focus =
+		resolve_widget_focus(top_session, waiting, online, now_ms, learn_idle.as_ref());
 	let widget_agent1 = top_session
 		.map(format_agent_row)
 		.unwrap_or_else(|| String::from("Нет активных задач"));
@@ -1273,6 +1275,38 @@ fn collapse_spaces(text: &str) -> String {
 	filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Formats the Even G2 Dashboard Widget `focus` block, falling back to an
+/// idle-only Tern Learn due summary strictly when NO waiting/blocked/working
+/// agent or pending alert exists.
+fn resolve_widget_focus(
+	top_session: Option<&HudSession>,
+	waiting: usize,
+	online: bool,
+	now_ms: u64,
+	learn_summary: Option<&tern_learn::g2::G2IdleSummary>,
+) -> String {
+	match top_session {
+		Some(s) => {
+			let dur = relative_age(s.state_since, now_ms);
+			let row = clamp(&format!("{} · {} · {dur}", s.harness, s.title), 28);
+			format!("{row}\n{}", clamp(&s.activity, 28))
+		},
+		None => {
+			if waiting == 0
+				&& let Some(focus) =
+					learn_summary.and_then(tern_learn::g2::G2IdleSummary::format_focus)
+			{
+				return focus;
+			}
+			if online {
+				String::from("Нет активных задач\nTern подключён")
+			} else {
+				String::from("Нет активных задач\nПК не в сети")
+			}
+		},
+	}
+}
+
 fn clamp(text: &str, max_chars: usize) -> String {
 	let cleaned = strip_tofu(text);
 	let trimmed = cleaned.trim();
@@ -1686,5 +1720,89 @@ mod tests {
 		assert_eq!(clamp("💋 Привет 🚀", 20), "Привет");
 		assert_eq!(strip_tofu("\u{E0B0} \u{F015} Терн 👩\u{200D}💻\u{FE0F}").trim(), "Терн");
 		assert_eq!(collapse_spaces("💋"), "");
+	}
+
+	#[test]
+	fn widget_focus_learn_fallback_is_strictly_idle_only_and_clamped_to_22ch() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let paths = tern_learn::LearnPaths::from_roots(
+			dir.path().join("data"),
+			dir.path().join("export"),
+		);
+		let store = tern_learn::store::LearnStore::open(paths).expect("open learn store");
+		let now = 1_767_212_000_000u64;
+		let fresh_summary = tern_learn::plan::build_g2_idle_summary(&store, now as i64);
+		assert!(fresh_summary.fresh);
+		assert_eq!(fresh_summary.due_count, 6);
+
+		// 1. Active agents (waiting / blocked / working) ALWAYS beat Learn.
+		for (status, state) in [("waiting", "ЖДЁТ"), ("blocked", "БЛОК"), ("working", "РАБОТА")] {
+			let agent = HudSession {
+				id:              "1".into(),
+				harness:         "OMP".into(),
+				title:           "work".into(),
+				name:            "work".into(),
+				status:          status.into(),
+				state:           state.into(),
+				activity:        "Проверяю тесты".into(),
+				turn_started_at: now,
+				state_since:     now,
+				origin:          "owner".into(),
+				urgent:          status == "waiting",
+			};
+			let focus =
+				resolve_widget_focus(Some(&agent), 0, true, now, Some(&fresh_summary));
+			assert!(
+				!focus.contains("Learn:"),
+				"active {status} agent must ALWAYS beat Learn: {focus:?}"
+			);
+			assert!(focus.contains("OMP · work"));
+		}
+
+		// 2. Pending waiting alert (> 0) beats Learn even if sessions list is empty.
+		let alert_focus = resolve_widget_focus(None, 1, true, now, Some(&fresh_summary));
+		assert_eq!(alert_focus, "Нет активных задач\nTern подключён");
+
+		// 3. Idle with due == 0 falls back cleanly to normal idle.
+		let zero_due = tern_learn::g2::G2IdleSummary {
+			due_count:  0,
+			next_topic: None,
+			fresh:      true,
+		};
+		assert_eq!(
+			resolve_widget_focus(None, 0, true, now, Some(&zero_due)),
+			"Нет активных задач\nTern подключён"
+		);
+		assert_eq!(
+			resolve_widget_focus(None, 0, false, now, Some(&zero_due)),
+			"Нет активных задач\nПК не в сети"
+		);
+
+		// 4. Idle with stale cache (fresh == false) falls back cleanly to normal idle.
+		let stale = tern_learn::g2::G2IdleSummary {
+			due_count:  4,
+			next_topic: Some("Ловушка трёх знаменателей".into()),
+			fresh:      false,
+		};
+		assert_eq!(
+			resolve_widget_focus(None, 0, true, now, Some(&stale)),
+			"Нет активных задач\nTern подключён"
+		);
+
+		// 5. Truly idle with fresh due > 0 renders 2-line Learn summary <= 22ch/line.
+		let learn_focus = resolve_widget_focus(None, 0, true, now, Some(&fresh_summary));
+		let lines: Vec<&str> = learn_focus.lines().collect();
+		assert_eq!(lines.len(), 2, "expected 2 widget focus lines: {learn_focus:?}");
+		assert!(lines[0].starts_with("Learn: 6 к повтору"), "line0={}", lines[0]);
+		for line in &lines {
+			assert!(
+				line.chars().count() <= tern_learn::g2::G2_WIDGET_MAX_CHARS,
+				"widget focus line exceeds 22 chars: {line:?}"
+			);
+			assert!(
+				tern_learn::g2::is_tofu_free(line),
+				"widget focus line must be tofu-free: {line:?}"
+			);
+		}
 	}
 }

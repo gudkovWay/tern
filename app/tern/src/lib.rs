@@ -99,6 +99,8 @@ pub mod inbox;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod launch_guard;
 pub mod layout;
+#[cfg(native)]
+pub mod learn;
 pub mod limits;
 #[cfg(desktop)]
 pub mod live_audio;

@@ -3,7 +3,7 @@
     const $ = id => document.getElementById(id);
     const clips = JSON.parse($('clips').textContent);
     const phone = window.TernReplay;
-    const screens = new Map(Object.entries({home:'Входящие', sessions:'Сессии', queue:'Запросы Tern', question:'Вопрос', call:'Carly', ayugram:'AyuGram', thread:'Переписка', delivery:'Доставка', dictation:'Диктовка', review:'Проверка', notices:'Уведомления'}));
+    const screens = new Map(Object.entries({home:'Входящие', sessions:'Сессии', queue:'Запросы Tern', question:'Вопрос', call:'Carly', ayugram:'AyuGram', thread:'Переписка', delivery:'Доставка', dictation:'Диктовка', review:'Проверка', notices:'Уведомления', learn:'Учёба'}));
     const actions = new Map(Object.entries({up:'Свайп вверх', down:'Свайп вниз', select:'Тап', back:'Назад', double:'Двойной тап', hold_start:'Удержание', hold_end:'Отпускание', menu:'Меню', voice:'Голосовая команда', save:'Сохранить повтор'}));
     const seconds = ms => (ms / 1000).toFixed(1) + ' с';
     const stamp = c => new Date(c.saved).toLocaleString('ru', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit', second:'2-digit'}) + ' · ' + seconds(c.duration);
@@ -20,7 +20,26 @@
         if (!safe && !f.masked) return f;
         const title = screens.get(f.screen) || 'Tern';
         const home = f.screen === 'home';
-        const labels = ['Уведомления','Запросы','Сессии','Carly','Сводка'];
+        const learn = f.screen === 'learn';
+        const labels = ['Уведомления','Запросы','Сессии','Carly','Учёба'];
+        const gradeLabels = ['Помню','Трудно','Снова','Неясно'];
+        if (learn) {
+            return {
+                title: 'Учёба',
+                lines: f.items.length
+                    ? ['Оцените ответ']
+                    : f.review
+                        ? ['Ответ на карточку', '────────────']
+                        : ['Вопрос карточки', '────────────'],
+                items: f.items.map((_, i) => gradeLabels[i] || `Оценка ${i+1}`),
+                footer: f.items.length
+                    ? '1×: Оценить · 2×: Назад'
+                    : f.review
+                        ? '1×: Оценить · 2×: Назад'
+                        : '1×: Ответ · 2×: Назад',
+                selected: f.selected,
+            };
+        }
         return {
             title: home ? 'Tern' : title,
             lines: home ? ['Активная сессия', 'В работе'] : f.lines.map((_, i) => i ? '────────────' : f.screen === 'question' ? 'Вопрос агента' : 'Содержимое скрыто'),
@@ -52,6 +71,8 @@
             ctx.fillText(line,x,y);
         }
         const home = f.screen === 'home' || f.screen === 'ayugram';
+        const learn = f.screen === 'learn';
+        const learnGrade = learn && d.items.length > 0;
         const question = f.screen === 'question';
         const title = d.title || screens.get(f.screen) || 'Tern';
         if (home) {
@@ -59,19 +80,45 @@
             ctx.strokeStyle = dim; ctx.beginPath(); ctx.roundRect(16,76,224,72,7); ctx.stroke();
             d.lines.slice(0,2).forEach((v,i)=>text(v,24,104+i*30,208,18));
             text(screens.get(f.screen),264,46,296,20,dim);
+        } else if (learn) {
+            text(title,16,45,476,21,dim);
+            if (f.pages>1) text(`${f.page}/${f.pages}`,502,45,58,15,dim);
+            if (learnGrade) {
+                d.lines.slice(0,2).forEach((v,i)=>text(v,16,74+i*24,544,18));
+            } else if (f.review) {
+                ctx.fillStyle = '#06150C'; ctx.fillRect(16,58,544,168);
+                ctx.strokeStyle = '#6BFF9E'; ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.roundRect(16,58,544,168,8); ctx.stroke();
+                ctx.lineWidth = 1;
+                d.lines.slice(0,4).forEach((v,i)=>text(v,30,90+i*34,516,19));
+            } else {
+                d.lines.slice(0,4).forEach((v,i)=>text(v,16,84+i*34,544,20));
+            }
         } else {
             text(title,16,45,476,21,dim);
             if (f.pages>1) text(`${f.page}/${f.pages}`,502,45,58,15,dim);
             if (!d.items.length || question) d.lines.slice(0,question?2:5).forEach((v,i)=>text(v,16,82+i*32,544));
         }
-        const x = home ? 264 : 16, w = home ? 296 : 544, y = question ? 128 : 76;
-        const visible = question ? 2 : 4, first = Math.max(0,(d.selected ?? 0)-visible+1);
-        d.items.slice(first,first+visible).forEach((v,i)=>{
-            if (i+first === d.selected) {
-                ctx.strokeStyle = green; ctx.beginPath(); ctx.roundRect(x,y+39*i,w,35,6); ctx.stroke();
-            }
-            text(v,x+9,y+25+39*i,w-18,20);
-        });
+        const x = home ? 264 : 16, w = home ? 296 : 544;
+        if (learnGrade) {
+            const y = 122, step = 28, rowH = 26, visible = 4;
+            const first = Math.max(0,(d.selected ?? 0)-visible+1);
+            d.items.slice(first,first+visible).forEach((v,i)=>{
+                if (i+first === d.selected) {
+                    ctx.strokeStyle = green; ctx.beginPath(); ctx.roundRect(x,y+step*i,w,rowH,5); ctx.stroke();
+                }
+                text(v,x+9,y+18+step*i,w-18,16);
+            });
+        } else {
+            const y = question ? 128 : 76, visible = question ? 2 : 4;
+            const first = Math.max(0,(d.selected ?? 0)-visible+1);
+            d.items.slice(first,first+visible).forEach((v,i)=>{
+                if (i+first === d.selected) {
+                    ctx.strokeStyle = green; ctx.beginPath(); ctx.roundRect(x,y+39*i,w,35,6); ctx.stroke();
+                }
+                text(v,x+9,y+25+39*i,w-18,20);
+            });
+        }
         text(d.footer,16,home?232:257,home?224:544,16,dim);
         if (style === 'demo') {
             const event = gesture(c,t);
