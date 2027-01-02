@@ -119,6 +119,22 @@ pub fn voice_call_headset_dropped() -> bool {
 	}
 }
 
+/// Returns whether a personal headset or headphones output (Bluetooth
+/// A2DP/SCO/BLE headset, wired headset/headphones, or USB headset) is
+/// currently connected on Android, independent of whether a voice call is
+/// active. Returns `false` on non-Android platforms.
+#[must_use]
+pub fn has_personal_headset() -> bool {
+	#[cfg(target_os = "android")]
+	{
+		crate::android::device_bridge::has_personal_headset()
+	}
+	#[cfg(not(target_os = "android"))]
+	{
+		false
+	}
+}
+
 /// Returns whether Android Notification Policy (Do Not Disturb bypass) access
 /// is granted.
 #[must_use]
@@ -294,7 +310,7 @@ pub fn overlay_capture_context_json() -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{VoiceCallStartError, parse_voice_call_start};
+	use super::{VoiceCallStartError, has_personal_headset, parse_voice_call_start};
 
 	#[test]
 	fn parses_structured_voice_call_start_codes() {
@@ -320,5 +336,11 @@ mod tests {
 		assert_eq!(VoiceCallStartError::NoMicPermission.code(), "no_mic_permission");
 		assert_eq!(VoiceCallStartError::AlreadyActive.code(), "already_active");
 		assert_eq!(VoiceCallStartError::AudioUnavailable(String::new()).code(), "audio_unavailable");
+	}
+
+	#[cfg(not(target_os = "android"))]
+	#[test]
+	fn non_android_personal_headset_stub_is_false() {
+		assert!(!has_personal_headset());
 	}
 }

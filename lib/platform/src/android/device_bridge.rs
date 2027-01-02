@@ -1337,6 +1337,19 @@ pub fn voice_call_headset_dropped() -> bool {
 	.unwrap_or(false)
 }
 
+/// Returns whether a personal headset or headphones output (Bluetooth
+/// A2DP/SCO/BLE headset, wired headset/headphones, or USB headset) is
+/// currently connected on Android, independent of whether a voice call is
+/// active.
+#[must_use]
+pub fn has_personal_headset() -> bool {
+	with_activity(|env, activity| {
+		env.call_method(activity, jni_str!("hasPersonalHeadset"), jni_sig!("()Z"), &[])?
+			.z()
+	})
+	.unwrap_or(false)
+}
+
 /// Returns whether Android Notification Policy (DND bypass) access is granted.
 #[must_use]
 pub fn dnd_policy_granted() -> bool {

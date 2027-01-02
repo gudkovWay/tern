@@ -271,6 +271,7 @@ public final class StencilActivity extends NativeActivity {
     private static final String KEY_APP_LOCK_ENABLED = "app_lock_enabled";
     private static volatile boolean appLocked;
     private final G2Replay g2Replay = new G2Replay(this);
+    private final PersonalHeadsetMonitor personalHeadset = new PersonalHeadsetMonitor();
 
     public boolean openG2Replay(String html) {
         if (appLocked || isFinishing() || isDestroyed()) return false;
@@ -1061,6 +1062,15 @@ public final class StencilActivity extends NativeActivity {
         return CarlyCallService.isHeadsetDropped();
     }
 
+    /**
+     * Pre-call personal headset availability check (Bluetooth A2DP/SCO/BLE headset,
+     * wired headset/headphones, or USB headset), independent of whether a Carly call
+     * is currently active.
+     */
+    public boolean hasPersonalHeadset() {
+        return personalHeadset != null && personalHeadset.hasPersonalHeadset(this);
+    }
+
     public String carlyRecordingStatus() {
         return VoiceRecorder.recordingStatus();
     }
@@ -1404,6 +1414,7 @@ public final class StencilActivity extends NativeActivity {
         addContentView(editor, new ViewGroup.LayoutParams(1, 1));
         installLockOverlay();
         registerScreenLockReceiver();
+        personalHeadset.attach(this);
         decor.setOnApplyWindowInsetsListener((v, insets) -> {
             pushWindowInsets(insets);
             return v.onApplyWindowInsets(insets);
@@ -2808,6 +2819,9 @@ public final class StencilActivity extends NativeActivity {
         if (shareReceiver != null) {
             unregisterReceiver(shareReceiver);
             shareReceiver = null;
+        }
+        if (personalHeadset != null) {
+            personalHeadset.detach();
         }
         super.onDestroy();
     }
