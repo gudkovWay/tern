@@ -11219,3 +11219,26 @@ fn local_pane_gets_clients_session_env_without_mutating_daemon_or_leaking_to_rem
 	assert!(env1_restarted.contains("XAUTHORITY=\n"), "stale XAUTHORITY survived: {env1_restarted}");
 	assert!(env1_restarted.contains("HYPR=\n"), "stale HYPR survived: {env1_restarted}");
 }
+
+#[test]
+fn listing_spawn_failure_replies_with_terminal_error_and_clears_session() {
+	let (_, notes) = channel().unwrap();
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let frames = join(&mut daemon, 1);
+	daemon.list_with(1, 42, "/tmp", wire::Depth::Children { hidden: false }, false, |_| {
+		Err(io::Error::other("thread limit reached"))
+	});
+	assert!(
+		!daemon.clients[&1].sessions.has_listing(42),
+		"failed listing spawn must not leak listing entry"
+	);
+	let replies = heard(&frames);
+	assert!(
+		replies.iter().any(|r| matches!(
+			r,
+			Reply::Dir { id: 42, done: true, error: Some(err), entries, .. }
+				if entries.is_empty() && err.contains("thread limit reached")
+		)),
+		"expected terminal Reply::Dir error on spawn failure, got: {replies:?}"
+	);
+}

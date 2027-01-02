@@ -86,6 +86,11 @@ impl Sessions {
 		self.listings.insert(id, Arc::clone(&stop));
 		stop
 	}
+
+	#[cfg(test)]
+	pub(super) fn has_listing(&self, id: u64) -> bool {
+		self.listings.contains_key(&id)
+	}
 }
 
 #[derive(Default)]
@@ -862,17 +867,43 @@ impl Daemon {
 	/// Lists `path` for window `from` on a thread of its own, the batches
 	/// going straight to the window's writer.
 	pub(super) fn list(&mut self, from: u64, id: u64, path: &str, depth: Depth, dirs_only: bool) {
+		self.list_with(from, id, path, depth, dirs_only, |work| {
+			stencil_thread::Builder::new("tern-daemon-list", stencil_thread::Qos::User)
+				.spawn(work)
+				.map(|_| ())
+		});
+	}
+
+	/// [`Self::list`] using `spawn` to start the listing worker; on spawn
+	/// failure, clears the registered listing and replies with a terminal
+	/// error so the client does not wait indefinitely.
+	pub(super) fn list_with(
+		&mut self,
+		from: u64,
+		id: u64,
+		path: &str,
+		depth: Depth,
+		dirs_only: bool,
+		spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+	) {
 		let Some(client) = self.clients.get_mut(&from) else {
 			return;
 		};
 		let stop = client.sessions.listing(id);
 		let tx = client.conn.tx.clone();
 		let root = expand_home(path);
-		if let Err(error) =
-			stencil_thread::Builder::new("tern-daemon-list", stencil_thread::Qos::User)
-				.spawn(move || list(id, &root, depth, dirs_only, &stop, &tx))
-		{
+		let root_name = root.to_string_lossy().into_owned();
+		let fail_tx = tx.clone();
+		if let Err(error) = spawn(Box::new(move || list(id, &root, depth, dirs_only, &stop, &tx))) {
 			tracing::error!(id, error = %error, "cannot start daemon directory listing");
+			client.sessions.cancel_listing(id);
+			queue(&fail_tx, &Reply::Dir {
+				id,
+				root: root_name,
+				entries: Vec::new(),
+				done: true,
+				error: Some(error.to_string()),
+			});
 		}
 	}
 }

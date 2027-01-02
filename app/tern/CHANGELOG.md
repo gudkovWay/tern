@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Folder listings report an error instead of waiting forever when the daemon cannot start a worker thread
+
 ## 1.1.0
 
 ### Added
