@@ -109,8 +109,17 @@ use crate::{
 	conventions::Press, menu::Entry,
 };
 
-/// The activity `android_main` received.
-static ACTIVITY: OnceLock<AndroidApp> = OnceLock::new();
+/// JNI entry points are process-wide; their receivers belong to one activity.
+struct Binding<T>(std::sync::Mutex<Option<Arc<T>>>);
+
+impl<T> Binding<T> {
+	const fn new() -> Self { Self(std::sync::Mutex::new(None)) }
+	fn get(&self) -> Option<Arc<T>> { self.0.lock().unwrap().clone() }
+	fn bind(&self, value: T) { *self.0.lock().unwrap() = Some(Arc::new(value)); }
+	fn clear(&self) { *self.0.lock().unwrap() = None; }
+}
+
+static ACTIVITY: Binding<AndroidApp> = Binding::new();
 
 /// The command line [`init`] found.
 static ARGS: OnceLock<Vec<String>> = OnceLock::new();
@@ -147,25 +156,24 @@ static ARGS: OnceLock<Vec<String>> = OnceLock::new();
 /// }
 /// ```
 pub fn init(activity: AndroidApp, log_tag: &'static CStr) {
-	// SAFETY: `android_main` runs before the app starts any thread, and the
-	// activity's Java threads leave the environment alone.
-	let args = unsafe {
-		if let Some(files) = activity.internal_data_path() {
-			boot::set_home(&files);
-		}
-		boot::dev_options(&activity, log_tag)
-	};
-	let _ = ARGS.set(args);
-	boot::log_to_logcat(log_tag);
-	boot::init_certificate_verifier(&activity).expect("initialize Android's certificate verifier");
-	if ACTIVITY.set(activity).is_err() {
-		tracing::warn!("activity already set");
-	}
+	ARGS.get_or_init(|| {
+		// SAFETY: only the first native launch configures the process, before workers start.
+		let args = unsafe {
+			if let Some(files) = activity.internal_data_path() {
+				boot::set_home(&files);
+			}
+			boot::dev_options(&activity, log_tag)
+		};
+		boot::log_to_logcat(log_tag);
+		boot::init_certificate_verifier(&activity).expect("initialize Android's certificate verifier");
+		args
+	});
+	ACTIVITY.bind(activity);
 }
 
 /// The activity [`init`] handed over.
-pub fn activity() -> Option<&'static AndroidApp> {
-	ACTIVITY.get()
+pub fn activity() -> Option<AndroidApp> {
+	ACTIVITY.get().map(|app| (*app).clone())
 }
 
 /// Whether the activity's screen is a large one: a tablet, an unfolded
@@ -511,10 +519,8 @@ struct Looper {
 
 /// Runs `app` in the activity [`init`] handed over until the system
 /// destroys it.
-pub fn run(options: WindowOptions, app: Box<dyn App>) -> ! {
-	let activity = ACTIVITY
-		.get()
-		.cloned()
+pub fn run(options: WindowOptions, app: Box<dyn App>) {
+	let activity = activity()
 		.expect("android_main must call stencil_platform::android::init before run");
 	tracing::info!(title = %options.title, "app launched");
 	let state = Rc::new(State::new(activity));
@@ -536,8 +542,19 @@ pub fn run(options: WindowOptions, app: Box<dyn App>) -> ! {
 	}
 	#[cfg(feature = "sound")]
 	crate::sound::stop_all();
-	tracing::info!("activity destroyed");
-	std::process::exit(0)
+	drop(looper);
+	device_bridge::detach();
+	ime::detach();
+	picker::detach();
+	#[cfg(feature = "share")]
+	share::detach();
+	#[cfg(feature = "notifications")]
+	{
+		notify::detach();
+		push::detach();
+	}
+	ACTIVITY.clear();
+	tracing::info!("activity detached");
 }
 
 impl Looper {

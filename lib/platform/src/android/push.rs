@@ -27,7 +27,7 @@
 //! no native code runs is not reported: the app asks again when it next
 //! starts.
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::ffi::c_void;
 
 use android_activity::{AndroidApp, AndroidAppWaker};
 use jni::{
@@ -49,7 +49,9 @@ struct Bridge {
 	wake:    AndroidAppWaker,
 }
 
-static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static BRIDGE: super::Binding<Bridge> = super::Binding::new();
+
+pub(super) fn detach() { BRIDGE.clear(); }
 
 /// The push service's answers, in the order they came.
 pub(super) struct Tokens {
@@ -80,12 +82,7 @@ impl Tokens {
 			}
 			Ok(())
 		})?;
-		assert!(
-			BRIDGE
-				.set(Bridge { answers, wake: activity.create_waker() })
-				.is_ok(),
-			"only one NativeActivity may take push tokens"
-		);
+		BRIDGE.bind(Bridge { answers, wake: activity.create_waker() });
 		Ok(Self { receiver })
 	}
 

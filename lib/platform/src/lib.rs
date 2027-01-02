@@ -1118,9 +1118,9 @@ pub fn run(options: WindowOptions, app: impl App) -> ! {
 
 /// Runs the `NativeActivity` [`android::init`] handed over, driving
 /// its window with `app` until the system destroys the activity. Must be
-/// called on the thread `android_main` runs on; never returns.
+/// called on the thread `android_main` runs on. Returns on Activity destruction.
 #[cfg(target_os = "android")]
-pub fn run(options: WindowOptions, app: impl App) -> ! {
+pub fn run(options: WindowOptions, app: impl App) {
 	android::run(options, Box::new(app))
 }
 

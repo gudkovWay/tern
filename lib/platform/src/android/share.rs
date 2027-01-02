@@ -5,7 +5,7 @@
 //! the target's package once the sheet closes (`nativeShared`); the native
 //! loop delivers it as [`Event::ShareFinished`](crate::Event::ShareFinished).
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::ffi::c_void;
 
 use android_activity::{AndroidApp, AndroidAppWaker};
 use jni::{
@@ -25,7 +25,9 @@ struct Bridge {
 	wake:     AndroidAppWaker,
 }
 
-static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static BRIDGE: super::Binding<Bridge> = super::Binding::new();
+
+pub(super) fn detach() { BRIDGE.clear(); }
 
 /// How the share sheets shown ended.
 pub(super) struct Shares {
@@ -61,12 +63,7 @@ impl Shares {
 			}
 			Ok(())
 		})?;
-		assert!(
-			BRIDGE
-				.set(Bridge { finished, wake: activity.create_waker() })
-				.is_ok(),
-			"only one NativeActivity may show the share sheet"
-		);
+		BRIDGE.bind(Bridge { finished, wake: activity.create_waker() });
 		Ok(Self { receiver })
 	}
 

@@ -15,7 +15,7 @@
 
 use std::{
 	ffi::c_void,
-	sync::{Arc, OnceLock},
+	sync::Arc,
 };
 
 use android_activity::{AndroidApp, AndroidAppWaker};
@@ -37,7 +37,9 @@ struct Bridge {
 	wake:   AndroidAppWaker,
 }
 
-static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static BRIDGE: super::Binding<Bridge> = super::Binding::new();
+
+pub(super) fn detach() { BRIDGE.clear(); }
 
 /// What the system pickers answered with, by request.
 pub(super) struct Picker {
@@ -73,12 +75,7 @@ impl Picker {
 			}
 			Ok(())
 		})?;
-		assert!(
-			BRIDGE
-				.set(Bridge { picked, wake: activity.create_waker() })
-				.is_ok(),
-			"only one NativeActivity may open the system pickers"
-		);
+		BRIDGE.bind(Bridge { picked, wake: activity.create_waker() });
 		Ok(Self { receiver })
 	}
 

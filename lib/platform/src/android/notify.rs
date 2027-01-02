@@ -32,7 +32,7 @@
 //! the name the app gave it; one the service creates gets that name when
 //! the app first posts to it.
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::ffi::c_void;
 
 use android_activity::{AndroidApp, AndroidAppWaker};
 use jni::{
@@ -70,7 +70,9 @@ struct Bridge {
 	wake:   AndroidAppWaker,
 }
 
-static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static BRIDGE: super::Binding<Bridge> = super::Binding::new();
+
+pub(super) fn detach() { BRIDGE.clear(); }
 
 /// The clicks on the app's notifications, in the order they happened.
 pub(super) struct Clicks {
@@ -113,12 +115,7 @@ impl Clicks {
 			}
 			Ok(())
 		})?;
-		assert!(
-			BRIDGE
-				.set(Bridge { clicks, wake: activity.create_waker() })
-				.is_ok(),
-			"only one NativeActivity may take notification clicks"
-		);
+		BRIDGE.bind(Bridge { clicks, wake: activity.create_waker() });
 		on_ui_thread(activity, "take Android's notification clicks", |env, activity| {
 			env.call_method(activity, jni_str!("notificationClicksReady"), jni_sig!("()V"), &[])?;
 			Ok(())

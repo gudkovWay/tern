@@ -271,7 +271,13 @@ pub fn window<A: App>(args: Vec<String>, mut launcher: impl Launcher) -> Result<
 	if let Err(err) = launcher.launch() {
 		return Ok(fail_window::<A>(err));
 	}
-	boot::run(app, gpu, opens)
+	#[cfg(not(target_os = "android"))]
+	match boot::run(app, gpu, opens) {}
+	#[cfg(target_os = "android")]
+	{
+		boot::run(app, gpu, opens);
+		Ok(ExitCode::SUCCESS)
+	}
 }
 
 /// The associations as indented lines: `scheme://` rows, file types with

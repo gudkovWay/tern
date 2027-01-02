@@ -8,7 +8,6 @@ use std::{
 	ffi::c_void,
 	path::PathBuf,
 	sync::{
-		OnceLock,
 		atomic::{AtomicBool, AtomicI32, Ordering},
 	},
 };
@@ -82,7 +81,9 @@ struct Bridge {
 	wake:     AndroidAppWaker,
 }
 
-static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static BRIDGE: super::Binding<Bridge> = super::Binding::new();
+
+pub(super) fn detach() { BRIDGE.clear(); }
 
 /// The software keyboard is visible, as the activity last pushed it.
 static KEYBOARD_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -225,12 +226,7 @@ impl Ime {
 			}
 			Ok(())
 		})?;
-		assert!(
-			BRIDGE
-				.set(Bridge { sender, arrivals: arrival_sender, wake: activity.create_waker() })
-				.is_ok(),
-			"only one NativeActivity input connection may run"
-		);
+		BRIDGE.bind(Bridge { sender, arrivals: arrival_sender, wake: activity.create_waker() });
 		// The launch intent's link and the shares copied so far wait in Java
 		// until nativeOpenUrl and nativeReceived exist.
 		on_ui_thread(activity, "take Android's opened links and shares", |env, activity| {

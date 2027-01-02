@@ -5,7 +5,7 @@ use std::{
 	collections::VecDeque,
 	ffi::c_void,
 	sync::{
-		OnceLock,
+		Arc,
 		atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
 	},
 };
@@ -184,7 +184,7 @@ struct PendingBiometrics {
 	waker:   AndroidAppWaker,
 }
 
-static BIOMETRIC_BRIDGE: OnceLock<PendingBiometrics> = OnceLock::new();
+static BIOMETRIC_BRIDGE: super::Binding<PendingBiometrics> = super::Binding::new();
 static NEXT_REQ_ID: AtomicI64 = AtomicI64::new(1);
 /// `0` = not yet queried from Java, `1` = unlocked, `2` = locked.
 static APP_LOCK_STATE: AtomicU8 = AtomicU8::new(0);
@@ -199,7 +199,15 @@ static OVERLAY_RECALL: Mutex<VecDeque<OverlayRecallReq>> = Mutex::new(VecDeque::
 static DICTATION_PENDING: AtomicBool = AtomicBool::new(false);
 static DICTATION_EVENTS: Mutex<VecDeque<DictationEvent>> = Mutex::new(VecDeque::new());
 
-fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
+pub(super) fn detach() {
+	BIOMETRIC_BRIDGE.clear();
+	APP_LOCK_STATE.store(0, Ordering::Release);
+	APP_LOCK_CHANGED.store(false, Ordering::Release);
+	DICTATION_EVENTS.lock().clear();
+	DICTATION_PENDING.store(false, Ordering::Release);
+}
+
+fn ensure_registered() -> Result<Arc<PendingBiometrics>, String> {
 	if let Some(bridge) = BIOMETRIC_BRIDGE.get() {
 		return Ok(bridge);
 	}
@@ -259,10 +267,11 @@ fn ensure_registered() -> Result<&'static PendingBiometrics, String> {
 		}
 		Ok(())
 	})?;
-	Ok(BIOMETRIC_BRIDGE.get_or_init(|| PendingBiometrics {
+	let mut current = BIOMETRIC_BRIDGE.0.lock().unwrap();
+	Ok(Arc::clone(current.get_or_insert_with(|| Arc::new(PendingBiometrics {
 		pending: Mutex::new(HashMap::default()),
-		waker:   app.create_waker(),
-	}))
+		waker: app.create_waker(),
+	}))))
 }
 
 extern "system" fn native_overlay_action<'local>(

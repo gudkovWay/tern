@@ -404,10 +404,15 @@ fn open(options: GpuOptions) -> Result<Gpu, stencil_ui::gfx::Error> {
 	Gpu::with_options(options)
 }
 
+#[cfg(target_os = "android")]
+type WindowExit = ();
+#[cfg(not(target_os = "android"))]
+type WindowExit = std::convert::Infallible;
+
 /// Starts the app's main window, delivering the launch's open requests
-/// `opens` once it attached; never returns. The window waits for `gpu` only
+/// `opens` once it attached. Only Android returns. The window waits for `gpu` only
 /// when it attaches, so the platform launches while the device opens.
-pub fn run<A: App>(app: Box<A>, gpu: GpuOpening, opens: Vec<Event>) -> ! {
+pub fn run<A: App>(app: Box<A>, gpu: GpuOpening, opens: Vec<Event>) -> WindowExit {
 	run_window(A::NAME, Some(A::DISPLAY_NAME), A::window(), gpu, move |gpu, options| {
 		DocWindow::app(gpu, app, options).opening(opens)
 	})
@@ -427,9 +432,9 @@ pub fn run_child<D: Doc>(
 	gpu: fn() -> GpuOptions,
 ) -> std::io::Result<std::convert::Infallible> {
 	let gpu = open_gpu(name, gpu)?;
-	run_window(name, None, options, gpu, move |gpu, options| {
+	match run_window(name, None, options, gpu, move |gpu, options| {
 		DocWindow::new(gpu, Box::new(doc), extensions, options).named(name)
-	})
+	}) {}
 }
 
 fn run_window<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'static>(
@@ -438,7 +443,7 @@ fn run_window<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'stat
 	options: WindowOptions,
 	gpu: GpuOpening,
 	build: F,
-) -> ! {
+) -> WindowExit {
 	crate::i18n::init_system_locale();
 	let options = crate::window::shown(&options);
 	// A pending Launch can queue platform events but cannot answer AppKit's
