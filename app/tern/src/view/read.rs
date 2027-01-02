@@ -102,6 +102,7 @@ pub fn kind(pane: &Pane) -> &'static str {
 		Body::Workplane(_) => "workplane",
 		Body::Chooser => "chooser",
 		Body::Explorer(_) => "files",
+		Body::Learn(_) => "learn",
 	}
 }
 
@@ -158,6 +159,7 @@ pub fn read(app: &Tern, id: u64, caps: &Caps) -> Option<Value> {
 		Body::Workplane(_) => super::workplane::read(app, id),
 		Body::Chooser => super::chooser::read(app, id),
 		Body::Explorer(_) => super::explorer::read(app, id),
+		Body::Learn(_) => super::learn::read(app, id),
 		#[cfg(wasm)]
 		_ => json!({}),
 	};

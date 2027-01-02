@@ -123,6 +123,7 @@ pub mod hud;
 pub mod inbox;
 pub mod keymap;
 pub(crate) mod keys;
+pub mod learn;
 pub mod lightbox;
 pub mod link;
 pub mod loader;

@@ -357,6 +357,7 @@ struct Drawn {
 	clock:   Option<(jiff::civil::Date, i8, i8)>,
 	status:  bool,
 	lines:   Option<Lines>,
+	learn:   u64,
 }
 
 /// The scrollback skin reads every prompt bar, including the grid's, and
@@ -414,6 +415,7 @@ impl Drawn {
 				.zip(cx.facts)
 				.is_some_and(|(a, b)| a.git == b.git),
 			Some(Kind::Builtin(Builtin::Lines)) => self.lines.is_some() && before.lines == self.lines,
+			Some(Kind::Builtin(Builtin::Learn)) => before.learn == self.learn,
 			Some(Kind::Builtin(b)) if b.metered() => before.meters == self.meters,
 			_ => false,
 		}
@@ -487,6 +489,7 @@ fn draw_all(app: &mut Tern, editing: bool) {
 		} else {
 			None
 		},
+		learn: super::learn::revision(),
 	};
 	let mut card = cards::take(app);
 	let cx = Cx { app, facts: facts.as_ref(), decls: &decls, pane, now };

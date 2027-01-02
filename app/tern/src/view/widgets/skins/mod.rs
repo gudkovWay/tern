@@ -19,6 +19,7 @@ mod cwd;
 mod disk;
 mod git;
 mod gpu;
+mod learn;
 mod lines;
 mod load;
 mod memory;
@@ -55,6 +56,7 @@ pub const fn styles(kind: Kind<'_>) -> &'static [StyleDef] {
 			Builtin::Network => network::STYLES,
 			Builtin::Load => load::STYLES,
 			Builtin::Agents => agents::STYLES,
+			Builtin::Learn => learn::STYLES,
 			Builtin::Clock => clock::STYLES,
 			Builtin::Version => version::STYLES,
 			Builtin::Spacer => &[],
@@ -85,6 +87,7 @@ pub fn face(cx: &Cx<'_>, placed: &Placed) -> Option<Face> {
 			Builtin::Network => network::face(cx, style),
 			Builtin::Load => load::face(cx, style),
 			Builtin::Agents => agents::face(cx, style),
+			Builtin::Learn => learn::face(cx, style),
 			Builtin::Clock => clock::face(cx, style),
 			Builtin::Version => version::face(cx, style),
 			Builtin::Spacer => Face::Spacer,

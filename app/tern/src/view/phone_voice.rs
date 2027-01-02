@@ -608,6 +608,22 @@ pub(super) fn release_input(app: &mut Tern, input: NodeId) {
 	}
 }
 
+/// Whether the voice controller is currently targeting input node `input`.
+#[cfg_attr(not(test), allow(dead_code, reason = "used by native view tests"))]
+pub(super) fn is_targeting_input(app: &Tern, input: NodeId) -> bool {
+	matches!(app.phone_ui.voice.target, Some(VoiceTarget::Input { node, .. }) if node == input)
+		&& !matches!(app.phone_ui.voice.phase, Phase::Idle)
+}
+
+/// Arms a synthetic active recording targeting `input` for unit tests verifying
+/// `VoiceTarget::Input` cleanup on blur/detach.
+#[cfg(test)]
+pub(super) fn arm_input_recording_for_test(app: &mut Tern, input: NodeId) {
+	let host = app.session.current_host();
+	app.phone_ui.voice.target = Some(VoiceTarget::Input { host, node: input });
+	app.phone_ui.voice.phase = Phase::Recording { paused: false };
+}
+
 /// Opens the SmartDraft sheet in `Enhance` mode for the current text of a
 /// `<textarea>` / `<input>` node (such as the New Agent sheet prompt box).
 pub fn enhance_input(app: &mut Tern, node: NodeId) {

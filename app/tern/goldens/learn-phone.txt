@@ -1,0 +1,22 @@
+# Tern Learn native Rust block on compact Mobile (390x844) dark theme:
+# Разбор (compact single-column), Предикт (GigaAM voice input hook + hint),
+# Повтор (offline FSRS-6 card with revealed answer and ratings), and #tn-drawer.
+size 390 844 2
+phone
+ready
+appearance dark
+learn open l1-three-denoms
+wait 300
+shot learn-phone-razbor-dark
+learn mode predict
+learn hint
+learn scroll 260
+wait 300
+shot learn-phone-predict-dark
+learn mode review
+learn reveal
+wait 300
+shot learn-phone-review-dark
+click .ph-menu
+wait 400
+shot learn-phone-drawer-dark

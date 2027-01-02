@@ -44,7 +44,7 @@ const LEAVE_MS: f64 = 250.0;
 
 /// The blocks the strip offers, in its order: one icon per block type (no
 /// agents), + standing for the first ([`LEAD`]).
-pub const BLOCKS: [(&str, Command); 11] = [
+pub const BLOCKS: [(&str, Command); 12] = [
 	("stage.addstrip.terminal", Command::NewShellBlock),
 	("stage.crumbs.files", Command::NewFilesBlock),
 	("stage.addstrip.browser", Command::NewBrowserBlock),
@@ -53,10 +53,19 @@ pub const BLOCKS: [(&str, Command); 11] = [
 	("stage.addstrip.notebook", Command::NewNotebook),
 	("stage.addstrip.board", Command::NewBoardBlock),
 	("stage.addstrip.canvas", Command::NewCanvasBlock),
+	("stage.addstrip.learn", Command::NewLearnBlock),
 	("stage.addstrip.task_manager", Command::NewTaskManagerBlock),
 	("stage.addstrip.screen", Command::NewScreenBlock),
 	("stage.addstrip.git", Command::NewGitBlock),
 ];
+
+fn block_name(key: &'static str) -> std::borrow::Cow<'static, str> {
+	if key == "stage.addstrip.learn" {
+		std::borrow::Cow::Borrowed("Учёба")
+	} else {
+		tr!(key)
+	}
+}
 
 /// The block + turns into while the strip is out, what a new tab holds by
 /// default: the terminal.
@@ -89,7 +98,7 @@ pub struct AddStrip {
 /// handler).
 pub fn mount(ui: &mut Document, button: NodeId, icon: IconHandle, strip: NodeId) -> AddStrip {
 	for (i, &(key, command)) in BLOCKS[1..].iter().enumerate() {
-		let name = tr!(key);
+		let name = block_name(key);
 		let btn = ui.create(Tag::Button);
 		ui.append(strip, btn);
 		ui!(patch ui, btn =>
@@ -269,7 +278,7 @@ fn open(app: &mut Tern, hovered: bool) {
 		app.ui.toggle_class(child, "off", !available);
 	}
 	let (key, lead) = LEAD;
-	let name = tr!(key);
+	let name = block_name(key);
 	icon.show(&mut app.ui, lead.icon());
 	app.ui.add_class(button, "open");
 	app.ui.add_class(strip, "open");

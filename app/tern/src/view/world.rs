@@ -400,6 +400,9 @@ pub enum World {
 	/// Profile blocks ([`super::profiler::Script`]).
 	#[op(flatten)]
 	Profile(super::profiler::Script),
+	/// Tern Learn blocks ([`super::learn::world::Script`]).
+	#[op(flatten)]
+	Learn(super::learn::world::Script),
 	/// Workplanes ([`super::workplane::Script`]).
 	#[op(flatten)]
 	Workplane(super::workplane::Script),
@@ -1034,6 +1037,10 @@ impl scenario::World for World {
 				return script.run(app);
 			},
 			Self::Profile(script) => {
+				app.render();
+				return script.run(app);
+			},
+			Self::Learn(script) => {
 				app.render();
 				return script.run(app);
 			},

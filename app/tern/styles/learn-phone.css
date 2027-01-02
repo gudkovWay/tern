@@ -1,0 +1,103 @@
+/* Compact Mobile layout for Tern Learn (390x844 Android APK): touch-sized
+   targets (>= 44px where interactive), flat 8px controls, single-column flow,
+   zero clipping or horizontal overflow, GigaAM voice button visible beside
+   thinking trace draft. */
+@layer defaults;
+
+@scope (html.tn-phone) {
+	:scope {
+		.tn-learn {
+			zoom: 1;
+			font-size: var(--tp-text, 15px);
+			.ln-head {
+				gap: 6px;
+				padding: 8px 12px;
+			}
+			.ln-head-top {
+				gap: 6px;
+			}
+			.ln-crumb-t {
+				font-size: 14px;
+			}
+			.ln-head-acts {
+				width: 100%;
+				justify-content: space-between;
+				.ln-btn {
+					height: 34px;
+					padding: 0 10px;
+					font-size: 13px;
+				}
+			}
+			.ln-modes.mode-seg {
+				width: 100%;
+				height: 34px;
+				margin-right: 0;
+				&::part(segment) {
+					height: 34px;
+					padding: 0 6px;
+					font-size: 12.5px;
+				}
+			}
+			.ln-btn,
+			.ln-btn-primary,
+			.ln-mode-chip,
+			.ln-mic-btn,
+			.ln-rate-btn {
+				height: 40px;
+				border-radius: var(--ctl-r-touch, 8px);
+				font-size: 14px;
+			}
+			.ln-btn-sm {
+				height: 34px;
+				font-size: 13px;
+			}
+			.ln-step-btn {
+				width: 34px;
+				height: 34px;
+				border-radius: var(--ctl-r-touch, 8px);
+				font-size: 16px;
+			}
+			.ln-col {
+				max-width: 100%;
+				padding: 14px 12px max(24px, calc(var(--tn-home, 0px) + 16px));
+			}
+			.ln-h1 {
+				font-size: 18px;
+			}
+			.ln-p,
+			.ln-stem {
+				font-size: 15px;
+			}
+			.ln-metrics {
+				grid-template-columns: repeat(2, minmax(0, 1fr));
+			}
+			.ln-choice {
+				min-height: 44px;
+				padding: 10px 12px;
+				border-radius: var(--ctl-r-touch, 8px);
+				font-size: 14.5px;
+			}
+			.ln-node-row {
+				min-height: 44px;
+				padding: 8px 10px;
+				border-radius: var(--ctl-r-touch, 8px);
+				font-size: 14.5px;
+			}
+			.ln-trace-bar {
+				flex-direction: row;
+				align-items: stretch;
+			}
+			.ln-rate-row {
+				grid-template-columns: repeat(2, minmax(0, 1fr));
+			}
+			.ln-act-row {
+				flex-direction: column;
+				align-items: stretch;
+			}
+			.ln-side-bar {
+				flex-direction: column;
+				align-items: stretch;
+			}
+		}
+	}
+}

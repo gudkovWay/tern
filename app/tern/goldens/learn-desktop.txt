@@ -1,0 +1,35 @@
+# Tern Learn native Rust block on Desktop at live 1.54x zoom (ui-font-size 20)
+# with #widgetbar outline pill `learn` in both dark and light appearances:
+# Разбор (intuition + worked example + live parametric lab), Тренировка
+# (hints + answer-redacted Side Question dock + thinking trace), and Повтор
+# (zero-LLM offline FSRS-6 review).
+size 1280 800 2
+ready
+ui-font-size 20
+widgets look outline
+widgets set cwd spacer learn
+appearance dark
+learn open l1-three-denoms
+zoom
+wait 300
+shot learn-desktop-razbor-dark
+learn scroll 540
+wait 200
+shot learn-desktop-lab-dark
+learn mode practice
+learn hint
+learn ask "Почему три знаменателя дают разные числа?"
+wait 300
+shot learn-desktop-practice-dark
+learn scroll 680
+wait 200
+shot learn-desktop-sideq-dark
+learn mode review
+learn reveal
+wait 300
+shot learn-desktop-review-dark
+learn mode razbor
+learn scroll 0
+appearance light
+wait 300
+shot learn-desktop-razbor-light

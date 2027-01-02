@@ -638,6 +638,9 @@ pub fn mount(app: &mut Tern) {
 				<button class="dw-row dw-files tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Files))}>
 					<i:files/><span class="dw-tx"><span class="lbl">{tr!("phone.shell.files")}</span><span id="tn-dw-files" class="dw-sub"/></span>
 				</button>
+				<button id="tn-dw-learn" class="dw-row tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::NewLearnBlock))}>
+					<i:brain/><span class="lbl">"Учёба"</span><span id="tn-dw-learn-count" class="meta"/>
+				</button>
 				<div class="dw-sep"/>
 				<div id="tn-dw-hostctl" class="dw-hc" hidden/>
 				<div id="tn-dw-widgets" class="dw-widgets" hidden/>
@@ -1465,6 +1468,8 @@ fn sync_drawer(app: &mut Tern) {
 	ui.set_attr(slot(ui, "tn-dw-parked"), "hidden", next.parked == 0);
 	ui.set_text(slot(ui, "tn-dw-count"), next.parked.format_into(&mut std::fmt::NumBuffer::new()));
 	ui.set_text(slot(ui, "tn-dw-files"), next.files.as_deref().unwrap_or_default());
+	let learn_badge = super::learn::drawer_badge_text();
+	ui.set_text(slot(ui, "tn-dw-learn-count"), &learn_badge);
 	#[cfg(native)]
 	super::phone_hostctl::sync_drawer(app);
 	#[cfg(native)]

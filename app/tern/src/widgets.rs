@@ -182,6 +182,8 @@ pub enum Builtin {
 	Load,
 	/// The agents at work and those waiting on the user.
 	Agents,
+	/// Tern Learn: FSRS-6 due count and quick jump to the Learn pane.
+	Learn,
 	/// The time of day.
 	Clock,
 	/// Tern's version, and the one a restart brings once an update is ready.
@@ -192,7 +194,7 @@ pub enum Builtin {
 
 impl Builtin {
 	/// Every builtin, in the editor's order.
-	pub const ALL: [Self; 17] = [
+	pub const ALL: [Self; 18] = [
 		Self::Cwd,
 		Self::Git,
 		Self::Lsp,
@@ -207,6 +209,7 @@ impl Builtin {
 		Self::Network,
 		Self::Load,
 		Self::Agents,
+		Self::Learn,
 		Self::Clock,
 		Self::Version,
 		Self::Spacer,
@@ -229,6 +232,7 @@ impl Builtin {
 			Self::Network => "network",
 			Self::Load => "load",
 			Self::Agents => "agents",
+			Self::Learn => "learn",
 			Self::Clock => "clock",
 			Self::Version => "version",
 			Self::Spacer => "spacer",
@@ -257,6 +261,7 @@ impl Builtin {
 			Self::Network => "Network",
 			Self::Load => "Load average",
 			Self::Agents => "Agents",
+			Self::Learn => "Tern Learn",
 			Self::Clock => "Clock",
 			Self::Version => "Version",
 			Self::Spacer => "Flexible space",
@@ -280,6 +285,7 @@ impl Builtin {
 			Self::Network => "Download and upload speed",
 			Self::Load => "Runnable processes, 1, 5 and 15 minutes",
 			Self::Agents => "Agents working, and those waiting on you",
+			Self::Learn => "Due FSRS-6 review cards and active study",
 			Self::Clock => "The time",
 			Self::Version => "Tern's version, and an update ready to install",
 			Self::Spacer => "Pushes the widgets after it to the far end",
@@ -303,6 +309,7 @@ impl Builtin {
 			Self::Network => Icon::Globe,
 			Self::Load => Icon::Gauge,
 			Self::Agents => Icon::Sparkle,
+			Self::Learn => Icon::Brain,
 			Self::Clock => Icon::Clock,
 			Self::Version => Icon::Tern,
 			Self::Spacer => Icon::Columns,
@@ -322,7 +329,7 @@ impl Builtin {
 			Self::Cpu | Self::Memory | Self::Gpu | Self::Disk | Self::Network | Self::Load => {
 				Group::System
 			},
-			Self::Agents | Self::Clock | Self::Version | Self::Spacer => Group::General,
+			Self::Agents | Self::Learn | Self::Clock | Self::Version | Self::Spacer => Group::General,
 		}
 	}
 

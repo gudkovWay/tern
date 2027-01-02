@@ -247,6 +247,10 @@ pub enum Command {
 	/// ([`super::explorer`]).
 	#[key(text = "New files block", icon = Icon::Folder)]
 	NewFilesBlock,
+	/// Open Tern Learn (Учёба — interactive lessons, parametric labs, and
+	/// offline FSRS-6 review) ([`super::learn`]).
+	#[key(text = "Open Tern Learn · Учёба", icon = Icon::Brain)]
+	NewLearnBlock,
 	/// Review the focused pane's checkout's changes over the tab, or close
 	/// the review showing (the Branch widget's click,
 	/// [`super::git::review`]).
@@ -1886,6 +1890,7 @@ impl Command {
 					|| !crate::session::hosts::on_this_machine(app.session.current_host())
 			},
 			Self::NewFilesBlock => true,
+			Self::NewLearnBlock => crate::session::learn::SUPPORTED,
 			// As a git block, over a desktop window (the phone has no glimpses).
 			Self::ReviewChanges => Self::NewGitBlock.available(app) && !super::phone::on(app),
 			// Databases open on any host: new and opened ones ask for a path
@@ -2205,6 +2210,11 @@ impl Command {
 			},
 			Self::NewFilesBlock => {
 				super::explorer::open(app);
+				return;
+			},
+			Self::NewLearnBlock => {
+				palette::close(app);
+				super::learn::open(app);
 				return;
 			},
 			Self::ReviewChanges => {

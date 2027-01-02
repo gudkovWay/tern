@@ -1151,6 +1151,7 @@ fn kind(pane: &Pane) -> &'static str {
 		Body::Workplane(_) => "Workplane",
 		Body::Chooser => "block chooser",
 		Body::Explorer(_) => "files",
+		Body::Learn(_) => "learn",
 	}
 }
 

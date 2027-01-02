@@ -268,6 +268,7 @@ fn fill(app: &mut Tern) {
 		),
 		(tr!("phone.new.notebook"), Icon::AppPython, ".ipynb".into(), Command::NewNotebook),
 		(tr!("phone.new.canvas"), Icon::Canvas, tr!("phone.new.sketch"), Command::NewCanvasBlock),
+		("Учёба".into(), Icon::Brain, "FSRS-6 · тренажёр".into(), Command::NewLearnBlock),
 		(
 			tr!("phone.new.processes"),
 			Icon::Activity,

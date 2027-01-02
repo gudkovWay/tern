@@ -6,7 +6,7 @@ use std::{any::Any, marker::PhantomData, rc::Rc};
 use stencil_ui::{Document, NodeId};
 
 use super::{
-	Tern, board, canvas, disasm, notebook, procs, profiler,
+	Tern, board, canvas, disasm, learn, notebook, procs, profiler,
 	reactive::{self, Change, Phase, Reaction},
 	sqlite,
 };
@@ -79,6 +79,7 @@ pub(super) fn install(ui: &mut Document, stage: NodeId) {
 	reactive::install::<Provider<canvas::CanvasBlockView>>(ui, stage, canvas::sync_provider);
 	reactive::install::<Provider<profiler::ProfilerView>>(ui, stage, profiler::sync_provider);
 	reactive::install::<Provider<disasm::DisasmView>>(ui, stage, disasm::sync_provider);
+	reactive::install::<Provider<learn::LearnView>>(ui, stage, learn::sync_provider);
 }
 
 /// Shared inputs must land before status widgets, tab cards and plugin
@@ -136,6 +137,7 @@ const FACTORIES: &[&Factory] = &[
 	&super::workplane::FACTORY,
 	&super::profiler::FACTORY,
 	&super::disasm::FACTORY,
+	&super::learn::FACTORY,
 	&super::explorer::FACTORY,
 	&super::git::FACTORY,
 	&super::browser::FACTORY,

@@ -1241,6 +1241,7 @@ const fn topic(command: Command) -> usize {
 		| Command::NewCarlyBlock
 		| Command::NewGitBlock
 		| Command::NewFilesBlock
+		| Command::NewLearnBlock
 		| Command::ReviewChanges
 		| Command::NewDatabase
 		| Command::NewMemoryDatabase

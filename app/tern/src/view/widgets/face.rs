@@ -130,6 +130,8 @@ pub(super) fn builtin(cx: &Cx<'_>, b: Builtin, style: Style) -> Face {
 			None => Face::Blank(b.name().to_owned()),
 		},
 		Builtin::Agents => meter(agents(cx.app)),
+		Builtin::Learn => super::skins::face(cx, &Placed::new("learn"))
+			.unwrap_or_else(|| Face::Blank(b.name().to_owned())),
 		Builtin::Clock => meter(clock(cx.now)),
 		Builtin::Version => meter(version(cx.app, false)),
 	}

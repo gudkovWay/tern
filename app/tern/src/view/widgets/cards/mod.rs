@@ -33,6 +33,7 @@ mod cwd;
 mod disk;
 mod git;
 mod gpu;
+mod learn;
 mod lines;
 mod load;
 mod lsp;
@@ -215,6 +216,7 @@ fn card(placed: &Placed) -> Option<Box<dyn Card>> {
 			Builtin::Network => network::card(),
 			Builtin::Load => load::card(),
 			Builtin::Agents => agents::card(),
+			Builtin::Learn => learn::card(),
 			Builtin::Clock => clock::card(),
 			Builtin::Version => version::card(),
 			Builtin::Spacer => return None,

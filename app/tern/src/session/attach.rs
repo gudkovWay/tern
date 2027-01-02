@@ -777,6 +777,10 @@ pub struct SavedPane {
 	/// Files block; older structures have none).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) explorer:       Option<super::ExplorerBlock>,
+	/// A Tern Learn block's active topic and mode (`None`: not a Learn block;
+	/// older structures have none).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) learn:          Option<super::LearnBlock>,
 	/// It is a Carly block (older structures have none).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) carly:          bool,
@@ -881,6 +885,7 @@ impl SavedPane {
 			profiler: p.profile().cloned(),
 			disasm: p.disasm().cloned(),
 			explorer: p.explorer().cloned(),
+			learn: p.learn().cloned(),
 			carly: p.is_carly(),
 			chooser: p.is_chooser(),
 			workplane: p.workplane().copied(),
@@ -919,6 +924,8 @@ impl SavedPane {
 			Pane::disasm_block(id, cwd, disasm.clone())
 		} else if let Some(explorer) = &self.explorer {
 			Pane::explorer_block(id, cwd, explorer.clone())
+		} else if let Some(learn) = &self.learn {
+			Pane::learn_block(id, cwd, learn.clone())
 		} else if let Some(canvas) = &self.canvas {
 			Pane::canvas_block(id, cwd, canvas.clone())
 		} else if self.carly {
@@ -955,6 +962,7 @@ impl SavedPane {
 			&& self.profiler.is_none()
 			&& self.disasm.is_none()
 			&& self.explorer.is_none()
+			&& self.learn.is_none()
 			&& self.workplane.is_none()
 			&& self.plugin.is_none()
 			&& !self.carly

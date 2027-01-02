@@ -119,6 +119,8 @@ pub enum Body {
 	Chooser,
 	/// A Files (Explorer/Finder) block ([`explorer`]); runs no program.
 	Explorer(Box<ExplorerBlock>),
+	/// A Tern Learn block ([`learn`]); runs no program.
+	Learn(Box<LearnBlock>),
 }
 
 impl Body {
@@ -147,6 +149,7 @@ impl Body {
 			Self::Workplane(_) => tern_icons::Icon::Diagram,
 			Self::Chooser => tern_icons::Icon::Plus,
 			Self::Explorer(_) => tern_icons::Icon::Folder,
+			Self::Learn(_) => tern_icons::Icon::Brain,
 		}
 	}
 }
@@ -1504,6 +1507,7 @@ impl Pane {
 			Body::Workplane(_) => return Some(workplane::TITLE),
 			Body::Chooser => return Some(chooser::TITLE),
 			Body::Explorer(block) => return Some(block.name()),
+			Body::Learn(block) => return Some(block.name()),
 			Body::Program => {},
 		}
 		self
