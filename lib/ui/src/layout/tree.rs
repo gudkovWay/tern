@@ -23,7 +23,7 @@ use super::{
 	inline, table,
 };
 use crate::{
-	Atom, ComputedStyle, Dirty, Document, NodeId, NodeKind, Tag,
+	Atom, AttrValue, ComputedStyle, Dirty, Document, Node, NodeId, NodeKind, Tag,
 	css::{Calc, Keyword as K, Length, Property as P, PseudoElement, Value},
 	gfx,
 	lazy::{Lazy, vacant},
@@ -1207,7 +1207,7 @@ impl<'a> Tree<'a> {
 					Kind::Leaf => {
 						let node = &self.doc.nodes[n];
 						let fallback = if matches!(node.tag(), Some(Tag::Img | Tag::Svg)) {
-							gfx::Size::new(300.0, 150.0)
+							DEFAULT_REPLACED_SIZE * zoom
 						} else {
 							gfx::Size::ZERO
 						};
@@ -1251,27 +1251,35 @@ impl<'a> Tree<'a> {
 		answered.then_some(output)
 	}
 
-	/// Sizes a replaced element with a natural aspect ratio (CSS 2.1 §10.3.2,
-	/// §10.4, §10.6.2): an auto axis follows the other through the ratio and
-	/// min/max constraints are resolved together. A percentage `width` or
-	/// `max-width` against an indefinite containing block is cyclic, which
-	/// makes the box compressible (CSS Sizing 3 §5.2.1): its min-content width
-	/// resolves the percentage against zero, its max-content width ignores it,
-	/// and in definite room it measures as fit-content between the two, so a
-	/// shrink-to-fit box holding a `max-width: 100%` image squeezes it instead
-	/// of overflowing ([`leaf::layout`] does the same for boxes without a
-	/// ratio). `None` without a ratio.
+	/// Sizes a replaced element (CSS 2.1 §10.3.2, §10.4, §10.6.2): when it has
+	/// a natural aspect ratio, an auto axis follows the other through the ratio
+	/// and min/max constraints are resolved together; without a natural ratio,
+	/// an auto axis falls back to the default replaced dimensions independently
+	/// of the other axis. A percentage `width` or `max-width` against an
+	/// indefinite containing block is cyclic, which makes the box compressible
+	/// (CSS Sizing 3 §5.2.1): its min-content width resolves the percentage
+	/// against zero, its max-content width ignores it, and in definite room it
+	/// measures as fit-content between the two, so a shrink-to-fit box holding
+	/// a `max-width: 100%` image squeezes it instead of overflowing
+	/// ([`leaf::layout`] does the same for boxes without a ratio).
 	fn replaced(&self, n: NodeId, inputs: LayoutInput) -> Option<LayoutOutput> {
 		let node = &self.doc.nodes[n];
 		let cs = &*node.style.computed;
-		let natural = node.intrinsic.or_else(|| {
-			matches!(node.tag(), Some(Tag::Img | Tag::Svg)).then_some(gfx::Size::new(300.0, 150.0))
-		})?;
-		let natural = natural * cs.zoom();
-		if natural.w <= 0.0 || natural.h <= 0.0 {
+		let zoom = cs.zoom();
+		let (natural, ratio) = if let Some(intrinsic) = node.intrinsic {
+			let natural = intrinsic * zoom;
+			if natural.w <= 0.0 || natural.h <= 0.0 {
+				return None;
+			}
+			(natural, Some(natural.w / natural.h))
+		} else if matches!(node.tag(), Some(Tag::Img | Tag::Svg)) {
+			let ratio = (node.tag() == Some(Tag::Svg))
+				.then(|| svg_view_box_ratio(node))
+				.flatten();
+			(DEFAULT_REPLACED_SIZE * zoom, ratio)
+		} else {
 			return None;
-		}
-		let ratio = natural.w / natural.h;
+		};
 		let parent = inputs.parent_size;
 		let basis = inputs.percentage_basis().unwrap_or(0.0);
 		let b = edges(cs, BORDER, basis);
@@ -1317,11 +1325,16 @@ impl<'a> Tree<'a> {
 				.unwrap_or(f32::INFINITY)
 				.max(min_w);
 			let width = width.or_else(|| resolve(P::Width, basis, 0).map(|w| w.clamp(min_w, max_w)));
-			match (width, height) {
-				(Some(w), Some(h)) => gfx::Size::new(w, h),
-				(Some(w), None) => gfx::Size::new(w, (w / ratio).clamp(min_h, max_h)),
-				(None, Some(h)) => gfx::Size::new((h * ratio).clamp(min_w, max_w), h),
-				(None, None) => constrain(natural, [min_w, max_w], [min_h, max_h]),
+			match (width, height, ratio) {
+				(Some(w), Some(h), _) => gfx::Size::new(w, h),
+				(Some(w), None, Some(ratio)) => gfx::Size::new(w, (w / ratio).clamp(min_h, max_h)),
+				(Some(w), None, None) => gfx::Size::new(w, natural.h.clamp(min_h, max_h)),
+				(None, Some(h), Some(ratio)) => gfx::Size::new((h * ratio).clamp(min_w, max_w), h),
+				(None, Some(h), None) => gfx::Size::new(natural.w.clamp(min_w, max_w), h),
+				(None, None, Some(ratio)) => constrain(natural, ratio, [min_w, max_w], [min_h, max_h]),
+				(None, None, None) => {
+					gfx::Size::new(natural.w.clamp(min_w, max_w), natural.h.clamp(min_h, max_h))
+				},
 			}
 		};
 		let style = &node.layout.data.style;
@@ -2519,8 +2532,8 @@ impl<'a> Tree<'a> {
 
 /// CSS 2.1 §10.4's constraint table for a replaced element whose width and
 /// height are both auto: natural size under `[min, max]` limits per axis,
-/// keeping the ratio where the table does.
-fn constrain(natural: gfx::Size, wl: [f32; 2], hl: [f32; 2]) -> gfx::Size {
+/// keeping `ratio` where the table does.
+fn constrain(natural: gfx::Size, ratio: f32, wl: [f32; 2], hl: [f32; 2]) -> gfx::Size {
 	let (w, h) = (natural.w, natural.h);
 	let ([min_w, max_w], [min_h, max_h]) = (wl, hl);
 	let over_w = w > max_w;
@@ -2530,27 +2543,40 @@ fn constrain(natural: gfx::Size, wl: [f32; 2], hl: [f32; 2]) -> gfx::Size {
 	match (over_w, under_w, over_h, under_h) {
 		(true, _, true, _) => {
 			if max_w / w <= max_h / h {
-				gfx::Size::new(max_w, (max_w * h / w).max(min_h))
+				gfx::Size::new(max_w, (max_w / ratio).max(min_h))
 			} else {
-				gfx::Size::new((max_h * w / h).max(min_w), max_h)
+				gfx::Size::new((max_h * ratio).max(min_w), max_h)
 			}
 		},
 		(_, true, _, true) => {
 			if min_w / w <= min_h / h {
-				gfx::Size::new((min_h * w / h).min(max_w), min_h)
+				gfx::Size::new((min_h * ratio).min(max_w), min_h)
 			} else {
-				gfx::Size::new(min_w, (min_w * h / w).min(max_h))
+				gfx::Size::new(min_w, (min_w / ratio).min(max_h))
 			}
 		},
 		(_, true, true, _) => gfx::Size::new(min_w, max_h),
 		(true, _, _, true) => gfx::Size::new(max_w, min_h),
-		(true, ..) => gfx::Size::new(max_w, (max_w * h / w).max(min_h)),
-		(_, true, ..) => gfx::Size::new(min_w, (min_w * h / w).min(max_h)),
-		(_, _, true, _) => gfx::Size::new((max_h * w / h).max(min_w), max_h),
-		(_, _, _, true) => gfx::Size::new((min_h * w / h).min(max_w), min_h),
+		(true, ..) => gfx::Size::new(max_w, (max_w / ratio).max(min_h)),
+		(_, true, ..) => gfx::Size::new(min_w, (min_w / ratio).min(max_h)),
+		(_, _, true, _) => gfx::Size::new((max_h * ratio).max(min_w), max_h),
+		(_, _, _, true) => gfx::Size::new((min_h * ratio).min(max_w), min_h),
 		_ => natural,
 	}
 }
+
+/// Natural aspect ratio of an `<svg>` from its `viewBox` attribute, if
+/// present and positive.
+fn svg_view_box_ratio(node: &Node) -> Option<f32> {
+	let atom = Atom::lookup("viewBox")?;
+	let text = node.attr(atom).and_then(AttrValue::text)?;
+	let vb = stencil_svg::units::parse_view_box(&text)?;
+	(vb.w > 0.0 && vb.h > 0.0).then_some(vb.w / vb.h)
+}
+
+/// CSS 2.1 §10.3.2 / §10.6.2 default replaced element size when natural
+/// dimensions are absent.
+const DEFAULT_REPLACED_SIZE: gfx::Size = gfx::Size::new(300.0, 150.0);
 
 /// Blink's `kCMarkerPaddingPx`: gap between an outside symbol marker and the
 /// content box.

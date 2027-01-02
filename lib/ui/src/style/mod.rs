@@ -2723,6 +2723,11 @@ pub(crate) fn attr_changed(doc: &mut Document, node: NodeId, name: Atom) {
 		// The table places and sizes its cells by it.
 		doc.mark_layout(node);
 	}
+	if tag == Tag::Svg && name.is("viewBox") {
+		// An SVG's `viewBox` supplies its natural aspect ratio when one axis is
+		// auto.
+		doc.mark_layout(node);
+	}
 	if doc.spell_checker().is_some() {
 		if name.is("spellcheck") {
 			doc.spellcheck_changed(node);

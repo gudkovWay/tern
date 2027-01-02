@@ -1339,6 +1339,32 @@ fn replaced_height_follows_ratio_under_max_width() {
 }
 
 #[test]
+fn svg_one_auto_axis_separates_fallback_from_viewbox_ratio() {
+	let mut d = doc("svg{display:block}.w{width:80px}.h{height:80px}");
+	let body = d.body();
+	let w_novb = el(&mut d, body, Tag::Svg, "w");
+	let w_vb = el(&mut d, body, Tag::Svg, "w");
+	d.set_attr(w_vb, "viewBox", "0 0 40 80");
+	let h_novb = el(&mut d, body, Tag::Svg, "h");
+	let h_vb = el(&mut d, body, Tag::Svg, "h");
+	d.set_attr(h_vb, "viewBox", "0 0 40 80");
+	d.flush();
+	assert_eq!(d.box_size(w_novb), Size::new(80.0, 150.0), "no viewBox keeps default height");
+	assert_eq!(d.box_size(w_vb), Size::new(80.0, 160.0), "viewBox ratio drives auto height");
+	assert_eq!(d.box_size(h_novb), Size::new(300.0, 80.0), "no viewBox keeps default width");
+	assert_eq!(d.box_size(h_vb), Size::new(40.0, 80.0), "viewBox ratio drives auto width");
+
+	// Updating or removing `viewBox` dirties layout and recalculates the auto
+	// axis.
+	d.set_attr(w_novb, "viewBox", "0 0 40 80");
+	d.flush();
+	assert_eq!(d.box_size(w_novb), Size::new(80.0, 160.0));
+	d.remove_attr(w_novb, "viewBox");
+	d.flush();
+	assert_eq!(d.box_size(w_novb), Size::new(80.0, 150.0));
+}
+
+#[test]
 fn disc_marker_is_a_blink_symbol() {
 	let mut d = doc("ul{padding-left:22px;font-size:15.5px}li{padding-left:3px}");
 	let body = d.body();

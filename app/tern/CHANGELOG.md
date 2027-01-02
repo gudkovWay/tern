@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Inline SVGs in tables with percentage widths or one auto axis now keep their column width and `viewBox` aspect ratio instead of collapsing
+
 ## 1.1.0
 
 ### Added

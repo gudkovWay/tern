@@ -10,5 +10,5 @@ use crate::chrome_cases;
 
 #[test]
 fn table_columns_size_as_in_chrome() {
-	chrome_cases::assert_cases(include_str!("fixtures/chrome/table.cases.txt"), 58);
+	chrome_cases::assert_cases(include_str!("fixtures/chrome/table.cases.txt"), 67);
 }
