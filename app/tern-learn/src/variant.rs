@@ -153,6 +153,55 @@ pub struct SideQuestionContext {
 	pub learner_question: String,
 }
 
+/// Strictly redacted context for a conversational / `Разбор` Side Question asked
+/// against a curriculum node without an active practice variant (`--seed` omitted).
+///
+/// Physically contains zero variant solution keys (`correct_choice_id`,
+/// `model_solution`, or `exact_value`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSideQuestionContext {
+	/// Always `None` for seedless conversational questions (matches
+	/// [`crate::store::SessionEventKind::SideQuestionAsked`]).
+	pub variant_id:       Option<String>,
+	/// Curriculum node slug.
+	pub node_id:          String,
+	/// Russian node title.
+	pub node_title:       String,
+	/// Curriculum level `0..=8`.
+	pub level:            u8,
+	/// Short node summary.
+	pub summary:          String,
+	/// Bottom-up Russian intuition paragraphs.
+	pub intuition:        Vec<String>,
+	/// Symbolic formula for the node's lab model.
+	pub formula:          String,
+	/// The learner's trimmed side question text.
+	pub learner_question: String,
+}
+
+/// Builds a strictly redacted [`NodeSideQuestionContext`] for a conversational /
+/// `Разбор` question asked against `node_id` without a seeded variant.
+pub fn node_side_question_context(
+	node_id: &str,
+	learner_question: &str,
+) -> LearnResult<NodeSideQuestionContext> {
+	let node = find_node(node_id).ok_or_else(|| LearnError::UnknownNode(node_id.to_owned()))?;
+	let trimmed = learner_question.trim();
+	if trimmed.is_empty() {
+		return Err(LearnError::InvalidInput("side question must be non-empty".to_owned()));
+	}
+	Ok(NodeSideQuestionContext {
+		variant_id:       None,
+		node_id:          node.id.clone(),
+		node_title:       node.title.clone(),
+		level:            node.level,
+		summary:          node.summary.clone(),
+		intuition:        node.intuition.clone(),
+		formula:          node.lab_model.formula.clone(),
+		learner_question: trimmed.to_owned(),
+	})
+}
+
 /// Pre-committed authoritative solution computed in Rust BEFORE displaying the prompt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommittedSolution {

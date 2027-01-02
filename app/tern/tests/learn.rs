@@ -284,6 +284,99 @@ fn side_question_physically_redacts_model_solution_and_correct_choice_id() {
 }
 
 #[test]
+fn side_question_without_seed_logs_razbor_questions_and_triggers_read_only_friction() {
+	let tmp = tempfile::tempdir().expect("tempdir");
+	let data_dir = tmp.path().join("learn-data");
+	let export_dir = tmp.path().join("learn-export");
+
+	// Read-only friction scan on a missing directory succeeds without creating fsrs.sqlite or writer.lock!
+	let empty_friction = run_json(&data_dir, &export_dir, &["friction", "--json"]);
+	assert_eq!(empty_friction["session_events_seen"], 0);
+	assert_eq!(empty_friction["triggered_nodes"].as_array().unwrap().len(), 0);
+	assert!(!data_dir.join("fsrs.sqlite").exists(), "friction must not create fsrs.sqlite");
+	assert!(!data_dir.join("writer.lock").exists(), "friction must not create writer.lock");
+
+	// Scenario 2: 6 conversational notation questions during Разбор on l0-log-odds WITHOUT --seed!
+	let questions = [
+		"Что означает Σ?",
+		"Как читать P(A|B)?",
+		"Что такое p_upper?",
+		"Почему интервал (0, 1)?",
+		"Что такое LR?",
+		"Чем odds отличается от odd/even?",
+	];
+	for q in questions {
+		let sq_raw = run_ok(
+			&data_dir,
+			&export_dir,
+			&[
+				"side-question",
+				"--node",
+				"l0-log-odds",
+				"--question",
+				q,
+				"--device",
+				"omp",
+				"--json",
+			],
+		);
+		assert!(!sq_raw.contains("model_solution"));
+		assert!(!sq_raw.contains("correct_choice_id"));
+		assert!(!sq_raw.contains("exact_value"));
+		let sq: Value = serde_json::from_str(&sq_raw).expect("seedless side-question JSON");
+		assert_eq!(sq["node_id"], "l0-log-odds");
+		assert!(sq["variant_id"].is_null(), "seedless side-question must have variant_id: null");
+		assert_eq!(sq["learner_question"], q);
+	}
+
+	// Verify sessions/events.jsonl persisted SideQuestionAsked { variant_id: None, question }.
+	let events_raw = std::fs::read_to_string(data_dir.join("sessions/events.jsonl"))
+		.expect("read sessions/events.jsonl");
+	let lines: Vec<Value> = events_raw
+		.lines()
+		.filter(|l| !l.trim().is_empty())
+		.map(|l| serde_json::from_str(l).expect("valid event json"))
+		.collect();
+	assert_eq!(lines.len(), 6);
+	for (ev, expected_q) in lines.iter().zip(questions.iter()) {
+		assert_eq!(ev["node_id"], "l0-log-odds");
+		assert_eq!(ev["kind"]["type"], "side_question_asked");
+		assert!(ev["kind"]["variant_id"].is_null());
+		assert_eq!(ev["kind"]["question"], *expected_q);
+	}
+
+	// Also verify --node works together with --seed (backwards-compatible seeded path).
+	let seeded = run_json(
+		&data_dir,
+		&export_dir,
+		&[
+			"side-question",
+			"--node",
+			"l1-three-denoms",
+			"--seed",
+			"42",
+			"--question",
+			"Почему знаменатель N_elig?",
+			"--json",
+		],
+	);
+	assert_eq!(seeded["node_id"], "l1-three-denoms");
+	assert!(seeded["variant_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+	// Friction CLI detects l0-log-odds as triggered (>= 3 signals) while l1-three-denoms (1) is not.
+	let friction = run_json(&data_dir, &export_dir, &["friction", "--json"]);
+	assert_eq!(friction["session_events_seen"], 7);
+	let triggered = friction["triggered_nodes"].as_array().expect("triggered_nodes");
+	assert_eq!(triggered.len(), 1);
+	assert_eq!(triggered[0]["node_id"], "l0-log-odds");
+	assert_eq!(triggered[0]["side_questions"], 6);
+	assert_eq!(triggered[0]["seedless_side_questions"], 6);
+	assert_eq!(triggered[0]["total_friction_signals"], 6);
+	assert_eq!(triggered[0]["triggered"], true);
+	assert_eq!(triggered[0]["recent_questions"].as_array().unwrap().len(), 6);
+}
+
+#[test]
 fn review_unclear_and_good_plus_idempotent_out_of_order_sync_events() {
 	let tmp = tempfile::tempdir().expect("tempdir");
 	let data_dir = tmp.path().join("learn-data");

@@ -22,9 +22,13 @@
 //!   / idle-summary models.
 //! - [`canvas`]: `.terncanvas` (`format = "tern-canvas"`, `version = 1`) and
 //!   `.stx` knowledge-map exporters with schema validation.
+//! - [`friction`]: strictly read-only JSONL friction detector (`SideQuestionAsked`,
+//!   `IDontKnow`, `HintUsed(>=3)`, `FlagUnclear`, and `Разбор` stalls) for
+//!   zero-token `L0` daemon watchers.
 
 pub mod canvas;
 pub mod curriculum;
+pub mod friction;
 pub mod fsrs;
 pub mod g2;
 pub mod labs;

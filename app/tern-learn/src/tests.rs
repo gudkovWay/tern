@@ -25,6 +25,7 @@ use crate::{
 	LearnMode, LearnPaths, PACK_VERSION,
 	canvas::{export_stx_snapshot, export_terncanvas, validate_terncanvas_value},
 	curriculum::{STARTER_NODE_IDS, chains, find_node, levels, nodes},
+	friction::{FrictionConfig, FrictionTriggerReason, scan_friction, scan_friction_files},
 	fsrs::{
 		ActivationStatus, CardSchedule, CardState, CueWeightInput, DEFAULT_WEIGHTS, Fsrs6Params,
 		MS_PER_DAY, MS_PER_MINUTE, Rating, ReviewOutcome, cue_weight, select_cue,
@@ -39,6 +40,7 @@ use crate::{
 	store::{CueDraftStatus, LearnStore, ReviewEvent, SessionEventKind, normalize_prompt_hash},
 	variant::{
 		IDK_CHOICE_ID, PracticeMode, generate_variant, generate_variant_for_learner, grade_variant,
+		node_side_question_context,
 	},
 };
 
@@ -920,4 +922,272 @@ fn store_activate_level_and_dismiss_draft_survive_rebuild() {
 	let dismissed_list = store.list_cue_drafts(Some(CueDraftStatus::Dismissed)).unwrap();
 	assert!(dismissed_list.iter().any(|d| d.draft_id == drafts[0].draft_id));
 	assert_eq!(store.due_cards(t0 + 4000).unwrap().len(), 9);
+}
+
+// =========================================================================
+// 6. Seedless Side Questions (Разбор) & Read-Only Friction Detector
+// =========================================================================
+
+#[test]
+fn seedless_side_question_records_variant_id_none_and_survives_rebuild() {
+	let (_dir, store) = temp_store();
+	let t0 = 1_760_000_000_000_i64;
+
+	let ctx = node_side_question_context("l0-log-odds", "  Что означает знак Σ?  ")
+		.expect("seedless context");
+	assert_eq!(ctx.variant_id, None);
+	assert_eq!(ctx.node_id, "l0-log-odds");
+	assert_eq!(ctx.level, 0);
+	assert_eq!(ctx.learner_question, "Что означает знак Σ?");
+	let ctx_json = serde_json::to_string(&ctx).unwrap();
+	assert!(!ctx_json.contains("model_solution"));
+	assert!(!ctx_json.contains("correct_choice_id"));
+	assert!(!ctx_json.contains("exact_value"));
+
+	// Reject empty questions and unknown nodes cleanly.
+	assert!(node_side_question_context("l0-log-odds", "   ").is_err());
+	assert!(node_side_question_context("no-such-node", "вопрос").is_err());
+	assert!(store.record_side_question("l0-log-odds", None, "   ", "omp", t0).is_err());
+
+	// Record 6 conversational notation questions during Разбор with variant_id = None.
+	let questions = [
+		"Что означает Σ?",
+		"Как читать P(A|B)?",
+		"Что такое p_upper?",
+		"Почему интервал (0, 1) без границ?",
+		"Что такое LR?",
+		"Чем odds отличается от odd/even?",
+	];
+	for (i, q) in questions.iter().enumerate() {
+		let ev = store
+			.record_side_question("l0-log-odds", None, q, "omp", t0 + (i as i64) * 1000)
+			.expect("record seedless side question");
+		assert_eq!(ev.node_id, "l0-log-odds");
+		assert_eq!(
+			ev.kind,
+			SessionEventKind::SideQuestionAsked {
+				variant_id: None,
+				question:   (*q).to_owned(),
+			}
+		);
+	}
+
+	// Also verify seeded variant_id = Some(...) remains fully supported.
+	let var = generate_variant("l1-three-denoms", 42, PracticeMode::Recall).unwrap();
+	let seeded_ev = store
+		.record_side_question(
+			"l1-three-denoms",
+			Some(var.prompt.variant_id.clone()),
+			"Почему знаменатель N_elig?",
+			"cli",
+			t0 + 10_000,
+		)
+		.expect("record seeded side question");
+	assert_eq!(
+		seeded_ev.kind,
+		SessionEventKind::SideQuestionAsked {
+			variant_id: Some(var.prompt.variant_id),
+			question:   "Почему знаменатель N_elig?".to_owned(),
+		}
+	);
+
+	// Verify JSONL contains exact variant_id: null records and evidence survives rebuild.
+	let raw = std::fs::read_to_string(store.paths().session_events_jsonl()).expect("read jsonl");
+	assert!(raw.contains("\"variant_id\":null"));
+	assert_eq!(store.evidence("l0-log-odds").unwrap().side_questions, 6);
+	assert_eq!(store.evidence("l1-three-denoms").unwrap().side_questions, 1);
+
+	store.rebuild_index().expect("rebuild after side questions");
+	assert_eq!(store.evidence("l0-log-odds").unwrap().side_questions, 6);
+	assert_eq!(store.evidence("l1-three-denoms").unwrap().side_questions, 1);
+}
+
+#[test]
+fn friction_detector_counts_all_signal_types_and_stays_strictly_read_only() {
+	let (_dir, store) = temp_store();
+	let t0 = 1_760_000_000_000_i64;
+
+	// Node 1: l0-log-odds gets 6 seedless side questions -> triggers both threshold (>=3)
+	// and Разбор stall (>=4 turns without CheckAttempt/PracticeAttempt).
+	for (i, q) in ["Σ?", "P(A|B)?", "p_upper?", "(0,1)?", "LR?", "odds?"].iter().enumerate() {
+		store
+			.record_side_question("l0-log-odds", None, q, "omp", t0 + (i as i64) * 1000)
+			.unwrap();
+	}
+
+	// Node 2: l1-three-denoms gets mixed signals: 1 IDontKnow + 1 HintUsed(R3) + 1 FlagUnclear = 3.
+	// Also gets HintUsed(R1) and HintUsed(R2) (must NOT count) and a normal Good review (must NOT count).
+	store
+		.record_session_event(
+			"l1-three-denoms",
+			SessionEventKind::IDontKnow { variant_id: Some("var-1".to_owned()) },
+			"desktop",
+			t0 + 10_000,
+		)
+		.unwrap();
+	store
+		.record_session_event(
+			"l1-three-denoms",
+			SessionEventKind::HintUsed { variant_id: "var-1".to_owned(), rung: 1 },
+			"desktop",
+			t0 + 11_000,
+		)
+		.unwrap();
+	store
+		.record_session_event(
+			"l1-three-denoms",
+			SessionEventKind::HintUsed { variant_id: "var-1".to_owned(), rung: 2 },
+			"desktop",
+			t0 + 12_000,
+		)
+		.unwrap();
+	store
+		.record_session_event(
+			"l1-three-denoms",
+			SessionEventKind::HintUsed { variant_id: "var-1".to_owned(), rung: 3 },
+			"desktop",
+			t0 + 13_000,
+		)
+		.unwrap();
+	store
+		.record_review(ReviewEvent::flag_unclear(
+			"l1-three-denoms",
+			"cue-l1-three-denoms-1",
+			t0 + 14_000,
+			"g2",
+			1200,
+		))
+		.unwrap();
+	store
+		.record_review(ReviewEvent::graded(
+			"l1-three-denoms",
+			"cue-l1-three-denoms-2",
+			Rating::Good,
+			t0 + 15_000,
+			"g2",
+			1800,
+		))
+		.unwrap();
+
+	// Node 3: l1-base-rate gets only 2 friction signals -> must NOT trigger.
+	store
+		.record_side_question("l1-base-rate", None, "Что такое prior?", "omp", t0 + 20_000)
+		.unwrap();
+	store
+		.record_session_event(
+			"l1-base-rate",
+			SessionEventKind::HintUsed { variant_id: "var-2".to_owned(), rung: 4 },
+			"desktop",
+			t0 + 21_000,
+		)
+		.unwrap();
+
+	// Node 4: l2-expect-var has 4 Разбор turns (2 visits + 2 lab runs), 0 friction, 0 attempts -> triggers RazborStall.
+	store
+		.visit_lesson("l2-expect-var", LearnMode::Razbor, true, "omp", t0 + 30_000)
+		.unwrap();
+	store
+		.visit_lesson("l2-expect-var", LearnMode::Razbor, true, "omp", t0 + 31_000)
+		.unwrap();
+	for i in 0..2_i64 {
+		store
+			.record_session_event(
+				"l2-expect-var",
+				SessionEventKind::LabRun { params: BTreeMap::new(), primary_value: i as f64 },
+				"omp",
+				t0 + 32_000 + i * 1000,
+			)
+			.unwrap();
+	}
+
+	let report = scan_friction(store.paths(), FrictionConfig::default()).expect("scan friction");
+	assert_eq!(report.malformed_lines, 0);
+	assert_eq!(report.triggered_nodes.len(), 3);
+
+	let log_odds = report.nodes.iter().find(|n| n.node_id == "l0-log-odds").unwrap();
+	assert!(log_odds.triggered);
+	assert_eq!(log_odds.side_questions, 6);
+	assert_eq!(log_odds.seedless_side_questions, 6);
+	assert_eq!(log_odds.total_friction_signals, 6);
+	assert_eq!(log_odds.recent_questions.len(), 6);
+	assert!(log_odds.trigger_reasons.contains(&FrictionTriggerReason::FrictionSignalsThreshold));
+	assert!(log_odds.trigger_reasons.contains(&FrictionTriggerReason::RazborStallWithoutAttempts));
+
+	let three = report.nodes.iter().find(|n| n.node_id == "l1-three-denoms").unwrap();
+	assert!(three.triggered);
+	assert_eq!(three.idk_count, 1);
+	assert_eq!(three.deep_hints, 1);
+	assert_eq!(three.flag_unclear, 1);
+	assert_eq!(three.total_friction_signals, 3);
+	assert_eq!(three.trigger_reasons, vec![FrictionTriggerReason::FrictionSignalsThreshold]);
+
+	let base_rate = report.nodes.iter().find(|n| n.node_id == "l1-base-rate").unwrap();
+	assert!(!base_rate.triggered);
+	assert_eq!(base_rate.total_friction_signals, 2);
+
+	let expect_var = report.nodes.iter().find(|n| n.node_id == "l2-expect-var").unwrap();
+	assert!(expect_var.triggered);
+	assert_eq!(expect_var.total_friction_signals, 0);
+	assert_eq!(expect_var.razbor_turns, 4);
+	assert_eq!(expect_var.trigger_reasons, vec![FrictionTriggerReason::RazborStallWithoutAttempts]);
+
+	// Once l2-expect-var logs a CheckAttempt, the Разбор stall clears.
+	store
+		.record_session_event(
+			"l2-expect-var",
+			SessionEventKind::CheckAttempt {
+				variant_id:     "var-check".to_owned(),
+				seed:           1,
+				choice_id:      "a".to_owned(),
+				is_correct:     true,
+				hint_rung_used: None,
+			},
+			"omp",
+			t0 + 40_000,
+		)
+		.unwrap();
+	let report2 = scan_friction(store.paths(), FrictionConfig::default()).expect("scan after check");
+	let expect_var2 = report2.nodes.iter().find(|n| n.node_id == "l2-expect-var").unwrap();
+	assert!(!expect_var2.triggered);
+	assert_eq!(expect_var2.check_attempts, 1);
+
+	// Time window filtering (`since_ms`) excludes earlier events cleanly.
+	let windowed = scan_friction(
+		store.paths(),
+		FrictionConfig { since_ms: Some(t0 + 20_000), ..FrictionConfig::default() },
+	)
+	.expect("windowed scan");
+	assert!(windowed.nodes.iter().all(|n| n.node_id != "l0-log-odds"));
+	assert!(windowed.triggered_nodes.is_empty());
+
+	// STRICT READ-ONLY PROOF: copy ONLY the JSONL files into a brand-new directory with NO
+	// fsrs.sqlite and NO writer.lock, plus append a truncated trailing JSON line, and verify
+	// scan_friction succeeds without creating writer.lock or fsrs.sqlite!
+	let ro_dir = TempDir::new().expect("ro tempdir");
+	let ro_paths = LearnPaths::from_roots(ro_dir.path().join("data"), ro_dir.path().join("export"));
+	std::fs::create_dir_all(ro_paths.sessions_dir()).unwrap();
+	std::fs::create_dir_all(ro_paths.reviews_dir()).unwrap();
+	let mut sessions_copy =
+		std::fs::read_to_string(store.paths().session_events_jsonl()).unwrap();
+	sessions_copy.push_str("{\"partial_truncated_line\": true\n");
+	std::fs::write(ro_paths.session_events_jsonl(), sessions_copy).unwrap();
+	std::fs::copy(store.paths().review_events_jsonl(), ro_paths.review_events_jsonl()).unwrap();
+
+	let ro_report = scan_friction(&ro_paths, FrictionConfig::default()).expect("read-only scan");
+	assert_eq!(ro_report.malformed_lines, 1);
+	assert_eq!(ro_report.triggered_nodes.len(), 2);
+	assert!(!ro_paths.sqlite_path().exists(), "scan_friction MUST NEVER create fsrs.sqlite");
+	assert!(!ro_paths.writer_lock_path().exists(), "scan_friction MUST NEVER create writer.lock");
+
+	// Missing directory/files also return empty report without creating anything on disk!
+	let missing_dir = ro_dir.path().join("does-not-exist");
+	let missing_report = scan_friction_files(
+		&missing_dir.join("sessions/events.jsonl"),
+		&missing_dir.join("reviews/events.jsonl"),
+		FrictionConfig::default(),
+	)
+	.expect("missing files scan");
+	assert_eq!(missing_report.session_events_seen, 0);
+	assert_eq!(missing_report.review_events_seen, 0);
+	assert!(!missing_dir.exists(), "scan_friction_files MUST NEVER create directories");
 }

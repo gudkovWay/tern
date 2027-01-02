@@ -911,6 +911,38 @@ impl LearnStore {
 		)
 	}
 
+	/// Records a learner Side Question (`SessionEventKind::SideQuestionAsked`)
+	/// for `node_id`.
+	///
+	/// Pass `variant_id: None` for conversational / `Разбор` questions asked
+	/// without a seeded practice variant (e.g. notation questions during
+	/// `l0-log-odds`), or `Some(variant_id)` when attached to a specific variant.
+	pub fn record_side_question(
+		&self,
+		node_id: &str,
+		variant_id: Option<String>,
+		question: &str,
+		device_id: &str,
+		timestamp_ms: i64,
+	) -> LearnResult<SessionEvent> {
+		let trimmed = question.trim();
+		if trimmed.is_empty() {
+			return Err(LearnError::InvalidInput("side question must be non-empty".to_owned()));
+		}
+		let normalized_variant = variant_id
+			.map(|v| v.trim().to_owned())
+			.filter(|v| !v.is_empty());
+		self.record_session_event(
+			node_id,
+			SessionEventKind::SideQuestionAsked {
+				variant_id: normalized_variant,
+				question:   trimmed.to_owned(),
+			},
+			device_id,
+			timestamp_ms,
+		)
+	}
+
 	/// Explicitly activates a catalog (`Available`) node into the `Due` review queue.
 	pub fn activate_node(
 		&self,

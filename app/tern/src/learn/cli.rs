@@ -16,13 +16,17 @@ use tern_learn::{
 	DEFAULT_DAILY_GOAL, LearnError, LearnMode,
 	canvas::{export_stx_snapshot, export_terncanvas},
 	curriculum::{find_node, levels},
+	friction::{FrictionConfig, scan_friction_default},
 	fsrs::Rating,
 	now_ms,
 	plan::{compute_plan, compute_resume},
 	store::{
 		CueDraftStatus, LearnStore, ReviewEvent, SessionEvent, SessionEventKind,
 	},
-	variant::{CueDraftInput, PracticeMode, generate_variant, generate_variant_for_learner},
+	variant::{
+		CueDraftInput, PracticeMode, generate_variant, generate_variant_for_learner,
+		node_side_question_context,
+	},
 };
 
 const DEFAULT_LAB_BIN: &str = "/home/q/.local/bin/lab";
@@ -52,6 +56,7 @@ Subcommands:
   export-canvas Export knowledge DAG to .terncanvas or .stx [--out PATH] [--format tern|stx]
   backup        Create consistent VACUUM INTO + JSONL snapshot [--out DIR]
   lab-run       Print or run node Python lab strictly inside ~/.local/bin/lab <node_id>
+  friction      Read-only JSONL friction summary (no lock, no SQLite)
   doctor        Check SQLite/JSONL integrity and G2 cue compliance [--rebuild]
 
 Run `tern learn <subcommand> --help` for detailed flags.";
@@ -101,6 +106,7 @@ pub fn run(args: &[String]) -> ExitCode {
 				"export-canvas" => cmd_export_canvas(rest),
 				"backup" => cmd_backup(rest),
 				"lab-run" => cmd_lab_run(rest),
+				"friction" => cmd_friction(rest),
 				"doctor" => cmd_doctor(rest),
 				other => Err(CliError::usage(format!(
 					"unknown subcommand '{other}'. Run `tern learn --help`."
@@ -167,7 +173,7 @@ fn subcommand_help(cmd: &str) -> &'static str {
 			"Usage: tern learn hint <node_id> --seed <N> --mode <recall|discrimination|composition|reverse> --rung <0..5> [--device <ID>] [--json]\n   or: tern learn hint <0..5> [--json]"
 		},
 		"side-question" => {
-			"Usage: tern learn side-question <node_id> --seed <N> --mode <M> --question \"<text>\" [--max-rung <0..4>] [--device <ID>] [--json]"
+			"Usage: tern learn side-question (<node_id> | --node <node_id>) --question \"<text>\" [--seed <N> --mode <M> --max-rung <0..4>] [--device <ID>] [--json]"
 		},
 		"grade" => {
 			"Usage: tern learn grade <node_id> --seed <N> --mode <M> --choice <id|idk> [--hint-rung <0..5>] [--learn-mode razbor|predict|practice|review] [--confidence <0..100>] [--thinking \"<text>\"] [--device <ID>] [--json]"
@@ -191,6 +197,9 @@ fn subcommand_help(cmd: &str) -> &'static str {
 		"backup" => "Usage: tern learn backup [--out <DIR>] [--json]",
 		"lab-run" => {
 			"Usage: tern learn lab-run <node_id> [--print-only] [--timeout <SECS>] [--device <ID>] [--json]"
+		},
+		"friction" => {
+			"Usage: tern learn friction [--since-ms <UNIX_MS>] [--threshold <N>] [--razbor-turns <N>] [--json]"
 		},
 		"doctor" => "Usage: tern learn doctor [--rebuild] [--json]",
 		_ => MAIN_HELP,
@@ -840,6 +849,12 @@ fn cmd_side_question(args: &[String]) -> CliResult<ExitCode> {
 	while let Some(arg) = iter.next() {
 		if arg == "--json" {
 			json_out = true;
+		} else if matches_flag(arg, "--node") {
+			let val = take_opt_value("--node", arg, &mut iter)?.to_owned();
+			if node_id.is_some() {
+				return Err(CliError::usage("side-question accepts only one node id"));
+			}
+			node_id = Some(val);
 		} else if matches_flag(arg, "--seed") {
 			let val = take_opt_value("--seed", arg, &mut iter)?;
 			seed = Some(
@@ -865,40 +880,62 @@ fn cmd_side_question(args: &[String]) -> CliResult<ExitCode> {
 		}
 	}
 
-	let node_id = node_id.ok_or_else(|| CliError::usage("side-question requires <node_id>"))?;
-	let seed = seed.ok_or_else(|| CliError::usage("side-question requires --seed <N>"))?;
+	let node_id = node_id
+		.ok_or_else(|| CliError::usage("side-question requires <node_id> or --node <id>"))?;
 	let question = question
 		.filter(|q| !q.trim().is_empty())
 		.ok_or_else(|| CliError::usage("side-question requires non-empty --question \"<text>\""))?;
 
-	let variant = generate_variant(&node_id, seed, mode)?;
-	// STRICT ZERO-SPOILER BOUNDARY: build `SideQuestionContext` ONLY!
-	// Physically excludes `correct_choice_id`, `model_solution`, `exact_value`, and R5.
-	let ctx = variant.side_question_context(max_rung, &question);
+	if let Some(seed) = seed {
+		let variant = generate_variant(&node_id, seed, mode)?;
+		// STRICT ZERO-SPOILER BOUNDARY: build `SideQuestionContext` ONLY!
+		// Physically excludes `correct_choice_id`, `model_solution`, `exact_value`, and R5.
+		let ctx = variant.side_question_context(max_rung, &question);
 
-	let store = LearnStore::open_default()?;
-	let _event = store.record_session_event(
-		&node_id,
-		SessionEventKind::SideQuestionAsked {
-			variant_id: Some(ctx.variant_id.clone()),
-			question:   ctx.learner_question.clone(),
-		},
-		&device,
-		now_ms(),
-	)?;
+		let store = LearnStore::open_default()?;
+		let _event = store.record_side_question(
+			&node_id,
+			Some(ctx.variant_id.clone()),
+			&ctx.learner_question,
+			&device,
+			now_ms(),
+		)?;
 
-	if json_out {
-		print_json(&ctx)?;
-	} else {
-		stencil_trace::outln!("Side Question Context (solution redacted) — {}", ctx.variant_id);
-		stencil_trace::outln!("Topic: {} ({})", ctx.node_title, ctx.node_id);
-		stencil_trace::outln!("Problem: {}", ctx.stem);
-		stencil_trace::outln!("Question: {}", ctx.learner_question);
-		if !ctx.revealed_hints.is_empty() {
-			stencil_trace::outln!("Unlocked hints ({}):", ctx.revealed_hints.len());
-			for h in &ctx.revealed_hints {
-				stencil_trace::outln!("  R{}: {}", h.rung, h.text);
+		if json_out {
+			print_json(&ctx)?;
+		} else {
+			stencil_trace::outln!("Side Question Context (solution redacted) — {}", ctx.variant_id);
+			stencil_trace::outln!("Topic: {} ({})", ctx.node_title, ctx.node_id);
+			stencil_trace::outln!("Problem: {}", ctx.stem);
+			stencil_trace::outln!("Question: {}", ctx.learner_question);
+			if !ctx.revealed_hints.is_empty() {
+				stencil_trace::outln!("Unlocked hints ({}):", ctx.revealed_hints.len());
+				for h in &ctx.revealed_hints {
+					stencil_trace::outln!("  R{}: {}", h.rung, h.text);
+				}
 			}
+		}
+	} else {
+		// Seedless conversational / `Разбор` Side Question (variant_id: None).
+		let ctx = node_side_question_context(&node_id, &question)?;
+
+		let store = LearnStore::open_default()?;
+		let _event = store.record_side_question(
+			&node_id,
+			None,
+			&ctx.learner_question,
+			&device,
+			now_ms(),
+		)?;
+
+		if json_out {
+			print_json(&ctx)?;
+		} else {
+			stencil_trace::outln!("Side Question Context (Разбор / concept) — {}", ctx.node_id);
+			stencil_trace::outln!("Topic: {} [L{}] ({})", ctx.node_title, ctx.level, ctx.node_id);
+			stencil_trace::outln!("Summary: {}", ctx.summary);
+			stencil_trace::outln!("Formula: {}", ctx.formula);
+			stencil_trace::outln!("Question: {}", ctx.learner_question);
 		}
 	}
 	Ok(ExitCode::SUCCESS)
@@ -1768,6 +1805,65 @@ fn cmd_lab_run(args: &[String]) -> CliResult<ExitCode> {
 	} else {
 		Ok(ExitCode::from(1))
 	}
+}
+
+fn cmd_friction(args: &[String]) -> CliResult<ExitCode> {
+	let mut json_out = false;
+	let mut config = FrictionConfig::default();
+
+	let mut iter = args.iter();
+	while let Some(arg) = iter.next() {
+		if arg == "--json" {
+			json_out = true;
+		} else if matches_flag(arg, "--since-ms") {
+			let val = take_opt_value("--since-ms", arg, &mut iter)?;
+			config.since_ms = Some(val.parse().map_err(|_| {
+				CliError::usage(format!("invalid --since-ms '{val}': expected i64"))
+			})?);
+		} else if matches_flag(arg, "--threshold") {
+			let val = take_opt_value("--threshold", arg, &mut iter)?;
+			config.friction_threshold = val.parse().map_err(|_| {
+				CliError::usage(format!("invalid --threshold '{val}': expected u32"))
+			})?;
+		} else if matches_flag(arg, "--razbor-turns") {
+			let val = take_opt_value("--razbor-turns", arg, &mut iter)?;
+			config.razbor_stall_turns = val.parse().map_err(|_| {
+				CliError::usage(format!("invalid --razbor-turns '{val}': expected u32"))
+			})?;
+		} else {
+			return Err(CliError::usage(format!("unknown argument for friction: {arg}")));
+		}
+	}
+
+	// Strictly read-only: scans JSONL logs without writer.lock or fsrs.sqlite.
+	let report = scan_friction_default(config)?;
+
+	if json_out {
+		print_json(&report)?;
+	} else {
+		stencil_trace::outln!(
+			"Friction scan (read-only): {} session + {} review events ({} triggered nodes)",
+			report.session_events_seen,
+			report.review_events_seen,
+			report.triggered_nodes.len()
+		);
+		for node in &report.nodes {
+			let flag = if node.triggered { "TRIGGERED" } else { "ok" };
+			stencil_trace::outln!(
+				"  [{flag}] {} — friction={} (side_q={} [seedless={}], idk={}, hint_r3+={}, unclear={}), razbor_turns={}, attempts={}",
+				node.node_id,
+				node.total_friction_signals,
+				node.side_questions,
+				node.seedless_side_questions,
+				node.idk_count,
+				node.deep_hints,
+				node.flag_unclear,
+				node.razbor_turns,
+				node.check_attempts.saturating_add(node.practice_attempts)
+			);
+		}
+	}
+	Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_doctor(args: &[String]) -> CliResult<ExitCode> {
