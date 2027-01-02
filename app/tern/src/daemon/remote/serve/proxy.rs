@@ -441,7 +441,9 @@ pub(super) async fn downstream(
 		let lane = lanes.open.get(&route).expect("lane opened");
 		match lane.frames.send(payload) {
 			Ok(()) => {},
-			Err(SendError::Closed) if media_route(route) => {},
+			Err(SendError::Closed) if media_route(route) => {
+				lanes.retire_route(route);
+			},
 			Err(error) => return Err(io::Error::other(error)),
 		}
 		// The daemon says nothing more of this pane: what it sends under the

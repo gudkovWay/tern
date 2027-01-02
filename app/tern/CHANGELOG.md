@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Remote screen sharing and audio streams recover after a stream interruption instead of dropping all further frames
+
 ## 1.1.0
 
 ### Added

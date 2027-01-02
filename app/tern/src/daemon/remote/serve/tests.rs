@@ -652,6 +652,101 @@ async fn stopping_a_reply_stream_ends_the_attachment_only_for_ordered_replies() 
 	}
 }
 
+#[tokio::test]
+async fn stopped_media_lane_retires_and_recovers_on_subsequent_frames() {
+	use stencil_screen::proto::Event;
+
+	for reply in [Reply::Screen { id: 7, event: Event::Cursor(None) }, Reply::Screen {
+		id:    7,
+		event: Event::Audio { seq: 1, data: vec![1] },
+	}] {
+		let route = reply.route().expect("media route");
+		tokio::time::timeout(Duration::from_secs(3), async {
+			let (conn, peer) = super::super::loopback_link().await;
+			let (mut requests, _control) = peer.open_bi().await.expect("control");
+			requests.write_all(b"!").await.expect("opens control");
+			let (control, _requests) = conn.accept_bi().await.expect("server control");
+			let (from_daemon, mut daemon_tx) = tokio::io::duplex(8192);
+			let lanes = Arc::new(Mutex::new(Lanes::default()));
+			lanes.lock().greeted(wire::LATE_SNAPSHOTS);
+			let proxy_lanes = Arc::clone(&lanes);
+			let proxy = tokio::spawn(async move {
+				downstream(
+					&conn,
+					control,
+					from_daemon,
+					&proxy_lanes,
+					Writers::new(Budget::default(), Codec::None, Arc::default()),
+				)
+				.await
+			});
+
+			let frame = reply.encode();
+			write_frame(&mut daemon_tx, &frame)
+				.await
+				.expect("initial media frame");
+			let mut first = peer.accept_uni().await.expect("initial media stream");
+			assert_eq!(read_stream_header(&mut first).await.expect("header"), 7);
+			assert_eq!(
+				read_frame(&mut first, wire::MAX_FRAME)
+					.await
+					.expect("frame"),
+				frame
+			);
+			first.stop(9u32.into()).expect("stop initial media stream");
+
+			// Wait until the stopped writer exits so the next send hits
+			// SendError::Closed.
+			let closed = tokio::time::timeout(Duration::from_secs(2), async {
+				loop {
+					let done = lanes.lock().open.get_mut(&route).is_some_and(|lane| {
+						!matches!(
+							lane.done.try_recv(),
+							Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+						)
+					});
+					if done {
+						break;
+					}
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+			})
+			.await;
+			assert!(closed.is_ok(), "stopped {route:?} writer did not exit");
+
+			// First frame after writer exit retires the dead lane; the following
+			// frame must reopen a fresh stream instead of blackholing forever.
+			write_frame(&mut daemon_tx, &frame)
+				.await
+				.expect("retire dead lane");
+			write_frame(&mut daemon_tx, &frame)
+				.await
+				.expect("reopen media lane");
+			let mut recovered = peer.accept_uni().await.expect("recovered media stream");
+			assert_eq!(
+				read_stream_header(&mut recovered)
+					.await
+					.expect("recovered header"),
+				7
+			);
+			assert_eq!(
+				read_frame(&mut recovered, wire::MAX_FRAME)
+					.await
+					.expect("recovered frame"),
+				frame
+			);
+
+			drop(daemon_tx);
+			proxy
+				.await
+				.expect("proxy task")
+				.expect("orderly EOF after media recovery");
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{route:?} lane did not recover after writer close"));
+	}
+}
+
 #[test]
 fn lanes_close_and_retain_pane_routes_without_touching_screens() {
 	let mut lanes = Lanes::default();
