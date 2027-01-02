@@ -1190,7 +1190,7 @@ fn a_window_updates_a_users_service_over_its_link_from_the_build_index() {
 			whois: Arc::new(Semaphore::new(1)),
 		},
 		updates:     Updates {
-			takes:   Some(Takes::Build(install.clone())),
+			takes:   Some(Takes::Build { install: install.clone(), base: base.clone() }),
 			restart: Restart::default(),
 		},
 	});
@@ -1277,8 +1277,8 @@ fn the_system_service_installs_no_build_a_client_names() {
 	let system = Takes::Newest(install.clone());
 	assert!(system.wanted(named()).is_err());
 	assert!(matches!(system.wanted(ClientMsg::Fetch), Ok(Wanted::Newest)));
-	let user = Takes::Build(install);
-	assert!(matches!(user.wanted(named()), Ok(Wanted::Build(_))));
+	let user = Takes::Build { install, base: String::from("http://127.0.0.1:0") };
+	assert!(matches!(user.wanted(named()), Ok(Wanted::Build { .. })));
 	assert!(user.wanted(ClientMsg::Fetch).is_err());
 }
 

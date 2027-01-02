@@ -333,12 +333,7 @@ impl Offer {
 	///
 	/// # Errors
 	/// Why the build isn't installed, to show.
-	pub(crate) fn vouch(
-		self,
-		base: &str,
-		target: &str,
-		exact: Option<&str>,
-	) -> Result<Self, String> {
+	fn vouch(self, base: &str, target: &str, exact: Option<&str>) -> Result<Self, String> {
 		let version = self.release.version.as_str();
 		let refuse = |why: &signed::Refusal| {
 			tracing::warn!(build = %self.release.id, reason = %why, "update not signed by Stencil");
@@ -2439,9 +2434,9 @@ pub fn install_newest(
 /// received and expected), checked, unpacked (or made from its tree patch)
 /// and swapped in, staged beside the installation (on its volume).
 /// What is left of earlier installs is swept first.
-/// The offer is as its signed manifest has it where it was resolved
-/// ([`Offer::vouch`]: by [`install_newest`], or by the window that sent it
-/// over the link, [`newest`]).
+/// The offer is resolved and vouched locally against its signed manifest
+/// ([`Offer::vouch`]: by [`install_newest`] or
+/// [`crate::daemon::remote::update::over_link`]).
 ///
 /// # Errors
 /// The download failed its checks, the package isn't signed like this
@@ -3463,6 +3458,21 @@ pub(crate) mod tests {
 		sha256: &str,
 	) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
 		let index = serve_index(name, bytes, sha256, None);
+		(index.base, index.downloads)
+	}
+
+	/// [`serve`], with manifest signing disabled so callers can test unsigned
+	/// release refusal without duplicating the fake build index.
+	#[cfg(unix)]
+	pub(crate) fn serve_unsigned(
+		name: &str,
+		bytes: Vec<u8>,
+		sha256: &str,
+	) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+		let index = serve_index(name, bytes, sha256, None);
+		index
+			.signed
+			.store(false, std::sync::atomic::Ordering::SeqCst);
 		(index.base, index.downloads)
 	}
 

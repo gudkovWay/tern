@@ -507,29 +507,6 @@ impl From<&crate::update::Offer> for Build {
 	}
 }
 
-#[cfg(hosts)]
-impl From<Build> for crate::update::Offer {
-	fn from(b: Build) -> Self {
-		Self {
-			release:       crate::update::Release {
-				id:         b.id,
-				version:    b.version,
-				commit:     b.commit,
-				created_at: b.created_at,
-			},
-			name:          b.name,
-			size:          b.size,
-			sha256:        b.sha256,
-			download:      b.download,
-			// A window resolves the build for the service's target, not from
-			// the build the service runs: no patch.
-			patch:         None,
-			patch_pending: false,
-			tree:          None,
-		}
-	}
-}
-
 /// Reads one client message.
 ///
 /// # Errors

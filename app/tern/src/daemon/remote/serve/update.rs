@@ -43,8 +43,13 @@ const UPDATE_GOODBYE: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub(super) enum Takes {
 	/// The build its client resolved ([`ClientMsg::Update`]): a user's own
-	/// service.
-	Build(Install),
+	/// service, verified and resolved against the build service at `base`.
+	Build {
+		/// Where this Tern is installed.
+		install: Install,
+		/// Build service origin used to resolve and verify the release.
+		base:    String,
+	},
 	/// Only the newest build it fetches itself when its client asks
 	/// ([`ClientMsg::Fetch`]): the system service, which installs as root no
 	/// build a client names.
@@ -53,8 +58,13 @@ pub(super) enum Takes {
 
 /// An update over the link its client asked for, as the service takes it.
 pub(super) enum Wanted {
-	/// Install this build ([`update::over_link`]).
-	Build(Build),
+	/// Install this build ([`update::over_link`]), verified against `base`.
+	Build {
+		/// Client-requested build metadata.
+		build: Build,
+		/// Trusted build service origin.
+		base:  String,
+	},
 	/// Install the newest build the build service names
 	/// ([`update::fetched`]).
 	Newest,
@@ -64,7 +74,7 @@ impl Takes {
 	/// The installation an update replaces.
 	const fn install(&self) -> &Install {
 		match self {
-			Self::Build(install) | Self::Newest(install) => install,
+			Self::Build { install, .. } | Self::Newest(install) => install,
 		}
 	}
 
@@ -72,12 +82,14 @@ impl Takes {
 	/// [`ClientMsg::Fetch`]; why not, when the service takes no such update.
 	pub(super) fn wanted(&self, asked: ClientMsg) -> Result<Wanted, &'static str> {
 		match (self, asked) {
-			(Self::Build(_), ClientMsg::Update(build)) => Ok(Wanted::Build(build)),
+			(Self::Build { base, .. }, ClientMsg::Update(build)) => {
+				Ok(Wanted::Build { build, base: base.clone() })
+			},
 			(Self::Newest(_), ClientMsg::Fetch) => Ok(Wanted::Newest),
 			(Self::Newest(_), _) => {
 				Err("This is the system service: it installs only the newest build it fetches itself.")
 			},
-			(Self::Build(_), _) => Err("This service installs the build its client resolved."),
+			(Self::Build { .. }, _) => Err("This service installs the build its client resolved."),
 		}
 	}
 }
@@ -265,7 +277,7 @@ async fn update_service(
 		return Ok(None);
 	}
 	log(peer, &match &wanted {
-		Wanted::Build(build) => format!(
+		Wanted::Build { build, .. } => format!(
 			"asked to update to Tern {} ({})",
 			sanitize(&build.version),
 			sanitize(crate::short_commit(&build.commit))
@@ -280,8 +292,8 @@ async fn update_service(
 				let _ = tx.send((downloaded, size));
 			};
 			match wanted {
-				Wanted::Build(build) => {
-					update::over_link(build, &installing, crate::commit(), &mut report)
+				Wanted::Build { build, base } => {
+					update::over_link(&base, build, &installing, crate::commit(), &mut report)
 				},
 				Wanted::Newest => update::fetched(&installing, &mut report),
 			}

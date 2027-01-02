@@ -168,7 +168,7 @@ impl Server {
 			system: matches!(self.mode, Mode::System { .. }),
 			#[cfg(windows)]
 			system: false,
-			updates: matches!(self.updates.takes, Some(Takes::Build(_))),
+			updates: matches!(self.updates.takes, Some(Takes::Build { .. })),
 			fetches: matches!(self.updates.takes, Some(Takes::Newest(_))),
 			forward,
 		}
@@ -702,7 +702,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		.and_then(super::update::updatable)
 		.map(|install| {
 			if args.user {
-				Takes::Build(install)
+				Takes::Build { install, base: crate::service::build_url() }
 			} else {
 				Takes::Newest(install)
 			}

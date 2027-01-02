@@ -20,9 +20,10 @@
 //! detached, as `tern remote install` starts it.
 //!
 //! Either service also updates over the link, and starts itself again as
-//! the new build (`serve`). A user's own service installs the build a window
-//! resolved for its target ([`over_link`], `ClientMsg::Update`), downloading
-//! only what the build service's short-lived link names. The system
+//! the new build (`serve`). A user's own service verifies the build a window
+//! asked for against the build service itself ([`over_link`],
+//! `ClientMsg::Update`), refusing downgrades or mismatches and downloading
+//! only from the build service's own resolved link. The system
 //! service, root, installs no build a client names: the window asks it to
 //! (`ClientMsg::Fetch`, which carries nothing else) and it installs the
 //! newest build the build service names, as `sudo tern remote update` does
@@ -83,30 +84,25 @@ pub(super) fn updatable(exe: &Path) -> Option<Install> {
 	}
 }
 
-/// Installs `build`, which a window resolved for this service's target,
+/// Installs `build`, which a window requested for this service's target,
 /// over `install`, reporting bytes downloaded and the build's size:
 /// `Ok(true)` once it is in place (the caller starts it in this one's
 /// stead), with nothing downloaded when this user's Tern already installed
 /// it there; `Ok(false)` when `running` — the commit this service runs — is
 /// already that build.
 ///
+/// The service never downloads the peer-supplied URL or trusts peer-supplied
+/// hashes: it validates the requested metadata, rejects downgrades below
+/// [`crate::VERSION`], and resolves and vouches the newest signed stable
+/// release for this target directly from `base` before downloading.
+///
 /// # Errors
-/// The download failed its checks, the package isn't signed like this
-/// Tern (macOS), or the swap failed and was rolled back.
+/// The build or archive name is invalid, the requested version is older than
+/// this Tern, the build service has no matching signed release on `base`, the
+/// download failed its checks, the package isn't signed like this Tern
+/// (macOS), or the swap failed and was rolled back.
 pub(super) fn over_link(
-	build: Build,
-	install: &Install,
-	running: Option<&str>,
-	progress: &mut dyn FnMut(u64, u64),
-) -> Result<bool, String> {
-	over_link_at(&service::build_url(), service::target(), build, install, running, progress)
-}
-
-/// [`over_link`] vouching `build` against the signed manifest on `base` for
-/// `target`.
-fn over_link_at(
 	base: &str,
-	target: &str,
 	build: Build,
 	install: &Install,
 	running: Option<&str>,
@@ -118,6 +114,19 @@ fn over_link_at(
 			stencil_i18n::tr!("core.update.the_build_service_named_a_build_or_file_tern").into_owned(),
 		);
 	}
+	if crate::managed::compare_versions(&build.version, crate::VERSION).is_lt() {
+		return Err(format!(
+			"Refusing remote update to older Tern {} (running {}).",
+			build.version,
+			crate::VERSION
+		));
+	}
+	let sha256 = build.sha256.to_ascii_lowercase();
+	if !update::is_sha256(&sha256) {
+		return Err(
+			stencil_i18n::tr!("core.update.the_build_service_sent_no_sha_256_for_the").into_owned(),
+		);
+	}
 	if running == Some(build.commit.as_str()) {
 		return Ok(false);
 	}
@@ -125,14 +134,18 @@ fn over_link_at(
 		tracing::info!(commit = %build.commit, "the build asked for is installed already");
 		return Ok(true);
 	}
-	let mut offer = update::Offer::from(build);
-	offer.sha256 = offer.sha256.to_ascii_lowercase();
-	if !update::is_sha256(&offer.sha256) {
-		return Err(
-			stencil_i18n::tr!("core.update.the_build_service_sent_no_sha_256_for_the").into_owned(),
-		);
+	let target = service::target();
+	let offer = update::latest(base, target, None)?.ok_or_else(|| {
+		stencil_i18n::tr!(
+			"core.update.the_build_service_has_no_target_build_of_tern",
+			target = stencil_i18n::Arg::display(&target)
+		)
+	})?;
+	if offer.release.version != build.version || offer.name != build.name || offer.sha256 != sha256 {
+		return Err(String::from(
+			"The requested build does not match the latest signed release from the build service.",
+		));
 	}
-	let offer = offer.vouch(base, target, None)?;
 	tracing::info!(build = %offer.release.label(), bytes = offer.size, "update over the link started");
 	update::install_offer(&offer, install, progress)?;
 	Ok(true)
@@ -377,7 +390,7 @@ fn status(command: &mut Command) -> Result<bool, String> {
 mod tests {
 	use std::{
 		fs,
-		io::{BufRead as _, BufReader, Write as _},
+		io::Write as _,
 		net::TcpListener,
 		sync::{
 			Arc,
@@ -390,117 +403,110 @@ mod tests {
 
 	use super::*;
 
-	fn serve_build(
-		name: &str,
-		bytes: Vec<u8>,
-		sha256: &str,
-		signed: bool,
-	) -> (String, Arc<AtomicUsize>) {
+	fn rogue_server(body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
 		let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
 		let base = format!("http://{}", listener.local_addr().expect("addr"));
-		let manifest = crate::signed::tests::manifest("tern", "0.1.0", "stable", &[(
-			name,
-			service::target(),
-			bytes.len() as u64,
-			sha256,
-		)]);
-		let signature = crate::signed::tests::sign(&manifest);
-		let downloads = Arc::new(AtomicUsize::new(0));
-		let counter = Arc::clone(&downloads);
-		stencil_thread::Builder::new("fake-remote-update", stencil_thread::Qos::User)
+		let hits = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&hits);
+		stencil_thread::Builder::new("fake-rogue-update", stencil_thread::Qos::User)
 			.spawn(move || {
 				for stream in listener.incoming().flatten() {
-					let mut reader = BufReader::new(&stream);
-					let mut head = String::new();
-					let _ = reader.read_line(&mut head);
-					let path = head
-						.split_whitespace()
-						.nth(1)
-						.unwrap_or_default()
-						.to_owned();
-					let (status, body) = if path == "/web/tern/0.1.0/tern-build-manifest.txt" {
-						if signed {
-							("200 OK", manifest.clone())
-						} else {
-							("404 Not Found", Vec::new())
-						}
-					} else if path == "/web/tern/0.1.0/tern-build-manifest.txt.sig" {
-						if signed {
-							("200 OK", signature.clone())
-						} else {
-							("404 Not Found", Vec::new())
-						}
-					} else if path.starts_with("/files/") {
-						counter.fetch_add(1, Ordering::SeqCst);
-						("200 OK", bytes.clone())
-					} else {
-						("404 Not Found", Vec::new())
-					};
+					counter.fetch_add(1, Ordering::SeqCst);
 					let mut out = &stream;
 					let _ = write!(
 						out,
-						"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
 						body.len()
 					);
 					let _ = out.write_all(&body);
 				}
 			})
 			.expect("spawn");
-		(base, downloads)
+		(base, hits)
+	}
+
+	fn sample_build(base: &str, name: &str, size: u64, sha256: String) -> Build {
+		Build {
+			id: String::from("20260930-120000-abcdef0"),
+			version: String::from("0.1.0"),
+			commit: String::from("abcdef0123456789"),
+			created_at: String::from("2026-09-30T12:00:00Z"),
+			name: name.to_owned(),
+			size,
+			sha256,
+			download: format!("{base}/files/{name}"),
+		}
 	}
 
 	#[test]
-	fn over_link_rejects_unsigned_and_traversal_builds() {
+	fn over_link_rejects_traversal_name_against_signed_index() {
 		let tmp = tempfile::tempdir().expect("tmp");
-		let (name, bytes, install) = crate::update::tests::package(tmp.path(), "forged");
+		let (name, bytes, install) = crate::update::tests::package(tmp.path(), "new");
 		let sha = hex::encode(&Sha256::digest(&bytes));
-		let (base, downloads) = serve_build(&name, bytes.clone(), &sha, false);
+		let (base, downloads) = crate::update::tests::serve(&name, bytes.clone(), &sha);
 
-		let unsigned = Build {
-			id:         String::from("20260930-120000-abcdef0"),
-			version:    String::from("0.1.0"),
-			commit:     String::from("abcdef0123456789"),
-			created_at: String::from("2026-09-30T12:00:00Z"),
-			name:       name.clone(),
-			size:       bytes.len() as u64,
-			sha256:     sha.clone(),
-			download:   format!("{base}/files/{name}"),
-		};
-		assert!(
-			over_link_at(&base, service::target(), unsigned.clone(), &install, None, &mut |_, _| {})
-				.is_err()
-		);
-
-		let traversal = Build { name: String::from("../escape.tar.gz"), ..unsigned };
-		assert!(
-			over_link_at(&base, service::target(), traversal, &install, None, &mut |_, _| {}).is_err()
-		);
-
-		assert_eq!(downloads.load(Ordering::SeqCst), 0, "must not download rejected builds");
+		let traversal = sample_build(&base, "../escape.tar.gz", bytes.len() as u64, sha);
+		let err = over_link(&base, traversal, &install, None, &mut |_, _| {}).unwrap_err();
+		let expected =
+			stencil_i18n::tr!("core.update.the_build_service_named_a_build_or_file_tern").into_owned();
+		assert_eq!(err, expected);
+		assert_eq!(downloads.load(Ordering::SeqCst), 0);
 		assert_eq!(fs::read_to_string(install.exe()).expect("exe"), "old");
 	}
 
 	#[test]
-	fn over_link_installs_signed_build() {
+	fn over_link_rejects_unsigned_build() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let (name, bytes, install) = crate::update::tests::package(tmp.path(), "forged");
+		let sha = hex::encode(&Sha256::digest(&bytes));
+		let (base, downloads) = crate::update::tests::serve_unsigned(&name, bytes.clone(), &sha);
+
+		let build = sample_build(&base, &name, bytes.len() as u64, sha);
+		assert!(over_link(&base, build, &install, None, &mut |_, _| {}).is_err());
+		assert_eq!(downloads.load(Ordering::SeqCst), 0);
+		assert_eq!(fs::read_to_string(install.exe()).expect("exe"), "old");
+	}
+
+	#[test]
+	fn over_link_rejects_downgrade_forged_sha256_and_peer_download_url() {
 		let tmp = tempfile::tempdir().expect("tmp");
 		let (name, bytes, install) = crate::update::tests::package(tmp.path(), "new");
 		let sha = hex::encode(&Sha256::digest(&bytes));
-		let (base, downloads) = serve_build(&name, bytes.clone(), &sha, true);
-		let build = Build {
-			id:         String::from("20260930-120000-abcdef0"),
-			version:    String::from("0.1.0"),
-			commit:     String::from("abcdef0123456789"),
-			created_at: String::from("2026-09-30T12:00:00Z"),
-			name:       name.clone(),
-			size:       bytes.len() as u64,
-			sha256:     sha,
-			download:   format!("{base}/files/{name}"),
+		let (base, downloads) = crate::update::tests::serve(&name, bytes.clone(), &sha);
+		let (rogue_base, rogue_hits) = rogue_server(b"forged-bytes".to_vec());
+
+		// 1. Valid signed version/name with peer-forged sha256 and rogue download
+		//    URL.
+		let forged_sha = hex::encode(&Sha256::digest(b"forged-bytes"));
+		let forged = Build {
+			download: format!("{rogue_base}/evil.tar.gz"),
+			..sample_build(&base, &name, bytes.len() as u64, forged_sha)
 		};
-		assert_eq!(
-			over_link_at(&base, service::target(), build, &install, None, &mut |_, _| {})
-				.expect("signed build installs"),
-			true
+		assert!(over_link(&base, forged, &install, None, &mut |_, _| {}).is_err());
+		assert_eq!(rogue_hits.load(Ordering::SeqCst), 0, "must never contact peer download URL");
+		assert_eq!(downloads.load(Ordering::SeqCst), 0);
+		assert_eq!(fs::read_to_string(install.exe()).expect("exe"), "old");
+
+		// 2. Downgrade below crate::VERSION is refused before contacting the
+		//    index.
+		let downgrade = Build {
+			version: String::from("0.0.1"),
+			..sample_build(&base, &name, bytes.len() as u64, sha.clone())
+		};
+		assert!(over_link(&base, downgrade, &install, None, &mut |_, _| {}).is_err());
+		assert_eq!(downloads.load(Ordering::SeqCst), 0);
+
+		// 3. Valid signed metadata with a peer-supplied rogue download URL still
+		// downloads only from the trusted build service, never the rogue URL.
+		let ssrf_attempt = Build {
+			download: format!("{rogue_base}/ssrf"),
+			..sample_build(&base, &name, bytes.len() as u64, sha)
+		};
+		assert!(
+			over_link(&base, ssrf_attempt, &install, None, &mut |_, _| {})
+				.expect("trusted build installs")
 		);
+		assert_eq!(rogue_hits.load(Ordering::SeqCst), 0, "must ignore peer download URL");
 		assert_eq!(downloads.load(Ordering::SeqCst), 1);
 		assert_eq!(fs::read_to_string(install.exe()).expect("exe"), "new");
 	}
