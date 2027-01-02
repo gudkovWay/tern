@@ -414,7 +414,7 @@ fn sound_goes_ahead_of_frames_and_shown_panes_go_ahead_of_the_others() {
 			|route| {
 				let (priority, rx) = watch::channel(lanes.priority(route));
 				let (frames, _) = Budget::default().channel();
-				let (_done_tx, done) = tokio::sync::oneshot::channel();
+				let (_done_tx, done) = watch::channel(false);
 				lanes.open.insert(route, Lane { frames, priority, done });
 				rx
 			},
@@ -558,6 +558,67 @@ async fn a_stopped_reply_lane_releases_its_backlog_for_other_streams() {
 	);
 }
 
+struct StoppedStreamFixture {
+	peer:        stencil_net::Conn,
+	_control:    noq::RecvStream,
+	_requests:   noq::SendStream,
+	daemon_tx:   tokio::io::DuplexStream,
+	writer_done: watch::Receiver<bool>,
+	proxy:       tokio::task::JoinHandle<io::Result<()>>,
+}
+
+async fn start_stopped_reply_stream(reply: &Reply) -> StoppedStreamFixture {
+	let route = reply.route().expect("routed reply");
+	let (conn, peer) = super::super::loopback_link().await;
+	let (mut requests, control_rx) = peer.open_bi().await.expect("control");
+	requests.write_all(b"!").await.expect("opens control");
+	let (control, _requests) = conn.accept_bi().await.expect("server control");
+	let (from_daemon, mut daemon_tx) = tokio::io::duplex(8192);
+	let lanes = Arc::new(Mutex::new(Lanes::default()));
+	lanes.lock().greeted(wire::LATE_SNAPSHOTS);
+	let proxy_lanes = Arc::clone(&lanes);
+	let proxy = tokio::spawn(async move {
+		downstream(
+			&conn,
+			control,
+			from_daemon,
+			&proxy_lanes,
+			Writers::new(Budget::default(), Codec::None, Arc::default()),
+		)
+		.await
+	});
+
+	let frame = reply.encode();
+	write_frame(&mut daemon_tx, &frame)
+		.await
+		.expect("reply frame");
+	let mut stream = peer.accept_uni().await.expect("reply stream");
+	assert_eq!(read_stream_header(&mut stream).await.expect("header"), 7);
+	assert_eq!(
+		read_frame(&mut stream, wire::MAX_FRAME)
+			.await
+			.expect("reply"),
+		frame
+	);
+	let writer_done = lanes
+		.lock()
+		.open
+		.get(&route)
+		.expect("lane opened")
+		.done
+		.clone();
+	stream.stop(9u32.into()).expect("stop reply stream");
+
+	StoppedStreamFixture {
+		peer,
+		_control: control_rx,
+		_requests: requests,
+		daemon_tx,
+		writer_done,
+		proxy,
+	}
+}
+
 #[tokio::test]
 async fn stopping_a_reply_stream_ends_the_attachment_only_for_ordered_replies() {
 	use stencil_screen::proto::Event;
@@ -584,64 +645,45 @@ async fn stopping_a_reply_stream_ends_the_attachment_only_for_ordered_replies() 
 	for (reply, must_end) in cases {
 		let route = reply.route();
 		tokio::time::timeout(Duration::from_secs(3), async {
-			let (conn, peer) = super::super::loopback_link().await;
-			let (mut requests, _control) = peer.open_bi().await.expect("control");
-			requests.write_all(b"!").await.expect("opens control");
-			let (control, _requests) = conn.accept_bi().await.expect("server control");
-			let (from_daemon, mut daemon_tx) = tokio::io::duplex(8192);
-			let proxy = tokio::spawn(async move {
-				let mut lanes = Lanes::default();
-				lanes.greeted(wire::LATE_SNAPSHOTS);
-				downstream(
-					&conn,
-					control,
-					from_daemon,
-					&Mutex::new(lanes),
-					Writers::new(Budget::default(), Codec::None, Arc::default()),
-				)
-				.await
-			});
-
+			let mut fixture = start_stopped_reply_stream(&reply).await;
 			let frame = reply.encode();
-			write_frame(&mut daemon_tx, &frame)
-				.await
-				.expect("reply frame");
-			let mut stream = peer.accept_uni().await.expect("reply stream");
-			assert_eq!(read_stream_header(&mut stream).await.expect("header"), 7);
-			assert_eq!(
-				read_frame(&mut stream, wire::MAX_FRAME)
-					.await
-					.expect("reply"),
-				frame
-			);
-			stream.stop(9u32.into()).expect("stop reply stream");
 
 			if must_end {
-				let error = proxy
+				let error = fixture
+					.proxy
 					.await
 					.expect("proxy task")
 					.expect_err("ordered stream failed");
 				assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 				// The daemon wasn't closed and had no further frame for this lane.
-				drop(daemon_tx);
+				drop(fixture.daemon_tx);
 			} else {
-				write_frame(&mut daemon_tx, &frame)
+				write_frame(&mut fixture.daemon_tx, &frame)
 					.await
 					.expect("another media frame");
 				let sibling = output(8).encode();
-				write_frame(&mut daemon_tx, &sibling)
+				write_frame(&mut fixture.daemon_tx, &sibling)
 					.await
 					.expect("sibling pane frame");
-				let mut pane = peer.accept_uni().await.expect("sibling stream");
-				assert_eq!(read_stream_header(&mut pane).await.expect("sibling header"), 8);
+				let mut pane = loop {
+					let mut stream = fixture.peer.accept_uni().await.expect("sibling stream");
+					let id = read_stream_header(&mut stream)
+						.await
+						.expect("stream header");
+					if id == 8 {
+						break stream;
+					}
+					assert_eq!(id, 7, "unexpected stream header {id}");
+				};
 				assert_eq!(
 					read_frame(&mut pane, wire::MAX_FRAME)
 						.await
 						.expect("sibling output"),
 					sibling
 				);
-				drop(daemon_tx);
-				proxy
+				drop(fixture.daemon_tx);
+				fixture
+					.proxy
 					.await
 					.expect("proxy task")
 					.expect("orderly EOF after stopping media");
@@ -653,76 +695,39 @@ async fn stopping_a_reply_stream_ends_the_attachment_only_for_ordered_replies() 
 }
 
 #[tokio::test]
-async fn stopped_media_lane_retires_and_recovers_on_subsequent_frames() {
+async fn stopped_media_lane_reopens_and_delivers_single_credited_frame() {
 	use stencil_screen::proto::Event;
 
-	for reply in [Reply::Screen { id: 7, event: Event::Cursor(None) }, Reply::Screen {
-		id:    7,
-		event: Event::Audio { seq: 1, data: vec![1] },
-	}] {
-		let route = reply.route().expect("media route");
+	for (initial, recovery) in [
+		(Reply::Screen { id: 7, event: Event::Frame { seq: 1, tiles: Vec::new() } }, Reply::Screen {
+			id:    7,
+			event: Event::Frame { seq: 2, tiles: Vec::new() },
+		}),
+		(Reply::Screen { id: 7, event: Event::Audio { seq: 1, data: vec![1] } }, Reply::Screen {
+			id:    7,
+			event: Event::Audio { seq: 2, data: vec![2] },
+		}),
+	] {
+		let route = initial.route().expect("media route");
 		tokio::time::timeout(Duration::from_secs(3), async {
-			let (conn, peer) = super::super::loopback_link().await;
-			let (mut requests, _control) = peer.open_bi().await.expect("control");
-			requests.write_all(b"!").await.expect("opens control");
-			let (control, _requests) = conn.accept_bi().await.expect("server control");
-			let (from_daemon, mut daemon_tx) = tokio::io::duplex(8192);
-			let lanes = Arc::new(Mutex::new(Lanes::default()));
-			lanes.lock().greeted(wire::LATE_SNAPSHOTS);
-			let proxy_lanes = Arc::clone(&lanes);
-			let proxy = tokio::spawn(async move {
-				downstream(
-					&conn,
-					control,
-					from_daemon,
-					&proxy_lanes,
-					Writers::new(Budget::default(), Codec::None, Arc::default()),
-				)
+			let mut fixture = start_stopped_reply_stream(&initial).await;
+			// Await the stopped writer's completion event so the single remaining
+			// credited frame is guaranteed to hit SendError::Closed.
+			fixture
+				.writer_done
+				.wait_for(|&done| done)
 				.await
-			});
+				.expect("writer completion signal");
 
-			let frame = reply.encode();
-			write_frame(&mut daemon_tx, &frame)
+			let frame = recovery.encode();
+			write_frame(&mut fixture.daemon_tx, &frame)
 				.await
-				.expect("initial media frame");
-			let mut first = peer.accept_uni().await.expect("initial media stream");
-			assert_eq!(read_stream_header(&mut first).await.expect("header"), 7);
-			assert_eq!(
-				read_frame(&mut first, wire::MAX_FRAME)
-					.await
-					.expect("frame"),
-				frame
-			);
-			first.stop(9u32.into()).expect("stop initial media stream");
-
-			// Wait until the stopped writer exits so the next send hits
-			// SendError::Closed.
-			let closed = tokio::time::timeout(Duration::from_secs(2), async {
-				loop {
-					let done = lanes.lock().open.get_mut(&route).is_some_and(|lane| {
-						!matches!(
-							lane.done.try_recv(),
-							Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-						)
-					});
-					if done {
-						break;
-					}
-					tokio::time::sleep(Duration::from_millis(5)).await;
-				}
-			})
-			.await;
-			assert!(closed.is_ok(), "stopped {route:?} writer did not exit");
-
-			// First frame after writer exit retires the dead lane; the following
-			// frame must reopen a fresh stream instead of blackholing forever.
-			write_frame(&mut daemon_tx, &frame)
+				.expect("single recovery media frame");
+			let mut recovered = fixture
+				.peer
+				.accept_uni()
 				.await
-				.expect("retire dead lane");
-			write_frame(&mut daemon_tx, &frame)
-				.await
-				.expect("reopen media lane");
-			let mut recovered = peer.accept_uni().await.expect("recovered media stream");
+				.expect("recovered media stream");
 			assert_eq!(
 				read_stream_header(&mut recovered)
 					.await
@@ -736,14 +741,15 @@ async fn stopped_media_lane_retires_and_recovers_on_subsequent_frames() {
 				frame
 			);
 
-			drop(daemon_tx);
-			proxy
+			drop(fixture.daemon_tx);
+			fixture
+				.proxy
 				.await
 				.expect("proxy task")
 				.expect("orderly EOF after media recovery");
 		})
 		.await
-		.unwrap_or_else(|_| panic!("{route:?} lane did not recover after writer close"));
+		.unwrap_or_else(|_| panic!("{route:?} lane did not deliver single recovery frame"));
 	}
 }
 
@@ -754,7 +760,7 @@ fn lanes_close_and_retain_pane_routes_without_touching_screens() {
 	let mut insert = |route| {
 		let (priority, _) = watch::channel(lanes.priority(route));
 		let (frames, _) = Budget::default().channel();
-		let (_done_tx, done) = tokio::sync::oneshot::channel();
+		let (_done_tx, done) = watch::channel(false);
 		lanes.open.insert(route, Lane { frames, priority, done });
 	};
 	for route in

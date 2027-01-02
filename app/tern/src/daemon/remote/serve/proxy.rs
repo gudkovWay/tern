@@ -18,7 +18,7 @@ use stencil_net::{
 };
 use tokio::{
 	io::{AsyncRead, AsyncWrite},
-	sync::{oneshot, watch},
+	sync::watch,
 	task::JoinSet,
 };
 
@@ -61,7 +61,7 @@ pub(super) struct Lane {
 	/// ([`Lanes::show`]).
 	pub(super) priority: watch::Sender<i32>,
 	/// Resolves once this writer has finished and released its stream.
-	pub(super) done:     oneshot::Receiver<()>,
+	pub(super) done:     watch::Receiver<bool>,
 }
 
 /// The reply streams of one connection besides control.
@@ -83,7 +83,7 @@ pub(super) struct Lanes {
 	tmux_mirrors:    HashMap<u64, HashSet<u64>>,
 	/// Completion signals of retired route writers that are still draining
 	/// so a reused pane id waits for its predecessor stream to finish first.
-	draining:        HashMap<Route, oneshot::Receiver<()>>,
+	draining:        HashMap<Route, watch::Receiver<bool>>,
 	/// Whether pages travel independently of the pane's stream. Older
 	/// handshake snapshots and metered checkpoints order pages with the pane.
 	history:         bool,
@@ -163,11 +163,9 @@ impl Lanes {
 	/// Retires `route` out of `open` and retains its completion signal until
 	/// its writer finishes draining.
 	fn retire_route(&mut self, route: Route) {
-		self
-			.draining
-			.retain(|_, rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
-		if let Some(mut lane) = self.open.remove(&route)
-			&& matches!(lane.done.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+		self.draining.retain(|_, rx| !*rx.borrow());
+		if let Some(lane) = self.open.remove(&route)
+			&& !*lane.done.borrow()
 		{
 			self.draining.insert(route, lane.done);
 		}
@@ -175,10 +173,8 @@ impl Lanes {
 
 	/// Takes any still-draining writer signal for `route` so a new writer on
 	/// a reused pane id waits for the old stream to drain first.
-	fn take_draining(&mut self, route: Route) -> Option<oneshot::Receiver<()>> {
-		self
-			.draining
-			.retain(|_, rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+	fn take_draining(&mut self, route: Route) -> Option<watch::Receiver<bool>> {
+		self.draining.retain(|_, rx| !*rx.borrow());
 		self.draining.remove(&route)
 	}
 
@@ -422,7 +418,7 @@ pub(super) async fn downstream(
 			lanes.set_tmux_mirrors(*pane, view.as_ref());
 		}
 		let priority = lanes.priority(route);
-		if !lanes.open.contains_key(&route) {
+		let spawn_lane = |lanes: &mut Lanes, writers: &mut Writers| {
 			let (Route::Pane(id) | Route::History(id) | Route::Screen(id) | Route::Audio(id)) = route;
 			let conn = conn.clone();
 			let prev = lanes.take_draining(route);
@@ -437,12 +433,28 @@ pub(super) async fn downstream(
 			};
 			let spawned = writers.spawn(open, priority, Some(route), prev);
 			lanes.open.insert(route, spawned);
+		};
+		if !lanes.open.contains_key(&route) {
+			spawn_lane(&mut lanes, &mut writers);
 		}
-		let lane = lanes.open.get(&route).expect("lane opened");
-		match lane.frames.send(payload) {
+		let send = lanes
+			.open
+			.get(&route)
+			.expect("lane opened")
+			.frames
+			.send(payload.clone());
+		match send {
 			Ok(()) => {},
 			Err(SendError::Closed) if media_route(route) => {
 				lanes.retire_route(route);
+				spawn_lane(&mut lanes, &mut writers);
+				lanes
+					.open
+					.get(&route)
+					.expect("lane reopened")
+					.frames
+					.send(payload)
+					.map_err(io::Error::other)?;
 			},
 			Err(error) => return Err(io::Error::other(error)),
 		}
@@ -500,19 +512,26 @@ impl Writers {
 		open: impl Future<Output = io::Result<SendStream>> + Send + 'static,
 		priority: i32,
 		route: Option<Route>,
-		prev: Option<oneshot::Receiver<()>>,
+		prev: Option<watch::Receiver<bool>>,
 	) -> Lane {
+		struct Finish(watch::Sender<bool>);
+		impl Drop for Finish {
+			fn drop(&mut self) {
+				let _ = self.0.send(true);
+			}
+		}
+
 		let (frames, rx) = self.budget.channel();
 		let (priority, mut asked) = watch::channel(priority);
-		let (done_tx, done_rx) = oneshot::channel();
+		let (done_tx, done_rx) = watch::channel(false);
 		let codec = self.codec;
 		let tally = Arc::clone(&self.tally);
 		self.jobs.spawn(tracing::Instrument::instrument(
 			async move {
-				let _done = done_tx;
+				let _done = Finish(done_tx);
 				let written: io::Result<()> = async {
-					if let Some(prev) = prev {
-						let _ = prev.await;
+					if let Some(mut prev) = prev {
+						let _ = prev.wait_for(|&done| done).await;
 					}
 					let mut stream = open.await?;
 					let mut compressor = Compressor::new(codec)?;
