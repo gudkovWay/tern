@@ -93,6 +93,7 @@ pub fn clear_socket(socket: &Path) {
 	}
 	let _ = std::fs::remove_file(socket);
 	let _ = std::fs::remove_file(state_of(socket));
+	let _ = std::fs::remove_dir_all(cache_of(socket));
 }
 
 /// The `tern daemon` processes started on `socket`, by their command line
@@ -135,11 +136,20 @@ fn state_of(socket: &Path) -> PathBuf {
 	socket.with_added_extension("state")
 }
 
+/// The cache directory of the daemon on `socket`, keeping test daemons from
+/// sweeping the host's SQLite staging cache (`$XDG_CACHE_HOME/tern/sqlite`).
+fn cache_of(socket: &Path) -> PathBuf {
+	socket.with_added_extension("cache")
+}
+
 /// Starts `tern daemon` on `socket` with `env` set.
 fn start(socket: &Path, env: &[(&str, &str)]) -> Child {
+	let cache = cache_of(socket);
+	let _ = std::fs::create_dir_all(&cache);
 	Command::new(checkout::tern())
 		.args(["daemon", "--socket"])
 		.arg(socket)
+		.env("XDG_CACHE_HOME", &cache)
 		.envs(env.iter().copied())
 		.spawn()
 		.expect("the daemon starts")
@@ -318,6 +328,7 @@ fn remote_login(home: &Path, runtime: &Path, socket: PathBuf, config: Option<&Pa
 		.current_dir(runtime)
 		.env("HOME", home)
 		.env("XDG_RUNTIME_DIR", runtime)
+		.env("XDG_CACHE_HOME", home.join(".cache"))
 		.env_remove("XDG_STATE_HOME")
 		.env_remove("TERN_CONFIG_DIR");
 	if let Some(config) = config {
@@ -2353,6 +2364,7 @@ fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
 	let mut cmd = Command::new(checkout::tern());
 	cmd.args(["daemon", "--socket"])
 		.arg(&socket)
+		.env("XDG_CACHE_HOME", dir.path().join("cache"))
 		.env("SHELL", "/bin/sh");
 	for var in [
 		"DISPLAY",
@@ -2511,6 +2523,7 @@ fn wayland_only_native_window_replaces_stale_x11_daemon_session_env() {
 	let mut cmd = Command::new(checkout::tern());
 	cmd.args(["daemon", "--socket"])
 		.arg(&socket)
+		.env("XDG_CACHE_HOME", dir.path().join("cache"))
 		.env("SHELL", "/bin/sh")
 		.env("DISPLAY", ":0")
 		.env("XAUTHORITY", "/tmp/stale-xauth")
@@ -2544,4 +2557,37 @@ fn wayland_only_native_window_replaces_stale_x11_daemon_session_env() {
 	assert!(env.contains("DISPLAY=\n"), "stale X11 DISPLAY leaked: {env}");
 	assert!(env.contains("XAUTHORITY=\n"), "stale X11 XAUTHORITY leaked: {env}");
 	assert!(env.contains("I3=\n"), "stale X11 I3SOCK leaked: {env}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "invoked by daemon_test_helper_isolates_xdg_cache_home_from_host_sqlite_staging"]
+fn daemon_cache_isolation_child() {
+	let d = daemon("cache-iso");
+	let (probe, _) = connect_cli(&d.socket);
+	probe.detach();
+}
+
+/// Starting a test daemon through [`daemon`] must not sweep the host user's
+/// `$XDG_CACHE_HOME/tern/sqlite` staging directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_test_helper_isolates_xdg_cache_home_from_host_sqlite_staging() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let host_cache = dir.path().join("host-cache");
+	let sentinel = host_cache.join("tern/sqlite/999/sentinel.db");
+	std::fs::create_dir_all(sentinel.parent().expect("parent")).expect("mkdir");
+	std::fs::write(&sentinel, "precious").expect("write sentinel");
+
+	let status = Command::new(std::env::current_exe().expect("test binary"))
+		.args(["daemon::daemon_cache_isolation_child", "--exact", "--ignored", "--nocapture"])
+		.env("XDG_CACHE_HOME", &host_cache)
+		.status()
+		.expect("cache isolation child runs");
+	assert!(status.success(), "cache isolation child failed: {status}");
+	assert!(
+		sentinel.exists(),
+		"test daemon swept host $XDG_CACHE_HOME/tern/sqlite sentinel at {}",
+		sentinel.display()
+	);
 }
