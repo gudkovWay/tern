@@ -17,4 +17,5 @@ mod render;
 mod scoped_urls;
 mod size_observer;
 mod svg;
+mod table_chrome;
 mod transform_chrome;

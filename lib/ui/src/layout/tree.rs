@@ -1206,7 +1206,7 @@ impl<'a> Tree<'a> {
 					},
 					Kind::Leaf => {
 						let node = &self.doc.nodes[n];
-						let fallback = if node.tag() == Some(Tag::Img) {
+						let fallback = if matches!(node.tag(), Some(Tag::Img | Tag::Svg)) {
 							gfx::Size::new(300.0, 150.0)
 						} else {
 							gfx::Size::ZERO
@@ -1264,9 +1264,9 @@ impl<'a> Tree<'a> {
 	fn replaced(&self, n: NodeId, inputs: LayoutInput) -> Option<LayoutOutput> {
 		let node = &self.doc.nodes[n];
 		let cs = &*node.style.computed;
-		let natural = node
-			.intrinsic
-			.or_else(|| (node.tag() == Some(Tag::Img)).then_some(gfx::Size::new(300.0, 150.0)))?;
+		let natural = node.intrinsic.or_else(|| {
+			matches!(node.tag(), Some(Tag::Img | Tag::Svg)).then_some(gfx::Size::new(300.0, 150.0))
+		})?;
 		let natural = natural * cs.zoom();
 		if natural.w <= 0.0 || natural.h <= 0.0 {
 			return None;

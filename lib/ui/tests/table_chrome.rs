@@ -6,7 +6,7 @@
 //! (fewest columns first), replaced content with fixed and percentage
 //! (compressible) widths, and the separated border model's spacing.
 
-mod chrome_cases;
+use crate::chrome_cases;
 
 #[test]
 fn table_columns_size_as_in_chrome() {
