@@ -12,6 +12,7 @@ use std::{
 };
 
 use stencil_platform::android_bridge::{self, VoiceCallStartError};
+use tern_carly::coordinator::{ProposalStatus, VoicePurpose};
 
 use super::{
 	Action, Capability, Driver, Message, Model, OmpSession, Snapshot, Tern,
@@ -51,6 +52,7 @@ struct Call {
 	blocked:           u64,
 	decode_errors:     u64,
 	phase:             String,
+	briefing_purpose:  Option<VoicePurpose>,
 }
 
 const TG_ENABLED_TTL: Duration = Duration::from_secs(30);
@@ -111,6 +113,7 @@ pub(super) struct Phone {
 	last_bridge_at:    Option<Instant>,
 	next_draft_ticket: u64,
 	pending_drafts:    Vec<PendingCloudDraft>,
+	offered_briefings: Vec<(String, u64)>,
 }
 
 fn format_call_start_error(raw: &str) -> String {
@@ -136,6 +139,31 @@ fn format_call_start_error(raw: &str) -> String {
 impl Phone {
 	pub(super) fn audio_busy(&self) -> bool {
 		!matches!(self.session.owner, AudioOwner::Idle | AudioOwner::Dictation(_))
+	}
+
+	pub(super) fn active_briefing_offer(&self) -> Option<display::BriefingOffer> {
+		self.hud.briefing_offer.clone()
+	}
+
+	pub(super) fn mark_briefing_offered(&mut self, proposal_id: String, revision: u64) {
+		if !self
+			.offered_briefings
+			.iter()
+			.any(|(id, rev)| id == &proposal_id && *rev == revision)
+		{
+			if self.offered_briefings.len() >= 64 {
+				self.offered_briefings.remove(0);
+			}
+			self.offered_briefings.push((proposal_id, revision));
+		}
+	}
+
+	pub(super) fn dismiss_briefing_offer(&mut self) {
+		if let Some(offer) = self.hud.briefing_offer.clone() {
+			self.mark_briefing_offered(offer.proposal_id, offer.revision);
+		}
+		self.hud.clear_briefing_offer();
+		self.last_full = None;
 	}
 
 	/// Programmatically opens the dedicated Even G2 Learn review session.
@@ -391,7 +419,8 @@ impl Phone {
 			if !status.pin.is_empty() {
 				m.pin = status.pin;
 			}
-			m.wearing = m.lens && status.ready;
+			// Verify glasses are truly worn (not merely connected in case/off).
+			m.wearing = m.lens && status.ready && status.wear == "worn";
 			m.wear = if !m.lens {
 				"Выключены"
 			} else if !status.paired {
@@ -439,6 +468,43 @@ impl Phone {
 		if quiet != self.quiet {
 			audio::quiet_notices(quiet);
 			self.quiet = quiet;
+		}
+
+		// Evaluate strict proactive voice briefing offer gate:
+		// NeedsApproval|Blocked|Failed proposal + glasses truly worn + personal
+		// headset connected + no active call/PTT/dictation + not quiet hours +
+		// not already offered for (proposal_id, rev).
+		let briefing_gate = display::BriefingGateInput {
+			glasses_worn:         m.wearing,
+			has_personal_headset: android_bridge::has_personal_headset(),
+			call_active:          m.live,
+			ptt_active:           self.hud.ptt_active,
+			audio_busy:           self.audio_busy(),
+			phone_voice_active:   phone_voice::active(app),
+			quiet_hours:          display::is_quiet_hours(stencil_time::clock::now()),
+		};
+		let pending_proposals = carly::hub::pending_proposals(app);
+		if let Some(active_offer) = self.hud.briefing_offer.clone() {
+			let still_pending = pending_proposals.iter().any(|p| {
+				p.id == active_offer.proposal_id
+					&& p.rev == active_offer.revision
+					&& p.status == ProposalStatus::Pending
+			});
+			let gate_still_ok = briefing_gate.glasses_worn
+				&& briefing_gate.has_personal_headset
+				&& !briefing_gate.call_active
+				&& !briefing_gate.ptt_active
+				&& !briefing_gate.audio_busy
+				&& !briefing_gate.phone_voice_active
+				&& !briefing_gate.quiet_hours;
+			if !still_pending || !gate_still_ok {
+				self.hud.clear_briefing_offer();
+			}
+		} else if let Some(offer) =
+			display::select_briefing_offer(pending_proposals, &self.offered_briefings, briefing_gate)
+		{
+			self.mark_briefing_offered(offer.proposal_id.clone(), offer.revision);
+			self.hud.present_briefing_offer(offer);
 		}
 
 		let private_audio_ok = self.audio.playback_allowed();
@@ -771,6 +837,14 @@ impl Phone {
 					primary_action = primary;
 					"learn"
 				},
+				HudView::BriefingOffer => {
+					let (items, focus, primary) = self.hud.render_briefing_offer(m);
+					list_items = items;
+					screen_name = String::from("briefing_offer");
+					focus_id = focus;
+					primary_action = primary;
+					"call"
+				},
 			}
 		};
 
@@ -807,6 +881,11 @@ impl Phone {
 						now,
 					)),
 					HudView::Learn => Some(self.hud.build_learn_hud(self.dash.hud.clone())),
+					HudView::BriefingOffer => {
+						let mut h = self.dash.hud.clone();
+						h.kind = String::from("call");
+						Some(h)
+					},
 				}
 			}
 		} else {
@@ -1075,6 +1154,14 @@ impl Driver {
 	}
 
 	fn begin_phone(&mut self, app: &mut Tern) -> Result<(), String> {
+		self.begin_phone_with_purpose(app, None)
+	}
+
+	pub(super) fn begin_phone_with_purpose(
+		&mut self,
+		app: &mut Tern,
+		purpose: Option<VoicePurpose>,
+	) -> Result<(), String> {
 		let host = self.host.ok_or("Подключи компьютер в Tern")?;
 		if self.phone.session.owner != AudioOwner::Idle || phone_voice::active(app) {
 			return Err("Сначала завершите диктовку".into());
@@ -1102,7 +1189,16 @@ impl Driver {
 		let mut voice_started_at = None;
 		if held {
 			tracing::info!(epoch = status.epoch, session_id = link.prompt_ticket(), "Carly phone call");
-			link.voice_start(&app.session.settings.carly.voice);
+			match &purpose {
+				Some(VoicePurpose::ProposalBriefing { proposal_id, revision, .. }) => {
+					link.voice_start_briefing(
+						&app.session.settings.carly.voice,
+						proposal_id,
+						*revision,
+					);
+				},
+				_ => link.voice_start(&app.session.settings.carly.voice),
+			}
 			voice_started = true;
 			voice_started_at = Some(Instant::now());
 		}
@@ -1125,10 +1221,12 @@ impl Driver {
 			blocked: 0,
 			decode_errors: 0,
 			phase: String::from("connecting"),
+			briefing_purpose: purpose,
 		});
 		self.phone.audio = status;
 		self.phone.last_draft = None;
 		self.phone.last_full = None;
+		self.phone.hud.clear_briefing_offer();
 		self.phone.hud.view = HudView::Call;
 		self.phone.hud.call_scroll = 0;
 		self.notice = if private_ok {
@@ -1402,7 +1500,7 @@ impl Driver {
 			};
 		}
 		let selection = matches!(cmd, HudCmd::QueueOpenSelected | HudCmd::QueueOpenIndex(_) | HudCmd::QueueSelectOption(_));
-		let start_call = matches!(cmd, HudCmd::StartCall);
+		let start_call = matches!(cmd, HudCmd::StartCall | HudCmd::AcceptBriefingOffer { .. });
 		let reply = matches!(cmd, HudCmd::TgReplyStart { .. });
 		let mute = if let HudCmd::Mute(on) = &cmd { Some(*on) } else { None };
 		let outcome = match &cmd {
@@ -1552,6 +1650,21 @@ impl Driver {
 			},
 			// Handled directly inside execute_gesture with strict Stale/Applied reporting.
 			HudCmd::LearnAdvance { .. } | HudCmd::LearnGrade { .. } => {},
+			HudCmd::AcceptBriefingOffer { proposal_id, revision, script } => {
+				// Accepting starts a ProposalBriefing voice call ONLY — NEVER auto-approves!
+				self.phone.mark_briefing_offered(proposal_id.clone(), revision);
+				self.phone.hud.clear_briefing_offer();
+				if let Err(reason) = self.begin_phone_with_purpose(
+					app,
+					Some(VoicePurpose::ProposalBriefing { proposal_id, revision, script }),
+				) {
+					self.notice = reason;
+				}
+			},
+			HudCmd::DismissBriefingOffer { proposal_id, revision } => {
+				self.phone.mark_briefing_offered(proposal_id, revision);
+				self.phone.hud.clear_briefing_offer();
+			},
 		}
 	}
 
@@ -1820,7 +1933,16 @@ impl Driver {
 
 		if !call.voice_started {
 			tracing::info!(epoch = call.epoch, session_id = link.prompt_ticket(), "Carly phone call");
-			link.voice_start(&app.session.settings.carly.voice);
+			match &call.briefing_purpose {
+				Some(VoicePurpose::ProposalBriefing { proposal_id, revision, .. }) => {
+					link.voice_start_briefing(
+						&app.session.settings.carly.voice,
+						proposal_id,
+						*revision,
+					);
+				},
+				_ => link.voice_start(&app.session.settings.carly.voice),
+			}
 			call.voice_started = true;
 			call.voice_started_at = Some(Instant::now());
 		}

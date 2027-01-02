@@ -104,7 +104,7 @@ const TAIL: usize = 12;
 /// How long Copy says Copied (ms).
 const COPIED_MS: f64 = 1_500.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum AttentionAction {
 	Tap(u64),
 	Open(u64),
@@ -112,6 +112,10 @@ enum AttentionAction {
 	Mute(u64),
 	Stop(tern_carly::schedule::TaskId),
 	Task(tern_carly::schedule::TaskId),
+	OpenProposal(String),
+	OpenCarlyHub,
+	AcceptBriefing,
+	DismissBriefing,
 }
 
 /// The phone's attention (a field of the app).
@@ -245,11 +249,12 @@ pub fn open(app: &mut Tern, ask: bool) {
 	}
 	super::banners::stow(app);
 	if !is_open(app) {
+		carly::hub::request_refresh(app);
 		phone_sheet::open(
 			app,
 			Spec::new(tr!("phone.attention.needs_you"))
 				.class("at-sheet")
-				.skins(&[super::banners::SHEET, ATTENTION])
+				.skins(&[super::banners::SHEET, ATTENTION, carly::hub::SHEET])
 				.at(Detent::Medium)
 				.on_close(closed),
 			build,
@@ -286,7 +291,7 @@ pub fn hold(app: &mut Tern) {
 fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 	let ui = &mut app.ui;
 	ui.on_action(parts.root, |doc, action: &AttentionAction| {
-		let action = *action;
+		let action = action.clone();
 		super::defer(doc, move |app| match action {
 			AttentionAction::Tap(seq) => tap(app, seq),
 			AttentionAction::Open(pane) => open_pane(app, pane),
@@ -296,6 +301,24 @@ fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 			AttentionAction::Task(id) => {
 				phone_sheet::close(app);
 				super::prefs::open_carly_tasks(app, Some(id));
+			},
+			AttentionAction::OpenProposal(id) => {
+				phone_sheet::close(app);
+				carly::hub::open_mobile(app, Some(id));
+			},
+			AttentionAction::OpenCarlyHub => {
+				phone_sheet::close(app);
+				carly::hub::open_mobile(app, None);
+			},
+			AttentionAction::AcceptBriefing => {
+				#[cfg(any(desktop, target_os = "android"))]
+				super::g2::accept_briefing_offer(app);
+				sync_sheet(app);
+			},
+			AttentionAction::DismissBriefing => {
+				#[cfg(any(desktop, target_os = "android"))]
+				super::g2::dismiss_briefing_offer(app);
+				sync_sheet(app);
 			},
 		});
 		true
@@ -433,6 +456,11 @@ fn list(app: &Tern) -> List {
 
 /// Builds the list from `want`, keeping its scroll.
 fn fill(app: &mut Tern, want: &List) {
+	#[cfg(any(desktop, target_os = "android"))]
+	let briefing_offer_view = super::g2::active_briefing_offer(app).map(|o| (o.prompt, o.title));
+	#[cfg(not(any(desktop, target_os = "android")))]
+	let briefing_offer_view: Option<(String, String)> = None;
+	let proposals: Vec<_> = carly::hub::pending_proposals(app).to_vec();
 	let Some(sheet) = app.phone_ui.attention.sheet.as_mut() else {
 		return;
 	};
@@ -446,13 +474,57 @@ fn fill(app: &mut Tern, want: &List) {
 	sheet.opened = sheet.opened.filter(|&(seq, _)| contains(seq));
 	sheet.swipe = sheet.swipe.filter(|s| contains(s.seq));
 	let total: usize = want.groups.iter().map(|(_, items)| items.len()).sum();
+	let combined_total = total + proposals.len();
 	let ui = &mut app.ui;
 	if let Some(clear) = ui.get_element_by_id("tn-at-clear") {
 		ui.set_attr(clear, "disabled", total == 0);
 	}
 	ui!(retain ui, page =>
 		<div class="at-list">
-			if total == 0 {
+			if let Some((prompt, title)) = &briefing_offer_view {
+				<div class="ch-at-offer" role="status">
+					<p class="ch-at-offer-t">{prompt.as_str()}</p>
+					<p class="ch-at-offer-s">{title.as_str()}</p>
+					<div class="ch-at-offer-acts">
+						<button class="ch-at-offer-btn primary tp-press" type="button"
+							on:click={AttentionAction::AcceptBriefing}>
+							<i:mic/><span>"Рассказать"</span>
+						</button>
+						<button class="ch-at-offer-btn tp-press" type="button"
+							on:click={AttentionAction::DismissBriefing}>
+							<span>"Позже"</span>
+						</button>
+					</div>
+				</div>
+			}
+			if !proposals.is_empty() {
+				<div>
+					<h3 class="ps-section at-sec">"Carly · Требует решения"<span class="at-n">{proposals.len()}</span></h3>
+					<div class="ps-group" role="group" aria-label="Carly · Требует решения">
+						for prop in &proposals, key = prop.id.clone() {
+							<button class="ch-at-card tp-press" type="button"
+								on:click={AttentionAction::OpenProposal(prop.id.clone())}>
+								<span class={format!("ch-at-dot {}", match prop.severity {
+									tern_carly::coordinator::ProposalSeverity::Info => "info",
+									tern_carly::coordinator::ProposalSeverity::ActionNeeded => "action",
+									tern_carly::coordinator::ProposalSeverity::Urgent => "urgent",
+									tern_carly::coordinator::ProposalSeverity::Critical => "critical",
+								})} aria-hidden="true"/>
+								<span class="ch-at-tx">
+									<span class="ch-at-t">{&prop.title}</span>
+									<span class="ch-at-s">{if !prop.what_happened.trim().is_empty() {
+										prop.what_happened.trim()
+									} else {
+										prop.summary.trim()
+									}}</span>
+								</span>
+								<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+							</button>
+						}
+					</div>
+				</div>
+			}
+			if combined_total == 0 {
 				<div class="at-empty" role="status">
 					<span class="at-empty-ic" aria-hidden="true"><i:check/></span>
 					<h3 class="at-empty-t">{tr!("phone.attention.nothing_needs_you")}</h3>
@@ -465,6 +537,18 @@ fn fill(app: &mut Tern, want: &List) {
 					{|doc, parent| entry_group(doc, parent, *group, items)}
 				</div>
 			}
+			<h3 class="ps-section at-sec">"Carly"</h3>
+			<div class="ps-group" role="group" aria-label="Carly">
+				<button class="ch-at-card tp-press" type="button"
+					on:click={AttentionAction::OpenCarlyHub}>
+					<i:sparkle/>
+					<span class="ch-at-tx">
+						<span class="ch-at-t">"Журнал и фон Carly"</span>
+						<span class="ch-at-s">"Решения, мониторы и история"</span>
+					</span>
+					<span class="ps-chev" aria-hidden="true"><i:chev-r/></span>
+				</button>
+			</div>
 			if !want.plans.is_empty() {
 				<h3 class="ps-section at-sec">{tr!("phone.inbox.carly_schedule")}</h3>
 				<div class="ps-group" role="group" aria-label={tr!("phone.inbox.carly_schedule")}>
@@ -495,7 +579,7 @@ fn fill(app: &mut Tern, want: &List) {
 		</div>
 	);
 	// The title counts what's listed.
-	let sub = match (total, want.spaces) {
+	let sub = match (combined_total, want.spaces) {
 		(0, _) => None,
 		(n, 0 | 1) => Some(tr!("phone.attention.listed", count = n)),
 		(n, s) => Some(tr!("phone.attention.across_sessions", count = n, sessions = s)),

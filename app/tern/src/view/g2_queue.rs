@@ -13,7 +13,7 @@ use std::{
 
 use source::{OptionRow, Target, Version};
 
-use super::{Tern, inbox};
+use super::{Tern, carly, inbox};
 use crate::{
 	attention::Prompt,
 	daemon::{
@@ -32,6 +32,8 @@ const ACCEPTED: &str = "ПК принял ответ.";
 const PENDING: &str = "Жду квитанцию от ПК.";
 const OPEN: &str = "Вопрос ещё открыт. Повторно не отправляю.";
 const NO_RECEIPT: &str = "Нет квитанции от ПК. Статус неизвестен. Повторно не отправляю.";
+const DESKTOP_ONLY: &str = "Открой на ПК";
+const DESKTOP_ONLY_SAY: &str = "Только на ПК. Открой CarlyView на компьютере.";
 
 /// `page` is one-based. `alert` is an opaque, content-free deduplication key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,13 +106,46 @@ struct Wait {
 	audible: bool,
 }
 
+/// A daemon Carly [`tern_carly::coordinator::Proposal`] projected into the Even
+/// G2 queue. Safe routine proposals expose 1-tap actions; irreversible or
+/// control-plane proposals show `Открой на ПК` only (zero blind 1-tap!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProposalWait {
+	serial:       u64,
+	id:           String,
+	rev:          u64,
+	title:        String,
+	summary:      String,
+	/// `(action_id, label)` choices allowed for 1-tap execution from glasses.
+	safe_options: Vec<(String, String)>,
+	/// `true` when the proposal has a `ShaLock`, any destructive option, or any
+	/// option marked `!safe_for_g2_one_tap` (or no options at all).
+	desktop_only: bool,
+}
+
+/// Strict fail-closed G2 1-tap safety predicate: returns `true` ONLY for safe
+/// routine proposals (`sha_lock.is_none()`, non-empty options, and every option
+/// is a recognized [`tern_carly::coordinator::CanonicalAction`] explicitly safe
+/// for G2 1-tap and non-destructive).
+pub(super) fn proposal_allows_g2_one_tap(proposal: &tern_carly::coordinator::Proposal) -> bool {
+	proposal.sha_lock.is_none()
+		&& !proposal.options.is_empty()
+		&& proposal.options.iter().all(|opt| {
+			opt.safe_for_g2_one_tap
+				&& !opt.is_destructive
+				&& tern_carly::coordinator::CanonicalAction::parse(&opt.id)
+					.is_some_and(|a| a.safe_for_g2_one_tap() && !a.is_destructive())
+		})
+}
+
 /// Retain the original addressee even after a row goes stale. A later wait
 /// from the same pane must never be selected by that old ordinal or name.
 #[derive(Clone)]
 struct Row {
-	serial: u64,
-	label:  usize,
-	name:   String,
+	serial:   u64,
+	label:    usize,
+	name:     String,
+	proposal: bool,
 }
 
 #[derive(Clone, Default)]
@@ -177,6 +212,7 @@ pub struct Queue {
 	labels:     HashMap<u64, usize>,
 	agents:     Vec<Agent>,
 	waiting:    Vec<Wait>,
+	proposals:  Vec<ProposalWait>,
 	shown:      Vec<Row>,
 	list_stale: bool,
 	next:       u64,
@@ -186,6 +222,7 @@ pub struct Queue {
 	alert_seq:  u64,
 	last_post:  Option<u64>,
 	post:       Option<Post>,
+	last_proposal_result: Option<&'static str>,
 	receipts:   VecDeque<String>,
 	command_results: VecDeque<(String, Option<bool>)>,
 	// A reconnect gives the same ask a fresh watch, not a fresh right
@@ -212,6 +249,9 @@ impl Queue {
 	}
 
 	fn result(&self) -> &'static str {
+		if let Some(res) = self.last_proposal_result {
+			return res;
+		}
 		self.post.as_ref().map_or(NO_RECEIPT, |p| p.result)
 	}
 
@@ -260,11 +300,31 @@ impl Queue {
 		self.waiting.iter().find(|w| w.serial == serial)
 	}
 
+	fn proposal(&self, serial: u64) -> Option<&ProposalWait> {
+		self.proposals.iter().find(|p| p.serial == serial)
+	}
+
 	fn selected(&self) -> Option<&Wait> {
 		if matches!(self.position.mode, Mode::List) {
 			self.wait(self.shown.get(self.position.cursor)?.serial)
 		} else {
 			self.wait(self.position.question?)
+		}
+	}
+
+	fn selected_proposal(&self) -> Option<&ProposalWait> {
+		if matches!(self.position.mode, Mode::List) {
+			self.proposal(self.shown.get(self.position.cursor)?.serial)
+		} else {
+			self.proposal(self.position.question?)
+		}
+	}
+
+	fn selected_serial(&self) -> Option<u64> {
+		if matches!(self.position.mode, Mode::List) {
+			Some(self.shown.get(self.position.cursor)?.serial)
+		} else {
+			self.position.question
 		}
 	}
 
@@ -382,16 +442,69 @@ impl Queue {
 		self.agents = agents;
 		waits.sort_by_key(|w| w.serial);
 		self.waiting = waits;
+
+		// Project daemon Carly Proposals into the G2 queue alongside agent waits.
+		let mut prev_proposals = std::mem::take(&mut self.proposals);
+		let mut next_proposals = Vec::new();
+		for prop in carly::hub::pending_proposals(app) {
+			if prop.status != tern_carly::coordinator::ProposalStatus::Pending {
+				continue;
+			}
+			let one_tap = proposal_allows_g2_one_tap(prop);
+			let safe_options = if one_tap {
+				prop
+					.options
+					.iter()
+					.map(|o| (o.id.clone(), o.label.clone()))
+					.collect()
+			} else {
+				Vec::new()
+			};
+			let summary = if !prop.what_happened.trim().is_empty() {
+				prop.what_happened.trim().to_owned()
+			} else {
+				prop.summary.trim().to_owned()
+			};
+			if let Some(idx) = prev_proposals.iter().position(|p| {
+				p.id == prop.id
+					&& p.rev == prop.rev
+					&& p.title == prop.title
+					&& p.desktop_only == !one_tap
+					&& p.safe_options == safe_options
+			}) {
+				next_proposals.push(prev_proposals.swap_remove(idx));
+			} else {
+				self.next += 1;
+				changed = true;
+				next_proposals.push(ProposalWait {
+					serial: self.next,
+					id: prop.id.clone(),
+					rev: prop.rev,
+					title: prop.title.clone(),
+					summary,
+					safe_options,
+					desktop_only: !one_tap,
+				});
+			}
+		}
+		if !prev_proposals.is_empty() {
+			changed = true;
+		}
+		next_proposals.sort_by_key(|p| p.serial);
+		self.proposals = next_proposals;
+
+		let active_total = self.waiting.len() + self.proposals.len();
 		// Never recycle ordinals silently. After sustained churn, expire
 		// the presentation instead of retaining every old row forever.
 		if !self.list_stale {
 			self.append_rows();
-			if self.shown.len() > self.waiting.len() + MAX_HOLES {
+			if self.shown.len() > active_total + MAX_HOLES {
 				self.shown.clear();
 				self.list_stale = true;
 			}
 		}
-		if !self.waiting.iter().any(|w| w.audible) {
+		let any_audible = self.waiting.iter().any(|w| w.audible) || !self.proposals.is_empty();
+		if !any_audible {
 			self.alert = None;
 		} else if changed || self.alert.is_none() {
 			self.ring();
@@ -400,6 +513,11 @@ impl Queue {
 	}
 
 	fn valid(&self, app: &Tern, pos: &Position) -> bool {
+		if let Some(id) = pos.question
+			&& pos.target.is_none()
+		{
+			return self.proposal(id).is_some();
+		}
 		if let Some(target) = &pos.target
 			&& app
 				.session
@@ -423,7 +541,7 @@ impl Queue {
 	fn publish(&mut self, app: &Tern) {
 		let pos = &self.position;
 		let mut out = Snapshot {
-			waiting: self.waiting.len(),
+			waiting: self.waiting.len() + self.proposals.len(),
 			page: 1,
 			pages: 1,
 			alert: self.alert.clone(),
@@ -445,6 +563,8 @@ impl Queue {
 					|| inbox::label(&app.session, target.pane).unwrap_or_default(),
 					Agent::title,
 				);
+			} else if self.selected_proposal().is_some() {
+				out.target = String::from("Carly");
 			}
 			match &pos.mode {
 				Mode::List => {
@@ -464,15 +584,25 @@ impl Queue {
 							.take(LINES)
 						{
 							let mark = if pos.cursor == i { "›" } else { " " };
-							let line = match self.wait(row.serial) {
-								Some(w) => {
-									let quiet = if w.audible { "" } else { " · тихо" };
-									format!(
-										"{mark}A{} {} · {} мин{quiet} · {}",
-										row.label, row.name, w.minutes, w.title
-									)
-								},
-								None => format!("{mark}A{} · недоступно", row.label),
+							let line = if row.proposal {
+								match self.proposal(row.serial) {
+									Some(p) if p.desktop_only => {
+										format!("{mark}C · {} · ПК", p.title)
+									},
+									Some(p) => format!("{mark}C · {}", p.title),
+									None => format!("{mark}C · недоступно"),
+								}
+							} else {
+								match self.wait(row.serial) {
+									Some(w) => {
+										let quiet = if w.audible { "" } else { " · тихо" };
+										format!(
+											"{mark}A{} {} · {} мин{quiet} · {}",
+											row.label, row.name, w.minutes, w.title
+										)
+									},
+									None => format!("{mark}A{} · недоступно", row.label),
+								}
 							};
 							out.rows.push(row.serial);
 							out.lines.push(short(&line));
@@ -513,6 +643,48 @@ impl Queue {
 								)));
 							}
 						}
+					} else if let Some(prop) = self.selected_proposal() {
+						out.question = Some(prop.serial);
+						out.title = short(&prop.title);
+						if prop.desktop_only {
+							// Irreversible / control-plane proposal: strictly Open on desktop only!
+							out.choices = 0;
+							out.selected = None;
+							out.review = false;
+							out.lines.push(String::from(DESKTOP_ONLY));
+							if !prop.summary.is_empty() {
+								out.lines.extend(lines(&prop.summary, LINES.saturating_sub(1)));
+							}
+						} else {
+							out.choices = prop.safe_options.len();
+							out.selected = (pos.cursor < out.choices).then_some(pos.cursor);
+							if let Mode::Review { lines, page } = &pos.mode {
+								out.review = out.selected.is_some();
+								out.pages = lines.len();
+								out.page = page + 1;
+								out.lines.push("Выбрано · не отправлено".into());
+								out.lines.push(lines[*page].clone());
+								out.lines.push("Подтвердить?".into());
+							} else {
+								out.page = pos.cursor / LINES + 1;
+								out.pages = prop.safe_options.len().div_ceil(LINES).max(1);
+								for (i, (_, label)) in prop
+									.safe_options
+									.iter()
+									.enumerate()
+									.skip((out.page - 1) * LINES)
+									.take(LINES)
+								{
+									let mark = if pos.cursor == i { "›" } else { " " };
+									out.rows.push(i as u64);
+									out.lines.push(short(&format!(
+										"{mark}{} · {}",
+										i + 1,
+										short(label)
+									)));
+								}
+							}
+						}
 					}
 				},
 			}
@@ -535,15 +707,27 @@ impl Queue {
 
 	fn append_rows(&mut self) {
 		let last = self.shown.last().map_or(0, |row| row.serial);
+		let mut additions: Vec<Row> = Vec::new();
 		for wait in self.waiting.iter().filter(|w| w.serial > last) {
 			if let Some(agent) = self.agent(&wait.target) {
-				self.shown.push(Row {
-					serial: wait.serial,
-					label:  agent.label,
-					name:   agent.name.clone(),
+				additions.push(Row {
+					serial:   wait.serial,
+					label:    agent.label,
+					name:     agent.name.clone(),
+					proposal: false,
 				});
 			}
 		}
+		for prop in self.proposals.iter().filter(|p| p.serial > last) {
+			additions.push(Row {
+				serial:   prop.serial,
+				label:    0,
+				name:     String::from("Carly"),
+				proposal: true,
+			});
+		}
+		additions.sort_by_key(|r| r.serial);
+		self.shown.extend(additions);
 	}
 
 	fn reset_list(&mut self) {
@@ -558,6 +742,42 @@ impl Queue {
 		if self.post.as_ref().is_some_and(|p| p.pending.is_some()) {
 			return say(PENDING);
 		}
+		if let Some(prop) = self.proposal(id).cloned() {
+			if prop.desktop_only {
+				return say(DESKTOP_ONLY_SAY);
+			}
+			let Some((action_id, _)) = prop.safe_options.get(index) else {
+				return say("Нет связанного варианта ответа.");
+			};
+			if self.last_post == Some(id) {
+				return say(STALE);
+			}
+			match carly::hub::decide_proposal(app, &prop.id, prop.rev, action_id, "g2") {
+				Ok(()) => {
+					self.last_post = Some(id);
+					self.last_proposal_result = Some(ACCEPTED);
+					if let Some(cmd) = command {
+						self.command_results.push_back((cmd.to_owned(), Some(true)));
+					}
+					self.receipts.push_back(format!("Carly · {ACCEPTED}"));
+					self.back.clear();
+					self.position = Position {
+						target:   None,
+						question: Some(id),
+						mode:     Mode::Question,
+						cursor:   index,
+					};
+					return say(ACCEPTED);
+				},
+				Err(_) => {
+					if let Some(cmd) = command {
+						self.command_results.push_back((cmd.to_owned(), Some(false)));
+					}
+					return say(NO_RECEIPT);
+				},
+			}
+		}
+		self.last_proposal_result = None;
 		let Some(wait) = self.wait(id) else {
 			return say(STALE);
 		};
@@ -733,5 +953,135 @@ mod peer_exclusion_tests {
 		let snap = queue.current();
 		assert_eq!(snap.waiting, 1, "only owner pane waits; peer pane excluded: {:?}", snap.lines);
 		assert!(snap.lines.iter().any(|l| l.contains("Which one?")));
+	}
+
+	#[test]
+	fn proposals_allow_one_tap_only_for_safe_routine_and_force_open_on_desktop_for_irreversible() {
+		use tern_carly::{
+			coordinator::{
+				ExecutionTarget, HostId, KillSwitch, Proposal, ProposalOption, ProposalSeverity,
+				ProposalStatus, ShaLock, SwarmSnapshot,
+			},
+			policy::QuotaSaverState,
+		};
+
+		let now: jiff::Timestamp = "2027-01-04T12:00:00Z".parse().unwrap();
+		let safe_prop = Proposal {
+			id:               String::from("prop-safe"),
+			task_id:          None,
+			rev:              1,
+			host_id:          HostId::local(),
+			execution_target: ExecutionTarget::LocalDaemon,
+			optional_pane:    None,
+			severity:         ProposalSeverity::ActionNeeded,
+			title:            String::from("Обновить локальный профиль"),
+			summary:          String::from("Безопасный рефреш"),
+			why:              String::from("Вышло обновление"),
+			what_happened:    String::from("Всё чисто"),
+			options:          vec![
+				ProposalOption {
+					id:                  String::from("open_reflection"),
+					label:               String::from("Открыть разбор"),
+					safe_for_g2_one_tap: true,
+					is_destructive:      false,
+				},
+				ProposalOption {
+					id:                  String::from("defer"),
+					label:               String::from("Отложить"),
+					safe_for_g2_one_tap: true,
+					is_destructive:      false,
+				},
+			],
+			sha_lock:         None,
+			status:           ProposalStatus::Pending,
+			decision:         None,
+			created_at:       now,
+			expires_at:       None,
+			voice_briefing:   None,
+		};
+		let control_plane_prop = Proposal {
+			id:               String::from("prop-cp"),
+			task_id:          None,
+			rev:              3,
+			host_id:          HostId::local(),
+			execution_target: ExecutionTarget::LocalDaemon,
+			optional_pane:    None,
+			severity:         ProposalSeverity::Urgent,
+			title:            String::from("Правка ~/.config/worktrunk"),
+			summary:          String::from("Затронут control-plane"),
+			why:              String::from("Изменён конфиг"),
+			what_happened:    String::from("Нужно ручное подтверждение"),
+			options:          vec![
+				ProposalOption {
+					id:                  String::from("apply"),
+					label:               String::from("Применить"),
+					safe_for_g2_one_tap: false,
+					is_destructive:      false,
+				},
+				ProposalOption {
+					id:                  String::from("later"),
+					label:               String::from("Позже"),
+					safe_for_g2_one_tap: true,
+					is_destructive:      false,
+				},
+			],
+			sha_lock:         Some(ShaLock {
+				actor:         String::from("owner"),
+				repo_identity: String::from("/repo/.git"),
+				source_sha:    String::from("aaa"),
+				target_sha:    String::from("bbb"),
+				action:        String::from("apply"),
+				policy_rev:    1,
+				expires_at:    now,
+			}),
+			status:           ProposalStatus::Pending,
+			decision:         None,
+			created_at:       now,
+			expires_at:       None,
+			voice_briefing:   None,
+		};
+
+		assert!(proposal_allows_g2_one_tap(&safe_prop));
+		assert!(!proposal_allows_g2_one_tap(&control_plane_prop));
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		carly::hub::set_snapshot_for_tests(&mut app, SwarmSnapshot {
+			host_id:                 HostId::local(),
+			kill_switch:             KillSwitch::default(),
+			quota:                   QuotaSaverState::unknown("test", true),
+			daily_helium_turns_used: 0,
+			daily_helium_turn_limit: 60,
+			pending_proposals:       vec![safe_prop, control_plane_prop],
+			active_monitors:         1,
+			enabled_monitors:        1,
+			active_workers:          0,
+			active_tasks:            0,
+			monitors:                Vec::new(),
+			tasks:                   Vec::new(),
+			active_runs:             Vec::new(),
+			today_audit:             Vec::new(),
+			recent_audit:            Vec::new(),
+		});
+
+		let mut queue = Queue::default();
+		queue.refresh(&mut app, 1_000);
+		assert_eq!(queue.current().waiting, 2);
+
+		// Safe routine proposal opens with 2 selectable options and enters review.
+		queue.open_index(&mut app, 0, 1_100);
+		assert_eq!(queue.current().choices, 2);
+		assert!(!queue.current().lines.iter().any(|l| l.contains(DESKTOP_ONLY)));
+		queue.select_option(&mut app, 0, 1_200);
+		assert!(queue.current().review);
+
+		// Return to list and open control-plane proposal -> strictly Open on desktop only!
+		queue.list(&mut app, 1_300);
+		queue.open_index(&mut app, 1, 1_400);
+		assert_eq!(queue.current().choices, 0);
+		assert!(!queue.current().review);
+		assert!(queue.current().lines.iter().any(|l| l.contains(DESKTOP_ONLY)));
+		let eff = queue.select_option(&mut app, 0, 1_500);
+		assert_eq!(eff, Effect::Say(DESKTOP_ONLY_SAY.to_owned()));
+		assert!(!queue.current().review);
 	}
 }

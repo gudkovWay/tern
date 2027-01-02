@@ -809,6 +809,7 @@ pub fn add(app: &mut Tern, spec: Json, by: By) -> Result<TaskId, String> {
 		window: app.session.window_key().to_owned(),
 		by,
 		paused: boolean("paused", false)?,
+		execution_scope: tern_carly::schedule::ExecutionScope::Window,
 	};
 	task.validate().map_err(|why| why.to_string())?;
 	#[cfg(native)]
@@ -1975,16 +1976,17 @@ mod tests {
 
 	fn due_task(app: &Tern) -> Task {
 		Task {
-			id:     TaskId::NEW,
-			title:  String::from("Remind me"),
-			when:   When::Once(stencil_time::clock::now()),
-			check:  None,
-			prompt: Some(String::from("Check the build")),
-			pane:   None,
-			once:   true,
-			window: app.session.window_key().to_owned(),
-			by:     By::User,
-			paused: false,
+			id:              TaskId::NEW,
+			title:           String::from("Remind me"),
+			when:            When::Once(stencil_time::clock::now()),
+			check:           None,
+			prompt:          Some(String::from("Check the build")),
+			pane:            None,
+			once:            true,
+			window:          app.session.window_key().to_owned(),
+			by:              By::User,
+			paused:          false,
+			execution_scope: tern_carly::schedule::ExecutionScope::Window,
 		}
 	}
 

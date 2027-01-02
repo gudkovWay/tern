@@ -3,7 +3,102 @@
 //! (`Dictate` → `Review` → `Send` or `Draft`), incoming toast management, and
 //! dictation status formatting.
 
+use jiff::{Timestamp, tz::TimeZone};
+use tern_carly::coordinator::{Proposal, ProposalSeverity, ProposalStatus, VoicePurpose};
+
 use super::Model;
+
+/// Compact proactive voice briefing offer surfaced on Even G2 and Phone when a
+/// high-signal `Proposal` arrives while glasses are worn and personal
+/// headphones are connected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BriefingOffer {
+	pub proposal_id: String,
+	pub revision:    u64,
+	pub title:       String,
+	pub prompt:      String,
+	pub script:      String,
+}
+
+/// Strict pre-conditions gating a proactive voice briefing offer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BriefingGateInput {
+	/// Glasses are truly worn (`m.lens && status.ready && status.wear == "worn"`).
+	pub glasses_worn:         bool,
+	/// Personal headphones/headset connected (`android_bridge::has_personal_headset()`).
+	pub has_personal_headset: bool,
+	/// A voice call is already active.
+	pub call_active:          bool,
+	/// G2 PTT hold is active.
+	pub ptt_active:           bool,
+	/// Any G2 audio session is busy.
+	pub audio_busy:           bool,
+	/// Phone dictation is active.
+	pub phone_voice_active:   bool,
+	/// Local quiet hours are currently in effect.
+	pub quiet_hours:          bool,
+}
+
+/// Local quiet hours window (`23:00..07:00`) during which proactive voice
+/// briefing offers are suppressed.
+pub(crate) fn is_quiet_hours(now: Timestamp) -> bool {
+	let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+	let hour = now.to_zoned(tz).hour();
+	hour >= 23 || hour < 7
+}
+
+/// Whether `severity` qualifies for a proactive voice briefing offer
+/// (`NeedsApproval | Blocked | Failed` -> `ActionNeeded | Urgent | Critical`;
+/// `Info` never triggers a proactive voice offer).
+pub(crate) const fn severity_qualifies_for_briefing(severity: ProposalSeverity) -> bool {
+	matches!(
+		severity,
+		ProposalSeverity::ActionNeeded | ProposalSeverity::Urgent | ProposalSeverity::Critical
+	)
+}
+
+/// Selects the highest-priority eligible pending [`Proposal`] for a proactive
+/// voice briefing offer, strictly enforcing every gate invariant:
+/// - severity is `ActionNeeded | Urgent | Critical` (not `Info`)
+/// - glasses truly worn (`wear == "worn"`) AND personal headset connected
+/// - no active call, no active PTT/audio/dictation, not quiet hours
+/// - `(proposal_id, rev)` has not already been offered
+pub(crate) fn select_briefing_offer(
+	proposals: &[Proposal],
+	offered: &[(String, u64)],
+	gate: BriefingGateInput,
+) -> Option<BriefingOffer> {
+	if !gate.glasses_worn
+		|| !gate.has_personal_headset
+		|| gate.call_active
+		|| gate.ptt_active
+		|| gate.audio_busy
+		|| gate.phone_voice_active
+		|| gate.quiet_hours
+	{
+		return None;
+	}
+	let candidate = proposals
+		.iter()
+		.filter(|p| {
+			p.status == ProposalStatus::Pending
+				&& severity_qualifies_for_briefing(p.severity)
+				&& !offered.iter().any(|(id, rev)| id == &p.id && *rev == p.rev)
+		})
+		.max_by(|a, b| a.severity.cmp(&b.severity).then_with(|| a.created_at.cmp(&b.created_at)))?;
+
+	let script = match candidate.voice_purpose() {
+		VoicePurpose::ProposalBriefing { script, .. } => script,
+		VoicePurpose::Interactive => String::new(),
+	};
+	Some(BriefingOffer {
+		proposal_id: candidate.id.clone(),
+		revision:    candidate.rev,
+		title:       candidate.title.clone(),
+		prompt:      String::from("Есть конфликт. Рассказать голосом?"),
+		script,
+	})
+}
 
 pub(super) fn level(amplitude: f32) -> u8 {
 	(amplitude.clamp(0.0, 1.0) * 100.0).round() as u8
@@ -86,7 +181,7 @@ pub(super) fn wrap_lines(text: &str, width: usize) -> Vec<String> {
 pub(super) mod hud {
 	use std::collections::VecDeque;
 
-	use super::{Model, wrap_lines};
+	use super::{BriefingOffer, Model, wrap_lines};
 	use crate::{
 		learn::g2_session::LearnHudSession,
 		view::{
@@ -134,6 +229,7 @@ pub(super) mod hud {
 		Call,
 		Telegram,
 		Learn,
+		BriefingOffer,
 	}
 
 	impl HudView {
@@ -143,7 +239,7 @@ pub(super) mod hud {
 				Self::Queue => Self::Sessions,
 				Self::Sessions => Self::Call,
 				Self::Call => Self::Telegram,
-				Self::Telegram | Self::Learn => Self::Dashboard,
+				Self::Telegram | Self::Learn | Self::BriefingOffer => Self::Dashboard,
 			}
 		}
 	}
@@ -300,6 +396,8 @@ pub(super) mod hud {
 		LearnOpen,
 		LearnAdvance { target_id: String },
 		LearnGrade { target_id: String },
+		AcceptBriefingOffer { proposal_id: String, revision: u64, script: String },
+		DismissBriefingOffer { proposal_id: String, revision: u64 },
 	}
 
 	#[derive(Clone, Debug)]
@@ -345,6 +443,8 @@ pub(super) mod hud {
 		pub tg_thread_page:  usize,
 		pub tg_reply:        Option<ReplySession>,
 		pub learn:           LearnHudSession,
+		pub briefing_offer:  Option<BriefingOffer>,
+		pub briefing_cursor: usize,
 		tg_feedback:         Option<Feedback>,
 		tg_seeded:           bool,
 		tg_seen:             VecDeque<String>,
@@ -352,6 +452,73 @@ pub(super) mod hud {
 	}
 
 	impl Hud {
+		/// Activates a compact proactive voice briefing offer on the G2 HUD.
+		pub(crate) fn present_briefing_offer(&mut self, offer: BriefingOffer) {
+			self.briefing_offer = Some(offer);
+			self.briefing_cursor = 0;
+			self.view = HudView::BriefingOffer;
+		}
+
+		/// Clears any active proactive voice briefing offer and returns to Dashboard
+		/// if the offer screen was showing.
+		pub(crate) fn clear_briefing_offer(&mut self) {
+			self.briefing_offer = None;
+			self.briefing_cursor = 0;
+			if self.view == HudView::BriefingOffer {
+				self.view = HudView::Dashboard;
+			}
+		}
+
+		/// Renders the compact proactive voice briefing offer (`«Есть конфликт.
+		/// Рассказать голосом?»` with `[Рассказать]` / `[Позже]`) into `m`.
+		pub(crate) fn render_briefing_offer(
+			&self,
+			m: &mut Model,
+		) -> (Vec<ListItem>, String, String) {
+			m.right_lines.clear();
+			m.review = false;
+			m.list = true;
+			m.sensitive = true;
+			m.page = 1;
+			m.pages = 1;
+			let Some(offer) = &self.briefing_offer else {
+				m.title = String::from("CARLY");
+				m.lines = vec![String::from("Нет активных предложений")];
+				m.footer = String::from("2×: Домой");
+				return (Vec::new(), String::from("briefing:none"), String::from("none"));
+			};
+			let accept_id = format!("briefing:accept:{}:{}", offer.proposal_id, offer.revision);
+			let later_id = format!("briefing:later:{}:{}", offer.proposal_id, offer.revision);
+			let focus_id = format!("briefing:{}:{}", offer.proposal_id, offer.revision);
+			m.title = String::from("CARLY · ПРЕДЛОЖЕНИЕ");
+			m.lines = vec![
+				offer.prompt.clone(),
+				clamp(&offer.title, 36),
+				format!("{}Рассказать", if self.briefing_cursor == 0 { "› " } else { "  " }),
+				format!("{}Позже", if self.briefing_cursor == 1 { "› " } else { "  " }),
+			];
+			m.footer = String::from("1×: Выбрать · 2×: Позже");
+			let items = vec![
+				ListItem {
+					id:        accept_id.clone(),
+					label:     String::from("Рассказать"),
+					sub:       None,
+					target_id: Some(accept_id),
+					badge:     None,
+					selected:  self.briefing_cursor == 0,
+				},
+				ListItem {
+					id:        later_id.clone(),
+					label:     String::from("Позже"),
+					sub:       None,
+					target_id: Some(later_id),
+					badge:     None,
+					selected:  self.briefing_cursor == 1,
+				},
+			];
+			(items, focus_id, String::from("briefing_offer"))
+		}
+
 		/// Programmatic entry into the dedicated Even G2 Learn HUD session
 		/// (strictly isolated from agent approval `Snapshot`s).
 		pub(crate) fn open_learn_session(
@@ -964,7 +1131,11 @@ pub(super) mod hud {
 					// delegation (never legacy view-cycling mid-PTT!). Also skip
 					// view-cycling whenever `hold_id` belongs to a G2 glasses mic PTT.
 					let is_g2_ptt = hold_id.is_some_and(|h| h.starts_with("ptt-"));
-					if self.view == HudView::Dashboard || self.view == HudView::Learn || is_g2_ptt {
+					if self.view == HudView::Dashboard
+						|| self.view == HudView::Learn
+						|| self.view == HudView::BriefingOffer
+						|| is_g2_ptt
+					{
 						return HudCmd::None;
 					}
 					if !ctx.review {
@@ -1212,9 +1383,47 @@ pub(super) mod hud {
 							HudCmd::None
 						}
 					},
+					HudView::BriefingOffer => {
+						let Some(offer) = self.briefing_offer.clone() else {
+							self.view = HudView::Dashboard;
+							return HudCmd::None;
+						};
+						let accept_id = format!("briefing:accept:{}:{}", offer.proposal_id, offer.revision);
+						let later_id = format!("briefing:later:{}:{}", offer.proposal_id, offer.revision);
+						let accept = match (target_id, list_index.or(index)) {
+							(Some(t), _) if t == accept_id => true,
+							(Some(t), _) if t == later_id => false,
+							(_, Some(0)) => true,
+							(_, Some(_)) => false,
+							_ => self.briefing_cursor == 0,
+						};
+						if accept {
+							HudCmd::AcceptBriefingOffer {
+								proposal_id: offer.proposal_id,
+								revision:    offer.revision,
+								script:      offer.script,
+							}
+						} else {
+							HudCmd::DismissBriefingOffer {
+								proposal_id: offer.proposal_id,
+								revision:    offer.revision,
+							}
+						}
+					},
 				},
 				"back" | "double" => match self.view {
 					HudView::Dashboard => HudCmd::None,
+					HudView::BriefingOffer => {
+						if let Some(offer) = self.briefing_offer.clone() {
+							HudCmd::DismissBriefingOffer {
+								proposal_id: offer.proposal_id,
+								revision:    offer.revision,
+							}
+						} else {
+							self.view = HudView::Dashboard;
+							HudCmd::None
+						}
+					},
 					HudView::Learn => {
 						self.view = HudView::Dashboard;
 						HudCmd::None
@@ -1328,6 +1537,10 @@ pub(super) mod hud {
 						},
 						HudView::Learn => {
 							self.learn.step(down);
+							HudCmd::None
+						},
+						HudView::BriefingOffer => {
+							self.briefing_cursor = usize::from(down);
 							HudCmd::None
 						},
 					}

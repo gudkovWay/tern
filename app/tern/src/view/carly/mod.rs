@@ -56,6 +56,7 @@ pub mod block;
 pub mod brain;
 pub mod canvas;
 pub mod dictate;
+pub mod hub;
 #[cfg(native)]
 pub mod lua;
 #[cfg(any(desktop, target_os = "android"))]
@@ -97,6 +98,7 @@ const CARLY: stencil_ui::Sheet = stencil_ui::sheet!("../../../styles/carly.css",
 
 pub(in crate::view) fn install(app: &mut Tern) {
 	app.subscribe(app.carly.root, &[Capability::Carly], poll_news);
+	hub::install(app);
 }
 
 /// The notification a heartbeat alert posts (its click opens Carly).
@@ -180,6 +182,8 @@ pub struct Carly {
 	/// A `carly tool` world command's `send_input` waiting for output.
 	#[cfg(desktop)]
 	world: Option<tools::Pending>,
+	/// Unified Carly Hub (`CarlyView`) for Desktop right panel & Mobile page.
+	pub(super) hub: hub::Hub,
 }
 
 impl Carly {
@@ -521,6 +525,7 @@ impl Reply {
 #[derive(Clone)]
 enum PillAction {
 	Orb,
+	OpenHub,
 	ToggleVoice,
 	Stop,
 	Close,
@@ -586,7 +591,7 @@ impl RetainedComponent for CarlyPill {
 
 	const SHEET: Option<(&'static str, &'static stencil_ui::Sheet)> = Some(("tn-carly", &CARLY));
 	const SKINS: &'static [stencil_ui::Sheet] =
-		&[super::phone_sheet::SHEET, super::attention::ATTENTION];
+		&[super::phone_sheet::SHEET, super::attention::ATTENTION, hub::SHEET];
 
 	fn mount(doc: &mut Document, parent: NodeId, props: PillProps) -> (NodeId, PillState) {
 		let root = doc.create(Tag::Div);
@@ -670,6 +675,12 @@ impl RetainedComponent for CarlyPill {
 						<div class="cy-editor">
 							<Composer ref={editor_ref} props={composer(false)}/>
 						</div>
+						<button class="cy-hub"
+							title="Carly Hub — история и фоновый режим"
+							aria-label="Открыть Carly Hub"
+							on:click={PillAction::OpenHub}>
+							<i:history/>
+						</button>
 						<button class="cy-mic"
 							hidden={p.mic_hidden}
 							title={p.mic_title.clone()}
@@ -792,6 +803,7 @@ pub fn mount(app: &mut Tern) {
 		let action = action.clone();
 		crate::view::defer(doc, move |app| match action {
 			PillAction::Orb => orb(app),
+			PillAction::OpenHub => hub::open(app, None),
 			PillAction::ToggleVoice => toggle_voice(app),
 			PillAction::Stop => stop(app),
 			PillAction::Close | PillAction::Escape => close(app),
@@ -1012,7 +1024,7 @@ pub fn set_wake(app: &mut Tern, wake: Wake) {
 /// This window's Carly host: this machine for a desktop window and a
 /// browser tab (the machine serving it), an iOS window's first remote host
 /// (`None`: none yet).
-fn home(app: &Tern) -> Option<crate::session::hosts::HostId> {
+pub(super) fn home(app: &Tern) -> Option<crate::session::hosts::HostId> {
 	use crate::session::hosts;
 
 	if cfg!(not(hosts)) {
@@ -1780,12 +1792,8 @@ fn apply(app: &mut Tern, event: Event) {
 			turn.started = true;
 			turn.task = Some(id);
 			push(app, turn);
-			// A Carly block in sight shows it already.
-			if !app.carly.open && !block::shows(app) {
-				show(app);
-				app.carly.peek = true;
-				app.carly.peek_epoch = app.carly.peek_epoch.wrapping_add(1);
-			}
+			// Quiet/routine background runs stay out of the user's face:
+			// never pop the floating Carly pill on background task start.
 		},
 		Event::Started(Origin::User | Origin::Action) => {
 			let turn = app
@@ -2107,20 +2115,21 @@ fn settle_task(
 		}
 	}
 	if quiet {
-		let epoch = app.carly.peek_epoch;
-		let root = app.carly.root;
-		app.ui.after_for(root, 1200.0, move |doc| {
-			doc.emit(root, PillAction::PeekTimeout(epoch));
-		});
-	} else {
-		if !app.carly.open && !block::shows(app) {
-			show(app);
+		// Routine quiet ACK: settle silently without popping the Carly pill.
+		if app.carly.peek {
+			close(app);
 		}
+	} else {
+		// Route non-quiet background results calmly into Inbox / CarlyView
+		// (and OS notification only when the window is unfocused) without
+		// popping the floating Carly pill over active work.
+		hub::request_refresh(app);
 		notify_task(app, error.as_deref().unwrap_or(text));
 	}
 }
 
 /// Shows a check's direct alert without starting a model turn.
+/// Routed calmly into Inbox / CarlyView instead of popping the pill.
 fn task_alert(app: &mut Tern, id: tern_carly::schedule::TaskId, title: &str, text: &str) {
 	let mut turn = Turn::new(Kind::Alert, title.to_owned());
 	turn.task = Some(id);
@@ -2128,15 +2137,14 @@ fn task_alert(app: &mut Tern, id: tern_carly::schedule::TaskId, title: &str, tex
 	turn.started = true;
 	turn.done = true;
 	push(app, turn);
-	if !app.carly.open && !block::shows(app) {
-		show(app);
-	}
+	hub::request_refresh(app);
 	notify_task(app, text);
 	sync(app);
 }
 
 /// Emits one concise G2-ready alert for a durable delegation transition and
 /// remembers its originating pane so opening Carly jumps back to context.
+/// Routed calmly into Inbox / CarlyView without popping the floating pill.
 pub(super) fn delegation_alert(app: &mut Tern, note: &DelegationNotification) {
 	let body = note.format_g2();
 	let title = format!("Поручение #{} · {}", note.id.0, note.target_label);
@@ -2146,9 +2154,7 @@ pub(super) fn delegation_alert(app: &mut Tern, note: &DelegationNotification) {
 	turn.started = true;
 	turn.done = true;
 	push(app, turn);
-	if !app.carly.open && !block::shows(app) {
-		show(app);
-	}
+	hub::request_refresh(app);
 	notify_task(app, &body);
 	sync(app);
 }

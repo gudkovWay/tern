@@ -230,6 +230,67 @@ pub(super) fn act(app: &mut Tern, seen: Selection, action: Action) {
 	update(app, Some((seen, action)));
 }
 
+/// Active proactive voice briefing offer eligible on Phone / Even G2, if any.
+pub(super) fn active_briefing_offer(app: &mut Tern) -> Option<display::BriefingOffer> {
+	#[cfg(target_os = "android")]
+	{
+		let driver = app.g2.take()?;
+		let offer = driver.phone.active_briefing_offer();
+		app.g2.put(driver);
+		offer
+	}
+	#[cfg(not(target_os = "android"))]
+	{
+		let _ = app;
+		None
+	}
+}
+
+/// Accepts the active proactive voice briefing offer from the Phone UI,
+/// starting a `VoicePurpose::ProposalBriefing` call without auto-approving the
+/// underlying `Proposal`.
+pub(super) fn accept_briefing_offer(app: &mut Tern) {
+	#[cfg(target_os = "android")]
+	{
+		if let Some(mut driver) = app.g2.take() {
+			if let Some(offer) = driver.phone.active_briefing_offer() {
+				driver.phone.mark_briefing_offered(offer.proposal_id.clone(), offer.revision);
+				let purpose = tern_carly::coordinator::VoicePurpose::ProposalBriefing {
+					proposal_id: offer.proposal_id,
+					revision:    offer.revision,
+					script:      offer.script,
+				};
+				if let Err(reason) = driver.begin_phone_with_purpose(app, Some(purpose)) {
+					driver.notice = reason;
+				}
+			}
+			app.g2.put(driver);
+			update(app, None);
+		}
+	}
+	#[cfg(not(target_os = "android"))]
+	{
+		let _ = app;
+	}
+}
+
+/// Dismisses the active proactive voice briefing offer (`[Позже]`) for the
+/// current `(proposal_id, revision)` without resolving the underlying Proposal.
+pub(super) fn dismiss_briefing_offer(app: &mut Tern) {
+	#[cfg(target_os = "android")]
+	{
+		if let Some(mut driver) = app.g2.take() {
+			driver.phone.dismiss_briefing_offer();
+			app.g2.put(driver);
+			update(app, None);
+		}
+	}
+	#[cfg(not(target_os = "android"))]
+	{
+		let _ = app;
+	}
+}
+
 /// A local voice transition can happen synchronously, without a bus wake.
 /// Observe it before the first spoken turn advances the history cursor.
 #[cfg(desktop)]

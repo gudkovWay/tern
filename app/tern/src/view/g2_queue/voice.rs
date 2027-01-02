@@ -23,9 +23,15 @@ impl Queue {
 			.shown
 			.iter()
 			.filter_map(|row| {
-				self
-					.wait(row.serial)
-					.map(|w| format!("A{} · {}: {}", row.label, row.name, w.title))
+				if row.proposal {
+					self
+						.proposal(row.serial)
+						.map(|p| format!("Carly: {}", p.title))
+				} else {
+					self
+						.wait(row.serial)
+						.map(|w| format!("A{} · {}: {}", row.label, row.name, w.title))
+				}
 			})
 			.collect();
 		if brief.is_empty() {
@@ -123,11 +129,16 @@ impl Queue {
 		}
 		let effect = match &self.position.mode {
 			Mode::List => self
-				.selected()
-				.map(|w| w.serial)
+				.selected_serial()
 				.map_or_else(|| say("Нет вопроса."), |id| self.open(app, id)),
 			Mode::Question => {
-				if !self.selected().is_some_and(|w| !w.choices.is_empty()) {
+				if let Some(prop) = self.selected_proposal() {
+					if prop.desktop_only || prop.safe_options.is_empty() {
+						say(DESKTOP_ONLY_SAY)
+					} else {
+						self.review(self.position.cursor)
+					}
+				} else if !self.selected().is_some_and(|w| !w.choices.is_empty()) {
 					say("Только просмотр.")
 				} else {
 					self.review(self.position.cursor)
@@ -149,6 +160,25 @@ impl Queue {
 	}
 
 	fn open(&mut self, app: &Tern, serial: u64) -> Effect {
+		if let Some(prop) = self.proposal(serial).cloned() {
+			let brief = if prop.desktop_only {
+				format!("{} · {DESKTOP_ONLY}", prop.title)
+			} else {
+				let mut out = prop.title.clone();
+				for (_, label) in &prop.safe_options {
+					out.push_str(" · ");
+					out.push_str(label);
+				}
+				out
+			};
+			self.go(Position {
+				mode:     Mode::Question,
+				question: Some(serial),
+				target:   None,
+				cursor:   0,
+			});
+			return Effect::Say(brief);
+		}
 		let Some(wait) = self.wait(serial) else {
 			return say(STALE);
 		};
@@ -167,6 +197,22 @@ impl Queue {
 	}
 
 	fn review(&mut self, cursor: usize) -> Effect {
+		if let Some(prop) = self.selected_proposal().cloned() {
+			if prop.desktop_only {
+				return say(DESKTOP_ONLY_SAY);
+			}
+			let Some((_, label)) = prop.safe_options.get(cursor) else {
+				return say("Нет такого варианта.");
+			};
+			let mode = Mode::Review { lines: Arc::new(lines(label, usize::MAX)), page: 0 };
+			self.go(Position {
+				mode,
+				question: Some(prop.serial),
+				target: None,
+				cursor,
+			});
+			return Effect::Say(format!("Выбран вариант {}. Не отправлено.", cursor + 1));
+		}
 		let Some(wait) = self.selected() else {
 			return say("Сначала выбери вопрос.");
 		};
@@ -198,7 +244,18 @@ impl Queue {
 		let at = self.position.cursor;
 		self.position.cursor = match &self.position.mode {
 			Mode::List => step(at, self.shown.len()),
-			Mode::Question => step(at, self.selected().map_or(0, |w| w.choices.len())),
+			Mode::Question => {
+				let len = self
+					.selected()
+					.map(|w| w.choices.len())
+					.or_else(|| {
+						self
+							.selected_proposal()
+							.map(|p| if p.desktop_only { 0 } else { p.safe_options.len() })
+					})
+					.unwrap_or(0);
+				step(at, len)
+			},
 			Mode::Review { .. } => at,
 		};
 	}

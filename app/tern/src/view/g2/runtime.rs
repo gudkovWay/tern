@@ -433,6 +433,7 @@ pub(super) fn resolve(
 			"dashboard" if frame.screen == "learn" => HudView::Learn,
 			"telegram" => HudView::Telegram,
 			"queue" => HudView::Queue,
+			"call" if frame.screen == "briefing_offer" => HudView::BriefingOffer,
 			"call" => HudView::Call,
 			"dashboard" if frame.screen == "sessions" => HudView::Sessions,
 			"dashboard" => HudView::Dashboard,
@@ -441,6 +442,9 @@ pub(super) fn resolve(
 		if hud.view != expected_view { return Err(stale); }
 		if expected_view == HudView::Learn {
 			return resolve_learn(hud, input, frame);
+		}
+		if expected_view == HudView::BriefingOffer {
+			return resolve_briefing_offer(hud, input, frame);
 		}
 		if frame.screen == "dictation" && !(frame.mode == "telegram"
 			&& matches!(input.gesture.as_str(), "back" | "double")
@@ -506,6 +510,84 @@ pub(super) fn resolve(
 		input.list_index, input.hold_id.as_deref(), frame.sessions.len(), ctx);
 	debug_assert!(!matches!(cmd, HudCmd::QueueConfirm | HudCmd::TgReplySend { .. }));
 	Ok(cmd)
+}
+
+/// Strictly generation-fenced gesture resolver for `HudView::BriefingOffer`.
+/// Accepting starts a `VoicePurpose::ProposalBriefing` call ONLY — it NEVER
+/// approves or executes the underlying `Proposal`.
+fn resolve_briefing_offer(
+	hud: &mut Hud,
+	input: &GestureInput,
+	frame: &Frame,
+) -> Result<HudCmd, LedgerStatus> {
+	let stale = LedgerStatus::Stale;
+	if input.revision != frame.revision
+		|| input.interaction_epoch != Some(frame.interaction_epoch)
+	{
+		return Err(stale);
+	}
+	let Some(offer) = hud.briefing_offer.clone() else {
+		hud.view = HudView::Dashboard;
+		return Err(stale);
+	};
+	let expected_focus = format!("briefing:{}:{}", offer.proposal_id, offer.revision);
+	if frame.focus_id != expected_focus {
+		return Err(stale);
+	}
+	let accept_id = format!("briefing:accept:{}:{}", offer.proposal_id, offer.revision);
+	let later_id = format!("briefing:later:{}:{}", offer.proposal_id, offer.revision);
+	match input.gesture.as_str() {
+		"up" | "down" => {
+			hud.briefing_cursor = usize::from(input.gesture == "down");
+			Ok(HudCmd::None)
+		},
+		"back" | "double" => Ok(HudCmd::DismissBriefingOffer {
+			proposal_id: offer.proposal_id,
+			revision:    offer.revision,
+		}),
+		"select" => {
+			let index = input.list_index.or(input.index);
+			let target = input.target_id.as_deref();
+			let chosen = if let Some(i) = index {
+				let offered = frame.list_items.get(i).ok_or(stale)?;
+				if let Some(t) = target
+					&& offered.target_id.as_deref() != Some(t)
+				{
+					return Err(stale);
+				}
+				offered.target_id.as_deref().ok_or(stale)?
+			} else if let Some(t) = target {
+				if t == accept_id || t == later_id {
+					t
+				} else if t == expected_focus {
+					if hud.briefing_cursor == 0 {
+						accept_id.as_str()
+					} else {
+						later_id.as_str()
+					}
+				} else {
+					return Err(stale);
+				}
+			} else {
+				return Err(stale);
+			};
+			if chosen == accept_id {
+				Ok(HudCmd::AcceptBriefingOffer {
+					proposal_id: offer.proposal_id,
+					revision:    offer.revision,
+					script:      offer.script,
+				})
+			} else if chosen == later_id {
+				Ok(HudCmd::DismissBriefingOffer {
+					proposal_id: offer.proposal_id,
+					revision:    offer.revision,
+				})
+			} else {
+				Err(stale)
+			}
+		},
+		_ => Err(stale),
+	}
 }
 
 /// Strictly generation-fenced gesture resolver for `HudView::Learn`.

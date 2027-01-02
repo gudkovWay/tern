@@ -1257,3 +1257,196 @@ fn learn_hud_menu_entry_three_phase_fencing_and_queue_isolation() {
 	assert_eq!(learn_hud.kind, "learn");
 	assert!(learn_hud.chats.is_empty());
 }
+
+#[test]
+fn proactive_voice_briefing_offer_enforces_strict_gating_dedup_and_never_auto_approves() {
+	use tern_carly::coordinator::{
+		ExecutionTarget, HostId, Proposal, ProposalOption, ProposalSeverity, ProposalStatus,
+	};
+
+	let now: jiff::Timestamp = "2027-01-04T14:00:00Z".parse().unwrap();
+	let make_prop = |id: &str, rev: u64, severity: ProposalSeverity| Proposal {
+		id:               id.to_owned(),
+		task_id:          None,
+		rev,
+		host_id:          HostId::local(),
+		execution_target: ExecutionTarget::LocalDaemon,
+		optional_pane:    None,
+		severity,
+		title:            String::from("Конфликт в личной ветке feat-x"),
+		summary:          String::from("Есть конфликт при интеграции"),
+		why:              String::from("Ветка завершена и прошла тесты"),
+		what_happened:    String::from("Обнаружен конфликт в main"),
+		options:          vec![
+			ProposalOption {
+				id:                  String::from("open_diff"),
+				label:               String::from("Открыть сравнение"),
+				safe_for_g2_one_tap: false,
+				is_destructive:      false,
+			},
+			ProposalOption {
+				id:                  String::from("defer"),
+				label:               String::from("Позже"),
+				safe_for_g2_one_tap: true,
+				is_destructive:      false,
+			},
+		],
+		sha_lock:         None,
+		status:           ProposalStatus::Pending,
+		decision:         None,
+		created_at:       now,
+		expires_at:       None,
+		voice_briefing:   None,
+	};
+
+	let open_gate = display::BriefingGateInput {
+		glasses_worn:         true,
+		has_personal_headset: true,
+		call_active:          false,
+		ptt_active:           false,
+		audio_busy:           false,
+		phone_voice_active:   false,
+		quiet_hours:          false,
+	};
+
+	// 1. Info severity MUST NOT trigger a proactive voice offer.
+	let info = vec![make_prop("p-info", 1, ProposalSeverity::Info)];
+	assert_eq!(display::select_briefing_offer(&info, &[], open_gate), None);
+
+	// 2. Urgent proposal triggers only when ALL gate preconditions hold.
+	let urgent = vec![make_prop("p-urgent", 2, ProposalSeverity::Urgent)];
+	let offer = display::select_briefing_offer(&urgent, &[], open_gate)
+		.expect("eligible when glasses worn + personal headset + idle + day");
+	assert_eq!(offer.proposal_id, "p-urgent");
+	assert_eq!(offer.revision, 2);
+	assert_eq!(offer.prompt, "Есть конфликт. Рассказать голосом?");
+	assert!(!offer.script.is_empty());
+	assert!(!offer.script.contains("вариант А"));
+
+	// 3. Every single gate blocker suppresses the offer cleanly.
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { glasses_worn: false, ..open_gate }),
+		None,
+		"must require glasses truly worn (wear == worn)"
+	);
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { has_personal_headset: false, ..open_gate }),
+		None,
+		"must require personal headset"
+	);
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { call_active: true, ..open_gate }),
+		None
+	);
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { ptt_active: true, ..open_gate }),
+		None
+	);
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { audio_busy: true, ..open_gate }),
+		None
+	);
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { phone_voice_active: true, ..open_gate }),
+		None
+	);
+	assert_eq!(
+		display::select_briefing_offer(&urgent, &[], display::BriefingGateInput { quiet_hours: true, ..open_gate }),
+		None
+	);
+
+	// 4. Deduplication per (proposal_id, rev): same rev suppressed, bumped rev offered.
+	let offered = vec![(String::from("p-urgent"), 2)];
+	assert_eq!(display::select_briefing_offer(&urgent, &offered, open_gate), None);
+	let bumped = vec![make_prop("p-urgent", 3, ProposalSeverity::Urgent)];
+	assert!(display::select_briefing_offer(&bumped, &offered, open_gate).is_some());
+
+	// 5. G2 HUD rendering & generation-fenced Accept/Later/Back gestures.
+	let mut hud = Hud::default();
+	hud.present_briefing_offer(offer.clone());
+	assert_eq!(hud.view, HudView::BriefingOffer);
+	let mut m = Model::default();
+	let (items, focus, primary) = hud.render_briefing_offer(&mut m);
+	assert_eq!(primary, "briefing_offer");
+	assert_eq!(items.len(), 2);
+	assert_eq!(items[0].label, "Рассказать");
+	assert_eq!(items[1].label, "Позже");
+	assert!(m.lines.iter().any(|l| l.contains("Есть конфликт. Рассказать голосом?")));
+
+	let frame = bridge::Frame {
+		revision: 11,
+		interaction_epoch: 5,
+		mode: "call".into(),
+		screen: "briefing_offer".into(),
+		focus_id: focus.clone(),
+		primary_action: primary,
+		list_items: items.clone(),
+		..bridge::Frame::default()
+	};
+	let snap = Snapshot::default();
+	let gctx = ctx(false, false, false, 0, 2_000);
+
+	// Stale revision rejected.
+	let stale = bridge::GestureInput {
+		revision: 10,
+		interaction_epoch: Some(5),
+		gesture: "select".into(),
+		source: "glasses_r".into(),
+		index: Some(0),
+		list_index: Some(0),
+		target_id: items[0].target_id.clone(),
+		command_id: Some("cmd-stale".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(runtime::resolve(&mut hud, &stale, &frame, &snap, gctx), Err(bridge::LedgerStatus::Stale));
+
+	// Valid Accept emits AcceptBriefingOffer (starts voice briefing call, never approves proposal!).
+	let accept = bridge::GestureInput {
+		revision: 11,
+		interaction_epoch: Some(5),
+		gesture: "select".into(),
+		source: "glasses_r".into(),
+		index: Some(0),
+		list_index: Some(0),
+		target_id: items[0].target_id.clone(),
+		command_id: Some("cmd-accept".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &accept, &frame, &snap, gctx),
+		Ok(HudCmd::AcceptBriefingOffer {
+			proposal_id: String::from("p-urgent"),
+			revision:    2,
+			script:      offer.script.clone(),
+		})
+	);
+
+	// Back / 2× dismisses offer cleanly.
+	let back = bridge::GestureInput {
+		revision: 11,
+		interaction_epoch: Some(5),
+		gesture: "back".into(),
+		source: "glasses_r".into(),
+		index: None,
+		list_index: None,
+		target_id: Some(focus),
+		command_id: Some("cmd-back".into()),
+		menu_item_id: None,
+		hold_id: None,
+		session: Some("a".repeat(32)),
+		cancels_ptt: false,
+	};
+	assert_eq!(
+		runtime::resolve(&mut hud, &back, &frame, &snap, gctx),
+		Ok(HudCmd::DismissBriefingOffer {
+			proposal_id: String::from("p-urgent"),
+			revision:    2,
+		})
+	);
+}

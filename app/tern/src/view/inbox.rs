@@ -143,7 +143,11 @@ impl Reaction for Inbox {
 
 	const PHASE: Phase = Phase::Overlays;
 	const SHEET: Option<(&'static str, &'static Sheet)> = Some((BADGE_HOST, &SHEET));
-	const SKINS: &'static [Sheet] = &[super::phone::PHONE, super::attention::ATTENTION];
+	const SKINS: &'static [Sheet] = &[
+		super::phone::PHONE,
+		super::attention::ATTENTION,
+		super::carly::hub::SHEET,
+	];
 
 	fn react(app: &mut Tern, _: NodeId, _: &(), _: Change) {
 		sync_sight(app);
@@ -488,7 +492,7 @@ enum Bell {
 	Hold,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum InboxAction {
 	FinishShift,
 	Key(Key, Modifiers),
@@ -499,6 +503,7 @@ enum InboxAction {
 	Keep(u64),
 	Mute(u64),
 	Clear,
+	OpenCarlyHub(Option<String>),
 	Settings,
 	Close,
 }
@@ -525,6 +530,10 @@ fn dispatch(app: &mut Tern, root: NodeId, action: InboxAction) {
 		InboxAction::Keep(tab) => keep(app, tab),
 		InboxAction::Mute(tab) => mute(app, tab),
 		InboxAction::Clear => clear_history(app),
+		InboxAction::OpenCarlyHub(proposal) => {
+			close(app);
+			super::carly::hub::open_desktop(app, proposal);
+		},
 		InboxAction::Settings => settings(app),
 		InboxAction::Close => close(app),
 	}
@@ -750,9 +759,10 @@ pub(super) fn bell(app: &Tern) -> Option<NodeId> {
 }
 
 /// How many entries need you: the bell's count (what banners still announce
-/// joins it once they land).
+/// joins it once they land), plus pending daemon Carly Proposals.
 pub fn needs(app: &Tern) -> usize {
 	app.session.inbox.len().saturating_sub(banners::held(app))
+		+ super::carly::hub::pending_proposals(app).len()
 }
 
 /// Whether the Notification Center shows.
@@ -925,9 +935,14 @@ pub fn needs_edge(app: &mut Tern, edge: Edge) {
 /// sections and empty state, then the footer.
 fn mount(app: &mut Tern, root: NodeId) {
 	let ui = &mut app.ui;
-	ui.attach_component_sheets(root, "tn-inbox", &[SHEET, banners::SHEET, needs::SHEET]);
+	ui.attach_component_sheets(root, "tn-inbox", &[
+		SHEET,
+		banners::SHEET,
+		needs::SHEET,
+		super::carly::hub::SHEET,
+	]);
 	ui.on_action(root, move |doc, action: &InboxAction| {
-		let action = *action;
+		let action = action.clone();
 		super::defer(doc, move |app| dispatch(app, root, action));
 		true
 	});
@@ -987,6 +1002,18 @@ fn mount(app: &mut Tern, root: NodeId) {
 		</div>
 	);
 	ui!(retain ui, list =>
+		<div class="tn-ib-sec carly-hub" role="group" aria-label="Carly" hidden>
+			<div class="tn-ib-sh">
+				<span class="tn-ib-st">"Carly"</span>
+				<button class="ch-ib-link" tabindex="-1" type="button"
+					on:click={InboxAction::OpenCarlyHub(None)}>
+					<span>"Открыть"</span><i:chev-r/>
+				</button>
+			</div>
+			<div class="ch-ib-list"/>
+		</div>
+	);
+	ui!(retain ui, list =>
 		<div class="tn-ib-sec working" role="group" aria-label={tr!("phone.inbox.working")} hidden>
 			<div class="tn-ib-sh">
 				<span class="tn-ib-st">{tr!("phone.inbox.working")}</span>
@@ -1023,12 +1050,18 @@ fn mount(app: &mut Tern, root: NodeId) {
 		<div class="tn-ib-sec schedule" role="group" aria-label={tr!("phone.inbox.carly_schedule")} hidden>
 			<div class="tn-ib-sh">
 				<span class="tn-ib-st">{tr!("phone.inbox.carly_schedule")}</span>
+				<button class="ch-ib-link" tabindex="-1" type="button"
+					on:click={InboxAction::OpenCarlyHub(None)}>
+					<span>"Carly"</span><i:chev-r/>
+				</button>
 			</div>
 			<div class="tn-ib-agenda"/>
 		</div>
 	);
 	ui!(retain ui, root =>
 		<div class="tn-ib-ft">
+			<button class="tn-ib-set ch-ib-ft-hub" type="button"
+				on:click={InboxAction::OpenCarlyHub(None)}>"Carly"</button>
 			<button class="tn-ib-set" on:click={InboxAction::Settings}>{tr!("phone.inbox.notification_settings")}</button>
 			<button class="tn-ib-close" aria-label={tr!("phone.inbox.close_center")} title={tr!("phone.inbox.close_center")}
 				on:click={InboxAction::Close}><i:x/></button>
@@ -1092,12 +1125,17 @@ fn column(app: &mut Tern) {
 		.is_some_and(|node| app.ui.inclusive_ancestors(node).any(|p| p == list));
 	let motion = before_change(app, &view, working, chats, history, swept);
 	app.inbox.needy = needs;
+	let proposals: Vec<_> = super::carly::hub::pending_proposals(app).to_vec();
 	let quiet = view.chatty.is_empty() && view.groups.is_empty();
 	app.ui.set_attr(needy, "hidden", !needs);
 	app.ui.set_attr(work, "hidden", view.working.is_empty());
 	app.ui.set_attr(hist, "hidden", quiet);
-	app.ui
-		.set_attr(empty, "hidden", !(quiet && !needs && view.working.is_empty()));
+	app.ui.set_attr(
+		empty,
+		"hidden",
+		!(quiet && !needs && view.working.is_empty() && proposals.is_empty()),
+	);
+	patch_carly_proposals(app, &proposals);
 	let nodes = patch_rows(app, &view, working, chats, history);
 	patch_plans(app, &view.plans);
 	if needs && needs::selected(app, Shelf::Center).is_some() && app.inbox.sel != Some(Stop::Needs) {
@@ -1897,6 +1935,39 @@ fn patch_rows(
 		}
 	}
 	roots
+}
+
+/// Patches active daemon Carly Proposals into the Inbox column, with direct
+/// deep-linking into `CarlyView`.
+fn patch_carly_proposals(app: &mut Tern, proposals: &[tern_carly::coordinator::Proposal]) {
+	let sec = section(app, "carly-hub");
+	let host = child(&app.ui, sec, "ch-ib-list");
+	let ui = &mut app.ui;
+	ui.set_attr(sec, "hidden", proposals.is_empty());
+	ui!(patch ui, host =>
+		<div class="ch-ib-list">
+			for prop in proposals, key = prop.id.clone() {
+				<button class="ch-ib-card" type="button"
+					on:click={InboxAction::OpenCarlyHub(Some(prop.id.clone()))}>
+					<span class={format!("ch-ib-dot {}", match prop.severity {
+						tern_carly::coordinator::ProposalSeverity::Info => "info",
+						tern_carly::coordinator::ProposalSeverity::ActionNeeded => "action",
+						tern_carly::coordinator::ProposalSeverity::Urgent => "urgent",
+						tern_carly::coordinator::ProposalSeverity::Critical => "critical",
+					})} aria-hidden="true"/>
+					<span class="ch-ib-tx">
+						<span class="ch-ib-t">{&prop.title}</span>
+						<span class="ch-ib-s">{if !prop.what_happened.trim().is_empty() {
+							prop.what_happened.trim()
+						} else {
+							prop.summary.trim()
+						}}</span>
+					</span>
+					<span aria-hidden="true"><i:chev-r/></span>
+				</button>
+			}
+		</div>
+	);
 }
 
 /// Patches the agenda as one platter, with task rows keyed independently

@@ -632,7 +632,10 @@ pub fn mount(app: &mut Tern) {
 					})}>
 					<i:cards/><span class="lbl">{tr!("phone.shell.parked_for_later")}</span><span id="tn-dw-count" class="meta"/>
 				</button>
-				<button class="dw-row tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Carly))}>
+				<button class="dw-row tp-press" on:click={|doc, _| crate::view::defer(doc, |app| {
+					close(app);
+					super::carly::hub::open_mobile(app, None);
+				})}>
 					<i:sparkle/><span class="lbl">{tr!("phone.shell.carly")}</span>
 				</button>
 				<button class="dw-row dw-files tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Files))}>

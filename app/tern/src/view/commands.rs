@@ -82,6 +82,12 @@ pub enum Command {
 	/// Open Carly's scheduled tasks in Settings.
 	#[key(label = "core.commands.carly_tasks", icon = Icon::Sparkle)]
 	CarlyTasks,
+	/// Open the Carly Hub panel (`CarlyView`: proposals, status, and audit timeline).
+	#[key(text = "Carly: Open Hub", icon = Icon::Sparkle)]
+	CarlyHub,
+	/// Pause or resume Carly's background autonomy (daemon-confirmed Kill-Switch).
+	#[key(text = "Carly: Pause background", icon = Icon::Pause)]
+	CarlyPauseBackground,
 	/// Open a Carly block beside the focused one: the conversation with
 	/// Carly as a chat ([`super::carly::block`]).
 	#[key(
@@ -2066,6 +2072,16 @@ impl Command {
 			},
 			Self::CarlyTasks => {
 				super::prefs::open_carly_tasks(app, None);
+				return;
+			},
+			Self::CarlyHub => {
+				palette::close(app);
+				super::carly::hub::toggle(app);
+				return;
+			},
+			Self::CarlyPauseBackground => {
+				palette::close(app);
+				super::carly::hub::toggle_pause(app);
 				return;
 			},
 			Self::NewCarlyBlock => {
