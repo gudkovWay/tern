@@ -202,7 +202,11 @@ fn action(path: &str, body: &[u8]) -> Result<Action, u16> {
 				"up" | "down" | "select" | "back" | "double" | "exit" | "hold_start" | "hold_end"
 					| "menu"
 			) || !matches!(source.as_str(), "glasses_r" | "glasses_l" | "ring" | "unknown")
-				|| session.as_ref().is_some_and(|s| s.len() != 32 || command_id.is_none() || interaction_epoch.is_none())
+				|| session.as_ref().is_some_and(|s| {
+					s.len() != 32
+						|| command_id.is_none()
+						|| (gesture != "hold_end" && interaction_epoch.is_none())
+				})
 				|| command_id.as_deref().is_some_and(|s| s.trim().is_empty() || s.len() > 128)
 				|| target_id.as_deref().is_some_and(|s| s.len() > 128)
 				|| hold_id.as_deref().is_some_and(|s| s.trim().is_empty() || s.len() > 64)

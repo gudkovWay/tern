@@ -18,6 +18,10 @@ use std::{
 	io::{self, Write as _},
 	panic::PanicHookInfo,
 	path::{Path, PathBuf},
+	sync::{
+		Once,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 
 use stencil_sys::user::Env;
@@ -29,6 +33,9 @@ const FILE: &str = "crash.log";
 /// crashes are the ones reported.
 const CAP: u64 = 512 << 10;
 
+static INSTALLED: Once = Once::new();
+static WINDOW: AtomicBool = AtomicBool::new(false);
+
 /// Where [`install`]'s entries go (`None` without a state directory).
 pub fn path() -> Option<PathBuf> {
 	Env::current().state_dir("Tern").map(|dir| dir.join(FILE))
@@ -39,7 +46,19 @@ pub fn path() -> Option<PathBuf> {
 /// With `window` (a window launch, not the daemon or a command line) the
 /// main thread's panic also shows in a message box, since nothing else tells
 /// the user why no window opened.
+///
+/// Idempotent across repeated invocations (e.g., Android Activity recreation)
+/// so panic hooks are never chained more than once.
 pub fn install(window: bool) {
+	WINDOW.store(window, Ordering::Relaxed);
+	install_once(&INSTALLED, install_hook);
+}
+
+fn install_once(once: &Once, register: impl FnOnce()) {
+	once.call_once(register);
+}
+
+fn install_hook() {
 	let previous = std::panic::take_hook();
 	std::panic::set_hook(Box::new(move |info| {
 		let logged = path().filter(|path| append(path, &entry(info)).is_ok());
@@ -48,7 +67,10 @@ pub fn install(window: bool) {
 		// that pane is skipped and the window opens. A surface view's is
 		// too: that view shows a notice instead.
 		let caught = crate::unwind::isolating() || tern_surface::view::isolating();
-		if window && !caught && std::thread::current().name() == Some("main") {
+		if WINDOW.load(Ordering::Relaxed)
+			&& !caught
+			&& std::thread::current().name() == Some("main")
+		{
 			let report = logged.map_or_default(|path| {
 				stencil_i18n::tr!(
 					"cli.crashlog.the_details_were_written_to",
@@ -102,4 +124,33 @@ fn append(path: &Path, entry: &str) -> io::Result<()> {
 	}
 	let mut file = OpenOptions::new().create(true).append(true).open(path)?;
 	file.write_all(entry.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::AtomicUsize;
+
+	use super::*;
+
+	#[test]
+	fn install_is_idempotent_across_repeated_invocations() {
+		let once = Once::new();
+		let calls = AtomicUsize::new(0);
+		for _ in 0..4 {
+			install_once(&once, || {
+				calls.fetch_add(1, Ordering::Relaxed);
+			});
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+		// Repeated public `install` calls update the window flag without
+		// panicking or chaining duplicate hooks.
+		install(false);
+		assert!(!WINDOW.load(Ordering::Relaxed));
+		install(true);
+		assert!(WINDOW.load(Ordering::Relaxed));
+		install(false);
+		assert!(!WINDOW.load(Ordering::Relaxed));
+		assert!(INSTALLED.is_completed());
+	}
 }

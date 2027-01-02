@@ -308,10 +308,21 @@ pub(crate) enum LedgerStatus {
 impl LedgerStatus {
 	fn compatible(self, modern: bool) -> Self {
 		match self {
-			Self::Received | Self::Executing if !modern => Self::Unknown,
+			Self::Received | Self::Executing if !modern => Self::Applied,
 			status => status,
 		}
 	}
+}
+
+fn is_v2_plugin(version: Option<&str>) -> bool {
+	let Some(v) = version else { return false };
+	let mut parts = v.split('.').filter_map(|p| p.parse::<u32>().ok());
+	let (Some(major), Some(minor), Some(patch), None) =
+		(parts.next(), parts.next(), parts.next(), parts.next())
+	else {
+		return false;
+	};
+	(major, minor, patch) >= (0, 1, 9)
 }
 
 #[derive(Clone, Debug)]
@@ -406,7 +417,7 @@ impl RequestLedger {
 }
 
 /// One queued gesture received over `/gesture`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GestureInput {
 	pub revision:          u64,
 	pub gesture:           String,
@@ -419,6 +430,7 @@ pub(crate) struct GestureInput {
 	pub menu_item_id:      Option<u8>,
 	pub hold_id:           Option<String>,
 	pub session:           Option<String>,
+	pub cancels_ptt:       bool,
 }
 
 /// One completed or cancelled 16 kHz mono PCM16LE G2 PTT audio stream from
@@ -546,8 +558,10 @@ struct SentFrame {
 }
 
 struct ActivePttAudio {
-	hold_id: String,
-	pcm:     Vec<u8>,
+	hold_id:          String,
+	started_revision: Option<u64>,
+	started_epoch:    Option<u64>,
+	pcm:              Vec<u8>,
 }
 
 impl ActivePttAudio {
@@ -563,9 +577,21 @@ impl Drop for ActivePttAudio {
 	}
 }
 
+struct CancelledPtt {
+	hold_id:          String,
+	at:               Instant,
+	started_revision: Option<u64>,
+	started_epoch:    Option<u64>,
+}
+
+const PTT_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct Lens {
 	plugin_version: Option<String>,
+	/// True once the connected plugin announced `>= 0.1.9` or sent a v2
+	/// `session` gesture; false for legacy `0.1.8` rollout clients.
+	v2_client:         bool,
 	/// Last `/frame` poll timestamp (client / device liveness).
 	last_poll:         Option<Instant>,
 	wear:              Option<String>,
@@ -584,6 +610,9 @@ struct Lens {
 	spent_epoch:       Option<u64>,
 	gestures:          VecDeque<GestureInput>,
 	ptt_active:        Option<ActivePttAudio>,
+	/// Short grace record when `POST /audio X-Phase: cancel` wins the race
+	/// against a paired `POST /gesture back` on a deferred Telegram PTT hold.
+	last_cancelled_ptt: Option<CancelledPtt>,
 	audio_events:      VecDeque<G2AudioEvent>,
 	recorder:          Recorder,
 }
@@ -593,6 +622,7 @@ impl Lens {
 		if let Some(mut active) = self.ptt_active.take() {
 			active.clear_zero();
 		}
+		self.last_cancelled_ptt = None;
 		for ev in self.audio_events.drain(..) {
 			if let G2AudioEvent::Finished { mut pcm, .. } = ev {
 				pcm.fill(0);
@@ -607,7 +637,7 @@ impl Lens {
 		self.recorder = Recorder::default();
 		if preserve_holds {
 			self.gestures
-				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some());
+				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some() || g.cancels_ptt);
 		} else {
 			self.gestures.clear();
 			self.zero_ptt();
@@ -625,6 +655,7 @@ impl Lens {
 			self.ring = false;
 			self.last_poll = None;
 			self.plugin_version = None;
+			self.v2_client = false;
 			self.data_expired = false;
 			self.clear_private_frame(false);
 			return false;
@@ -660,10 +691,13 @@ impl Lens {
 		});
 		if !same_interaction {
 			self.spent_epoch = None;
-			// NEVER drop `hold_end` / `holdId`-bound releases across
-			// interaction_epoch transitions!
+			if frame.screen != "dictation" && !frame.review {
+				self.last_cancelled_ptt = None;
+			}
+			// NEVER drop `hold_end`, `holdId`-bound releases, or active PTT
+			// cancel gestures across interaction_epoch transitions!
 			self.gestures
-				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some());
+				.retain(|g| g.gesture == "hold_end" || g.hold_id.is_some() || g.cancels_ptt);
 			self.sent_recent.clear();
 		}
 		self.frame = Some((Instant::now(), frame));
@@ -704,6 +738,40 @@ impl Lens {
 		})
 	}
 
+	fn is_active_ptt_cancel(
+		&self,
+		revision: u64,
+		gesture: &str,
+		interaction_epoch: Option<u64>,
+		accepted: Instant,
+	) -> bool {
+		if !self.ready || !matches!(gesture, "back" | "double") {
+			return false;
+		}
+		let Some((_, frame)) = &self.frame else {
+			return false;
+		};
+		if frame.mode != "telegram" {
+			return false;
+		}
+		let (started_revision, started_epoch) = if let Some(active) = &self.ptt_active {
+			(active.started_revision, active.started_epoch)
+		} else if (frame.screen == "dictation" || frame.review)
+			&& let Some(cancelled) = &self.last_cancelled_ptt
+			&& accepted.saturating_duration_since(cancelled.at) <= PTT_CANCEL_GRACE
+		{
+			(cancelled.started_revision, cancelled.started_epoch)
+		} else {
+			return false;
+		};
+		let matches_started = started_revision == Some(revision)
+			&& (interaction_epoch.is_none() || started_epoch == interaction_epoch);
+		matches_started
+			|| started_revision.is_none()
+			|| (revision == frame.revision
+				&& interaction_epoch.is_none_or(|e| e == frame.interaction_epoch))
+	}
+
 	fn can_gesture(
 		&self,
 		revision: u64,
@@ -715,6 +783,11 @@ impl Lens {
 		// `hold_end` is decoupled from revision/interactionEpoch so a page update
 		// mid-hold NEVER strands an active recording or PTT session.
 		if gesture == "hold_end" && (self.ready || hold_id.is_some()) {
+			return true;
+		}
+		// While G2 PTT is recording a Telegram reply/confirm, glasses defer the
+		// dictation frame so `back`/`double` arrives against the pre-hold frame.
+		if self.is_active_ptt_cancel(revision, gesture, interaction_epoch, accepted) {
 			return true;
 		}
 		if !self.ready {
@@ -1011,11 +1084,14 @@ impl Shared {
 			if !state.pending.is_some_and(|(c, t)| {
 				t == issued && accepted >= t && t.elapsed() < PIN_LIFE && ct_eq(&c.lens, got)
 			}) {
+				drop(state);
+				drop(store);
 				Reply::empty(401).send(stream, origin);
 				return;
 			}
 			drop(state);
 			if let Err(status) = save(&store, next) {
+				drop(store);
 				Reply::empty(status).send(stream, origin);
 				return;
 			}
@@ -1031,11 +1107,11 @@ impl Shared {
 				let active = state.pin.is_some();
 				drop(state);
 				let store = self.store.lock();
-				self
+				let reply = self
 					.redeem(&store, &code, accepted, confirm)
-					.unwrap_or_else(Reply::empty)
-					.send(stream, origin);
+					.unwrap_or_else(Reply::empty);
 				drop(store);
+				reply.send(stream, origin);
 				if active {
 					#[cfg(target_os = "android")]
 					{
@@ -1048,10 +1124,11 @@ impl Shared {
 			Action::Widget { binding } => {
 				drop(state);
 				let store = self.store.lock();
-				self
+				let reply = self
 					.widget(&store, &binding, recipient, accepted)
-					.unwrap_or_else(Reply::empty)
-					.send(stream, origin);
+					.unwrap_or_else(Reply::empty);
+				drop(store);
+				reply.send(stream, origin);
 				return;
 			},
 			Action::Notify { received_ids } => {
@@ -1086,6 +1163,9 @@ impl Shared {
 
 					lens.last_poll = Some(accepted);
 					let version_changed = lens.plugin_version != plugin_version;
+					if plugin_version.is_some() {
+						lens.v2_client = is_v2_plugin(plugin_version.as_deref());
+					}
 					lens.plugin_version = plugin_version;
 					// Protocol 1: both report a connected G2. Even controls display sleep.
 					lens.ready = ready && matches!(wear.as_str(), "worn" | "off");
@@ -1179,6 +1259,9 @@ impl Shared {
 				hold_id,
 			} => {
 				let modern = session.is_some();
+				if modern {
+					state.lens.v2_client = true;
+				}
 				if session.as_ref().is_some_and(|s| *s != self.session) {
 					ledger_reply(command_id.as_deref(), LedgerStatus::Stale, 0, None)
 				} else if let Some(cid) = command_id.as_deref()
@@ -1202,6 +1285,16 @@ impl Shared {
 					}, accepted);
 					let invalid_menu = gesture == "menu"
 						&& menu_item_id.is_some_and(|id| id == 0 || id > 7);
+					let require_v2 = modern || state.lens.v2_client;
+					let review_blocked = state.lens.frame.as_ref().is_some_and(|(_, frame)| {
+						frame.commands.is_some()
+							&& frame.review
+							&& matches!(gesture.as_str(), "select" | "hold_start")
+							&& (target_id.as_ref() != Some(&frame.focus_id)
+								|| (require_v2 && (!modern || state.lens.seen != revision)))
+					});
+					let cancels_ptt =
+						state.lens.is_active_ptt_cancel(revision, &gesture, interaction_epoch, accepted);
 					if invalid_menu {
 						if let Some(cid) = command_id.as_deref() {
 							state.ledger.record(
@@ -1218,16 +1311,14 @@ impl Shared {
 							current_rev,
 							Some("invalid_menu_id"),
 						)
-					} else if state.lens.frame.as_ref().is_some_and(|(_, frame)| {
-						frame.commands.is_some() && frame.review && matches!(gesture.as_str(), "select" | "hold_start")
-							&& (!modern || state.lens.seen != revision || target_id.as_ref() != Some(&frame.focus_id))
-					}) || !state.lens.can_gesture(
-						revision,
-						&gesture,
-						interaction_epoch,
-						hold_id.as_deref(),
-						accepted,
-					) {
+					} else if review_blocked
+						|| !state.lens.can_gesture(
+							revision,
+							&gesture,
+							interaction_epoch,
+							hold_id.as_deref(),
+							accepted,
+						) {
 						if let Some(cid) = command_id.as_deref() {
 							state.ledger.record(
 								cid.to_owned(),
@@ -1241,63 +1332,121 @@ impl Shared {
 					} else if state.lens.gestures.len() == MAX_GESTURES {
 						Reply::empty(429)
 					} else {
-						if let Some(cid) = command_id.clone() {
-							state.ledger.record(
-								cid,
-								LedgerStatus::Received,
+						let ptt_hold = (gesture == "hold_start")
+							.then(|| hold_id.as_deref().filter(|id| id.starts_with("ptt-")))
+							.flatten();
+						let ptt_blocked = ptt_hold.is_some_and(|id| {
+							// Legacy 0.1.8 starts /audio concurrently with hold_start; allow
+							// the matching hold_id to attach without discarding buffered PCM.
+							let already_same_legacy = !modern
+								&& !state.lens.v2_client
+								&& state.lens.ptt_active.as_ref().is_some_and(|a| a.hold_id == id);
+							(!already_same_legacy && state.lens.ptt_active.is_some())
+								|| state.lens.carly_call_active
+								|| state.lens.wear.as_deref() != Some("worn")
+								|| !state.lens.frame.as_ref().is_some_and(|(_, f)| {
+									f.audio_policy.as_ref().is_some_and(|p| p.ptt_allowed)
+								})
+						});
+						if ptt_blocked {
+							if let Some(id) = ptt_hold
+								&& !modern
+								&& !state.lens.v2_client
+								&& state.lens.ptt_active.as_ref().is_some_and(|a| a.hold_id == id)
+								&& let Some(mut active) = state.lens.ptt_active.take()
+							{
+								active.clear_zero();
+							}
+							if let Some(cid) = command_id.as_ref() {
+								state.ledger.record(
+									cid.clone(),
+									LedgerStatus::Rejected,
+									revision,
+									None,
+									accepted,
+								);
+							}
+							ledger_reply(command_id.as_deref(), LedgerStatus::Rejected, revision, None)
+						} else {
+							if let Some(cid) = command_id.clone() {
+								state.ledger.record(
+									cid,
+									LedgerStatus::Received,
+									revision,
+									None,
+									accepted,
+								);
+							}
+							if let Some(id) = ptt_hold {
+								state.lens.last_cancelled_ptt = None;
+								if let Some(active) = &mut state.lens.ptt_active {
+									active.started_revision = Some(revision);
+									active.started_epoch = interaction_epoch;
+								} else {
+									state.lens.ptt_active = Some(ActivePttAudio {
+										hold_id:          id.into(),
+										started_revision: Some(revision),
+										started_epoch:    interaction_epoch,
+										pcm:              Vec::new(),
+									});
+								}
+							} else if cancels_ptt {
+								if let Some(mut active) = state.lens.ptt_active.take() {
+									active.clear_zero();
+								}
+								if let Some(cancelled) = state.lens.last_cancelled_ptt.take() {
+									state.lens.audio_events.retain(|ev| {
+										!matches!(ev, G2AudioEvent::Cancelled { hold_id } if *hold_id == cancelled.hold_id)
+									});
+								}
+							}
+							let cid_copy = command_id.clone();
+							state.lens.gestures.push_back(GestureInput {
+								session,
+								revision,
+								gesture,
+								source,
+								index,
+								command_id,
+								interaction_epoch,
+								target_id,
+								list_index,
+								menu_item_id,
+								hold_id,
+								cancels_ptt,
+							});
+							wake = true;
+							#[cfg(target_os = "android")]
+							{
+								state.lens.dirty = true;
+							}
+							ledger_reply(
+								cid_copy.as_deref(),
+								LedgerStatus::Received.compatible(modern),
 								revision,
 								None,
-								accepted,
-							);
+							)
 						}
-						if gesture == "hold_start" && let Some(id) = hold_id.as_deref().filter(|id| id.starts_with("ptt-")) {
-							if state.lens.ptt_active.is_some() || state.lens.carly_call_active
-								|| state.lens.wear.as_deref() != Some("worn")
-								|| !state.lens.frame.as_ref().is_some_and(|(_, f)| f.audio_policy.as_ref().is_some_and(|p| p.ptt_allowed))
-							{
-								if let Some(cid) = command_id.as_ref() {
-									state.ledger.record(cid.clone(), LedgerStatus::Rejected, revision, None, accepted);
-								}
-								ledger_reply(command_id.as_deref(), LedgerStatus::Rejected, revision, None).send(stream, origin);
-								return;
-							}
-							state.lens.ptt_active = Some(ActivePttAudio { hold_id: id.into(), pcm: Vec::new() });
-						}
-						let cid_copy = command_id.clone();
-						state.lens.gestures.push_back(GestureInput {
-							session,
-							revision,
-							gesture,
-							source,
-							index,
-							command_id,
-							interaction_epoch,
-							target_id,
-							list_index,
-							menu_item_id,
-							hold_id,
-						});
-						wake = true;
-						#[cfg(target_os = "android")]
-						{
-							state.lens.dirty = true;
-						}
-						ledger_reply(cid_copy.as_deref(), LedgerStatus::Received.compatible(modern), revision, None)
 					}
 				}
 			},
 			Action::Audio { hold_id, sample_rate, phase, mut pcm } => {
 				let _ = state.lens.expire();
+				let unreserved = match &state.lens.ptt_active {
+					Some(active) => active.hold_id != hold_id,
+					None => {
+						let require_v2_reservation = state.lens.v2_client
+							&& state.lens.frame.as_ref().is_some_and(|(_, f)| f.commands.is_some());
+						require_v2_reservation || matches!(phase, AudioPhase::End)
+					},
+				};
 				if state.lens.carly_call_active {
 					pcm.fill(0);
 					Reply::json_status(
 						409,
 						&json!({"ok": false, "status": "rejected", "reason": "carly_call_active"}),
 					)
-				} else if state.lens.ptt_active.as_ref().map_or_else(
-					|| state.lens.frame.as_ref().is_some_and(|(_, f)| f.commands.is_some()) || phase != AudioPhase::Chunk,
-					|active| active.hold_id != hold_id,
-				) {
+				} else if unreserved {
 					pcm.fill(0);
 					Reply::json_status(409, &json!({"ok":false, "status":"stale"}))
 				} else if !state.lens.ready && !matches!(phase, AudioPhase::Cancel) {
@@ -1312,6 +1461,12 @@ impl Shared {
 						AudioPhase::Cancel => {
 							pcm.fill(0);
 							if let Some(mut active) = lens.ptt_active.take() {
+								lens.last_cancelled_ptt = Some(CancelledPtt {
+									hold_id:          active.hold_id.clone(),
+									at:               accepted,
+									started_revision: active.started_revision,
+									started_epoch:    active.started_epoch,
+								});
 								active.clear_zero();
 							}
 							lens.audio_events
@@ -1326,8 +1481,10 @@ impl Shared {
 						AudioPhase::Chunk => {
 							if lens.ptt_active.is_none() {
 								lens.ptt_active = Some(ActivePttAudio {
-									hold_id: hold_id.clone(),
-									pcm:     Vec::with_capacity(pcm.len().max(16_000)),
+									hold_id:          hold_id.clone(),
+									started_revision: None,
+									started_epoch:    None,
+									pcm:              Vec::with_capacity(pcm.len().max(16_000)),
 								});
 							}
 							let active = lens.ptt_active.as_mut().expect("active ptt buffer");
@@ -1393,14 +1550,23 @@ impl Shared {
 				Reply::json(&json!({"ok": true}))
 			},
 		};
+		drop(state);
 		if reply.send(stream, origin)
 			&& let Some((revision, interaction_epoch, mode, review)) = sent
 		{
-			state
-				.lens
-				.record_sent(revision, interaction_epoch, mode, review);
+			let mut state = self.state.lock();
+			if state.lens.ready
+				&& state.lens.frame.as_ref().is_some_and(|(_, f)| {
+					f.interaction_epoch == interaction_epoch
+						&& f.mode == mode
+						&& f.review == review
+				})
+			{
+				state
+					.lens
+					.record_sent(revision, interaction_epoch, mode, review);
+			}
 		}
-		drop(state);
 		if wake {
 			self.wake.wake();
 		}
@@ -1569,7 +1735,9 @@ impl Bridge {
 		let mut state = self.shared.state.lock();
 		let _ = state.lens.expire();
 		while let Some(input) = state.lens.gestures.pop_front() {
-			let current = input.gesture == "hold_end" || state.lens.current(input.revision);
+			let current = input.gesture == "hold_end"
+				|| input.cancels_ptt
+				|| state.lens.current(input.revision);
 			if let Some(id) = &input.command_id {
 				let status = if current { LedgerStatus::Executing } else { LedgerStatus::Stale };
 				state.ledger.record(id.clone(), status, input.revision, None, Instant::now());

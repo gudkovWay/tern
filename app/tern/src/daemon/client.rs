@@ -3437,12 +3437,59 @@ impl Transport for Recorder {
 	}
 }
 
+/// Recording transport with a synchronous `on_send` callback for fast-reply
+/// race tests.
+#[cfg(all(test, desktop))]
+struct CallbackRecorder {
+	sent:    Arc<Mutex<Vec<Request>>>,
+	on_send: Box<dyn Fn(&Client, &Request) + Send + Sync>,
+	shared:  std::sync::OnceLock<std::sync::Weak<Shared>>,
+}
+
+#[cfg(all(test, desktop))]
+impl Transport for CallbackRecorder {
+	fn send(&self, request: &Request) {
+		self.sent.lock().push(request.clone());
+		if let Some(shared) = self.shared.get().and_then(std::sync::Weak::upgrade) {
+			(self.on_send)(&Client::from_shared(shared), request);
+		}
+	}
+
+	fn close(&self) {}
+
+	fn rtt(&self) -> Option<Duration> {
+		None
+	}
+}
+
 /// A client of a daemon at protocol `level` on a machine with `room`, which
 /// records what it would send instead (window tests).
 #[cfg(all(test, desktop))]
 pub(crate) fn recording(level: u32, room: Option<Room>) -> (Client, Arc<Mutex<Vec<Request>>>) {
 	let sent = Arc::new(Mutex::new(Vec::new()));
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, level, room);
+	(Client::from_shared(shared), sent)
+}
+
+/// Like [`recording`], but invokes `on_send` synchronously on every outgoing
+/// request so tests can exercise fast-reply races deterministically.
+#[cfg(all(test, desktop))]
+pub(crate) fn recording_with_reply(
+	level: u32,
+	room: Option<Room>,
+	on_send: impl Fn(&Client, &Request) + Send + Sync + 'static,
+) -> (Client, Arc<Mutex<Vec<Request>>>) {
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new_cyclic(|weak| {
+		let shared_cell = std::sync::OnceLock::new();
+		let _ = shared_cell.set(weak.clone());
+		Shared::new(CallbackRecorder {
+			sent:    Arc::clone(&sent),
+			on_send: Box::new(on_send),
+			shared:  shared_cell,
+		})
+	});
 	shared.welcomed(0, level, room);
 	(Client::from_shared(shared), sent)
 }

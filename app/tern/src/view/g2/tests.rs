@@ -374,8 +374,8 @@ fn voice_reply_review_confirms_via_voice_and_2x_back_never_sends() {
 			..Default::default()
 		};
 		let input = bridge::GestureInput {
-			gesture: gesture.into(), source: "ring".into(), revision: 1, session: None, command_id: None,
-			interaction_epoch: None, target_id: None, hold_id: None, menu_item_id: None, list_index: None, index: None,
+			gesture: gesture.into(), source: "ring".into(), revision: 1,
+			..Default::default()
 		};
 		assert_eq!(runtime::resolve(&mut hud, &input, &frame, &Snapshot::default(), context), Ok(HudCmd::TgReplyCancel));
 		assert_eq!(hud.on_reply_stt(Ok("late".into()), now), HudCmd::None);

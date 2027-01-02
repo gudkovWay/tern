@@ -65,7 +65,10 @@ impl State {
 #[cfg(target_os = "android")]
 impl Drop for State {
 	fn drop(&mut self) {
-		runtime::DEVICE.lock().detach(self.generation);
+		let teardown = runtime::DEVICE.lock().detach(self.generation);
+		if let Some(teardown) = teardown {
+			teardown.run();
+		}
 	}
 }
 

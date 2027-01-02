@@ -26,7 +26,7 @@ use super::{
 		hud::{GestureCtx, Hud, HudCmd, HudView, NoticeLevel, ReplyPhase, menu_items, recording_status},
 	},
 	now_ms, scrub_telegram_projection,
-	runtime::{self, AudioOwner, Destination},
+	runtime::{self, AndroidDetach, AudioOwner, Destination, GestureEnv, HoldState, InputEffects},
 };
 use crate::{
 	daemon::omp::VoiceBridgeEvent,
@@ -103,8 +103,7 @@ pub(super) struct Phone {
 	dash_at:           Option<Instant>,
 	dash_key:          (usize, Option<u64>, Option<u8>, bool, u64),
 	widget_summary:    WidgetSummary,
-	owner:             AudioOwner,
-	hold:              Option<String>,
+	session:           HoldState,
 	hold_since:        Option<Instant>,
 	call_link:         Option<OmpSession>,
 	last_bridge:        Option<(Frame, usize, Option<String>, WidgetSummary)>,
@@ -135,7 +134,7 @@ fn format_call_start_error(raw: &str) -> String {
 
 impl Phone {
 	pub(super) fn audio_busy(&self) -> bool {
-		!matches!(self.owner, AudioOwner::Idle | AudioOwner::Dictation(_))
+		!matches!(self.session.owner, AudioOwner::Idle | AudioOwner::Dictation(_))
 	}
 
 	pub(super) fn draft(&mut self, capture: u64, target: String) {
@@ -186,12 +185,42 @@ impl Phone {
 		}
 	}
 
-	pub(super) fn detach(&mut self) {
+	pub(super) fn detach(&mut self) -> AndroidDetach {
 		self.viewer_open = false;
-		self.disconnect();
+		let effects = self.session.detach(
+			&mut self.hud,
+			self.call.is_some(),
+			self.call_link.is_some(),
+			&mut self.quiet,
+		);
+		if let Some(bridge) = &self.bridge {
+			if let Some(id) = &effects.input.cancel_hold_audio {
+				bridge.cancel_audio(id);
+			}
+			bridge.detach();
+		}
+		if effects.input.restore_mute
+			&& let Some(call) = &mut self.call
+		{
+			call.codec.clear_capture();
+		}
+		self.hold_since = None;
+		self.interaction_key = None;
+		self.recent_revs.clear();
+		if self.transfer.take().is_some() {
+			self.viewer_status = "Связь с ПК потеряна · получение не подтверждено".into();
+		}
+		self.previous = None;
+		self.last_sent = None;
 		self.last_bridge = None;
 		self.last_bridge_at = None;
-		if let Some(bridge) = &self.bridge { bridge.detach(); }
+		self.pending_drafts.clear();
+		self.call = None;
+		self.audio = audio::Status::default();
+		self.presented_call = None;
+		self.last_full = None;
+		let call_link = self.call_link.take();
+		AndroidDetach { effects, call_link }
 	}
 
 	pub(super) fn disconnect(&mut self) {
@@ -207,28 +236,40 @@ impl Phone {
 
 	pub(super) fn finish(&mut self) {
 		self.call_link = None;
-		self.owner = AudioOwner::Idle;
-		self.hold = None;
+		self.session.owner = AudioOwner::Idle;
+		self.session.hold = None;
+		self.session.hold_origin = None;
+		self.hold_since = None;
 		self.call = None;
 		self.audio = audio::Status::default();
 		self.hud.ptt_active = false;
 		self.last_full = None;
 	}
 
-	fn reset_input(&mut self) {
-		if self.hud.release_ptt() {
+	fn apply_input_effects(&mut self, effects: InputEffects) {
+		if effects.restore_mute {
 			audio::mute(true);
 			if let Some(link) = &self.call_link { link.voice_mute(true); }
 			if let Some(call) = &mut self.call { call.codec.clear_capture(); }
 			self.audio = audio::status();
 		}
-		if let Some(bridge) = &self.bridge && let AudioOwner::Hold { id, .. } = &self.owner {
+		if let Some(bridge) = &self.bridge
+			&& let Some(id) = &effects.cancel_hold_audio
+		{
 			bridge.cancel_audio(id);
 		}
+	}
+
+	fn reset_input(&mut self) {
+		let effects = self.session.reset_input(&mut self.hud, true);
 		self.hold_since = None;
-		self.hold = None;
-		self.hud.tg_reply = None;
-		if !matches!(self.owner, AudioOwner::Call(_)) { self.owner = AudioOwner::Idle; }
+		self.apply_input_effects(effects);
+	}
+
+	fn cancel_reply_hold(&mut self) {
+		let effects = self.session.reset_input(&mut self.hud, false);
+		self.hold_since = None;
+		self.apply_input_effects(effects);
 	}
 
 	pub(super) fn complete(&self, id: &str, status: LedgerStatus) {
@@ -367,11 +408,11 @@ impl Phone {
 			m.wear = if m.lens { "Нет связи" } else { "Выключены" }.into();
 		}
 
-		if !m.wearing && (self.hud.ptt_active || !matches!(self.owner, AudioOwner::Call(_))) {
+		if !m.wearing && (self.hud.ptt_active || !matches!(self.session.owner, AudioOwner::Call(_))) {
 			self.reset_input();
 		}
-		if matches!(self.owner, AudioOwner::Idle | AudioOwner::Dictation(_)) {
-			self.owner = phone_voice::dictation_capture(app).map_or(AudioOwner::Idle, AudioOwner::Dictation);
+		if matches!(self.session.owner, AudioOwner::Idle | AudioOwner::Dictation(_)) {
+			self.session.owner = phone_voice::dictation_capture(app).map_or(AudioOwner::Idle, AudioOwner::Dictation);
 		}
 
 		let tg_active = m.lens && m.paired;
@@ -465,9 +506,9 @@ impl Phone {
 
 		let mut non_toast_title: Option<String> = None;
 		let mut list_items: Vec<ListItem> = Vec::new();
-		let mut screen_name = String::from("idle");
-		let mut focus_id = String::new();
-		let mut primary_action = String::new();
+		let screen_name;
+		let mut focus_id;
+		let primary_action;
 		let sessions_snapshot = self.dash.hud.sessions.clone();
 		let focus_card = self.hud.focus_card(&sessions_snapshot, m.online, now);
 
@@ -787,7 +828,7 @@ impl Phone {
 		page.level = page.level / 20 * 20;
 
 		let audio_policy = AudioPolicy {
-			ptt_allowed:         show && !m.live && (self.owner == AudioOwner::Idle || matches!(self.owner, AudioOwner::Hold { .. })),
+			ptt_allowed:         show && !m.live && (self.session.owner == AudioOwner::Idle || matches!(self.session.owner, AudioOwner::Hold { .. })),
 			carly_call_active:   m.live,
 			private_audio_ready: private_audio_ok,
 			text_fallback:       m.live && !private_audio_ok,
@@ -1014,7 +1055,7 @@ impl Driver {
 
 	fn begin_phone(&mut self, app: &mut Tern) -> Result<(), String> {
 		let host = self.host.ok_or("Подключи компьютер в Tern")?;
-		if self.phone.owner != AudioOwner::Idle || phone_voice::active(app) {
+		if self.phone.session.owner != AudioOwner::Idle || phone_voice::active(app) {
 			return Err("Сначала завершите диктовку".into());
 		}
 		let link = app.session.screen_client(host.0).ok_or("Нет активной сессии с ПК")?.omp_session();
@@ -1046,7 +1087,7 @@ impl Driver {
 		}
 		let private_ok = status.playback_allowed();
 		self.phone.call_link = Some(link);
-		self.phone.owner = AudioOwner::Call(status.epoch);
+		self.phone.session.owner = AudioOwner::Call(status.epoch);
 		self.started = Some(Instant::now());
 		self.phone.call = Some(Call {
 			host,
@@ -1210,7 +1251,8 @@ impl Driver {
 				continue;
 			}
 			let is_hold_end = input.gesture == "hold_end";
-			if !is_hold_end && !self.phone.recent_revs.contains(&input.revision) {
+			let last_frame = self.phone.last_bridge.as_ref().map(|(f, ..)| f);
+			if !self.phone.session.accepts_revision(&input, last_frame, &self.phone.recent_revs) {
 				if let Some(cid) = &input.command_id
 					&& let Some(bridge) = &self.phone.bridge
 				{
@@ -1245,72 +1287,60 @@ impl Driver {
 		let is_start = input.gesture == "hold_start";
 		let hold = input.hold_id.as_deref();
 		let ptt = hold.is_some_and(|id| id.starts_with("ptt-"));
-		let Some((frame, ..)) = &self.phone.last_bridge else { return Stale };
-		if is_end {
-			if hold.is_none() || hold != self.phone.hold.as_deref() { return Stale; }
-			self.phone.hold = None;
-			if !ptt { self.phone.hold_since = None; }
-		} else {
-			if input.interaction_epoch != Some(frame.interaction_epoch) { return Stale; }
-			if self.phone.presented_call != self.phone.call.as_ref().map(|call| call.epoch) { return Stale; }
-			if frame.audio_policy.as_ref().is_some_and(|p| p.carly_call_active != self.started.is_some()) {
-				return Stale;
-			}
-			if is_start && frame.mode == "telegram" {
-				let expected = if let Some(reply) = &self.phone.hud.tg_reply {
-					format!("review:{}", reply.notice_id)
-				} else if let NoticeLevel::Thread { notice_id, .. } = &self.phone.hud.tg_level {
-					format!("thread:{notice_id}")
-				} else { return Stale };
-				if frame.focus_id != expected { return Stale; }
-			}
-			if self.phone.hold.is_some() && !matches!(input.gesture.as_str(), "back" | "double" | "exit") {
-				return Rejected;
-			}
-			if frame.mode == "queue" || frame.review {
-				self.queue.refresh(app, now_ms());
-				if self.queue.current().revision != self.phone.queue_rev { return Stale; }
-			}
-			if is_start {
-				let Some(id) = hold else { return Rejected };
-				if self.started.is_none() {
-					if phone_voice::active(app) || !self.phone.owner.start(id, &self.phone.hud) {
-						return Rejected;
-					}
-					if !ptt && matches!(self.phone.owner, AudioOwner::Hold { destination: Destination::Carly, .. }) {
-						self.phone.owner = AudioOwner::Idle;
-						return Rejected;
-					}
-				}
-				self.phone.hold = Some(id.to_owned());
-				self.phone.hold_since = Some(Instant::now());
-			}
+		let Some((frame, ..)) = self.phone.last_bridge.as_ref() else { return Stale };
+		let needs_queue_refresh = !is_end && (frame.mode == "queue" || frame.review);
+		if needs_queue_refresh {
+			self.queue.refresh(app, now_ms());
+			if self.queue.current().revision != self.phone.queue_rev { return Stale; }
 		}
 		let snap = self.queue.current();
 		let ctx = GestureCtx {
-				live:         self.started.is_some(),
-				muted:        self.phone.audio.muted,
-				speaking:     self.phone.audio.speaking
-					|| self
-						.phone
-						.call
-						.as_ref()
-						.is_some_and(|c| c.phase == "speaking"),
-				waiting:      snap.waiting,
-				list:         snap.list,
-				review:       snap.review,
-				reading:      self.reading.is_some(),
-				limits_pages: self.phone.limits_pages.max(1),
-				now_ms:       now_ms(),
-			};
+			live:         self.started.is_some(),
+			muted:        self.phone.audio.muted,
+			speaking:     self.phone.audio.speaking
+				|| self
+					.phone
+					.call
+					.as_ref()
+					.is_some_and(|c| c.phase == "speaking"),
+			waiting:      snap.waiting,
+			list:         snap.list,
+			review:       snap.review,
+			reading:      self.reading.is_some(),
+			limits_pages: self.phone.limits_pages.max(1),
+			now_ms:       now_ms(),
+		};
 		let position = |hud: &Hud| (hud.view, hud.tg_state_key(), hud.limits_page, hud.sessions_cursor, hud.call_scroll);
 		let prior = position(&self.phone.hud);
-		let Ok(cmd) = runtime::resolve(&mut self.phone.hud, input, frame, snap, ctx) else {
-			if is_start { self.phone.reset_input(); }
-			return Stale;
-		};
-		let before = snap.revision;
+		let frame = &self.phone.last_bridge.as_ref().expect("checked").0;
 		let telegram = frame.mode == "telegram";
+		let env = GestureEnv {
+			frame,
+			snap,
+			ctx,
+			recent_revs:        &self.phone.recent_revs,
+			live:               self.started.is_some(),
+			call_epoch:         self.phone.call.as_ref().map(|call| call.epoch),
+			presented_call:     self.phone.presented_call,
+			phone_voice_active: phone_voice::active(app),
+		};
+		let resolved = match self.phone.session.resolve_gesture(&mut self.phone.hud, input, &env) {
+			Ok(resolved) => resolved,
+			Err((status, effects)) => {
+				if effects.restore_mute || effects.cancel_hold_audio.is_some() {
+					self.phone.hold_since = None;
+					self.phone.apply_input_effects(effects);
+				}
+				return status;
+			},
+		};
+		if resolved.hold_started {
+			self.phone.hold_since = Some(Instant::now());
+		} else if resolved.clear_timer {
+			self.phone.hold_since = None;
+		}
+		let cmd = resolved.cmd;
+		let before = snap.revision;
 		if matches!(cmd, HudCmd::QueueConfirm) {
 			let Some(id) = input.command_id.as_deref() else { return Rejected };
 			self.reading = None;
@@ -1334,7 +1364,7 @@ impl Driver {
 		};
 		self.run_hud_cmd(app, cmd, ptt);
 		if (selection && self.queue.current().revision == before) || (start_call && self.started.is_none())
-			|| (reply && self.phone.owner == AudioOwner::Idle) {
+			|| (reply && self.phone.session.owner == AudioOwner::Idle) {
 			Rejected
 		} else if mute.is_some_and(|on| on != self.phone.audio.muted) {
 			Unknown
@@ -1344,12 +1374,12 @@ impl Driver {
 	fn handle_g2_audio_event(&mut self, app: &mut Tern, event: G2AudioEvent) {
 		match event {
 			G2AudioEvent::Cancelled { hold_id } => {
-				if self.phone.owner.finish(&hold_id) {
+				if self.phone.session.owner.finish(&hold_id) {
 					self.on_tg_reply_stt(app, Ok(String::new()));
 				}
 			},
 			G2AudioEvent::Finished { hold_id, mut pcm } => {
-				if !self.phone.owner.finish(&hold_id) {
+				if !self.phone.session.owner.finish(&hold_id) {
 					pcm.fill(0);
 					return;
 				}
@@ -1417,8 +1447,9 @@ impl Driver {
 						.map(|(id, _)| id)
 						.unwrap_or_else(|| app.session.current_host());
 					if let Err(err) = phone_voice::start_g2_reply(app, host, &chat) {
-						self.phone.owner = AudioOwner::Idle;
-						self.phone.hold = None;
+						self.phone.session.owner = AudioOwner::Idle;
+						self.phone.session.hold = None;
+						self.phone.session.hold_origin = None;
 						let cmd = self.phone.hud.on_reply_stt(Err(err), now_ms());
 						self.run_hud_cmd(app, cmd, false);
 					}
@@ -1426,9 +1457,9 @@ impl Driver {
 			},
 			HudCmd::TgReplyFinish => {
 				if !is_g2_ptt {
-					if let AudioOwner::Hold { id, .. } = &self.phone.owner {
+					if let AudioOwner::Hold { id, .. } = &self.phone.session.owner {
 						let id = id.clone();
-						self.phone.owner.finish(&id);
+						self.phone.session.owner.finish(&id);
 					}
 					if !phone_voice::finish_g2_reply(app) {
 						self.on_tg_reply_stt(app, Ok(String::new()));
@@ -1436,7 +1467,7 @@ impl Driver {
 				}
 			},
 			HudCmd::TgReplyCancel => {
-				self.phone.reset_input();
+				self.phone.cancel_reply_hold();
 				phone_voice::cancel_g2_reply(app);
 			},
 			HudCmd::TgReplySend { notice_id, chat, text } => {
@@ -1467,9 +1498,10 @@ impl Driver {
 	}
 
 	pub(super) fn on_tg_reply_stt(&mut self, app: &mut Tern, result: Result<String, String>) {
-		let Some(destination) = self.phone.owner.result(&self.phone.hud) else { return };
+		let Some(destination) = self.phone.session.owner.result(&self.phone.hud) else { return };
 		self.phone.hold_since = None;
-		self.phone.hold = None;
+		self.phone.session.hold = None;
+		self.phone.session.hold_origin = None;
 		if destination == Destination::Carly {
 			match result {
 				Ok(raw) => {

@@ -116,8 +116,8 @@ impl Server {
 			status,
 		);
 		if status == 200 {
-			assert_eq!(reply["ok"], false);
-			assert_eq!(reply["status"], "unknown");
+			assert_eq!(reply["ok"], true);
+			assert_eq!(reply["status"], "applied");
 		}
 	}
 
@@ -888,7 +888,7 @@ fn command_contract_matches_the_companion_including_legacy_pending_outcomes() {
 	assert_eq!(fixture["pending"], json!(pending));
 	assert_eq!(fixture["terminal"], json!(terminal));
 	for status in pending {
-		assert_eq!(status.compatible(false), Unknown);
+		assert_eq!(status.compatible(false), Applied);
 		assert_eq!(status.compatible(true), status);
 	}
 }
@@ -948,7 +948,8 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 		"",
 		200,
 	);
-	assert_eq!(m_ok["status"], "unknown");
+	assert_eq!(m_ok["ok"], true);
+	assert_eq!(m_ok["status"], "applied");
 	assert_eq!(s.bridge.take_gesture().unwrap().menu_item_id, Some(3));
 
 	// 3. `hold_end` with `holdId` survives `interaction_epoch` transition!
@@ -973,7 +974,8 @@ fn request_ledger_deduplicates_retries_enforces_menu_bounds_and_preserves_hold_e
 		"",
 		200,
 	);
-	assert_eq!(late["status"], "unknown");
+	assert_eq!(late["ok"], true);
+	assert_eq!(late["status"], "applied");
 	assert_eq!(s.bridge.take_gesture().unwrap().hold_id.as_deref(), Some("hold-43"));
 
 	// 4. Direct RequestLedger capacity & TTL invariants (120s TTL, max 1024 entries).
@@ -1375,4 +1377,626 @@ fn ephemeral_loopback_cors_allows_installed_plugins_and_rejects_spoofed_origins(
 		);
 		assert!(!bad_post.contains("Access-Control-Allow-Private-Network"));
 	}
+}
+
+#[test]
+fn legacy_018_rollout_compat_works_while_v2_019_remains_strict() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	let capability = s.bridge.protocol();
+	let post_audio = |hold_id: &str, phase: &str, body: &[u8], expect_status: u16| {
+		let mut stream = socket(s.addr);
+		let req_head = format!(
+			"POST /audio HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: \
+			 application/octet-stream\r\nX-Hold-Id: {hold_id}\r\nX-Sample-Rate: 16000\r\nX-Phase: \
+			 {phase}\r\nContent-Length: {}\r\n\r\n",
+			s.addr,
+			body.len()
+		);
+		stream.write_all(req_head.as_bytes()).unwrap();
+		stream.write_all(body).unwrap();
+		response(stream, expect_status)
+	};
+
+	// --- 1. Legacy 0.1.8 client (`pluginVersion: "0.1.8"`, no `session`) ---
+	let poll_ver = |version: &str, seen: u64| {
+		s.post(
+			"/frame",
+			json!({
+				"protocol": 1,
+				"pluginVersion": version,
+				"wear": "worn",
+				"ready": true,
+				"seen": seen,
+				"battery": 88,
+				"ring": true,
+			}),
+			&token,
+			"",
+			200,
+		)
+	};
+	poll_ver("0.1.8", 0);
+
+	// Present a review frame WITH `commands: Some(capability)` (as APK always does).
+	let review_frame = Frame {
+		commands:          Some(capability.clone()),
+		revision:          10,
+		interaction_epoch: 10,
+		mode:              "queue".into(),
+		screen:            "question".into(),
+		review:            true,
+		focus_id:          "review:42".into(),
+		audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+		..Default::default()
+	};
+	s.bridge.present(review_frame.clone(), 1, None, WidgetSummary::default());
+	assert_eq!(poll_ver("0.1.8", 0)["revision"], 10);
+
+	// Wrong target_id is still rejected for 0.1.8.
+	s.post(
+		"/gesture",
+		json!({
+			"commandId": "legacy-wrong",
+			"revision": 10,
+			"interactionEpoch": 10,
+			"gesture": "select",
+			"source": "ring",
+			"targetId": "review:41",
+		}),
+		&token,
+		"",
+		409,
+	);
+	// Matching target_id on 0.1.8 succeeds without `session` and returns `ok: true, status: "applied"`.
+	let legacy_confirm = s.post(
+		"/gesture",
+		json!({
+			"commandId": "legacy-confirm",
+			"revision": 10,
+			"interactionEpoch": 10,
+			"gesture": "select",
+			"source": "ring",
+			"targetId": "review:42",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(legacy_confirm["ok"], true);
+	assert_eq!(legacy_confirm["status"], "applied");
+	let taken = s.bridge.take_gesture().expect("0.1.8 review confirm queued");
+	assert_eq!(taken.command_id.as_deref(), Some("legacy-confirm"));
+	assert!(taken.session.is_none());
+
+	// `runtime::resolve` also accepts 0.1.8 review confirm without `session`.
+	{
+		use crate::view::{
+			g2::{display::hud::{GestureCtx, Hud, HudCmd, HudView}, runtime},
+			g2_queue::Snapshot,
+		};
+		let mut hud = Hud::default();
+		hud.view = HudView::Queue;
+		let snap = Snapshot { revision: 42, review: true, waiting: 1, ..Default::default() };
+		let ctx = GestureCtx {
+			live: false, muted: false, speaking: false, waiting: 1, list: false,
+			review: true, reading: false, limits_pages: 1, now_ms: 1000,
+		};
+		assert_eq!(
+			runtime::resolve(&mut hud, &taken, &review_frame, &snap, ctx),
+			Ok(HudCmd::QueueConfirm)
+		);
+	}
+
+	// Concurrent 0.1.8 PTT: `/audio` chunk arrives BEFORE `/gesture hold_start`,
+	// then `/gesture hold_start` arrives for the same holdId without wiping PCM!
+	let home_frame = Frame {
+		commands:          Some(capability.clone()),
+		revision:          11,
+		interaction_epoch: 11,
+		mode:              "dashboard".into(),
+		screen:            "home".into(),
+		focus_id:          "home".into(),
+		audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+		..Default::default()
+	};
+	s.bridge.present(home_frame, 0, None, WidgetSummary::default());
+	assert_eq!(poll_ver("0.1.8", 10)["revision"], 11);
+
+	let chunk = vec![0x33u8; 4_000];
+	post_audio("ptt-legacy-1", "chunk", &chunk, 200);
+	let legacy_hold = s.post(
+		"/gesture",
+		json!({
+			"commandId": "legacy-hold",
+			"revision": 11,
+			"interactionEpoch": 11,
+			"gesture": "hold_start",
+			"source": "glasses_r",
+			"targetId": "home",
+			"holdId": "ptt-legacy-1",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(legacy_hold["ok"], true);
+	assert_eq!(legacy_hold["status"], "applied");
+	assert!(s.bridge.take_gesture().is_some());
+	post_audio("ptt-legacy-1", "chunk", &chunk, 200);
+	post_audio("ptt-legacy-1", "end", &[], 200);
+	match s.bridge.take_audio_event().expect("legacy finished audio") {
+		G2AudioEvent::Finished { hold_id, pcm } => {
+			assert_eq!(hold_id, "ptt-legacy-1");
+			assert_eq!(pcm.len(), 8_000, "pre-hold_start PCM must be preserved");
+		},
+		other => panic!("unexpected audio event: {other:?}"),
+	}
+
+	// Legacy 0.1.8 early `/audio` chunk followed by blocked `hold_start` (wear == "off")
+	// must clear the stranded `ptt_active` buffer instead of leaving it wedged.
+	let home_frame_off = Frame {
+		commands:          Some(capability.clone()),
+		revision:          12,
+		interaction_epoch: 12,
+		mode:              "dashboard".into(),
+		screen:            "home".into(),
+		focus_id:          "home".into(),
+		audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+		..Default::default()
+	};
+	s.bridge.present(home_frame_off, 0, None, WidgetSummary::default());
+	s.post(
+		"/frame",
+		json!({
+			"protocol": 1,
+			"pluginVersion": "0.1.8",
+			"wear": "off",
+			"ready": true,
+			"seen": 11,
+			"battery": 88,
+			"ring": true,
+		}),
+		&token,
+		"",
+		200,
+	);
+	post_audio("ptt-legacy-off", "chunk", &chunk, 200);
+	s.post(
+		"/gesture",
+		json!({
+			"commandId": "legacy-hold-off",
+			"revision": 12,
+			"interactionEpoch": 12,
+			"gesture": "hold_start",
+			"source": "glasses_r",
+			"targetId": "home",
+			"holdId": "ptt-legacy-off",
+		}),
+		&token,
+		"",
+		400,
+	);
+	assert!(
+		s.bridge.shared.state.lock().lens.ptt_active.is_none(),
+		"blocked legacy hold_start must clear early ptt_active buffer"
+	);
+	poll_ver("0.1.8", 12);
+
+	// --- 2. Upgrade to v2 0.1.9 client (`pluginVersion: "0.1.9"`) ---
+	poll_ver("0.1.9", 12);
+	let review_v2 = Frame {
+		commands:          Some(capability.clone()),
+		revision:          13,
+		interaction_epoch: 13,
+		mode:              "queue".into(),
+		screen:            "question".into(),
+		review:            true,
+		focus_id:          "review:43".into(),
+		audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+		..Default::default()
+	};
+	s.bridge.present(review_v2, 1, None, WidgetSummary::default());
+	assert_eq!(poll_ver("0.1.9", 12)["revision"], 13);
+
+	// Unreserved `/audio` before `hold_start` is strictly rejected for 0.1.9!
+	post_audio("ptt-v2-unreserved", "chunk", &chunk, 409);
+
+	// Missing `session` on 0.1.9 review is strictly rejected!
+	s.post(
+		"/gesture",
+		json!({
+			"commandId": "v2-no-session",
+			"revision": 13,
+			"interactionEpoch": 13,
+			"gesture": "select",
+			"source": "ring",
+			"targetId": "review:43",
+		}),
+		&token,
+		"",
+		409,
+	);
+	// Unacknowledged review (`seen != 13`) with valid session is strictly rejected!
+	s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "v2-unseen",
+			"revision": 13,
+			"interactionEpoch": 13,
+			"gesture": "select",
+			"source": "ring",
+			"targetId": "review:43",
+		}),
+		&token,
+		"",
+		409,
+	);
+	// Acknowledge `seen: 13`; wrong target still rejected, matching target returns `received`.
+	poll_ver("0.1.9", 13);
+	s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "v2-wrong-target",
+			"revision": 13,
+			"interactionEpoch": 13,
+			"gesture": "select",
+			"source": "ring",
+			"targetId": "review:42",
+		}),
+		&token,
+		"",
+		409,
+	);
+	let v2_confirm = s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "v2-ok",
+			"revision": 13,
+			"interactionEpoch": 13,
+			"gesture": "select",
+			"source": "ring",
+			"targetId": "review:43",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(v2_confirm["ok"], false);
+	assert_eq!(v2_confirm["status"], "received");
+	assert_eq!(s.bridge.take_gesture().unwrap().command_id.as_deref(), Some("v2-ok"));
+}
+
+#[test]
+fn telegram_ptt_cancel_gesture_succeeds_against_deferred_frame_and_stops_audio() {
+	let s = server(memory());
+	let (token, _) = s.pair();
+	let capability = s.bridge.protocol();
+	let poll_019 = |seen: u64| {
+		s.post(
+			"/frame",
+			json!({
+				"protocol": 1,
+				"pluginVersion": "0.1.9",
+				"wear": "worn",
+				"ready": true,
+				"seen": seen,
+				"battery": 90,
+				"ring": true,
+			}),
+			&token,
+			"",
+			200,
+		)
+	};
+	poll_019(0);
+
+	// 1. Thread frame (rev 10, epoch 5) displayed on glasses.
+	s.bridge.present(
+		Frame {
+			commands:          Some(capability.clone()),
+			revision:          10,
+			interaction_epoch: 5,
+			mode:              "telegram".into(),
+			screen:            "thread".into(),
+			focus_id:          "thread:tg42".into(),
+			audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	assert_eq!(poll_019(0)["revision"], 10);
+
+	// 2. Start G2 PTT hold on rev 10, epoch 5.
+	let started = s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "hold-start-1",
+			"revision": 10,
+			"interactionEpoch": 5,
+			"gesture": "hold_start",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+			"holdId": "ptt-tg-1",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(started["status"], "received");
+	assert!(s.bridge.take_gesture().is_some());
+
+	// 3. Phone transitions to dictation frame (rev 11, epoch 6); glasses defer it.
+	s.bridge.present(
+		Frame {
+			commands:          Some(capability.clone()),
+			revision:          11,
+			interaction_epoch: 6,
+			mode:              "telegram".into(),
+			screen:            "dictation".into(),
+			focus_id:          "dictation:tg42".into(),
+			audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	assert_eq!(poll_019(10)["revision"], 11);
+
+	// 4. Glasses still show rev 10, epoch 5 and send `back` to cancel dictation.
+	let cancelled = s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "cancel-1",
+			"revision": 10,
+			"interactionEpoch": 5,
+			"gesture": "back",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(cancelled["status"], "received");
+	let g = s.bridge.take_gesture().expect("deferred-frame PTT cancel must not be dropped");
+	assert_eq!(g.gesture, "back");
+	assert!(g.cancels_ptt);
+
+	// 5. Subsequent `/audio` end for the cancelled hold is rejected with 409 and emits no audio.
+	let mut stream = socket(s.addr);
+	let req_head = format!(
+		"POST /audio HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: \
+		 application/octet-stream\r\nX-Hold-Id: ptt-tg-1\r\nX-Sample-Rate: 16000\r\nX-Phase: \
+		 end\r\nContent-Length: 0\r\n\r\n",
+		s.addr
+	);
+	stream.write_all(req_head.as_bytes()).unwrap();
+	response(stream, 409);
+	assert!(s.bridge.take_audio_event().is_none());
+
+	// 6. Reverse race order (Order B): `POST /audio X-Phase: cancel` arrives
+	//    BEFORE `POST /gesture back` on a deferred Telegram PTT hold. `back`
+	//    still succeeds and suppresses the spurious `Cancelled` audio event.
+	s.bridge.present(
+		Frame {
+			commands:          Some(capability.clone()),
+			revision:          12,
+			interaction_epoch: 7,
+			mode:              "telegram".into(),
+			screen:            "thread".into(),
+			focus_id:          "thread:tg42".into(),
+			audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	assert_eq!(poll_019(11)["revision"], 12);
+	let started2 = s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "hold-start-2",
+			"revision": 12,
+			"interactionEpoch": 7,
+			"gesture": "hold_start",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+			"holdId": "ptt-tg-2",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(started2["status"], "received");
+	assert!(s.bridge.take_gesture().is_some());
+	s.bridge.present(
+		Frame {
+			commands:          Some(capability.clone()),
+			revision:          13,
+			interaction_epoch: 8,
+			mode:              "telegram".into(),
+			screen:            "dictation".into(),
+			focus_id:          "dictation:tg42".into(),
+			audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	assert_eq!(poll_019(12)["revision"], 13);
+
+	let mut cancel_stream = socket(s.addr);
+	let cancel_head = format!(
+		"POST /audio HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: \
+		 application/octet-stream\r\nX-Hold-Id: ptt-tg-2\r\nX-Sample-Rate: 16000\r\nX-Phase: \
+		 cancel\r\nContent-Length: 0\r\n\r\n",
+		s.addr
+	);
+	cancel_stream.write_all(cancel_head.as_bytes()).unwrap();
+	response(cancel_stream, 200);
+
+	let cancelled2 = s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "cancel-2",
+			"revision": 12,
+			"interactionEpoch": 7,
+			"gesture": "back",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(cancelled2["status"], "received");
+	let g2 = s.bridge.take_gesture().expect("Order B deferred-frame PTT cancel must succeed");
+	assert_eq!(g2.gesture, "back");
+	assert!(g2.cancels_ptt);
+	assert!(
+		s.bridge.take_audio_event().is_none(),
+		"paired back gesture must clear the redundant Cancelled audio event"
+	);
+
+	// 7. After leaving dictation/review via `present()`, a prior short-tap `/audio cancel`
+	//    must NOT let a stale `back` on the old (rev, epoch) bypass `sent_recent`.
+	s.bridge.present(
+		Frame {
+			commands:          Some(capability.clone()),
+			revision:          14,
+			interaction_epoch: 9,
+			mode:              "telegram".into(),
+			screen:            "thread".into(),
+			focus_id:          "thread:tg42".into(),
+			audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	assert_eq!(poll_019(13)["revision"], 14);
+	s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "hold-start-3",
+			"revision": 14,
+			"interactionEpoch": 9,
+			"gesture": "hold_start",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+			"holdId": "ptt-tg-3",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert!(s.bridge.take_gesture().is_some());
+	let mut short_cancel = socket(s.addr);
+	let short_head = format!(
+		"POST /audio HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: \
+		 application/octet-stream\r\nX-Hold-Id: ptt-tg-3\r\nX-Sample-Rate: 16000\r\nX-Phase: \
+		 cancel\r\nContent-Length: 0\r\n\r\n",
+		s.addr
+	);
+	short_cancel.write_all(short_head.as_bytes()).unwrap();
+	response(short_cancel, 200);
+	// Phone leaves dictation back to `thread` (new epoch 10, screen != "dictation", !review).
+	s.bridge.present(
+		Frame {
+			commands:          Some(capability.clone()),
+			revision:          15,
+			interaction_epoch: 10,
+			mode:              "telegram".into(),
+			screen:            "thread".into(),
+			focus_id:          "thread:tg42".into(),
+			audio_policy:      Some(AudioPolicy { ptt_allowed: true, ..Default::default() }),
+			..Default::default()
+		},
+		0,
+		None,
+		WidgetSummary::default(),
+	);
+	assert_eq!(poll_019(14)["revision"], 15);
+	// Stale `back` referencing the old (rev 14, epoch 9) MUST be rejected with 409!
+	s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "stale-back-after-leave",
+			"revision": 14,
+			"interactionEpoch": 9,
+			"gesture": "back",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+		}),
+		&token,
+		"",
+		409,
+	);
+	// Normal `back` on the current (rev 15, epoch 10) succeeds WITHOUT `cancels_ptt`.
+	s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "normal-back-15",
+			"revision": 15,
+			"interactionEpoch": 10,
+			"gesture": "back",
+			"source": "glasses_r",
+			"targetId": "thread:tg42",
+		}),
+		&token,
+		"",
+		200,
+	);
+	let g_normal = s.bridge.take_gesture().expect("normal back");
+	assert!(!g_normal.cancels_ptt);
+
+	// 8. Defense-in-depth: v2 `hold_end` with `session` and omitted `interactionEpoch`
+	//    must still be accepted (200), while non-`hold_end` with omitted `interactionEpoch`
+	//    remains 400.
+	let hold_end_no_epoch = s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "hold-end-no-epoch",
+			"revision": 0,
+			"gesture": "hold_end",
+			"source": "glasses_r",
+			"holdId": "ptt-tg-3",
+		}),
+		&token,
+		"",
+		200,
+	);
+	assert_eq!(hold_end_no_epoch["status"], "received");
+	assert_eq!(s.bridge.take_gesture().unwrap().gesture, "hold_end");
+	s.post(
+		"/gesture",
+		json!({
+			"session": capability.session,
+			"commandId": "select-no-epoch",
+			"revision": 15,
+			"gesture": "select",
+			"source": "glasses_r",
+		}),
+		&token,
+		"",
+		400,
+	);
 }

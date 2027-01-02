@@ -661,3 +661,86 @@ fn alert_tracks_only_the_remaining_audible_questions() {
 	q.refresh(&mut app, 3);
 	assert!(q.current().alert.is_none());
 }
+
+#[cfg(desktop)]
+#[test]
+fn confirm_command_handles_fast_accepted_reply_before_internal_refresh() {
+	use crate::daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		omp::{OmpReply, OmpRequest},
+		wire::{self, Request},
+	};
+
+	let (client, sent) = client::recording_with_reply(wire::LENS_LEVEL, None, |client, request| {
+		let Request::Omp { id, json } = request else { return };
+		if let Ok(OmpRequest::Prompt(prompt::Request::Answer { .. })) = serde_json::from_str(json) {
+			client.replay(wire::Reply::Omp {
+				id:   *id,
+				json: serde_json::to_string(&OmpReply::Prompt(Reply::Accepted)).unwrap(),
+			});
+		}
+	});
+	let mut session = Session::new(Settings::default(), std::env::temp_dir(), true);
+	session.attach(client.clone(), Welcome {
+		ids:      1,
+		layout:   None,
+		identity: Identity::local(),
+		conn:     0,
+		build:    None,
+		version:  wire::LENS_LEVEL,
+		plugins:  None,
+		window:   Some(String::new()),
+	});
+	let (mut app, list) = programs(session, &["Север"]);
+	let p = &list[0];
+	p.question(&mut app, "Выбор", ["Да", "Нет"]);
+
+	let mut q = Queue::default();
+	q.refresh(&mut app, 0);
+	let watch = sent
+		.lock()
+		.iter()
+		.find_map(|req| {
+			let Request::Omp { id, json } = req else { return None };
+			match serde_json::from_str(json).ok()? {
+				OmpRequest::Prompt(prompt::Request::Watch { pane, .. }) => Some((*id, pane)),
+				_ => None,
+			}
+		})
+		.expect("watch");
+	let key = prompt::Key {
+		run:      8,
+		pane:     watch.1,
+		instance: app.session.pane(p.pane).unwrap().instance,
+		question: 10,
+		conn:     0,
+		watch:    watch.0,
+	};
+	client.replay(wire::Reply::Omp {
+		id:   key.watch,
+		json: serde_json::to_string(&OmpReply::Prompt(Reply::Bound(key))).unwrap(),
+	});
+	q.open_index(&mut app, 0, 1);
+	q.select_option(&mut app, 0, 1);
+
+	// The host synchronously injected `Reply::Accepted` BEFORE `confirm_command`'s
+	// internal `refresh()`. `submitted` MUST still be `true` and the command result
+	// MUST be recorded as `Some(true)` without losing the receipt!
+	assert_eq!(q.confirm_command(&mut app, 2, Some("fast-cmd")), (say(PENDING), true));
+	assert!(!q.has_pending_post(), "fast reply settled during confirm_command's refresh");
+	assert_eq!(q.take_command_result(), Some(("fast-cmd".into(), Some(true))));
+	assert!(q.take_receipt().unwrap().contains(ACCEPTED));
+	assert_eq!(q.snapshot().lines, [ACCEPTED]);
+	// Retrying after settlement must not submit a second Answer.
+	assert_eq!(q.confirm_command(&mut app, 3, Some("retry-cmd")), (say(ACCEPTED), false));
+	let answers = sent
+		.lock()
+		.iter()
+		.filter(|req| {
+			matches!(req, Request::Omp { json, .. }
+				if matches!(serde_json::from_str(json), Ok(OmpRequest::Prompt(prompt::Request::Answer { .. }))))
+		})
+		.count();
+	assert_eq!(answers, 1);
+}

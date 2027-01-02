@@ -76,7 +76,7 @@ pub mod cloud;
 pub mod completion;
 #[cfg(desktop)]
 pub mod crash;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod crashlog;
 pub mod daemon;
 #[cfg(native)]
